@@ -7,8 +7,8 @@
 //!
 //! Reports wall time, us/trace, divergence verification, and Linux `/proc/self/status` RSS deltas.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const ttla = @import("tiger_tla");
 

@@ -9,8 +9,8 @@ const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
-const packed_row = @import("packed_row.zig");
 const ir_types = @import("general_ir_types.zig");
+const packed_row = @import("packed_row.zig");
 const invalid_pc = ir_types.invalid_pc;
 const general_ir = @import("general_ir.zig");
 const CompiledModel = general_ir.CompiledModel;
@@ -207,7 +207,8 @@ pub fn try_rec_memo_packed0(
     mru_way: u1,
     sp: *usize,
 ) error{OutOfMemory}!Packed0Probe {
-    assert(def_id < 64 and sp.* <= max_vm_stack);
+    assert(def_id < 64);
+    assert(sp.* <= max_vm_stack);
     assert(read_mask != 0);
     assert(@popCount(read_mask) == 1);
     if (sp.* >= max_vm_stack) return .ineligible;
@@ -228,18 +229,7 @@ pub fn try_rec_memo_packed0(
     const gen = self.rec_memo_gen;
     const cnt_u8: u8 = @intCast(cnt);
     var refill_way: usize = mru_way;
-    for (&self.rec0_mru[def_id], 0..) |*mru, wi| {
-        if (mru.gen != gen or mru.slot_count != cnt_u8) continue;
-        if (!std.mem.eql(packed_row.LeafId, mru.slots[0..cnt], svals[0..cnt])) continue;
-        const res: ValueId = if (mru.is_perm)
-            mru.result
-        else if (mru.local_epoch == rc.pool.scratch_epoch and mru.local_pool == rc.pool and
-            mru.local_result != none)
-            mru.local_result
-        else {
-            refill_way = wi;
-            continue;
-        };
+    if (try_rec_memo_mru(self, rc, def_id, cnt, svals, &refill_way)) |res| {
         self.stack[sp.*] = res;
         sp.* += 1;
         return .{ .hit = res };
@@ -266,6 +256,30 @@ pub fn try_rec_memo_packed0(
         return .{ .hit = res };
     }
     return .miss;
+}
+
+fn try_rec_memo_mru(
+    self: *VmExec,
+    rc: *const RunCtx,
+    def_id: u16,
+    cnt: usize,
+    svals: [4]packed_row.LeafId,
+    refill_way: *usize,
+) ?ValueId {
+    assert(def_id < 64);
+    assert(cnt > 0);
+    assert(cnt <= 4);
+    const gen = self.rec_memo_gen;
+    const cnt_u8: u8 = @intCast(cnt);
+    for (&self.rec0_mru[def_id], 0..) |*mru, wi| {
+        if (mru.gen != gen or mru.slot_count != cnt_u8) continue;
+        if (!std.mem.eql(packed_row.LeafId, mru.slots[0..cnt], svals[0..cnt])) continue;
+        if (mru.is_perm) return mru.result;
+        if (mru.local_epoch == rc.pool.scratch_epoch and mru.local_pool == rc.pool and
+            mru.local_result != none) return mru.local_result;
+        refill_way.* = wi;
+    }
+    return null;
 }
 
 pub inline fn bump_rec_memo_hit(self: *VmExec, def_id: u16) void {

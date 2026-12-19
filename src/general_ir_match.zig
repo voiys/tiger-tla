@@ -3,10 +3,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const ast_kids = @import("ast_kids.zig");
+const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
-const eval = @import("eval.zig");
-const ast_kids = @import("ast_kids.zig");
 
 const AstStore = ast.AstStore;
 const NodeId = ast.NodeId;
@@ -27,7 +27,7 @@ pub fn is_vm_pure_builtin(info: stdlib.Info) bool {
     };
 }
 
-pub fn fold_ast_bin_op(comptime Op: type, kind: ast.OpKind) ?Op {
+pub fn fold_ast_bin_op(Op: type, kind: ast.OpKind) ?Op {
     assert(@backingInt(kind) < std.enums.values(ast.OpKind).len);
     assert(@backingInt(Op.add) < std.enums.values(Op).len);
     return switch (kind) {
@@ -46,7 +46,7 @@ pub fn fold_ast_bin_op(comptime Op: type, kind: ast.OpKind) ?Op {
     };
 }
 
-pub fn fold_bin_op_name(comptime Op: type, env: *const ModelEnv, name: StrId) ?Op {
+pub fn fold_bin_op_name(Op: type, env: *const ModelEnv, name: StrId) ?Op {
     assert(name != invalid);
     assert(env.frozen);
     if (env.any_shadowed_ops != 0) return null;
@@ -69,7 +69,7 @@ pub fn fold_bin_op_name(comptime Op: type, env: *const ModelEnv, name: StrId) ?O
     return map.get(env.name_text(name));
 }
 
-pub fn fold_bin_op(comptime Op: type, env: *const ModelEnv, op_node: NodeId) ?Op {
+pub fn fold_bin_op(Op: type, env: *const ModelEnv, op_node: NodeId) ?Op {
     assert(op_node != invalid);
     assert(env.frozen);
     if (env.any_shadowed_ops != 0) return null;
@@ -97,7 +97,7 @@ pub fn fold_bin_op(comptime Op: type, env: *const ModelEnv, op_node: NodeId) ?Op
 }
 
 pub fn is_vm_fold_builtin(
-    comptime Op: type,
+    Op: type,
     env: *const ModelEnv,
     info: stdlib.Info,
     args: []const NodeId,
@@ -122,7 +122,7 @@ pub fn is_parallel_unsafe_builtin(info: stdlib.Info) bool {
     };
 }
 
-pub fn RecSetExtrema(comptime Op: type) type {
+pub fn RecSetExtrema(Op: type) type {
     return struct {
         set_node: NodeId,
         base_node: NodeId,
@@ -261,7 +261,7 @@ pub fn is_empty_set_lit(env: *const ModelEnv, n: NodeId) bool {
 }
 
 fn match_extrema_cmp(
-    comptime Op: type,
+    Op: type,
     env: *const ModelEnv,
     ie: anytype,
     n_name: StrId,
@@ -298,7 +298,7 @@ fn match_extrema_cmp(
 /// `LET F[T \in SUBSET S] == IF T = {} THEN base ELSE LET n == CHOOSE x \in T : TRUE;
 ///  r == F[T \ {n}] IN IF n >= r THEN n ELSE r IN F[S]` (for >=, >, <=, <).
 pub fn match_rec_set_extrema(
-    comptime Op: type,
+    Op: type,
     env: *const ModelEnv,
     defs_r: ast.RangeSlice,
     body: NodeId,
@@ -351,7 +351,7 @@ fn match_rec_set_header(env: *const ModelEnv, defs_r: ast.RangeSlice, body: Node
 }
 
 fn match_rec_set_extrema_body(
-    comptime Op: type,
+    Op: type,
     env: *const ModelEnv,
     fbody: NodeId,
     f_name: StrId,
@@ -460,7 +460,7 @@ fn match_fcn_peel_call(
 /// `LET iter[s \in SUBSET S] == IF s = {} THEN base ELSE LET x == CHOOSE _ \in s : TRUE
 ///  IN op(x, iter[s \ {x}]) IN iter[S]` (or with a second LET `r == iter[s \ {x}]`).
 pub fn match_rec_set_fold(
-    comptime Op: type,
+    Op: type,
     env: *const ModelEnv,
     defs_r: ast.RangeSlice,
     body: NodeId,
@@ -473,7 +473,7 @@ pub fn match_rec_set_fold(
 }
 
 fn match_fold_comb_args(
-    comptime Op: type,
+    Op: type,
     env: *const ModelEnv,
     comb_node: NodeId,
     f_name: StrId,
@@ -516,7 +516,7 @@ fn bind_name_clashes(name: StrId, f_name: StrId, s_name: StrId, prms: []const as
 }
 
 fn match_fold_let_header(
-    comptime Op: type,
+    Op: type,
     env: *const ModelEnv,
     ie: @FieldType(ast.Expr, "if_expr"),
     f_name: StrId,
@@ -570,7 +570,7 @@ fn match_fold_let_header(
 }
 
 fn match_rec_set_fold_body(
-    comptime Op: type,
+    Op: type,
     env: *const ModelEnv,
     fbody: NodeId,
     f_name: StrId,
@@ -658,7 +658,7 @@ fn rec_def_params_valid(def_name: StrId, prms: []const ast.Param) bool {
 /// Matches `RECURSIVE F(p_0, ..., set_p, ...) == IF set_p = {} THEN base ELSE LET x ==
 /// CHOOSE _ \in set_p : TRUE [; r == F(..., set_p \ {x}, ...)] IN comb(item(x), F(...))`.
 pub fn match_rec_def_set_fold(
-    comptime Op: type,
+    Op: type,
     env: *const ModelEnv,
     d: DefId,
 ) ?RecDefSetFold {

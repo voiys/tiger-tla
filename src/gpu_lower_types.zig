@@ -4,9 +4,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const Id = value.ValueId;
@@ -209,12 +209,15 @@ pub const ExprProg = struct {
 
     pub fn add(p: *ExprProg, task: ExprTask) Err!void {
         assert(p.tasks.items.len < max_work);
-        assert(task != .frame and task != .eval);
+        assert(task != .frame);
+        assert(task != .eval);
         try p.tasks.append(p.gpa, task);
     }
 
     pub fn op(p: *ExprProg, o: GpuOp) Err!void {
-        assert(o != .jump and o != .jump_if_false and o != .jump_if_true);
+        assert(o != .jump);
+        assert(o != .jump_if_false);
+        assert(o != .jump_if_true);
         assert(o != .set_card);
         try p.add(.{ .emit_op = o });
     }

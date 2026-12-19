@@ -1,11 +1,11 @@
 //! Shared incremental-check primitives, set-grow checks, and unpacked clause checks.
-const std = @import("std");
 const ast = @import("ast.zig");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const eval = @import("eval.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -53,7 +53,8 @@ pub inline fn packed_clause_single_pc(
     clause_id: u32,
     fallback_pc: u32,
 ) PackedEntryInfo {
-    assert(pctx.schema.active and fallback_pc != general_ir.invalid_pc);
+    assert(pctx.schema.active);
+    assert(fallback_pc != general_ir.invalid_pc);
     if (pctx.code != null) {
         if (pctx.pcode) |pc| {
             if (clause_id < pc.clause_single_entries.len and
@@ -73,7 +74,8 @@ pub fn eval_packed_with_locals(
     pc_info: PackedEntryInfo,
     locals: []const ValueId,
 ) error{OutOfMemory}!general_ir.EvalBoolResult {
-    assert(pctx.schema.active and locals.len <= 2);
+    assert(pctx.schema.active);
+    assert(locals.len <= 2);
     var saved_code: ?[]const general_ir.Inst = null;
     var saved_spans: ?[]const ast.NodeId = null;
     if (!pc_info.use_packed and pctx.code != null) {
@@ -94,7 +96,8 @@ pub fn is_sorted_set_subset(
     sub_id: ValueId,
     sup_id: ValueId,
 ) error{OutOfMemory}!?bool {
-    assert(sub_id != none and sup_id != none);
+    assert(sub_id != none);
+    assert(sup_id != none);
     assert(pool.empty_set != none);
     if (sub_id == sup_id) return true;
     const se = pool.get(sub_id);
@@ -155,7 +158,8 @@ fn eval_set_grow_elem(
     cl: general_ir.CompiledInvClause,
     elem: ValueId,
 ) error{OutOfMemory}!IncCheckOutcome {
-    assert(elem != none and cl.kind == .forall_set_grow);
+    assert(elem != none);
+    assert(cl.kind == .forall_set_grow);
     assert(cl.single_entry != general_ir.invalid_pc);
     if (cl.dom1 != none) {
         const excl = (try set_mem_or_null(&env.pool, elem, cl.dom1)) orelse return .fallback;
@@ -185,7 +189,8 @@ pub fn eval_set_grow_diff(
     clause_id: u32,
     cl: general_ir.CompiledInvClause,
 ) error{OutOfMemory}!IncCheckOutcome {
-    assert(sv != none and tv != none);
+    assert(sv != none);
+    assert(tv != none);
     assert(cl.kind == .forall_set_grow);
     if (sv == tv) return .hold;
     const pool = &env.pool;
@@ -223,7 +228,8 @@ pub fn eval_set_grow_diff(
 }
 
 fn same_unpacked_domain(pool: *const value.ValuePool, a: ValueId, b: ValueId) bool {
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     assert(pool.empty_set != none);
     const ea = pool.get(a);
     const eb = pool.get(b);
@@ -302,7 +308,8 @@ fn eval_clause_1d_unpacked(
     cl: general_ir.CompiledInvClause,
 ) error{OutOfMemory}!IncCheckOutcome {
     assert(cl.kind == .fcn_set1 or cl.kind == .forall_fcn1);
-    assert(cl.target_var < t_row.len and s_row.len == t_row.len);
+    assert(cl.target_var < t_row.len);
+    assert(s_row.len == t_row.len);
     const pool = &env.pool;
     const sf = s_row[cl.target_var];
     const tf = t_row[cl.target_var];
@@ -333,7 +340,8 @@ fn eval_clause_2d_unpacked(
     cl: general_ir.CompiledInvClause,
 ) error{OutOfMemory}!IncCheckOutcome {
     assert(cl.kind == .fcn_set2 or cl.kind == .forall_fcn2);
-    assert(cl.target_var < t_row.len and s_row.len == t_row.len);
+    assert(cl.target_var < t_row.len);
+    assert(s_row.len == t_row.len);
     const pool = &env.pool;
     const sf = s_row[cl.target_var];
     const tf = t_row[cl.target_var];
@@ -363,7 +371,8 @@ fn eval_clause_2d_inner(
     s_in: ValueId,
     t_in: ValueId,
 ) error{OutOfMemory}!IncCheckOutcome {
-    assert(s_in != none and t_in != none);
+    assert(s_in != none);
+    assert(t_in != none);
     assert(cl.kind == .fcn_set2 or cl.kind == .forall_fcn2);
     const pool = &env.pool;
     const ei = pool.get(t_in);
@@ -416,7 +425,8 @@ fn eval_clause_set_grow_unpacked(
     cl: general_ir.CompiledInvClause,
 ) error{OutOfMemory}!IncCheckOutcome {
     assert(cl.kind == .forall_set_grow);
-    assert(cl.target_var < t_row.len and s_row.len == t_row.len);
+    assert(cl.target_var < t_row.len);
+    assert(s_row.len == t_row.len);
     var om = cl.other_read_mask & dirty;
     while (om != 0) {
         const w: usize = @intCast(@ctz(om));

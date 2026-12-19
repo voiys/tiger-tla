@@ -5,14 +5,14 @@
 //! Backends expose these as methods with `pub const compile_unit = lo.compile_unit;`.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
-const rt = @import("jit_rt.zig");
 const lc = @import("jit_lower_cold.zig");
 const lcl = @import("jit_lower_call.zig");
 const lt = @import("jit_lower_tos.zig");
+const rt = @import("jit_rt.zig");
+const value = @import("value.zig");
 
 const Inst = general_ir.Inst;
 const Op = general_ir.Op;
@@ -37,21 +37,25 @@ pub fn cmp_cond(op: Op) arch.Cond {
 /// Branch (patched later) when `src` is not a small-int ValueId; clobbers `tmp`.
 pub fn small_miss(self: anytype, tmp: anytype, src: anytype) Err!Miss {
     const C = @TypeOf(self.*);
-    assert(tmp != src and self.tos_depth <= 2);
+    assert(tmp != src);
+    assert(self.tos_depth <= 2);
     try C.mac.lea32(&self.a, tmp, src, -@as(i32, jc.small_int_base));
     try C.mac.cmpi32(&self.a, tmp, jc.small_int_count);
     const m = try C.mac.jcc(&self.a, .hs);
-    assert(m.is_cond and m.pos < self.a.pos());
+    assert(m.is_cond);
+    assert(m.pos < self.a.pos());
     return m;
 }
 
 /// Compares `r` against 1 and branches (patched later) when it is not a boolean (`r > 1`).
 pub fn bool_miss(self: anytype, r: anytype) Err!Miss {
     const C = @TypeOf(self.*);
-    assert(self.tos_depth <= 2 and r != C.R.sp);
+    assert(self.tos_depth <= 2);
+    assert(r != C.R.sp);
     try C.mac.cmpi32(&self.a, r, 1);
     const m = try C.mac.jcc(&self.a, .hi);
-    assert(m.is_cond and m.pos < self.a.pos());
+    assert(m.is_cond);
+    assert(m.pos < self.a.pos());
     return m;
 }
 
@@ -59,8 +63,10 @@ pub fn bool_miss(self: anytype, r: anytype) Err!Miss {
 
 pub fn compile_unit(self: anytype, u: UnitSpan) Err!void {
     const C = @TypeOf(self.*);
-    assert(u.len > 0 and @as(usize, u.entry) + u.len <= self.code.len);
-    assert(self.exit_epilogue_pos > 0 and self.exit_fallback_pos > 0);
+    assert(u.len > 0);
+    assert(@as(usize, u.entry) + u.len <= self.code.len);
+    assert(self.exit_epilogue_pos > 0);
+    assert(self.exit_fallback_pos > 0);
     self.unit_base = u.entry;
     self.unit_len = u.len;
     self.cur_ev = invalid_u16;
@@ -120,8 +126,10 @@ pub fn compile_unit(self: anytype, u: UnitSpan) Err!void {
 /// `guard_fail` cold stub backtracks.
 pub fn emit_guard_exit(self: anytype, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(self.exit_action_done_pos > 0 and self.tos_depth == 0);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(self.exit_action_done_pos > 0);
+    assert(self.tos_depth == 0);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     try C.mac.jz_mem32_to(&self.a, C.R.ctx, jc.off_cp, self.exit_action_done_pos);
     try self.cold(.guard_fail, try C.mac.jmp(&self.a), abs_pc, rel, .{});
 }
@@ -134,7 +142,8 @@ pub fn emit_branch_outcome(
     br_abs: u32,
     br_rel: u32,
 ) Err!void {
-    assert(br_abs < self.code.len and br_rel < self.unit_len);
+    assert(br_abs < self.code.len);
+    assert(br_rel < self.unit_len);
     assert(self.tos_depth == 0);
     const take_branch = switch (br.op) {
         .jmp_false, .guard_check => !cond_true,
@@ -150,7 +159,8 @@ pub fn emit_branch_outcome(
 
 pub fn emit_inst_rest(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const misc = @intFromPtr(&rt.jit_op_stack_misc);
     switch (inst.op) {
@@ -212,7 +222,8 @@ pub fn emit_inst_rest(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void
 pub fn emit_stack_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     switch (inst.op) {
         .load_const => try self.tos_push_imm(self.model.consts[inst.a]),
@@ -271,7 +282,8 @@ pub fn emit_stack_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void 
 
 pub fn emit_neg_op(self: anytype, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const tos_in = self.tos_depth;
     try self.tos_load_1(C.R.w0);
@@ -284,14 +296,16 @@ pub fn emit_neg_op(self: anytype, abs_pc: u32, rel: u32) Err!void {
         .tos_in = tos_in,
         .tos_out = self.tos_depth,
     });
-    assert(self.tos_depth >= 1 and self.tos_depth <= 2);
+    assert(self.tos_depth >= 1);
+    assert(self.tos_depth <= 2);
 }
 
 pub fn emit_arith_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     if (inst.op == .neg) return emit_neg_op(self, abs_pc, rel);
     const tos_in = self.tos_depth;
@@ -351,7 +365,8 @@ pub fn emit_eq_core_checks(self: anytype) Err!EqJumps {
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(self.tos_depth <= 2 and self.shared_resolve_scratch_pos > 0);
+    assert(self.tos_depth <= 2);
+    assert(self.shared_resolve_scratch_pos > 0);
     assert(self.code.len > 0);
     try self.tos_load_2(w.w0, w.w1);
     try m.cmp32(a, w.w0, w.w1);
@@ -414,7 +429,8 @@ pub fn emit_eq_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     if (inst.op == .eqv) {
         try self.tos_load_2(w.w0, w.w1);
@@ -460,7 +476,8 @@ pub fn emit_ret_exit(
     rel: u32,
 ) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(tag == rt.out_val or tag == rt.out_bool);
     try self.tos_load_1(C.R.w0);
     if (check_bool) {
@@ -475,7 +492,8 @@ pub fn emit_ret_exit(
 pub fn emit_bool_ctrl_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
     const w0 = C.R.w0;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     switch (inst.op) {
         .not_op => {
@@ -526,7 +544,8 @@ fn pop_cond_reg(self: anytype) Err!@TypeOf(self.*).mac.Reg {
 
 pub fn emit_jmp_cond(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     assert(inst.op == .jmp_false or inst.op == .jmp_true);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     try self.flush_to_max(1);
     const reg = try pop_cond_reg(self);
     try self.cold(.eval_failed, try bool_miss(self, reg), abs_pc, rel, .{});
@@ -537,7 +556,8 @@ pub fn emit_jmp_cond(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void 
 pub fn emit_jmp_keep(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
     assert(inst.op == .jmp_false_keep or inst.op == .jmp_true_keep);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     try self.flush_tos();
     try C.mac.ld32(&self.a, C.R.w0, C.R.sp, -4);
     try self.cold(.eval_failed, try bool_miss(self, C.R.w0), abs_pc, rel, .{});
@@ -548,7 +568,8 @@ pub fn emit_jmp_keep(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void 
 
 pub fn emit_imp_check(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(inst.op == .imp_check and abs_pc < self.code.len);
+    assert(inst.op == .imp_check);
+    assert(abs_pc < self.code.len);
     assert(rel < self.unit_len);
     try self.flush_tos();
     try C.mac.ld32(&self.a, C.R.w0, C.R.sp, -4);
@@ -562,7 +583,8 @@ pub fn emit_imp_check(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void
 
 pub fn emit_guard_check(self: anytype, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     try self.flush_to_max(1);
     const reg = try pop_cond_reg(self);
     try self.cold(.eval_failed, try bool_miss(self, reg), abs_pc, rel, .{});

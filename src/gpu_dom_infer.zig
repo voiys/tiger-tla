@@ -15,12 +15,12 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
-const value = @import("value.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const lower = @import("gpu_lower.zig");
+const obs_mod = @import("gpu_dom_infer_obs.zig");
 const scan = @import("gpu_dom_infer_scan.zig");
 const unions = @import("gpu_dom_infer_union.zig");
-const obs_mod = @import("gpu_dom_infer_obs.zig");
+const value = @import("value.zig");
 
 const Id = value.ValueId;
 const none = ast.invalid_id;
@@ -58,7 +58,8 @@ pub fn infer_missing_domains(
     check_deadlock: bool,
 ) Err!void {
     assert(vars.len == ctx.env.var_count());
-    assert(vars.len > 0 and vars.len <= 64);
+    assert(vars.len > 0);
+    assert(vars.len <= 64);
     if (!has_unresolved(pool, vars)) return;
 
     var extra: ExtraBounds = .{};
@@ -161,7 +162,8 @@ fn infer_from_prerun(
     assert(vars.len == ctx.env.var_count());
     const env = ctx.env;
     const nvars = vars.len;
-    assert(init_rows.len > 0 and init_rows.len % nvars == 0);
+    assert(init_rows.len > 0);
+    assert(init_rows.len % nvars == 0);
     const saved_budget = env.step_budget;
     env.step_budget = max_prerun_steps;
     defer env.step_budget = saved_budget;
@@ -218,7 +220,8 @@ fn run_prerun_bfs(
     nvars: usize,
     check_deadlock: bool,
 ) Err!void {
-    assert(nvars > 0 and nvars <= 64);
+    assert(nvars > 0);
+    assert(nvars <= 64);
     const env = ctx.env;
     var head: usize = 0;
     var succs: std.ArrayList(Id) = .empty;
@@ -260,7 +263,8 @@ fn ingest_prerun_succs(
     succs: []const Id,
     nvars: usize,
 ) Err!void {
-    assert(nvars > 0 and nvars <= 64);
+    assert(nvars > 0);
+    assert(nvars <= 64);
     const env = ctx.env;
     const n_succ = succs.len / nvars;
     for (0..n_succ) |si| {
@@ -610,7 +614,8 @@ fn obs_one_to_dom(
 }
 
 fn materialize_empty_seq(ctx: ExtCtx, pool: *DomPool, hint_val: Id, cap: u16) Err!DomId {
-    assert(cap > 0 and cap <= 64);
+    assert(cap > 0);
+    assert(cap <= 64);
     if (hint_val == none) return error.Bail;
     const p = &ctx.env.pool;
     const elem_dom: DomId = switch (p.tag(hint_val)) {

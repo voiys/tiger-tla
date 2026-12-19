@@ -11,10 +11,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const stdlib = @import("stdlib.zig");
 const apalache_ops = @import("apalache_ops.zig");
-const value = @import("value.zig");
 const intern = @import("intern.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
 const Error = value.Error;
@@ -333,7 +333,8 @@ fn unsupported(p: *ValuePool, id: Fn) Error {
 // ==================================================================== TLCExt
 
 fn tlc_get_or_default(ctx: *Ctx, key: ValueId, default: ValueId) Error!ValueId {
-    assert(key != none and default != none);
+    assert(key != none);
+    assert(default != none);
     assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
     const p = ctx.pool;
     const named = p.tag(key) == .str_v and std.mem.startsWith(u8, p.text_of(key), "s:");
@@ -420,7 +421,8 @@ fn finite_set_arg(p: *ValuePool, s: ValueId, op: []const u8, i: u32) Error!Value
 /// When k >= |S|, returns S (or {} if S is empty), matching TLC's Randomization.java.
 fn random_subset(ctx: *Ctx, kv: ValueId, s: ValueId) Error!ValueId {
     const p = ctx.pool;
-    assert(kv != none and s != none);
+    assert(kv != none);
+    assert(s != none);
     if (p.tag(kv) != .int_v) return stdlib.arg_err(p, 0, "RandomSubset", "nonnegative integer", kv);
     const k = p.int_of(kv);
     if (k < 0) return p.fail(
@@ -444,7 +446,8 @@ fn random_subset(ctx: *Ctx, kv: ValueId, s: ValueId) Error!ValueId {
 
 fn random_subset_floyd(ctx: *Ctx, k: u32, n: u64, s: ValueId) Error!ValueId {
     const p = ctx.pool;
-    assert(k > 0 and k < n);
+    assert(k > 0);
+    assert(k < n);
     var picked: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer picked.deinit(p.gpa);
     try picked.ensureTotalCapacity(p.gpa, k);
@@ -482,7 +485,8 @@ fn random_subset_huge(ctx: *Ctx, k: u32, s: ValueId) Error!ValueId {
 
 /// `Combinatorics!choose(n, k)`: exact binomial without factorial overflow.
 fn choose_binom(p: *ValuePool, nv: ValueId, kv: ValueId) Error!ValueId {
-    assert(nv != none and kv != none);
+    assert(nv != none);
+    assert(kv != none);
     const n = try stdlib.int_arg(p, nv, "choose", 0);
     const k = try stdlib.int_arg(p, kv, "choose", 1);
     if (n < 0) return stdlib.arg_err(p, 0, "choose", "natural number", nv);
@@ -509,7 +513,9 @@ fn possible_counts(ctx: *Ctx) Error!ValueId {
 fn random_set_of_subsets(ctx: *Ctx, kv: ValueId, nv: ValueId, s: ValueId) Error!ValueId {
     const p = ctx.pool;
     const op = "RandomSetOfSubsets";
-    assert(kv != none and nv != none and s != none);
+    assert(kv != none);
+    assert(nv != none);
+    assert(s != none);
     if (p.tag(kv) != .int_v or p.int_of(kv) < 0) {
         return stdlib.arg_err(p, 0, op, "nonnegative integer", kv);
     }
@@ -565,8 +571,8 @@ const TestPools = @import("test_support.zig").TestPools;
 
 test "community: every override is a definition of its bundled module with the same arity" {
     const ast = @import("ast.zig");
-    const parser = @import("parser.zig");
     const bundled = @import("bundled.zig");
+    const parser = @import("parser.zig");
     const gpa = testing.allocator;
     for (overrides) |o| {
         const source = bundled.get(o.module) orelse return error.TestUnexpectedResult;

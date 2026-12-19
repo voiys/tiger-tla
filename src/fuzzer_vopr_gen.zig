@@ -67,7 +67,8 @@ pub const VoprPlusStats = struct {
         sym_on: bool,
         tlc_ran: bool,
     ) void {
-        assert(case.tla.len > 0 and case.cfg.len > 0);
+        assert(case.tla.len > 0);
+        assert(case.cfg.len > 0);
         assert(ref.distinct <= ref.generated or ref.generated == 0);
         self.cases += 1;
         self.families[@backingInt(case.family)] += 1;
@@ -86,7 +87,8 @@ pub const VoprPlusStats = struct {
 };
 
 fn write_vp_helper_mod(tw: *Writer, hi: u8) Writer.Error!void {
-    assert(hi >= 1 and hi <= 4);
+    assert(hi >= 1);
+    assert(hi <= 4);
     assert(tw.buffer.len >= 1024);
     try tw.print(
         "---- MODULE VoprHelper ----\n" ++
@@ -108,7 +110,8 @@ fn write_vp_rec_actions(
     saturate: bool,
     ood_except: bool,
 ) Writer.Error!void {
-    assert(hi >= 1 and hi <= 2);
+    assert(hi >= 1);
+    assert(hi <= 2);
     assert(tw.end > 0);
     const step_expr = if (use_inst)
         "H!StepVal(@)"
@@ -160,7 +163,8 @@ fn write_vp_rec_actions(
 }
 
 fn gen_vp_rec_except(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
-    assert(tw.end == 0 and cw.end == 0);
+    assert(tw.end == 0);
+    assert(cw.end == 0);
     const saturate = rng.uintLessThan(u8, 4) == 0;
     const hi: u8 = if (saturate) 1 else rng.intRangeAtMost(u8, 1, 2);
     const use_inst = rng.boolean();
@@ -216,8 +220,10 @@ fn write_vp_seq_actions(
     with_rec: bool,
     saturate: bool,
 ) Writer.Error!void {
-    assert(seq_max >= 2 and seq_max <= 3);
-    assert(set_hi >= 2 and set_hi <= 3);
+    assert(seq_max >= 2);
+    assert(seq_max <= 3);
+    assert(set_hi >= 2);
+    assert(set_hi <= 3);
     if (with_rec) {
         try tw.print(
             "ActPush ==\n" ++
@@ -268,7 +274,8 @@ fn write_vp_seq_actions(
 }
 
 fn gen_vp_seq_subset(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
-    assert(tw.end == 0 and cw.end == 0);
+    assert(tw.end == 0);
+    assert(cw.end == 0);
     const with_rec = rng.uintLessThan(u8, 3) != 0;
     const seq_max: u8 = rng.intRangeAtMost(u8, 2, 3);
     const set_hi: u8 = if (seq_max == 3) 2 else rng.intRangeAtMost(u8, 2, 3);
@@ -320,7 +327,8 @@ fn gen_vp_seq_subset(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlu
 }
 
 fn gen_vp_bags(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
-    assert(tw.end == 0 and cw.end == 0);
+    assert(tw.end == 0);
+    assert(cw.end == 0);
     const cap: u8 = rng.intRangeAtMost(u8, 2, 3);
     const init_nonempty = rng.boolean();
     const use_view = rng.uintLessThan(u8, 3) == 0;
@@ -448,7 +456,8 @@ const vp_sym_tpls = [2]VoprTemplate{
 };
 
 fn gen_vp_sym_tpl(rng: Random, tw: *Writer, cw: *Writer, idx: u1) Writer.Error!VoprPlusFlags {
-    assert(tw.end == 0 and cw.end == 0);
+    assert(tw.end == 0);
+    assert(cw.end == 0);
     const tpl = vp_sym_tpls[idx];
     const n_nodes: u8 = rng.intRangeAtMost(u8, 2, 3);
     const hi: u8 = if (n_nodes == 3) 1 else 2;
@@ -533,7 +542,8 @@ fn write_vp_live_tail(
 }
 
 fn gen_vp_live_packed(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
-    assert(tw.end == 0 and cw.end == 0);
+    assert(tw.end == 0);
+    assert(cw.end == 0);
     const use_inst = rng.boolean();
     const use_act = rng.uintLessThan(u8, 3) == 0;
     try tw.print(
@@ -564,7 +574,8 @@ fn gen_vp_live_packed(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPl
 }
 
 fn gen_vp_live_rich(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!VoprPlusFlags {
-    assert(tw.end == 0 and cw.end == 0);
+    assert(tw.end == 0);
+    assert(cw.end == 0);
     const use_bags = rng.boolean();
     const use_inst = rng.boolean();
     const use_act = rng.uintLessThan(u8, 3) == 0;
@@ -628,6 +639,7 @@ pub fn generate_vopr_plus(bufs: *Buffers, seed: u64) Writer.Error!VoprPlusCase {
     };
     const tla = tw.buffered();
     const cfg = cw.buffered();
-    assert(tla.len > 0 and cfg.len > 0);
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
     return .{ .seed = seed, .family = fam, .flags = flags, .tla = tla, .cfg = cfg };
 }

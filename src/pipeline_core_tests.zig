@@ -2,8 +2,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
-const pipeline = @import("pipeline.zig");
 const check_tests = @import("pipeline_check_tests.zig");
+const pipeline = @import("pipeline.zig");
 const types = @import("types.zig");
 
 const check_file = pipeline.check_file;

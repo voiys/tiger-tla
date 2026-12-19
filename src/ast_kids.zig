@@ -60,7 +60,7 @@ pub fn visit_children(
     store: *const AstStore,
     id: NodeId,
     comptime opts: VisitOpts,
-    comptime Sink: type,
+    Sink: type,
     sink: *Sink,
 ) Sink.Error!void {
     assert(id < store.nodes.items.len);
@@ -108,7 +108,8 @@ pub fn push_children_slice(
     var sink: SliceSink = .{ .buf = stack, .len = sp };
     try visit_children(store, id, opts, SliceSink, &sink);
     if (opts.reverse) std.mem.reverse(NodeId, stack[start..sp.*]);
-    assert(sp.* >= start and sp.* <= stack.len);
+    assert(sp.* >= start);
+    assert(sp.* <= stack.len);
 }
 
 /// Appends the children of `id` to `list`; on OOM the list is left as it was.
@@ -128,7 +129,7 @@ pub fn push_children_list(
 }
 
 /// Per-node helpers behind the exhaustive switch; every method is a flat loop (no recursion).
-fn Walker(comptime opts: VisitOpts, comptime Sink: type) type {
+fn Walker(comptime opts: VisitOpts, Sink: type) type {
     return struct {
         const Self = @This();
         const Err = Sink.Error;
@@ -149,7 +150,7 @@ fn Walker(comptime opts: VisitOpts, comptime Sink: type) type {
             for (nodes) |n| try w.emit(n);
         }
 
-        fn slice(w: Self, comptime T: type, l: *const std.ArrayList(T), r: Range) []const T {
+        fn slice(w: Self, T: type, l: *const std.ArrayList(T), r: Range) []const T {
             assert(w.store.nodes.items.len == w.store.locs.items.len);
             assert(@as(usize, r.start) + @as(usize, r.len) <= l.items.len);
             return AstStore.get_slice(T, l, r);
@@ -272,7 +273,7 @@ const Fx = struct {
     }
 
     /// Appends `items` to the store list named `field`, returning its range.
-    fn put(f: *Fx, comptime T: type, comptime field: []const u8, items: []const T) !Range {
+    fn put(f: *Fx, T: type, comptime field: []const u8, items: []const T) !Range {
         const r = try AstStore.add_slice(T, &@field(f.store, field), f.gpa, items);
         assert(r.len == items.len);
         return r;

@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const rat = @import("smt_rat.zig");
 const smt = @import("smt.zig");
 const types = @import("smt_types.zig");
-const rat = @import("smt_rat.zig");
 
 const Solver = smt.Solver;
 const Lit = types.Lit;
@@ -167,7 +167,8 @@ pub fn propagate_same_var_atoms(self: *Solver, svar: u32, reason_lit: Lit) Error
 }
 
 pub fn record_pair_conflict(self: *Solver, a: Lit, b: Lit) Error!void {
-    assert(self.lit_val(a) == .t and self.lit_val(b) == .t);
+    assert(self.lit_val(a) == .t);
+    assert(self.lit_val(b) == .t);
     self.confl_buf.clearRetainingCapacity();
     if (a != lit_true) try self.confl_buf.append(self.gpa, neg(a));
     if (b != lit_true and b != a) try self.confl_buf.append(self.gpa, neg(b));

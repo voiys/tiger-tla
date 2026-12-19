@@ -48,7 +48,8 @@ pub fn generate(bufs: *Buffers, seed: u64, family_opt: ?Family) Writer.Error!Cas
     try write_module(&tla, rng, &plan);
     var cfg: Writer = .fixed(&bufs.cfg);
     try write_cfg(&cfg, &plan);
-    assert(tla.end > 0 and cfg.end > 0);
+    assert(tla.end > 0);
+    assert(cfg.end > 0);
     assert(plan.bits() <= packed_bits_max);
     return .{
         .seed = seed,
@@ -100,7 +101,8 @@ fn write_module(w: *Writer, rng: Random, plan: *const Plan) Writer.Error!void {
 
 fn write_var_list(w: *Writer, plan: *const Plan, head: []const u8, tail: []const u8) !void {
     assert(plan.count >= 1);
-    assert(head.len > 0 and tail.len > 0);
+    assert(head.len > 0);
+    assert(tail.len > 0);
     try w.writeAll(head);
     for (0..plan.count) |i| {
         if (i > 0) try w.writeAll(if (i % 16 == 0) ",\n    " else ", ");
@@ -111,7 +113,8 @@ fn write_var_list(w: *Writer, plan: *const Plan, head: []const u8, tail: []const
 
 fn write_enum_set(w: *Writer, v: Var) Writer.Error!void {
     assert(v.kind == .enumeration);
-    assert(v.lo == 0 and v.hi >= 1);
+    assert(v.lo == 0);
+    assert(v.hi >= 1);
     try w.writeAll("{");
     var e: i32 = 0;
     while (e <= v.hi) : (e += 1) {
@@ -329,7 +332,8 @@ fn write_step(w: *Writer, rng: Random, v: Var, i: u32, packable: bool) Writer.Er
 
 fn step_boolean(w: *Writer, rng: Random, v: Var, i: u32) Writer.Error!void {
     assert(v.kind == .boolean);
-    assert(v.lo == 0 and v.hi == 1);
+    assert(v.lo == 0);
+    assert(v.hi == 1);
     if (v.mode == .saturate) return w.print("~v{d} /\\ v{d}' = TRUE", .{ i, i });
     if (rng.boolean()) return w.print("v{d}' = ~v{d}", .{ i, i });
     return w.print("v{d}' = IF v{d} THEN FALSE ELSE TRUE", .{ i, i });
@@ -354,7 +358,8 @@ fn step_integer(w: *Writer, rng: Random, v: Var, i: u32) Writer.Error!void {
 
 fn step_enum(w: *Writer, rng: Random, v: Var, i: u32) Writer.Error!void {
     assert(v.kind == .enumeration);
-    assert(v.lo == 0 and v.hi >= 1);
+    assert(v.lo == 0);
+    assert(v.hi >= 1);
     if (v.mode == .saturate) return w.print("v{d} = \"e0\" /\\ v{d}' = \"e1\"", .{ i, i });
     if (rng.boolean()) {
         try w.writeAll("\\E e \\in ");

@@ -141,7 +141,8 @@ fn skipSpace(text: []const u8, start: usize) usize {
     assert(start <= text.len);
     var i = start;
     while (i < text.len and isSpace(text[i])) i += 1;
-    assert(i >= start and i <= text.len);
+    assert(i >= start);
+    assert(i <= text.len);
     return i;
 }
 
@@ -149,7 +150,8 @@ fn digitRun(text: []const u8, start: usize) usize {
     assert(start <= text.len);
     var i = start;
     while (i < text.len and text[i] >= '0' and text[i] <= '9') i += 1;
-    assert(i >= start and i <= text.len);
+    assert(i >= start);
+    assert(i <= text.len);
     return i;
 }
 

@@ -1,14 +1,14 @@
 //! Shared BFS checker types: replay bindings, staging frames and store-error codes.
-const std = @import("std");
-const builtin = @import("builtin");
 const ast = @import("ast.zig");
+const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
+const disk_store = @import("disk_store.zig");
 const eval = @import("eval.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
 const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
-const disk_store = @import("disk_store.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
 const none = value.none;
@@ -46,7 +46,7 @@ pub fn content_signature(env: *const ModelEnv) u64 {
 
 /// Hashes every field of `obj` field-by-field (never raw struct bytes, so padding is ignored):
 /// list fields element-wise with their length, scalar fields with `std.hash.autoHash`.
-pub fn hash_struct_lists(h: *std.hash.Wyhash, comptime T: type, obj: *const T) void {
+pub fn hash_struct_lists(h: *std.hash.Wyhash, T: type, obj: *const T) void {
     comptime assert(@typeInfo(T) == .@"struct");
     const st = @typeInfo(T).@"struct";
     comptime assert(st.field_names.len > 0);

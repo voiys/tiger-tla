@@ -1,11 +1,11 @@
 //! Packed row dispatch table, leaf-predicate truth cache, and shared row helpers.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const eval = @import("eval.zig");
+const fpset = @import("general_bfs_fpset.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
-const fpset = @import("general_bfs_fpset.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -147,7 +147,8 @@ pub const PackedDispatchTable = struct {
         leaves: *const packed_row.PackedLeafPool,
         actions: []const general_ir.CompiledAction,
     ) error{OutOfMemory}!void {
-        assert(self.use_masks and self.entries.len <= 64);
+        assert(self.use_masks);
+        assert(self.entries.len <= 64);
         assert(self.watched_slots.items.len > 0);
         const n_leaves: u32 = @min(leaves.count(), 32_768);
         if (n_leaves <= self.synced_leaves) return;
@@ -229,7 +230,8 @@ pub const PackedDispatchTable = struct {
         cur_slots: []const packed_row.LeafId,
         n_actions: usize,
     ) u64 {
-        assert(self.use_masks and n_actions <= 64);
+        assert(self.use_masks);
+        assert(n_actions <= 64);
         assert(self.skip_masks.items.len == self.watched_slots.items.len * self.mask_stride);
         var active = all_action_bits(n_actions);
         const synced = self.synced_leaves;
@@ -285,7 +287,8 @@ pub const LeafPredEntry = struct {
 /// Per-leaf truth cache for value-only `forall_fcn1` / `forall_fcn2` clauses (e.g.
 /// `clock[p] <= maxClock`, `Len(network[p][q]) <= 3`), synced on master for lock-free worker reads.
 pub fn node_all_direct_leaves(schema: *const packed_row.PackedSchema, ni: u16) bool {
-    assert(schema.active and ni < schema.nodes.len);
+    assert(schema.active);
+    assert(ni < schema.nodes.len);
     const nd = schema.nodes[ni];
     if (nd.kind == .leaf or nd.kind == .bitset_set or nd.len == 0) return false;
     assert(nd.slot_count >= nd.len);
@@ -321,7 +324,8 @@ pub const LeafPredCache = struct {
         ni: u16,
         dom: ValueId,
     ) error{OutOfMemory}!bool {
-        assert(ni < schema.nodes.len and dom != none);
+        assert(ni < schema.nodes.len);
+        assert(dom != none);
         const nd = schema.nodes[ni];
         assert(nd.kind != .leaf);
         var i: u16 = 0;
@@ -347,7 +351,8 @@ pub const LeafPredCache = struct {
         clauses: []const general_ir.CompiledInvClause,
         pcode: *const general_ir.PackedCode,
     ) error{OutOfMemory}!void {
-        assert(schema.active and self.entries.len == 0);
+        assert(schema.active);
+        assert(self.entries.len == 0);
         if (clauses.len == 0) return;
         const map = try gpa.alloc(u16, clauses.len);
         errdefer gpa.free(map);
@@ -408,7 +413,8 @@ pub const LeafPredCache = struct {
         map: []u16,
         list: *std.ArrayList(LeafPredEntry),
     ) error{OutOfMemory}!bool {
-        assert(schema.active and ci < map.len);
+        assert(schema.active);
+        assert(ci < map.len);
         if (cl.kind != .general or cl.entry == general_ir.invalid_pc) return false;
         if (ci >= pcode.clause_entries.len or ci >= pcode.clause_slot_masks.len) return false;
         if (pcode.clause_entries[ci] == general_ir.invalid_pc) return false;
@@ -475,7 +481,8 @@ pub const LeafPredCache = struct {
         e: *LeafPredEntry,
         n_leaves: usize,
     ) error{OutOfMemory}!void {
-        assert(schema.active and e.allow.items.len < n_leaves);
+        assert(schema.active);
+        assert(e.allow.items.len < n_leaves);
         const err_len = env.pool.err_msg.items.len;
         const cl = env.compiled.inv_clauses[e.clause_idx];
         const is_single = e.single_slot != general_ir.invalid_u16;

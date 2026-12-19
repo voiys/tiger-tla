@@ -59,7 +59,8 @@ pub inline fn cmp_record_slices(
     bk: []const ValueId,
     n: u32,
 ) ?std.math.Order {
-    assert(ak.len == n * 2 and bk.len == n * 2);
+    assert(ak.len == n * 2);
+    assert(bk.len == n * 2);
     assert(self.empty_set != none);
     for (ak[0..n], bk[0..n]) |ka, kb| {
         const o = std.math.order(ka, kb);
@@ -73,7 +74,8 @@ pub inline fn cmp_record_slices(
 }
 
 pub fn same_domain_fast(self: *const ValuePool, f: ValueId, dom: ValueId) ?bool {
-    assert(f != none and dom != none);
+    assert(f != none);
+    assert(dom != none);
     const ef = self.get(f);
     assert(ef.tag == .tuple or ef.tag == .record or ef.tag == .fcn);
     const ed = self.get(dom);
@@ -131,7 +133,8 @@ fn mem_check_slice_cup_scalar(
     es0: Entry,
     vals: []const ValueId,
 ) ?bool {
-    assert(s != none and es0.tag == .cup);
+    assert(s != none);
+    assert(es0.tag == .cup);
     assert(self.empty_set != none);
     for (vals) |v| {
         var stk: [8]ValueId = undefined;

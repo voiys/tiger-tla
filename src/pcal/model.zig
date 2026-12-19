@@ -1,9 +1,9 @@
 //! Resolves scoped PlusCal variables into TLA+ state variables and operator names.
-const std = @import("std");
 const ast = @import("ast.zig");
-const lx = @import("lexer.zig");
-const trans = @import("trans.zig");
 const expr = @import("expr.zig");
+const lx = @import("lexer.zig");
+const std = @import("std");
+const trans = @import("trans.zig");
 const assert = std.debug.assert;
 const eq = std.mem.eql;
 const Error = lx.Error;

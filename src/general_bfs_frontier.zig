@@ -1,11 +1,11 @@
 //! Frontier two-level arena retention and lock-free same-level fingerprint filter.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const eval = @import("eval.zig");
+const fpset = @import("general_bfs_fpset.zig");
 const mem_util = @import("mem_util.zig");
 const packed_row = @import("packed_row.zig");
-const fpset = @import("general_bfs_fpset.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -29,7 +29,8 @@ pub const StoredValue = struct {
     }
 
     pub fn kid_count(entry: value.Entry) u32 {
-        assert(entry.tag != .lazy_fcn and entry.tag != .filter_set);
+        assert(entry.tag != .lazy_fcn);
+        assert(entry.tag != .filter_set);
         assert(entry.n <= std.math.maxInt(u32) / 2);
         return switch (entry.tag) {
             .record, .fcn, .rec_set => entry.n * 2,
@@ -92,7 +93,7 @@ pub const LevelValueLookup = struct {
 };
 
 inline fn reset_or_swap_list(
-    comptime T: type,
+    T: type,
     gpa: std.mem.Allocator,
     curr: *std.ArrayList(T),
     next: *std.ArrayList(T),
@@ -547,7 +548,8 @@ pub const AtomicLevelSet = struct {
             @memset(self.slots, .{});
             self.epoch = 1;
         }
-        assert(self.epoch > 0 and self.epoch <= max_epoch);
+        assert(self.epoch > 0);
+        assert(self.epoch <= max_epoch);
     }
 
     inline fn probe_mode(
@@ -556,8 +558,10 @@ pub const AtomicLevelSet = struct {
         sid: u32,
         comptime do_insert: bool,
     ) LevelHit {
-        assert(self.active and self.slots.len > 0);
-        assert(self.epoch > 0 and self.epoch <= max_epoch);
+        assert(self.active);
+        assert(self.slots.len > 0);
+        assert(self.epoch > 0);
+        assert(self.epoch <= max_epoch);
         const ep = self.epoch;
         const busy: u32 = (ep << 2) | 1;
         const ready: u32 = (ep << 2) | 2;

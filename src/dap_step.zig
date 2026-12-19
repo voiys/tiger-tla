@@ -3,14 +3,14 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const parser = @import("parser.zig");
-const value = @import("value.zig");
 const trace_viz = @import("trace_viz.zig");
+const value = @import("value.zig");
 const promote_row = trace_viz.promote_row;
 
 const ValueId = value.ValueId;
-const DapSession = @import("dap.zig").DapSession;
 const dap_types = @import("dap_types.zig");
 const dap_util = @import("dap_util.zig");
+const DapSession = @import("dap.zig").DapSession;
 const Breakpoint = dap_types.Breakpoint;
 const StepStopReason = dap_types.StepStopReason;
 const max_history_steps = dap_types.max_history_steps;
@@ -292,7 +292,8 @@ pub fn explore_until_breakpoint(self: *DapSession) !bool {
 }
 
 pub fn append_bfs_path(self: *DapSession, nodes: []const BfsNode, target: usize) !void {
-    assert(target > 0 and target < nodes.len);
+    assert(target > 0);
+    assert(target < nodes.len);
     var rev_path: std.ArrayList(usize) = .empty;
     defer rev_path.deinit(self.gpa);
     var cur: ?usize = target;

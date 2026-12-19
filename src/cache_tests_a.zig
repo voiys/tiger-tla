@@ -1,11 +1,11 @@
 //! Unit tests and shared fixtures for `cache.zig` (part A: keying, Stage 1/2 IO, pruning).
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const value = @import("value.zig");
 const cache = @import("cache.zig");
 const general_bfs = @import("general_bfs.zig");
 const test_support = @import("test_support.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 
 const testing = std.testing;
 const Blake3 = std.crypto.hash.Blake3;

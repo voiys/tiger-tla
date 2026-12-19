@@ -6,16 +6,16 @@
 //! No function here calls itself.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const value = @import("value.zig");
-const general_ir = @import("general_ir.zig");
 const auto_symmetry = @import("auto_symmetry.zig");
 const general_bfs = @import("general_bfs.zig");
+const general_ir = @import("general_ir.zig");
 const liveness = @import("liveness.zig");
 const pipe_base = @import("pipeline_base.zig");
-const pipe_lowered = @import("pipeline_lowered.zig");
 const pipe_live_report = @import("pipeline_live_report.zig");
 const pipe_finish = @import("pipeline_finish.zig");
+const pipe_lowered = @import("pipeline_lowered.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const TempId = liveness.TempId;

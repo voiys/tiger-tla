@@ -4,14 +4,14 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const gpu_ir = @import("gpu_ir.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
+const gpu_ir = @import("gpu_ir.zig");
 
 const WordVal = gpu_ir.WordVal;
 const Error = common.Error;
 
-pub fn CbFar(comptime M: type, comptime k: M.Cb) type {
+pub fn CbFar(M: type, comptime k: M.Cb) type {
     return struct {
         pub fn emit(a: *M.Asm, is64: bool, reg: M.Reg) Error!u32 {
             assert(reg != M.R.sp);
@@ -23,7 +23,7 @@ pub fn CbFar(comptime M: type, comptime k: M.Cb) type {
 }
 
 pub fn mtest_fail(
-    comptime M: type,
+    M: type,
     a: *M.Asm,
     gpa: std.mem.Allocator,
     lanes: u8,
@@ -58,7 +58,7 @@ pub fn mtest_fail(
 }
 
 pub fn write_lane(
-    comptime M: type,
+    M: type,
     a: *M.Asm,
     lanes: u8,
     ln: usize,
@@ -118,7 +118,7 @@ pub fn write_lane(
     assert(a.pos() > at);
 }
 
-pub fn jtab_open(comptime M: type, a: *M.Asm, min_v: u64, span: u64) Error!u32 {
+pub fn jtab_open(M: type, a: *M.Asm, min_v: u64, span: u64) Error!u32 {
     assert(span >= 4);
     assert(span <= common.max_jtab_span);
     assert(min_v <= std.math.maxInt(u64) - (span - 1));
@@ -131,7 +131,7 @@ pub fn jtab_open(comptime M: type, a: *M.Asm, min_v: u64, span: u64) Error!u32 {
     return j_oob;
 }
 
-pub fn bit_test_skip(comptime M: type, a: *M.Asm, lanes: u8, bt: common.BitTest) Error!u32 {
+pub fn bit_test_skip(M: type, a: *M.Asm, lanes: u8, bt: common.BitTest) Error!u32 {
     assert(lanes >= 1);
     assert((bt.bit >> 6) < lanes);
     const ln: i32 = @intCast((bt.bit >> 6) * 8);
@@ -154,7 +154,7 @@ pub fn bit_test_skip(comptime M: type, a: *M.Asm, lanes: u8, bt: common.BitTest)
     }
 }
 
-pub fn load_val_masked(comptime M: type, a: *M.Asm, lanes: u8, ln: usize, m: u64) Error!void {
+pub fn load_val_masked(M: type, a: *M.Asm, lanes: u8, ln: usize, m: u64) Error!void {
     assert(ln < lanes);
     assert(m != 0);
     const at = a.pos();
@@ -164,7 +164,7 @@ pub fn load_val_masked(comptime M: type, a: *M.Asm, lanes: u8, ln: usize, m: u64
 }
 
 pub fn mem_bit_test(
-    comptime M: type,
+    M: type,
     a: *M.Asm,
     base: M.Reg,
     off: u16,
@@ -194,7 +194,7 @@ pub fn mem_bit_test(
     return j_oob;
 }
 
-pub fn clear_out_pair(comptime M: type, a: *M.Asm, base: M.Reg, off_a: i32, off_b: i32) Error!void {
+pub fn clear_out_pair(M: type, a: *M.Asm, base: M.Reg, off_a: i32, off_b: i32) Error!void {
     assert(off_a >= 0);
     assert(off_b >= 0);
     const at = a.pos();
@@ -205,7 +205,7 @@ pub fn clear_out_pair(comptime M: type, a: *M.Asm, base: M.Reg, off_a: i32, off_
 }
 
 /// Comptime-bound facade so ISA macro files export shared ops without wrapper boilerplate.
-pub fn Ops(comptime M: type) type {
+pub fn Ops(M: type) type {
     return struct {
         pub fn mtest_fail(
             a: *M.Asm,

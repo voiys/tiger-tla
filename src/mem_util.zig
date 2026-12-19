@@ -1,12 +1,12 @@
 //! Comptime deinit/clear of every unmanaged std container field of a struct (std shapes only).
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Names = []const []const u8;
 
 /// True for std ArrayList, *HashMapUnmanaged, *ArrayHashMapUnmanaged, MultiArrayList, bitsets.
-pub fn is_unmanaged_container(comptime T: type) bool {
+pub fn is_unmanaged_container(T: type) bool {
     if (@typeInfo(T) != .@"struct" or !has_gpa_deinit(T)) return false;
     if (T == std.DynamicBitSetUnmanaged) return true;
     const list_like = @hasField(T, "items") and @hasField(T, "capacity") and
@@ -17,7 +17,7 @@ pub fn is_unmanaged_container(comptime T: type) bool {
     return list_like or hash_like or multi_like;
 }
 
-fn has_gpa_deinit(comptime T: type) bool {
+fn has_gpa_deinit(T: type) bool {
     if (!@hasDecl(T, "deinit")) return false;
     const info = @typeInfo(@TypeOf(T.deinit));
     if (info != .@"fn") return false;
@@ -28,7 +28,7 @@ fn has_gpa_deinit(comptime T: type) bool {
     return self_t == *T and gpa_t == Allocator and (f.return_type orelse return false) == void;
 }
 
-fn struct_of(comptime P: type) type {
+fn struct_of(P: type) type {
     const info = @typeInfo(P);
     if (info != .pointer or info.pointer.size != .one or info.pointer.attrs.@"const" or
         @typeInfo(info.pointer.child) != .@"struct")
@@ -38,7 +38,7 @@ fn struct_of(comptime P: type) type {
     return info.pointer.child;
 }
 
-fn is_listed(comptime S: type, comptime skip: Names, comptime name: []const u8) bool {
+fn is_listed(S: type, comptime skip: Names, comptime name: []const u8) bool {
     inline for (skip) |s| {
         if (!@hasField(S, s)) @compileError("mem_util skip names unknown field: " ++ s);
     }

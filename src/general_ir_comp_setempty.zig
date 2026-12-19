@@ -34,7 +34,8 @@ pub fn try_compile_eq_nxt_var_except1(
     lhs: NodeId,
     rhs: NodeId,
 ) error{OutOfMemory}!bool {
-    assert(ti < self.tasks.items.len and lhs != invalid);
+    assert(ti < self.tasks.items.len);
+    assert(lhs != invalid);
     assert(rhs != invalid);
     if (self.is_action_unit or !self.allow_nxt_reads) return false;
     const t = self.tasks.items[ti];
@@ -59,7 +60,8 @@ pub fn try_compile_eq_fcn_except1(
     lhs: NodeId,
     rhs: NodeId,
 ) error{OutOfMemory}!bool {
-    assert(ti < self.tasks.items.len and lhs != invalid);
+    assert(ti < self.tasks.items.len);
+    assert(lhs != invalid);
     assert(rhs != invalid);
     if (self.is_action_unit) return false;
     const t = self.tasks.items[ti];
@@ -126,7 +128,8 @@ pub fn try_compile_set_empty_cmp(
     rhs: NodeId,
     want_eq: bool,
 ) error{OutOfMemory}!bool {
-    assert(ti < self.tasks.items.len and lhs != invalid);
+    assert(ti < self.tasks.items.len);
+    assert(lhs != invalid);
     assert(rhs != invalid);
     assert(self.env.frozen);
     const t = self.tasks.items[ti];
@@ -604,7 +607,8 @@ pub fn compile_in_filter(
     negate: bool,
 ) error{OutOfMemory}!void {
     assert(ti < self.tasks.items.len);
-    assert(!fl.bound.is_tuple and fl.bound.names.len == 1);
+    assert(!fl.bound.is_tuple);
+    assert(fl.bound.names.len == 1);
     assert(fl.bound.set_node != invalid);
     const t = self.tasks.items[ti];
     switch (t.step) {

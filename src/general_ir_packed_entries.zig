@@ -1,8 +1,8 @@
 //! PackedCode build, unit entry tables and per-unit slot masks.
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
 const intern = @import("intern.zig");
 const StrId = intern.StrId;
 const value = @import("value.zig");
@@ -481,7 +481,8 @@ pub fn build_pred_slot_masks(
     entries: []const u32,
     lens: []const u32,
 ) error{OutOfMemory}![]packed_row.SlotMask {
-    assert(sw.schema.active and preds.len == entries.len);
+    assert(sw.schema.active);
+    assert(preds.len == entries.len);
     assert(preds.len == lens.len);
     if (preds.len == 0) return &.{};
     const masks = try gpa.alloc(packed_row.SlotMask, preds.len);

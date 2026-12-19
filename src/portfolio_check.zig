@@ -1,11 +1,11 @@
 //! Shared hunter checking: predicate hits, admissibility, and independent trace replay.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const types = @import("types.zig");
+const intern = @import("intern.zig");
 const spec_load = @import("spec_load.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
@@ -68,7 +68,8 @@ pub fn check_step_preds(
     s: []const ValueId,
     t: []const ValueId,
 ) error{OutOfMemory}!?HitKind {
-    assert(s.len == env.var_count() and t.len == s.len);
+    assert(s.len == env.var_count());
+    assert(t.len == s.len);
     assert(env.frozen);
     const inv = env.invariants.items;
     if (try first_violated(gpa, env, inv, .invariant, "Invariant", t, null)) |hit| return hit;
@@ -146,7 +147,8 @@ fn replay_verify_trace(
     hit: HitKind,
 ) error{OutOfMemory}!bool {
     const n = env.var_count();
-    assert(trace_acts.len >= 1 and trace_rows.len == trace_acts.len * n);
+    assert(trace_acts.len >= 1);
+    assert(trace_rows.len == trace_acts.len * n);
     var rows: std.ArrayList(ValueId) = .empty;
     defer rows.deinit(gpa);
     var acts: std.ArrayList(u32) = .empty;
@@ -193,7 +195,8 @@ fn verify_terminal_hit(
     hit: HitKind,
 ) error{OutOfMemory}!bool {
     const n = env.var_count();
-    assert(len >= 1 and trace_rows.len == len * n);
+    assert(len >= 1);
+    assert(trace_rows.len == len * n);
     const last = trace_rows[(len - 1) * n .. len * n];
     defer env.reset_scratch();
     return switch (hit.status) {

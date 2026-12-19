@@ -1,18 +1,18 @@
 //! Native ARM64 (AArch64) JIT compiler for `general_ir` bytecode (macOS Apple Silicon & Linux).
 //! Shares `jit_rt.zig` (`JitCtx`, `CodeBuf`, `exec_run`, Tier A/B C-ABI helpers) with `jit_x64`.
 //! Exploits ARM64's 10 callee-saved registers (`x19..x28`) plus a 2-reg TOS cache (`w14`, `w15`).
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
-const general_ir = @import("general_ir.zig");
 const a64 = @import("a64_asm.zig");
-const jc = @import("jit_common.zig");
-const rt = @import("jit_rt.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
+const jc = @import("jit_common.zig");
 const mac_a64 = @import("jit_mac_a64.zig");
+const packed_row = @import("packed_row.zig");
 const lt = @import("jit_lower_tos.zig");
+const rt = @import("jit_rt.zig");
+const value = @import("value.zig");
 const lc = @import("jit_lower_cold.zig");
 const lo = @import("jit_lower_ops.zig");
 const lcl = @import("jit_lower_call.zig");
@@ -210,14 +210,16 @@ const JitCompiler = struct {
 
     /// Reloads the perm-entry/ids pair after a helper call may have refreshed them.
     pub fn emit_reload_perm(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(jc.off_pids == jc.off_pent + 8 and self.a.pos() > 0);
+        assert(jc.off_pids == jc.off_pent + 8);
+        assert(self.a.pos() > 0);
         try self.a.ldp_off(r_pent, r_pids, r_ctx, jc.off_pent);
     }
 
     // ---------------------------------------------------------------- encoding helpers
 
     fn emit_b_cond_far(self: *JitCompiler, cc: a64.Cc, target: u32) error{OutOfMemory}!void {
-        assert((target & 3) == 0 and self.code.len > 0);
+        assert((target & 3) == 0);
+        assert(self.code.len > 0);
         const diff = @as(i64, target) - @as(i64, self.a.pos());
         if (diff > -(1 << 19) and diff < (1 << 19)) {
             try self.a.b_cond_to(cc, target);
@@ -237,7 +239,8 @@ const JitCompiler = struct {
         src: a64.Reg,
         imm: u32,
     ) error{OutOfMemory}!void {
-        assert(dst != .sp_zr and src != .sp_zr);
+        assert(dst != .sp_zr);
+        assert(src != .sp_zr);
         if (imm == 0) {
             if (dst == src) return;
             return if (op == .add64) self.a.mov_rr64(dst, src) else self.a.mov_rr32(dst, src);
@@ -267,7 +270,8 @@ const JitCompiler = struct {
         reg: a64.Reg,
         target: u32,
     ) error{OutOfMemory}!void {
-        assert((target & 3) == 0 and reg != .sp_zr);
+        assert((target & 3) == 0);
+        assert(reg != .sp_zr);
         const diff = @as(i64, target) - @as(i64, self.a.pos());
         if (diff > -(1 << 19) and diff < (1 << 19)) {
             if (nonzero) return self.a.cbnz_to(is64, reg, target);
@@ -283,14 +287,16 @@ const JitCompiler = struct {
     }
 
     fn emit_load_ev_meta_x7(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.code.len > 0 and self.a.pos() > 0);
+        assert(self.code.len > 0);
+        assert(self.a.pos() > 0);
         assert((jc.vm_ev_meta_base & 7) == 0);
         try self.a.ldr_u64(.x7, r_ctx, jc.off_vm);
         try self.emit_alu_imm(.add64, .x7, .x7, jc.vm_ev_meta_base);
     }
 
     fn emit_copy_slots_dyn_x17_x16_x11(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.a.pos() > 0 and self.code.len > 0);
+        assert(self.a.pos() > 0);
+        assert(self.code.len > 0);
         // Input: x17 = dst, x16 = src, w11 = cnt. Clobbers x9, x10, x11, x16, x17.
         try self.a.cmp_ri32(.x11, 4);
         const j_lt4 = try self.a.b_cond_placeholder(.cc);
@@ -321,9 +327,16 @@ const JitCompiler = struct {
         src_reg: a64.Reg,
         cnt: u32,
     ) error{OutOfMemory}!void {
-        assert(dst_reg != .x9 and dst_reg != .x10 and dst_reg != .x11);
-        assert(src_reg != .x9 and src_reg != .x10 and src_reg != .x11);
-        assert(dst_reg != .x16 and dst_reg != .x17 and src_reg != .x16 and src_reg != .x17);
+        assert(dst_reg != .x9);
+        assert(dst_reg != .x10);
+        assert(dst_reg != .x11);
+        assert(src_reg != .x9);
+        assert(src_reg != .x10);
+        assert(src_reg != .x11);
+        assert(dst_reg != .x16);
+        assert(dst_reg != .x17);
+        assert(src_reg != .x16);
+        assert(src_reg != .x17);
         assert(cnt <= packed_row.max_flat_slots);
         if (cnt == 0) return;
         if (cnt > 32) {
@@ -354,8 +367,12 @@ const JitCompiler = struct {
     }
 
     pub fn emit_load_pinned(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(jc.off_cur == 0 and jc.off_sp == 8 and jc.off_loc == 16 and jc.off_gleaf == 24);
-        assert(jc.off_pent == 32 and jc.off_pids == 40);
+        assert(jc.off_cur == 0);
+        assert(jc.off_sp == 8);
+        assert(jc.off_loc == 16);
+        assert(jc.off_gleaf == 24);
+        assert(jc.off_pent == 32);
+        assert(jc.off_pids == 40);
         try self.a.ldp_off(r_cur, r_sp, r_ctx, jc.off_cur);
         try self.a.ldp_off(r_loc, r_gleaf, r_ctx, jc.off_loc);
         try self.a.ldp_off(r_pent, r_pids, r_ctx, jc.off_pent);
@@ -456,7 +473,8 @@ const JitCompiler = struct {
     /// shared_next_bitset(w0 = desc_idx, w1 = start_bit) -> w0 = next_bit or -1, w2 = elem.
     /// Clobbers x0..x3, x8..x11. Preserves x4..x7, x12..x15, x19..x28.
     fn emit_shared_next_bitset(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.shared_resolve_scratch_pos > 0 and self.code.len > 0);
+        assert(self.shared_resolve_scratch_pos > 0);
+        assert(self.code.len > 0);
         assert(@sizeOf(rt.JitBitsetDesc) == 32);
         self.shared_next_bitset_pos = self.a.pos();
         try self.a.ldr_u64(.x8, r_ctx, jc.off_bs_descs);
@@ -517,8 +535,10 @@ const JitCompiler = struct {
     }
 
     fn emit_bt_unwind_trail(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.a.pos() > 0 and self.code.len > 0);
-        assert(jc.off_trail > 0 and jc.off_vstarts > 0);
+        assert(self.a.pos() > 0);
+        assert(self.code.len > 0);
+        assert(jc.off_trail > 0);
+        assert(jc.off_vstarts > 0);
         // On entry: x12 = &cps[cp - 1], w2 = n_assigned (> w3 = c.trail_len), stride != 0.
         try self.a.ldr_u64(.x4, r_ctx, jc.off_trail);
         try self.a.ldr_u64(.x5, r_ctx, jc.off_nmask);
@@ -547,7 +567,8 @@ const JitCompiler = struct {
     }
 
     fn emit_bt_validate_cp(self: *JitCompiler) error{OutOfMemory}![4]u32 {
-        assert(self.a.pos() > 0 and self.code.len > 0);
+        assert(self.a.pos() > 0);
+        assert(self.code.len > 0);
         assert(jc.small_int_count == 2049);
         // Input: x12 = &vm.cps[cp - 1].
         try self.a.ldrb_u(.x2, .x12, jc.cp_off_kind);
@@ -575,7 +596,8 @@ const JitCompiler = struct {
     }
 
     fn emit_bt_dispatch_bitset(self: *JitCompiler) error{OutOfMemory}!u32 {
-        assert(self.shared_next_bitset_pos > 0 and self.a.pos() > 0);
+        assert(self.shared_next_bitset_pos > 0);
+        assert(self.a.pos() > 0);
         assert(self.code.len > 0);
         try self.a.ldr_u32(.x0, .x12, jc.cp_off_set_c);
         try self.a.ldr_u32(.x1, .x12, jc.cp_off_idx);
@@ -600,7 +622,8 @@ const JitCompiler = struct {
     }
 
     fn emit_bt_dispatch_kind(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.a.pos() > 0 and self.shared_next_bitset_pos > 0);
+        assert(self.a.pos() > 0);
+        assert(self.shared_next_bitset_pos > 0);
         assert(self.shared_resolve_scratch_pos > 0);
         try self.a.ldrb_u(.x2, .x12, jc.cp_off_kind);
         const j_not_disj = try self.a.cbnz_placeholder(false, .x2);
@@ -668,7 +691,8 @@ const JitCompiler = struct {
     }
 
     fn emit_shared_guard_fail(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.exit_action_done_pos > 0 and self.exit_epilogue_pos > 0);
+        assert(self.exit_action_done_pos > 0);
+        assert(self.exit_epilogue_pos > 0);
         assert(self.shared_next_bitset_pos > 0);
         // Input: w1 = abs_pc. Assumes TOS already flushed to r_sp.
         self.shared_guard_fail_pos = self.a.pos();
@@ -729,7 +753,8 @@ const JitCompiler = struct {
     // ---------------------------------------------------------------- peephole fusion (P1-P10)
 
     pub fn emit_step_budget_check(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.exit_fallback_pos > 0 and self.code.len > 0);
+        assert(self.exit_fallback_pos > 0);
+        assert(self.code.len > 0);
         try self.a.ldr_u64(.x9, r_ctx, jc.off_steps);
         try self.a.subs_ri64(.x9, .x9, 1);
         try self.a.str_u64(.x9, r_ctx, jc.off_steps);
@@ -738,7 +763,8 @@ const JitCompiler = struct {
 
     /// Resolves ValueId in w0 to x8 = &entry, x9 = ids. Clobbers w0 (on scratch), x8, x9, x10.
     fn emit_resolve_entry_x8_ids_x9(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.shared_resolve_scratch_pos > 0 and self.code.len > 0);
+        assert(self.shared_resolve_scratch_pos > 0);
+        assert(self.code.len > 0);
         const j_scr = try self.a.tbnz_placeholder(.x0, 31);
         try self.a.add_rr64_sh(.x10, .x0, .x0, .lsl, 1);
         try self.a.add_rr64_sh(.x8, r_pent, .x10, .lsl, 3);
@@ -784,8 +810,10 @@ const JitCompiler = struct {
 
     /// Cold kinds whose entry/exit sequence is a64-specific; the rest live in `jit_lower_cold`.
     pub fn emit_one_cold_arch(self: *JitCompiler, cs: ColdStub) error{OutOfMemory}!void {
-        assert(cs.abs_pc < self.code.len and self.exit_epilogue_pos > 0);
-        assert(cs.tos_in <= 2 and cs.tos_out <= 2);
+        assert(cs.abs_pc < self.code.len);
+        assert(self.exit_epilogue_pos > 0);
+        assert(cs.tos_in <= 2);
+        assert(cs.tos_out <= 2);
         switch (cs.kind) {
             .eval_failed => {
                 try self.a.mov_ri32(.x9, rt.out_eval_failed);
@@ -822,7 +850,8 @@ const JitCompiler = struct {
     }
 
     fn emit_one_cold_intern(self: *JitCompiler, cs: ColdStub) error{OutOfMemory}!void {
-        assert(cs.abs_pc < self.code.len and cs.resume_pos > 0);
+        assert(cs.abs_pc < self.code.len);
+        assert(cs.resume_pos > 0);
         assert(cs.tos_in <= 1);
         const is_rec = cs.kind == .tier_a_intern_ev_rec or cs.kind == .tier_a_intern_assign_rec;
         if (!is_rec and cs.tos_in == 1) {

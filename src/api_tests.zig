@@ -1,6 +1,6 @@
 //! Unit tests for `api.zig`.
-const std = @import("std");
 const api = @import("api.zig");
+const std = @import("std");
 
 const testing = std.testing;
 const Workspace = api.Workspace;

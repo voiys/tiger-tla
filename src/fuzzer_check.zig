@@ -57,7 +57,8 @@ fn observe(
     tier: types.TierMode,
 ) Observed {
     assert(workers >= 1);
-    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(case.tla.len > 0);
+    assert(case.cfg.len > 0);
     const opts: types.CheckOptions = .{ .workers = workers, .tier_mode = tier };
     var out = pipeline.check_buffers_outcome(gpa, io, case.tla, case.cfg, opts);
     defer out.result.deinit(gpa);
@@ -177,7 +178,8 @@ pub fn run_tlc_raw(
 ) !TlcObserved {
     assert(std.fs.path.isAbsolute(tlc.path));
     assert(std.fs.path.isAbsolute(tlc.work_dir));
-    assert(tla.len > 0 and cfg.len > 0);
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir_path = try std.fmt.bufPrint(&path_buf, "{s}/case-{d}", .{ tlc.work_dir, seed });
     const cwd = std.Io.Dir.cwd();

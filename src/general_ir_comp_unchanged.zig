@@ -115,7 +115,8 @@ pub fn try_compile_set_enum_subseteq(
     lhs: NodeId,
     rhs: NodeId,
 ) error{OutOfMemory}!bool {
-    assert(ti < self.tasks.items.len and lhs != invalid);
+    assert(ti < self.tasks.items.len);
+    assert(lhs != invalid);
     assert(rhs != invalid);
     const t = self.tasks.items[ti];
     const le = self.env.node(lhs);
@@ -308,7 +309,8 @@ pub fn compile_sub_act_common(
     is_box: bool,
 ) error{OutOfMemory}!void {
     assert(ti < self.tasks.items.len);
-    assert(act_node != invalid and var_node != invalid);
+    assert(act_node != invalid);
+    assert(var_node != invalid);
     const t = self.tasks.items[ti];
     switch (t.step) {
         0 => {
@@ -348,7 +350,8 @@ pub fn compile_expr_sub_act(
     is_box: bool,
 ) error{OutOfMemory}!void {
     assert(ti < self.tasks.items.len);
-    assert(act_node != invalid and var_node != invalid);
+    assert(act_node != invalid);
+    assert(var_node != invalid);
     if (!self.allow_nxt_reads or self.tasks.items[ti].primed) {
         self.aborted = true;
         return;

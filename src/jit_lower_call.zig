@@ -5,11 +5,11 @@
 //! Backends expose these as methods with `pub const emit_tier_b_direct = lcl.emit_tier_b_direct;`.
 const std = @import("std");
 const assert = std.debug.assert;
-const general_ir = @import("general_ir.zig");
-const stdlib = @import("stdlib.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
 const rt = @import("jit_rt.zig");
+const stdlib = @import("stdlib.zig");
 
 const Inst = general_ir.Inst;
 const Op = general_ir.Op;
@@ -31,7 +31,8 @@ pub fn emit_tier_a_stack_call(
 ) Err!void {
     const C = @TypeOf(self.*);
     const ar = C.R.arg;
-    assert(fn_addr != 0 and abs_pc < self.code.len);
+    assert(fn_addr != 0);
+    assert(abs_pc < self.code.len);
     assert(kind != .u32_arg or arg <= std.math.maxInt(u32));
     try self.flush_tos();
     try C.mac.st64(&self.a, C.R.sp, C.R.ctx, jc.off_sp);
@@ -49,13 +50,15 @@ pub fn emit_tier_a_stack_call(
 }
 
 pub fn emit_tier_a_inst_stack(self: anytype, fn_addr: usize, inst: Inst, abs_pc: u32) Err!void {
-    assert(fn_addr != 0 and abs_pc < self.code.len);
+    assert(fn_addr != 0);
+    assert(abs_pc < self.code.len);
     assert(self.exit_epilogue_pos > 0);
     try emit_tier_a_stack_call(self, .inst_arg, fn_addr, @bitCast(inst), abs_pc);
 }
 
 pub fn emit_tier_a_u32_stack(self: anytype, fn_addr: usize, arg: u32, abs_pc: u32) Err!void {
-    assert(fn_addr != 0 and abs_pc < self.code.len);
+    assert(fn_addr != 0);
+    assert(abs_pc < self.code.len);
     assert(self.exit_epilogue_pos > 0);
     try emit_tier_a_stack_call(self, .u32_arg, fn_addr, arg, abs_pc);
 }
@@ -67,7 +70,8 @@ pub fn emit_tier_a_load_var_inline(self: anytype, inst: Inst, abs_pc: u32) Err!v
 }
 
 pub fn emit_tier_a_eval_enabled(self: anytype, inst: Inst, abs_pc: u32) Err!void {
-    assert(abs_pc < self.code.len and inst.op == .eval_enabled);
+    assert(abs_pc < self.code.len);
+    assert(inst.op == .eval_enabled);
     assert(self.exit_epilogue_pos > 0);
     const fn_addr = @intFromPtr(&rt.jit_op_eval_enabled);
     try emit_tier_a_stack_call(self, .eval_enabled, fn_addr, @bitCast(inst), abs_pc);
@@ -76,7 +80,8 @@ pub fn emit_tier_a_eval_enabled(self: anytype, inst: Inst, abs_pc: u32) Err!void
 pub fn emit_tier_a_arith_direct(self: anytype, op: Op, abs_pc: u32) Err!void {
     const C = @TypeOf(self.*);
     const ar = C.R.arg;
-    assert(abs_pc < self.code.len and self.exit_epilogue_pos > 0);
+    assert(abs_pc < self.code.len);
+    assert(self.exit_epilogue_pos > 0);
     assert(self.tos_depth <= 2);
     try self.flush_tos();
     try C.mac.mov64(&self.a, ar[0], C.R.ctx);
@@ -92,7 +97,8 @@ pub fn emit_tier_a_arith_direct(self: anytype, op: Op, abs_pc: u32) Err!void {
 /// Tier-B helper call: the returned continuation address is jumped to (zero exits).
 pub fn emit_tier_b_direct(self: anytype, fn_addr: usize, abs_pc: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(fn_addr != 0 and abs_pc < self.code.len);
+    assert(fn_addr != 0);
+    assert(abs_pc < self.code.len);
     assert(self.exit_epilogue_pos > 0);
     try self.flush_tos();
     try C.mac.st64(&self.a, C.R.sp, C.R.ctx, jc.off_sp);
@@ -109,7 +115,8 @@ pub fn emit_tier_b_direct(self: anytype, fn_addr: usize, abs_pc: u32) Err!void {
 
 pub fn emit_field_access(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and inst.a < self.model.field_names.len);
+    assert(abs_pc < self.code.len);
+    assert(inst.a < self.model.field_names.len);
     assert(self.unit_base + rel == abs_pc);
     const tos_in = self.tos_depth;
     try self.tos_load_1(C.R.w0);
@@ -130,7 +137,8 @@ pub fn emit_field_access(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!v
 pub fn emit_fcn_apply(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
     const ar = C.R.arg;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     if (inst.a == 1) {
         const tos_in = self.tos_depth;
@@ -168,7 +176,8 @@ pub fn emit_builtin_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!voi
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const fn_id: stdlib.Fn = @fromBackingInt(@intCast(inst.a));
     if (inst.b != 1 or (fn_id != .len and fn_id != .head and fn_id != .cardinality)) {
@@ -231,7 +240,8 @@ pub fn emit_call_def_memo_probe(
     rel: u32,
 ) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and def_id < self.model.rec_defs.len);
+    assert(abs_pc < self.code.len);
+    assert(def_id < self.model.rec_defs.len);
     assert(self.tos_depth == 0);
     try C.mac.st64(&self.a, C.R.sp, C.R.ctx, jc.off_sp);
     try C.mac.mov64(&self.a, C.R.arg[0], C.R.ctx);
@@ -261,8 +271,10 @@ fn emit_call0_cached(
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(def.arity == 0 and def_id < 64);
-    assert(self.tos_depth == 0 and abs_pc < self.code.len);
+    assert(def.arity == 0);
+    assert(def_id < 64);
+    assert(self.tos_depth == 0);
+    assert(abs_pc < self.code.len);
     const bit: u64 = @as(u64, 1) << @intCast(def_id);
     const j1 = try m.jnz_mem32(&self.a, w.ctx, jc.off_pdepth);
     if (primed) try m.ld64(&self.a, w.entry, w.ctx, jc.off_vm);
@@ -289,7 +301,8 @@ pub fn emit_call_def_primed(
     abs_pc: u32,
     rel: u32,
 ) Err!void {
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(def_id < self.model.rec_defs.len);
     if (def.arity == 0 and def_id < 64) {
         return emit_call0_cached(self, def, def_id, true, abs_pc, rel);
@@ -298,7 +311,8 @@ pub fn emit_call_def_primed(
 }
 
 pub fn emit_call_def(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     try self.flush_tos();
     if (inst.a >= self.model.rec_defs.len) {
@@ -319,8 +333,10 @@ pub fn emit_load_or_call_thunk(self: anytype, inst: Inst, abs_pc: u32, rel: u32)
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
-    assert(self.unit_base + rel == abs_pc and self.exit_fallback_pos > 0);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
+    assert(self.unit_base + rel == abs_pc);
+    assert(self.exit_fallback_pos > 0);
     try self.flush_tos();
     if (inst.b >= self.unit_len or rel + 1 >= self.unit_len) {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_call_ret), abs_pc);
@@ -348,7 +364,8 @@ pub fn emit_ret_thunk(self: anytype) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(self.code.len > 0 and self.a.pos() > 0);
+    assert(self.code.len > 0);
+    assert(self.a.pos() > 0);
     try self.flush_tos();
     assert(self.tos_depth == 0);
     try m.ld32(&self.a, w.w1, w.ctx, jc.off_tp);

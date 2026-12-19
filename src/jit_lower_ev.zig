@@ -5,14 +5,14 @@
 //! `@hasDecl` / `caps.dirty_flags`.
 const std = @import("std");
 const assert = std.debug.assert;
-const packed_row = @import("packed_row.zig");
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
-const rt = @import("jit_rt.zig");
-const ld = @import("jit_lower_dom.zig");
 const la = @import("jit_lower_assign.zig");
+const ld = @import("jit_lower_dom.zig");
 const lpk = @import("jit_lower_fused_packed.zig");
+const packed_row = @import("packed_row.zig");
+const rt = @import("jit_rt.zig");
 
 const PackedSchema = packed_row.PackedSchema;
 const Inst = general_ir.Inst;
@@ -48,7 +48,7 @@ const ev_off_abs: EvOff = .{
     .slots = jc.vm_off_ev_slots,
 };
 
-fn ev_offs(comptime C: type) EvOff {
+fn ev_offs(C: type) EvOff {
     return if (comptime C.mac.caps.ev_meta_rel) ev_off_rel else ev_off_abs;
 }
 
@@ -56,7 +56,8 @@ fn ev_offs(comptime C: type) EvOff {
 fn load_ev_meta(self: anytype) Err!@TypeOf(self.*).mac.Reg {
     const C = @TypeOf(self.*);
     const evr = C.R.tos[0];
-    assert(self.code.len > 0 and self.tos_depth == 0);
+    assert(self.code.len > 0);
+    assert(self.tos_depth == 0);
     assert(self.a.pos() > 0);
     try C.mac.ld64(&self.a, evr, C.R.ctx, jc.off_vm);
     if (comptime C.mac.caps.ev_meta_rel) try C.mac.addi64(&self.a, evr, jc.vm_ev_meta_base);
@@ -68,7 +69,8 @@ fn emit_ev_materialize_if_needed(self: anytype) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
     assert(comptime C.mac.caps.dirty_flags);
-    assert(self.shared_ev_mat_pos > 0 and self.tos_depth == 0);
+    assert(self.shared_ev_mat_pos > 0);
+    assert(self.tos_depth == 0);
     const j_mat = try m.jnz_mem32(&self.a, C.R.ctx, jc.off_ev_dirty);
     try m.call_to(&self.a, self.shared_ev_mat_pos);
     m.bind(&self.a, j_mat);
@@ -76,7 +78,8 @@ fn emit_ev_materialize_if_needed(self: anytype) Err!void {
 
 pub fn emit_except_var_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const sc = self.schema orelse {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_except), abs_pc);
@@ -114,7 +117,8 @@ pub fn emit_ev_begin(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     self.cur_ev_child = invalid_u16;
     self.cur_ev_nodes = @splat(invalid_u16);
@@ -173,7 +177,8 @@ fn emit_ev_slot(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     self.cur_ev_child = invalid_u16;
     const ev = ev_offs(C);
@@ -203,7 +208,8 @@ fn emit_ev_step(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     if (inst.c >= 1 and inst.c < 4) return emit_ev_step_nested(self, sc, inst, abs_pc, rel);
     self.cur_ev_child = invalid_u16;
@@ -262,7 +268,9 @@ fn emit_ev_step_nested(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and inst.c >= 1 and inst.c < 4);
+    assert(abs_pc < self.code.len);
+    assert(inst.c >= 1);
+    assert(inst.c < 4);
     assert(self.tos_depth == 0);
     const c = inst.c;
     const cni = self.cur_ev_nodes[c - 1];
@@ -328,8 +336,10 @@ pub fn emit_intern_rec_leaves(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(rel_slots.len >= 1 and rel_slots.len <= 16);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(rel_slots.len >= 1);
+    assert(rel_slots.len <= 16);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     const n = rel_slots.len;
     for (0..n) |k| {
         const stk_off: i32 = -@as(i32, @intCast((n - k) * 4));
@@ -363,7 +373,8 @@ fn emit_ev_write_compound(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and (inst.flags == 1 or inst.flags == 2));
+    assert(abs_pc < self.code.len);
+    assert((inst.flags == 1 or inst.flags == 2));
     assert(self.tos_depth == 0);
     const depth = inst.a;
     const n: usize = inst.c;
@@ -411,7 +422,9 @@ fn emit_ev_write(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and inst.a >= 1 and inst.a <= 16);
+    assert(abs_pc < self.code.len);
+    assert(inst.a >= 1);
+    assert(inst.a <= 16);
     assert(rel < self.unit_len);
     try self.flush_to_max(1);
     const tos_in = self.tos_depth;
@@ -453,7 +466,8 @@ fn emit_ev_end(self: anytype, sc: *const PackedSchema, vi: u16, abs_pc: u32, rel
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     self.cur_ev = invalid_u16;
     self.cur_ev_child = invalid_u16;

@@ -1,9 +1,9 @@
 //! Metal C ABI: opaque handles, `extern struct` argument blocks, and the `MetalBridge`
 //! extern declarations (with their non-macOS stubs), kept verbatim from the host driver.
 
-const std = @import("std");
-const builtin = @import("builtin");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 
 pub const is_supported_platform: bool = build_options.enable_metal and

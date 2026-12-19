@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const Allocator = std.mem.Allocator;
 const WordKind = gpu_ir.WordKind;
 const WordVal = gpu_ir.WordVal;
@@ -46,7 +46,8 @@ pub fn analyze_direct_loops(
     loop_id_at: *[max_direct_ops + 1]u16,
     plan: *DirectActPlan,
 ) bool {
-    assert(entry < tape.len and tape.len <= max_direct_ops);
+    assert(entry < tape.len);
+    assert(tape.len <= max_direct_ops);
     assert(loop_id_at.len == max_direct_ops + 1);
     var lstack: [8]LoopAnaInfo = undefined;
     var lc: u8 = 0;
@@ -339,7 +340,8 @@ pub fn merge_asgn_edge(
     must_arr: []WordVal,
     log_arr: *[max_direct_ops + 1]u64,
 ) void {
-    assert(target < may_arr.len and may_arr.len == must_arr.len);
+    assert(target < may_arr.len);
+    assert(may_arr.len == must_arr.len);
     assert(gpu_ir.word_eql(kind, gpu_ir.word_and(kind, may, must), must));
     if (!seen[target]) {
         seen[target] = true;
@@ -361,8 +363,10 @@ pub fn analyze_direct_asgn_cfg(
     plan: *DirectActPlan,
 ) Allocator.Error!void {
     const kind = prog.word_kind;
-    assert(plan.uses_jumps and !plan.uses_loops);
-    assert(entry < tape.len and tape.len <= max_direct_ops);
+    assert(plan.uses_jumps);
+    assert(!plan.uses_loops);
+    assert(entry < tape.len);
+    assert(tape.len <= max_direct_ops);
     const may_arr = try gpa.alloc(WordVal, tape.len + 1);
     defer gpa.free(may_arr);
     const must_arr = try gpa.alloc(WordVal, tape.len + 1);
@@ -418,7 +422,8 @@ pub fn analyze_direct_asgn_linear(
     plan: *DirectActPlan,
 ) void {
     assert(!plan.uses_jumps);
-    assert(entry < tape.len and tape.len <= max_direct_ops);
+    assert(entry < tape.len);
+    assert(tape.len <= max_direct_ops);
     var may = gpu_ir.word_zero;
     var must = gpu_ir.word_zero;
     var log: u64 = 0;
@@ -483,7 +488,8 @@ pub fn step_direct_stack_op(
     loop_id_at: *const [max_direct_ops + 1]u16,
     plan: *DirectActPlan,
 ) bool {
-    assert(pc < tape.len and tape.len <= max_direct_ops);
+    assert(pc < tape.len);
+    assert(tape.len <= max_direct_ops);
     assert(lc.* <= 8);
     const floor: u8 = if (lc.* > 0) lstack[lc.* - 1].entry_sp else 0;
     const can_emit = lc.* == 0 or lstack[lc.* - 1].mode == .emit;
@@ -550,7 +556,8 @@ pub fn analyze_direct_stack(
     loop_id_at: *const [max_direct_ops + 1]u16,
     plan: *DirectActPlan,
 ) bool {
-    assert(entry < tape.len and tape.len <= max_direct_ops);
+    assert(entry < tape.len);
+    assert(tape.len <= max_direct_ops);
     assert(plan.sp_at[entry] == null);
     var lstack: [8]LoopAnaInfo = undefined;
     var lc: u8 = 0;

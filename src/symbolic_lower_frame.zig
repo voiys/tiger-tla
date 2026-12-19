@@ -2,21 +2,21 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const smt = @import("smt.zig");
+const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const smt = @import("smt.zig");
+const value = @import("value.zig");
 
+const active_def_override = @import("symbolic_types.zig").active_def_override;
 const Frame = @import("symbolic_types.zig").Frame;
 const FrameKind = @import("symbolic_types.zig").FrameKind;
+const lookup_bind_entry = @import("symbolic_types.zig").lookup_bind_entry;
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
+const push_bind_entry = @import("symbolic_types.zig").push_bind_entry;
 const SymBind = @import("symbolic_types.zig").SymBind;
 const SymValId = @import("symbolic_types.zig").SymValId;
-const active_def_override = @import("symbolic_types.zig").active_def_override;
-const lookup_bind_entry = @import("symbolic_types.zig").lookup_bind_entry;
-const push_bind_entry = @import("symbolic_types.zig").push_bind_entry;
 const StrId = intern.StrId;
 const NodeId = ast.NodeId;
 const DefId = ast.DefId;

@@ -3,11 +3,11 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Error = value.Error;
 const NodeId = ast.NodeId;
@@ -258,7 +258,8 @@ pub fn start_driver_goals(
         .init => target = self.cur,
         .next => target = self.nxt,
         .enabled => {
-            assert(goals != invalid and goals < self.goals.items.len);
+            assert(goals != invalid);
+            assert(goals < self.goals.items.len);
             target = enabled_state_base + di;
             en_scope = self.scope_of(self.goals.items[goals].env);
         },

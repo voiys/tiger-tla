@@ -231,7 +231,8 @@ inline fn eq_slice_fast(
     b_off: u32,
     count: u32,
 ) Error!bool {
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     assert(@as(u64, a_off) + count <= std.math.maxInt(u32));
     return self.slice_fast(true, a, a_off, b, b_off, count);
 }

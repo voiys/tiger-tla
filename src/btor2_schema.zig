@@ -1,13 +1,13 @@
 //! Model schema construction: variable layouts from `gpu_lower` and imported values.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const value = @import("value.zig");
-const eval = @import("eval.zig");
-const gpu_lower = @import("gpu_lower.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_builder = @import("btor2_builder.zig");
 const btor2_fallback = @import("btor2_fallback.zig");
+const btor2_types = @import("btor2_types.zig");
+const eval = @import("eval.zig");
+const gpu_lower = @import("gpu_lower.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const BtorError = btor2_types.BtorError;

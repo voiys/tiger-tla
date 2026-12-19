@@ -1,13 +1,13 @@
 //! Packed incremental invariant-clause evaluation helpers.
-const std = @import("std");
 const ast = @import("ast.zig");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
+const dispatch = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
 const general_ir = @import("general_ir.zig");
-const packed_row = @import("packed_row.zig");
-const dispatch = @import("general_bfs_dispatch.zig");
 const inc_base = @import("general_bfs_inc_unpacked.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -208,7 +208,8 @@ fn eval_clause_forall1_packed(
     changed_mask: u64,
     cmask: packed_row.SlotMask,
 ) error{OutOfMemory}!IncCheckOutcome {
-    assert(cl.kind == .forall_fcn1 and cl.single_entry != general_ir.invalid_pc);
+    assert(cl.kind == .forall_fcn1);
+    assert(cl.single_entry != general_ir.invalid_pc);
     assert(pctx.schema.active);
     const tmask: u64 = if (cl.target_mask != 0)
         cl.target_mask
@@ -278,7 +279,8 @@ fn collect_dirty_dom_bits(
     cmask: packed_row.SlotMask,
     bits_out: *u32,
 ) error{OutOfMemory}!bool {
-    assert(schema.active and dom_set != none);
+    assert(schema.active);
+    assert(dom_set != none);
     assert(cur_slots.len == s_slots.len);
     const dn = pool.get(dom_set).n;
     assert(dn <= 32);
@@ -335,8 +337,11 @@ fn eval_clause_forall_pair_packed(
     changed_mask: u64,
     cmask: packed_row.SlotMask,
 ) error{OutOfMemory}!IncCheckOutcome {
-    assert(cl.kind == .forall_pair and cl.single_entry != general_ir.invalid_pc);
-    assert(pctx.schema.active and cl.dom1 != none and cl.dom2 != none);
+    assert(cl.kind == .forall_pair);
+    assert(cl.single_entry != general_ir.invalid_pc);
+    assert(pctx.schema.active);
+    assert(cl.dom1 != none);
+    assert(cl.dom2 != none);
     var dirty1: u32 = 0;
     var dirty2: u32 = 0;
     if (!try collect_dirty_dom_bits(
@@ -391,7 +396,8 @@ fn eval_clause_forall2_packed(
     clause_id: u32,
     cl: general_ir.CompiledInvClause,
 ) error{OutOfMemory}!IncCheckOutcome {
-    assert(cl.kind == .forall_fcn2 and cl.single_entry != general_ir.invalid_pc);
+    assert(cl.kind == .forall_fcn2);
+    assert(cl.single_entry != general_ir.invalid_pc);
     assert(pctx.schema.active);
     const schema = pctx.schema;
     if (cl.target_var >= schema.n_vars) return .fallback;
@@ -454,7 +460,8 @@ fn eval_clause_packed_type_inc(
     s_slots: []const packed_row.LeafId,
     clause_id: u32,
 ) error{OutOfMemory}!IncCheckOutcome {
-    assert(pctx.schema.active and s_slots.len == pctx.schema.total_slots);
+    assert(pctx.schema.active);
+    assert(s_slots.len == pctx.schema.total_slots);
     const pc = pctx.pcode orelse return .fallback;
     if (clause_id >= pc.clause_type_check.len) return .fallback;
     const cid = pc.clause_type_check[clause_id];

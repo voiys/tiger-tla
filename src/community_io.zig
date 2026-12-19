@@ -354,7 +354,9 @@ pub fn latin1_to_utf8(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
 /// `Serialize(payload, path, [format |-> "TXT", charset |-> c, openOptions |-> o])`.
 pub fn serialize_txt(ctx: *Ctx, payload: ValueId, path: ValueId, opts: ValueId) Error!ValueId {
     const p = ctx.pool;
-    assert(payload != none and path != none and opts != none);
+    assert(payload != none);
+    assert(path != none);
+    assert(opts != none);
     const io = try io_of(ctx, "Serialize");
     const bad = "Serialize error invalid parameters: ";
     const format = try field(p, opts, "format") orelse return exec_record(p, 1, "", bad);

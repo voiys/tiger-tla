@@ -1,10 +1,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const mem_util = @import("mem_util.zig");
 const disk_store_format = @import("disk_store_format.zig");
 const disk_store_fp_util = @import("disk_store_fp_util.zig");
 const disk_store_io = @import("disk_store_io.zig");
+const mem_util = @import("mem_util.zig");
+const value = @import("value.zig");
 
 const StoreError = disk_store_format.StoreError;
 const chunk_checksum = disk_store_format.chunk_checksum;
@@ -70,7 +70,8 @@ pub const FpRunWriter = struct {
         gen: u64,
     ) StoreError!FpRunWriter {
         assert(dir_path.len > 0);
-        assert(part < fp_num_partitions and gen > 0);
+        assert(part < fp_num_partitions);
+        assert(gen > 0);
         const cwd = std.Io.Dir.cwd();
         mem_util.ensure_dir_path(io, dir_path) catch return error.IoError;
         var nb: [32]u8 = undefined;
@@ -128,7 +129,8 @@ pub const FpRunWriter = struct {
 
     pub fn flush_chunk(self: *FpRunWriter) StoreError!void {
         assert(self.open);
-        assert(self.buf_count > 0 and self.buf_count <= fp_per_chunk);
+        assert(self.buf_count > 0);
+        assert(self.buf_count <= fp_per_chunk);
         const n_bytes: u32 = @as(u32, self.buf_count) * 16;
         const payload = self.raw_buf[chunk_header_len..][0..n_bytes];
         const ch = format_chunk_header(
@@ -146,7 +148,8 @@ pub const FpRunWriter = struct {
     }
 
     pub fn finish(self: *FpRunWriter, gen: u64) StoreError!FpRunMeta {
-        assert(self.open and self.count > 0);
+        assert(self.open);
+        assert(self.count > 0);
         assert(gen > 0);
         if (self.buf_count > 0) try self.flush_chunk();
         const eof = format_chunk_header(0, self.chunk_idx, eof_checksum(self.chunk_idx));
@@ -190,7 +193,8 @@ pub const FpRunReader = struct {
         gen: u64,
     ) StoreError!FpRunReader {
         assert(dir_path.len > 0);
-        assert(part < fp_num_partitions and gen > 0);
+        assert(part < fp_num_partitions);
+        assert(gen > 0);
         var nb: [32]u8 = undefined;
         const full = try join_path(gpa, dir_path, fp_run_filename(&nb, part, gen));
         defer gpa.free(full);

@@ -3,16 +3,16 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 
 const Error = common.Error;
 const GpuOp = gpu_ir.GpuOp;
 const WordVal = gpu_ir.WordVal;
 
-fn BailSink(comptime C: type, comptime T: type) type {
+fn BailSink(C: type, T: type) type {
     return struct {
         self: *C,
         t: T,
@@ -28,14 +28,16 @@ fn BailSink(comptime C: type, comptime T: type) type {
 
 /// Emits the field update `f := uv` into the out-state; unencodable updates jump to `bails`.
 pub fn emit_update_val(
-    comptime C: type,
+    C: type,
     self: *C,
     f: ir.Field,
     uv: ir.UpdateValue,
     bails: *std.ArrayList(u32),
 ) Error!void {
     const kb = gpu_ir.kind_bits(self.prog.word_kind);
-    assert(kb >= 32 and self.lanes >= 1 and self.lanes <= 8);
+    assert(kb >= 32);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     if (uv == .keep) return;
     const at = self.a.pos();
     if (f.width > 64 or f.offset > kb or f.width > kb - f.offset) {
@@ -59,7 +61,7 @@ pub fn emit_update_val(
 }
 
 fn emit_update_copy_delta(
-    comptime C: type,
+    C: type,
     self: *C,
     f: ir.Field,
     src: ir.Field,
@@ -69,7 +71,9 @@ fn emit_update_copy_delta(
 ) Error!void {
     const M = C.mac;
     const kb = gpu_ir.kind_bits(self.prog.word_kind);
-    assert(f.width <= 64 and kb >= 32 and self.lanes >= 1);
+    assert(f.width <= 64);
+    assert(kb >= 32);
+    assert(self.lanes >= 1);
     const at = self.a.pos();
     if (src.width > 64 or src.offset > kb or src.width > kb - src.offset) {
         try bails.append(self.gpa, try M.jump_fwd(&self.a, null));
@@ -116,9 +120,10 @@ fn emit_update_copy_delta(
     assert(self.a.pos() > at);
 }
 
-pub fn emit_write_op(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
+pub fn emit_write_op(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
-    assert(t.ops.len > 0 and h <= common.max_stack);
+    assert(t.ops.len > 0);
+    assert(h <= common.max_stack);
     const at = self.a.pos();
     switch (op) {
         .assign_field => |f| try emit_write_field(C, self, t, f, h, false),
@@ -146,7 +151,7 @@ pub fn emit_write_op(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) 
 }
 
 fn emit_write_field(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     f: ir.Field,
@@ -183,14 +188,15 @@ fn emit_write_field(
 }
 
 fn emit_write_field_lanes(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     f: ir.Field,
     patch: bool,
 ) Error!void {
     const M = C.mac;
-    assert(f.width > 0 and f.width <= 64);
+    assert(f.width > 0);
+    assert(f.width <= 64);
     const at = self.a.pos();
     const ln: usize = f.offset >> 6;
     const sh: u6 = @truncate(f.offset);
@@ -227,7 +233,7 @@ fn emit_write_field_lanes(
 }
 
 fn emit_const_bit(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     bit: u16,
@@ -235,7 +241,8 @@ fn emit_const_bit(
     patch: bool,
 ) Error!void {
     const M = C.mac;
-    assert(t.is_action and self.lanes >= 1);
+    assert(t.is_action);
+    assert(self.lanes >= 1);
     const at = self.a.pos();
     if (bit >= self.prog.total_bits) {
         t.cache_slot = .{ -1, -1 };
@@ -251,18 +258,21 @@ fn emit_const_bit(
     try M.movi64(&self.a, M.R.wval, if (val == 1) m else 0);
     const sink = BailSink(C, @TypeOf(t)){ .self = self, .t = t };
     try M.write_lane(&self.a, self.lanes, ln, m, M.R.wval, patch, sink);
-    assert(ln < self.lanes and self.a.pos() > at);
+    assert(ln < self.lanes);
+    assert(self.a.pos() > at);
 }
 
 fn emit_mask_lanes(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     mask: WordVal,
     comptime from_cur: bool,
 ) Error!void {
     const M = C.mac;
-    assert(t.is_action and self.lanes >= 1 and self.lanes <= 8);
+    assert(t.is_action);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     const sink = BailSink(C, @TypeOf(t)){ .self = self, .t = t };
     for (0..self.lanes) |ln| {
         if (mask[ln] == 0) continue;
@@ -281,14 +291,15 @@ fn emit_mask_lanes(
 }
 
 fn emit_emit_state(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     mult_slot: ?u32,
     live_h: u32,
 ) Error!void {
     const M = C.mac;
-    assert(t.is_action and self.lanes >= 1);
+    assert(t.is_action);
+    assert(self.lanes >= 1);
     const at = self.a.pos();
     if (mult_slot) |ms| try self.load_slot(t, M.R.mult_tmp, ms);
     try self.flush_cache(t, live_h);
@@ -329,7 +340,7 @@ fn emit_emit_state(
 }
 
 fn emit_host_call(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     rid: u16,
@@ -337,7 +348,8 @@ fn emit_host_call(
     live_h: u32,
 ) Error!void {
     const M = C.mac;
-    assert(t.ops.len > 0 and live_h <= common.max_stack);
+    assert(t.ops.len > 0);
+    assert(live_h <= common.max_stack);
     const at = self.a.pos();
     if (rid >= self.prog.host_regions.len) {
         t.cache_slot = .{ -1, -1 };

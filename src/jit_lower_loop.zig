@@ -4,11 +4,11 @@
 //! behind `emit_pair_loop_init` in `jit_x64`.
 const std = @import("std");
 const assert = std.debug.assert;
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
-const rt = @import("jit_rt.zig");
 const lm = @import("jit_lower_member.zig");
+const rt = @import("jit_rt.zig");
 
 const Inst = general_ir.Inst;
 const Miss = arch.Miss;
@@ -25,8 +25,11 @@ fn emit_lf_addr(
 ) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
-    assert(lf_reg != tmp and lp_reg != tmp and self.code.len > 0);
-    assert(lf_reg != C.R.ctx and tmp != C.R.ctx);
+    assert(lf_reg != tmp);
+    assert(lp_reg != tmp);
+    assert(self.code.len > 0);
+    assert(lf_reg != C.R.ctx);
+    assert(tmp != C.R.ctx);
     try m.mul_idx64(&self.a, lf_reg, lp_reg, jc.lf_size);
     try m.ld64(&self.a, tmp, C.R.ctx, jc.off_loops);
     try m.add64(&self.a, lf_reg, tmp);
@@ -43,7 +46,9 @@ fn emit_zero_lf_flags(
     const C = @TypeOf(self.*);
     const m = C.mac;
     const a = &self.a;
-    assert(is_intv <= 1 and is_bs <= 1 and is_fa <= 1);
+    assert(is_intv <= 1);
+    assert(is_bs <= 1);
+    assert(is_fa <= 1);
     assert(lf_reg != tmp);
     try m.st8_imm(a, lf_reg, jc.lf_off_intv, is_intv, tmp);
     try m.st8_imm(a, lf_reg, jc.lf_off_bitset, is_bs, tmp);
@@ -66,8 +71,10 @@ fn emit_loop_empty_exit(
 ) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
-    assert(is_fa <= 1 and self.tos_depth == 0);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
+    assert(is_fa <= 1);
+    assert(self.tos_depth == 0);
     switch (mode) {
         .quant => {
             try m.st32_imm(&self.a, C.R.sp, -4, is_fa, C.R.w0);
@@ -88,7 +95,8 @@ fn emit_push_loop_frame(self: anytype, comptime intv: bool, slot: u16, is_fa: u8
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(is_fa <= 1 and self.code.len > 0);
+    assert(is_fa <= 1);
+    assert(self.code.len > 0);
     assert(self.tos_depth == 0);
     try emit_lf_addr(self, w.w3, w.tos[0], w.w4);
     try emit_zero_lf_flags(self, w.w3, @intFromBool(intv), 0, is_fa, w.w4);
@@ -108,7 +116,8 @@ fn emit_push_loop_frame(self: anytype, comptime intv: bool, slot: u16, is_fa: u8
 }
 
 pub fn emit_loop_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     try self.flush_tos();
     switch (inst.op) {
@@ -129,7 +138,8 @@ fn emit_domain_loop_tuple(self: anytype, inst: Inst, is_fa: u8, j_tup: Miss) Err
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(j_tup.pos < a.pos() and is_fa <= 1);
+    assert(j_tup.pos < a.pos());
+    assert(is_fa <= 1);
     assert(self.tos_depth == 0);
     m.bind(a, j_tup);
     try m.ld32(a, w.w2, w.entry, jc.entry_off_n);
@@ -154,8 +164,10 @@ fn emit_loop_init_body(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
-    assert(is_fa <= 1 and self.tos_depth == 0);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
+    assert(is_fa <= 1);
+    assert(self.tos_depth == 0);
     try m.ld32(a, w.tos[0], w.ctx, jc.off_lp);
     try m.cmpi32(a, w.tos[0], @intCast(general_ir.max_vm_loops));
     const m0 = try m.jcc(a, .hs);
@@ -208,7 +220,8 @@ fn emit_quant_init_bitset(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     const sc = self.schema orelse {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_loop), abs_pc);
@@ -266,7 +279,8 @@ fn emit_quant_init_intv(self: anytype, inst: Inst, is_fa: u8, j_intv: Miss) Err!
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(j_intv.pos < a.pos() and is_fa <= 1);
+    assert(j_intv.pos < a.pos());
+    assert(is_fa <= 1);
     assert(self.tos_depth == 0);
     m.bind(a, j_intv);
     try m.ld64(a, w.w1, w.entry, jc.entry_off_i); // lo
@@ -284,7 +298,8 @@ fn emit_quant_init_intv(self: anytype, inst: Inst, is_fa: u8, j_intv: Miss) Err!
 }
 
 fn emit_quant_init(self: anytype, inst: Inst, abs_pc: u32, rel: u32, mode: LoopMode) Err!void {
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     const is_dom = (inst.flags & jc.domain_loop_flag) != 0;
     const is_fa: u8 = if (mode == .quant) (inst.flags & 1) else 0;
@@ -302,7 +317,8 @@ fn emit_quant_next(self: anytype, inst: Inst, abs_pc: u32, rel: u32, mode: LoopM
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     const loop_target: u32 = if (mode == .iter) inst.a else inst.b;
     if (inst.a >= self.unit_len or (mode != .iter and inst.b >= self.unit_len)) {
@@ -348,8 +364,10 @@ fn emit_quant_next_tail(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and loop_target < self.unit_len);
-    assert(self.tos_depth == 0 and self.shared_next_bitset_pos > 0);
+    assert(abs_pc < self.code.len);
+    assert(loop_target < self.unit_len);
+    assert(self.tos_depth == 0);
+    assert(self.shared_next_bitset_pos > 0);
     const pop_more = mode == .quant or mode == .choose;
     const lf = w.tos[1];
     m.bind(a, j_intv);
@@ -369,6 +387,27 @@ fn emit_quant_next_tail(
     try self.emit_jump_to_rel(rel, loop_target);
 
     m.bind(a, j_bs);
+    try emit_quant_next_bitset(self, loop_target, abs_pc, rel, mode, lf, j_done1, j_done2);
+    try self.push_cold_at(.tier_b_loop, m1, abs_pc, rel);
+}
+
+fn emit_quant_next_bitset(
+    self: anytype,
+    loop_target: u32,
+    abs_pc: u32,
+    rel: u32,
+    mode: LoopMode,
+    lf: anytype,
+    j_done1: Miss,
+    j_done2: Miss,
+) Err!void {
+    const C = @TypeOf(self.*);
+    const m = C.mac;
+    const w = C.R;
+    const a = &self.a;
+    assert(abs_pc < self.code.len);
+    assert(self.shared_next_bitset_pos > 0);
+    const pop_more = mode == .quant or mode == .choose;
     try m.ld32(a, w.w0, lf, jc.lf_off_set_c);
     try m.ld32(a, w.w1, lf, jc.lf_off_idx);
     try m.addi32(a, w.w1, 1);
@@ -402,7 +441,6 @@ fn emit_quant_next_tail(
     } else if (mode == .choose) {
         try self.push_cold_at(.eval_failed, try m.jmp(a), abs_pc, rel);
     }
-    try self.push_cold_at(.tier_b_loop, m1, abs_pc, rel);
 }
 
 fn emit_quant_next_advance(
@@ -416,7 +454,8 @@ fn emit_quant_next_advance(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and loop_target < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(loop_target < self.unit_len);
     assert(self.tos_depth == 0);
     const lf = w.tos[1];
     const j_ar = try m.jnz_mem8(a, lf, jc.lf_off_arity);

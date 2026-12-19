@@ -234,7 +234,8 @@ pub fn emit_vm_shared_cases(
     comptime fail: []const u8,
     comptime seq_ctx: []const u8,
 ) Allocator.Error!void {
-    assert(fail.len > 0 and seq_ctx.len > 0);
+    assert(fail.len > 0);
+    assert(seq_ctx.len > 0);
     assert(self.buf.items.len > 0);
     try self.str("#define VM_FAIL() " ++ fail ++ "\n#define VM_SEQ_CTX " ++ seq_ctx ++ "\n");
     try self.str(k_vm_cases_common);

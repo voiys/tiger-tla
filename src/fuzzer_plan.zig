@@ -1,7 +1,7 @@
 //! Fuzzer case plans: families, variable shapes, bounds and the known-verdict derivation.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const tiger_tla = @import("tiger_tla_internal");
 const types = tiger_tla.types;
@@ -248,7 +248,8 @@ fn small_var(rng: Random) Var {
 
 /// Adds up to `wanted` random small variables while the state bound stays within `states_max`.
 fn plan_vars(rng: Random, plan: *Plan, wanted: u32, states_max: u64) void {
-    assert(wanted >= 1 and wanted <= 8);
+    assert(wanted >= 1);
+    assert(wanted <= 8);
     assert(states_max >= 2);
     var attempts: u32 = 0;
     while (plan.count < wanted and attempts < 64) : (attempts += 1) {
@@ -338,7 +339,8 @@ pub fn plan_wide(rng: Random, plan: *Plan) void {
     plan.deadlock = rng.enumValue(Deadlock);
     plan.inv = if (rng.uintLessThan(u8, 4) == 0) .random else .none;
     assert(plan.bits() <= target);
-    assert(plan.budget >= 1 and plan.budget <= plan.vars[0].hi);
+    assert(plan.budget >= 1);
+    assert(plan.budget <= plan.vars[0].hi);
 }
 
 fn plan_wide_scalars(rng: Random, plan: *Plan, target: u32) void {
@@ -392,14 +394,16 @@ fn wide_budget(plan: *const Plan) i32 {
     while (budget > 1 and budget_states(choices, @intCast(budget)) > states_small_max) {
         budget -= 1;
     }
-    assert(budget >= 1 and budget <= 3);
+    assert(budget >= 1);
+    assert(budget <= 3);
     return budget;
 }
 
 /// Roughly the multisets of at most `steps` choices among `choices`: sum of c^s / s!.
 fn budget_states(choices: u64, steps: u32) u64 {
     assert(choices >= 1);
-    assert(steps >= 1 and steps <= 3);
+    assert(steps >= 1);
+    assert(steps <= 3);
     var total: u64 = 1;
     var term: u64 = 1;
     var s: u64 = 1;

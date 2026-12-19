@@ -3,14 +3,14 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const stdlib = @import("stdlib.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
-const m_setup_spec = @import("eval_setup_spec.zig");
+const intern = @import("intern.zig");
 const m_resolve = @import("eval_resolve.zig");
+const m_setup_spec = @import("eval_setup_spec.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Error = value.Error;
 const StrId = intern.StrId;
@@ -61,7 +61,8 @@ pub fn enabled_cutoff_driver(self: *const ModelEnv) u32 {
     assert(self.drivers.items.len < (1 << 20));
     if (!is_enabled_state(self.cur)) return invalid;
     const di = self.cur - enabled_state_base;
-    assert(di < self.drivers.items.len and self.drivers.items[di].mode == .enabled);
+    assert(di < self.drivers.items.len);
+    assert(self.drivers.items[di].mode == .enabled);
     return di;
 }
 
@@ -69,7 +70,8 @@ pub fn lookup_enabled(self: *const ModelEnv, di: u32, name: StrId) ?ValueId {
     assert(di < self.drivers.items.len);
     assert(name != invalid);
     const d = self.drivers.items[di];
-    assert(d.mode == .enabled and d.trail_base <= self.enabled_binds.items.len);
+    assert(d.mode == .enabled);
+    assert(d.trail_base <= self.enabled_binds.items.len);
     const slice = self.enabled_binds.items[d.trail_base..];
     var k = slice.len;
     while (k > 0) {

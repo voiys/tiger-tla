@@ -1,9 +1,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const mem_util = @import("mem_util.zig");
 const disk_store_format = @import("disk_store_format.zig");
 const disk_store_fp_util = @import("disk_store_fp_util.zig");
 const disk_store_io = @import("disk_store_io.zig");
+const mem_util = @import("mem_util.zig");
 
 const StoreError = disk_store_format.StoreError;
 const chunk_checksum = disk_store_format.chunk_checksum;
@@ -66,7 +66,8 @@ pub const DiskTraceLog = struct {
         dir_path: []const u8,
         file_name: []const u8,
     ) StoreError!DiskTraceLog {
-        assert(dir_path.len > 0 and file_name.len > 0);
+        assert(dir_path.len > 0);
+        assert(file_name.len > 0);
         if (comptime is_wasm) return error.Unsupported;
         const io = io_opt orelse return error.Unsupported;
         const d = try gpa.dupe(u8, dir_path);
@@ -78,7 +79,8 @@ pub const DiskTraceLog = struct {
     }
 
     pub fn deinit(self: *DiskTraceLog, gpa: std.mem.Allocator) void {
-        assert(self.dir_path.len > 0 and self.file_name.len > 0);
+        assert(self.dir_path.len > 0);
+        assert(self.file_name.len > 0);
         if (comptime !is_wasm) {
             if (self.file_open) {
                 self.file.close(self.io);
@@ -178,7 +180,8 @@ pub const DiskTraceLog = struct {
         ckpt_dir: []const u8,
         ckpt_name: []const u8,
     ) StoreError!void {
-        assert(ckpt_dir.len > 0 and ckpt_name.len > 0);
+        assert(ckpt_dir.len > 0);
+        assert(ckpt_name.len > 0);
         if (comptime is_wasm) return error.Unsupported;
         const cwd = std.Io.Dir.cwd();
         mem_util.ensure_dir_path(self.io, ckpt_dir) catch return error.IoError;
@@ -224,7 +227,8 @@ pub const DiskTraceLog = struct {
         dst: std.Io.File,
         dst_off: *u64,
     ) StoreError!void {
-        assert(self.file_open and cidx < self.flushed_chunks);
+        assert(self.file_open);
+        assert(cidx < self.flushed_chunks);
         const src_off: u64 = file_header_len + @as(u64, cidx) * chunk_size;
         var ch: [chunk_header_len]u8 = undefined;
         const got = self.file.readPositionalAll(self.io, &ch, src_off) catch return error.IoError;
@@ -254,7 +258,8 @@ pub const DiskTraceLog = struct {
         work_name: []const u8,
         expected_count: u32,
     ) StoreError!DiskTraceLog {
-        assert(ckpt_dir.len > 0 and work_dir.len > 0);
+        assert(ckpt_dir.len > 0);
+        assert(work_dir.len > 0);
         if (comptime is_wasm) return error.Unsupported;
         const io = io_opt orelse return error.Unsupported;
         const src_path = try join_path(gpa, ckpt_dir, ckpt_name);
@@ -291,7 +296,8 @@ pub const DiskTraceLog = struct {
         step_out: *std.ArrayList(u32),
         step_act_out: *std.ArrayList(u16),
     ) StoreError!void {
-        assert(ckpt_dir.len > 0 and parent_out.items.len == 0);
+        assert(ckpt_dir.len > 0);
+        assert(parent_out.items.len == 0);
         if (comptime is_wasm) return error.Unsupported;
         const io = io_opt orelse return error.Unsupported;
         const src_path = try join_path(gpa, ckpt_dir, ckpt_name);

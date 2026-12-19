@@ -1,21 +1,21 @@
 //! Symmetry helper types and small functions shared by the BFS symmetry modules.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
+const fpset_mod = @import("general_bfs_fpset.zig");
+const intern = @import("intern.zig");
+const mem_util = @import("mem_util.zig");
+const packed_row = @import("packed_row.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
-const intern = @import("intern.zig");
-const packed_row = @import("packed_row.zig");
-const mem_util = @import("mem_util.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
 const ValueId = value.ValueId;
 const none = value.none;
 const invalid = intern.invalid_id;
 const no_parent = fpset_mod.no_parent;
 
 const gb_dsym = @import("general_bfs_dsym.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_psym = @import("general_bfs_psym.zig");
+const general_bfs = @import("general_bfs.zig");
 const DirectSym = gb_dsym.DirectSym;
 const BfsError = general_bfs.BfsError;
 const max_sym_elems = general_bfs.max_sym_elems;

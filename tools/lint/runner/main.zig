@@ -23,6 +23,8 @@ const jscpd_report = @import("jscpd_report.zig");
 const suppression = @import("suppression.zig");
 const selftest = @import("selftest.zig");
 const zigmax = @import("zigmax.zig");
+const fix = @import("fix.zig");
+const xfile_recursion = @import("xfile_recursion.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Job = proc.Job;
@@ -77,6 +79,8 @@ fn dispatch(a: Allocator, ctx: *const proc.Ctx, parsed: cli.Cli) !u8 {
         .jscpd_history => modeJscpdHistory(&job, parsed.history),
         .ensure_zwanzig => modeEnsure(&job, parsed.passthrough),
         .zigmax => modeZigmax(&job),
+        .fix => modeFix(&job, parsed),
+        .xfile_recursion => modeXfileRecursion(&job),
     };
     return result catch |err| {
         if (err != error.ToolFailure) return err;
@@ -163,6 +167,16 @@ fn runZigmaxPrecommit(job: *Job, args: *const Args) anyerror!bool {
 fn runZigmaxSweep(job: *Job, args: *const Args) anyerror!bool {
     assert(args.files.len == 0);
     return zigmax.sweep(job);
+}
+
+fn runXfilePrecommit(job: *Job, args: *const Args) anyerror!bool {
+    assert(args.files.len > 0);
+    return xfile_recursion.run(job, args.work_root);
+}
+
+fn runXfileSweep(job: *Job, args: *const Args) anyerror!bool {
+    assert(args.files.len == 0);
+    return xfile_recursion.run(job, job.ctx.root);
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +309,7 @@ fn precommitTasks(a: Allocator, ctx: *const proc.Ctx, g: Groups, work_root: []co
         .{ .name = "zlinter", .run = runZlinter, .files = g.zig },
         .{ .name = "zwanzig", .run = runZwanzig, .files = g.zig },
         .{ .name = "jscpd-ratchet", .run = runJscpdPrecommit, .files = g.src_zig },
+        .{ .name = "xfile-recursion", .run = runXfilePrecommit, .files = g.zig },
     };
     for (specs) |spec| {
         if (spec.files.len == 0) continue;
@@ -352,6 +367,7 @@ fn modeSweep(a: Allocator, ctx: *const proc.Ctx) !u8 {
         .{ .name = "ast-clones", .run = runAstClones },
         .{ .name = "suppression-audit", .run = runSuppressionSweep },
         .{ .name = "zigmax", .run = runZigmaxSweep },
+        .{ .name = "xfile-recursion", .run = runXfileSweep },
     };
     const tasks = try a.alloc(Task, specs.len);
     for (specs, tasks) |spec, *slot| slot.* = Task.init(ctx, spec.name, spec.run, empty);
@@ -423,6 +439,26 @@ fn modeJscpdHistory(job: *Job, opts: cli.HistoryOpts) !u8 {
 fn modeZigmax(job: *Job) !u8 {
     assert(std.fs.path.isAbsolute(job.ctx.root));
     const ok = try zigmax.sweep(job);
+    try proc.printOut(job.ctx.io, "{s}\n", .{std.mem.trimEnd(u8, job.out.items, "\n")});
+    return if (ok) 0 else 1;
+}
+
+fn modeFix(job: *Job, parsed: cli.Cli) !u8 {
+    assert(std.fs.path.isAbsolute(job.ctx.root));
+    assert(parsed.mode == .fix);
+    const files = if (parsed.staged) try proc.gitStaged(job) else parsed.files;
+    if (parsed.staged and files.len == 0) {
+        try proc.printOut(job.ctx.io, "lint_fix: nothing to fix (no staged files)\n", .{});
+        return 0;
+    }
+    const ok = try fix.run(job, files);
+    try proc.printOut(job.ctx.io, "{s}\n", .{std.mem.trimEnd(u8, job.out.items, "\n")});
+    return if (ok) 0 else 1;
+}
+
+fn modeXfileRecursion(job: *Job) !u8 {
+    assert(std.fs.path.isAbsolute(job.ctx.root));
+    const ok = try xfile_recursion.run(job, job.ctx.root);
     try proc.printOut(job.ctx.io, "{s}\n", .{std.mem.trimEnd(u8, job.out.items, "\n")});
     return if (ok) 0 else 1;
 }
@@ -521,4 +557,7 @@ test "every runner module is reachable from the test root" {
     _ = @import("jscpd_report.zig");
     _ = @import("selftest.zig");
     _ = @import("zigmax.zig");
+    _ = @import("fix.zig");
+    _ = @import("xfile_ast.zig");
+    _ = @import("xfile_recursion.zig");
 }

@@ -1,14 +1,14 @@
 //! Checker serial packed batch and dense-bitmap commits.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 
 const gb_checker = @import("general_bfs_checker.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const BfsError = general_bfs.BfsError;
 const SharedEval = gb_shared_eval.SharedEval;
@@ -28,7 +28,8 @@ pub fn commit_serial_packed_fast(
     cur_acc: value.Fp128,
     fresh: *u32,
 ) BfsError!?Failure {
-    assert(self.packed_active and !self.record);
+    assert(self.packed_active);
+    assert(!self.record);
     assert(!self.dense_active);
     assert(self.env.implied_actions.items.len == 0);
     const n_succ = self.acts.items.len;
@@ -173,7 +174,9 @@ pub fn commit_batch_packed(
     front_first: u32,
     n_states: usize,
 ) BfsError!?Failure {
-    assert(self.packed_active and self.frontier != null and n_states > 0);
+    assert(self.packed_active);
+    assert(self.frontier != null);
+    assert(n_states > 0);
     assert(n_states <= 16);
     const n_succ = self.acts.items.len;
     if (!try self.sync_packed_batch_leaves(n_succ)) {
@@ -300,7 +303,8 @@ pub fn expand_batch_packed_loop(
     interner: packed_row.LeafInterner,
     deferred_fail: *?Failure,
 ) BfsError!usize {
-    assert(self.packed_active and self.frontier != null);
+    assert(self.packed_active);
+    assert(self.frontier != null);
     assert(self.head < level_end);
     const stride: usize = self.packed_schema.total_slots;
     const cm = &self.env.compiled;
@@ -406,7 +410,8 @@ pub fn step_serial_packed_batch(
     level_end: u32,
     deadlock: bool,
 ) BfsError!?Failure {
-    assert(self.packed_active and self.frontier != null);
+    assert(self.packed_active);
+    assert(self.frontier != null);
     assert(self.head < level_end);
     const front_first = self.frontier.?.first;
     value.truncate_list(&self.packed_rows, 0);

@@ -216,7 +216,8 @@ fn compile_extended_body(
 ) Err!GpuProgram {
     const ctx: ExtCtx = .{ .gpa = scratch, .env = env, .store = env.store };
     const nvars = env.var_count();
-    assert(env.frozen and nvars > 0);
+    assert(env.frozen);
+    assert(nvars > 0);
     assert(nvars <= 64);
     const sym_perms = try load_body_sym_perms(ctx, out_sym != null, diag);
     assert(sym_perms.len <= max_flat_sym_perms);

@@ -5,8 +5,8 @@ const packed_row = @import("packed_row.zig");
 const gb_checker = @import("general_bfs_checker.zig");
 const Checker = gb_checker.Checker;
 
-const gb_seval_unpacked = @import("general_bfs_seval_unpacked.zig");
 const gb_seval_packed = @import("general_bfs_seval_packed.zig");
+const gb_seval_unpacked = @import("general_bfs_seval_unpacked.zig");
 
 /// Evaluation, action-expansion and symmetry-permutation methods whose bodies are identical for
 /// the serial `Checker` and the parallel `GeneralWorker`; each struct re-exports them as methods.

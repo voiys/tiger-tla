@@ -4,9 +4,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const ast_kids = @import("ast_kids.zig");
+const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
-const eval = @import("eval.zig");
 const AstStore = ast.AstStore;
 const NodeId = ast.NodeId;
 const StrId = intern.StrId;
@@ -190,8 +190,10 @@ pub fn is_set_subset(
 }
 
 pub fn domains_equal(pool: *value.ValuePool, a: VarDomain, b: VarDomain) error{OutOfMemory}!bool {
-    assert(a.kind != .none and a.keys != none);
-    assert(b.kind != .none and b.keys != none);
+    assert(a.kind != .none);
+    assert(a.keys != none);
+    assert(b.kind != .none);
+    assert(b.keys != none);
     if (a.kind != b.kind) return false;
     const err_len = pool.err_msg.items.len;
     defer pool.restore_err_len(err_len);
@@ -266,7 +268,8 @@ fn merge_init_domain(
     dom: VarDomain,
 ) error{OutOfMemory}!void {
     assert(vi < max_por_vars);
-    assert(dom.kind != .none and dom.keys != none);
+    assert(dom.kind != .none);
+    assert(dom.keys != none);
     if (conflicted[vi]) return;
     if (doms[vi].kind == .none) {
         doms[vi] = dom;

@@ -1,8 +1,8 @@
 //! CLI unit tests: `run_cli` end to end, agent shell and trace flags.
 
-const std = @import("std");
-const builtin = @import("builtin");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
+const std = @import("std");
 const tiger_tla = @import("tiger_tla_internal");
 const types = tiger_tla.types;
 const version = build_options.version;

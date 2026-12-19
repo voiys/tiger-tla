@@ -123,7 +123,8 @@ pub fn streett_node_pass(
     ea_s_left: *usize,
     ae_s_left: *usize,
 ) Error!void {
-    assert(members.len > 0 and pairs.len > 0);
+    assert(members.len > 0);
+    assert(pairs.len > 0);
     assert(self.masks.sp_ea_s.items.len == mask_words_len(pairs.len));
     const ea_s = self.masks.sp_ea_s.items;
     const ae_s = self.masks.sp_ae_s.items;
@@ -158,7 +159,8 @@ pub fn streett_edge_pass(
     ae_a_left: *usize,
     ea_a_left: *usize,
 ) Error!void {
-    assert(members.len > 0 and pairs.len > 0);
+    assert(members.len > 0);
+    assert(pairs.len > 0);
     assert(self.masks.sp_ae_a.items.len == mask_words_len(pairs.len));
     for (members) |m| {
         if (ae_a_left.* == 0 and ea_a_left.* == 0) break;
@@ -182,7 +184,8 @@ fn streett_edge_step(
     ae_a_left: *usize,
     ea_a_left: *usize,
 ) Error!void {
-    assert(j >= self.prod.adj_begin(m) and j < self.prod.adj_begin(m + 1));
+    assert(j >= self.prod.adj_begin(m));
+    assert(j < self.prod.adj_begin(m + 1));
     assert(self.masks.sp_ea_a.items.len == mask_words_len(pairs.len));
     const ae_a = self.masks.sp_ae_a.items;
     const ea_a = self.masks.sp_ea_a.items;
@@ -211,7 +214,8 @@ fn streett_edge_step(
 }
 
 pub fn check_streett_pairs(self: *Search, members: []const u32, cid: u32, pem: Pem) Error!bool {
-    assert(members.len > 0 and pem.streett.len > 0);
+    assert(members.len > 0);
+    assert(pem.streett.len > 0);
     assert(pem.group < self.norm.groups.items.len);
     const gpa = self.chk.gpa;
     const pairs = self.norm.range_streett(pem.streett);
@@ -302,7 +306,8 @@ pub fn push_streett_frame(
 }
 
 pub fn refine_streett(self: *Search, outer_members: []const u32, pem: Pem) Error!?Counterexample {
-    assert(outer_members.len > 0 and pem.streett.len > 0);
+    assert(outer_members.len > 0);
+    assert(pem.streett.len > 0);
     assert(self.active_ea_a.len == 0);
     const gpa = self.chk.gpa;
     try self.sub.ensure_init(gpa, self.prod.node_count());

@@ -1,15 +1,15 @@
 //! Checker perf stats, trace replay and graph extraction.
-const std = @import("std");
 const ast = @import("ast.zig");
+const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const value = @import("value.zig");
+const disk_store = @import("disk_store.zig");
 const eval = @import("eval.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
 const intern = @import("intern.zig");
 const packed_row = @import("packed_row.zig");
 const por = @import("por.zig");
-const disk_store = @import("disk_store.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
 const dispatch_mod = @import("general_bfs_dispatch.zig");
 const ValueId = value.ValueId;
@@ -544,7 +544,7 @@ pub fn emit_graph(self: *Checker, n: u32, g: *types.CsrGraph, comptime take: boo
 
 pub inline fn graph_slice(
     self: *Checker,
-    comptime T: type,
+    T: type,
     list: *std.ArrayList(T),
     comptime take: bool,
 ) std.mem.Allocator.Error![]T {

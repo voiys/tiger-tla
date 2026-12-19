@@ -187,7 +187,8 @@ fn analyze_actions(
     out: []ActionMask,
 ) error{OutOfMemory}!?[]const u8 {
     assert(out.len == env.actions.items.len);
-    assert(out.len >= 2 and out.len <= max_por_actions);
+    assert(out.len >= 2);
+    assert(out.len <= max_por_actions);
     const var_domains = try infer_var_domains(env);
     var closed_count: usize = 0;
     for (env.actions.items, 0..) |act, i| {
@@ -229,7 +230,8 @@ fn uf_find(parent: *[max_por_actions]u16, x0: u16) u16 {
 }
 
 fn uf_union(parent: *[max_por_actions]u16, rank: *[max_por_actions]u8, a: u16, b: u16) void {
-    assert(a < max_por_actions and b < max_por_actions);
+    assert(a < max_por_actions);
+    assert(b < max_por_actions);
     const ra = uf_find(parent, a);
     const rb = uf_find(parent, b);
     if (ra == rb) return;
@@ -251,8 +253,10 @@ fn build_components(
     slot_count: u16,
 ) error{OutOfMemory}!PorPlan {
     const n = masks.len;
-    assert(n >= 2 and n <= max_por_actions);
-    assert(slot_count >= 1 and slot_count <= max_por_slots);
+    assert(n >= 2);
+    assert(n <= max_por_actions);
+    assert(slot_count >= 1);
+    assert(slot_count <= max_por_slots);
     var parent: [max_por_actions]u16 = undefined;
     var rank: [max_por_actions]u8 = @splat(0);
     for (0..n) |i| parent[i] = @intCast(i);
@@ -310,7 +314,8 @@ fn finalize_plan(
 ) error{OutOfMemory}!PorPlan {
     const n = masks.len;
     const num_comps = comp_counts.len;
-    assert(num_comps >= 2 and num_comps <= n);
+    assert(num_comps >= 2);
+    assert(num_comps <= n);
     assert(n <= max_por_actions);
     var inv_count: usize = 0;
     for (0..num_comps) |c| {
@@ -346,7 +351,8 @@ fn finalize_plan(
             ai_pos += 1;
         }
     }
-    assert(offset == n and ai_pos == inv_count);
+    assert(offset == n);
+    assert(ai_pos == inv_count);
     for (0..n) |i| {
         const cid = root_to_comp[uf_find(parent, @intCast(i))];
         comp_actions[cursors[cid]] = @intCast(i);

@@ -1,10 +1,10 @@
 //! Packed symmetry plan construction: universes, flat bitsets and slot orbits.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
-const mem_util = @import("mem_util.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const mem_util = @import("mem_util.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const mix64 = fast_fpset_mod.mix64;
 const mix64_b = fast_fpset_mod.mix64_b;
 
@@ -52,7 +52,8 @@ pub fn init(
     dsym: *DirectSym,
     pool: *value.ValuePool,
 ) value.Error!PackedSymPlan {
-    assert(schema.active and dsym.small_m >= 2);
+    assert(schema.active);
+    assert(dsym.small_m >= 2);
     assert(dsym.small_m <= max_small_group);
     try dsym.ensure_orbit_cache(gpa);
     const m: usize = dsym.small_m;
@@ -207,7 +208,8 @@ pub fn walk_flat_fcn(
     sp: *usize,
 ) bool {
     const m: usize = self.m;
-    assert(nd.kind == .fixed_fcn and m >= 2);
+    assert(nd.kind == .fixed_fcn);
+    assert(m >= 2);
     assert(m <= max_small_group);
     if (nd.len > packed_row.max_dom_len or sp.* + nd.len > stk.len) return false;
     const ko = self.node_meta_off[fr.node_idx];
@@ -249,7 +251,8 @@ pub fn walk_flat_var(
     raw_word: *[packed_row.max_flat_slots]u8,
 ) bool {
     const m: usize = self.m;
-    assert(vi < schema.n_vars and m >= 2);
+    assert(vi < schema.n_vars);
+    assert(m >= 2);
     assert(m <= max_small_group);
     var stk: [packed_row.max_flat_slots]FlatWalkFrame = undefined;
     var sp: usize = 1;
@@ -350,7 +353,8 @@ pub fn build_flat_soa(
 ) error{OutOfMemory}!void {
     const m: usize = self.m;
     const m_pad: usize = (m + 3) & ~@as(usize, 3);
-    assert(m >= 2 and m_pad <= max_small_group);
+    assert(m >= 2);
+    assert(m_pad <= max_small_group);
     assert(sperm.len == ts * m);
     const slo = try gpa.alloc(u64, ts * m_pad);
     errdefer gpa.free(slo);
@@ -415,7 +419,8 @@ pub fn build_slot_orbits(
     const m_pad: usize = self.m_pad;
     assert(m >= 2);
     assert(m_pad == pad_group_m(m));
-    assert(ts > 0 and ts <= packed_row.max_flat_slots);
+    assert(ts > 0);
+    assert(ts <= packed_row.max_flat_slots);
     assert(sperm.len == ts * m);
     var basis_list: std.ArrayList(value.Fp128) = .empty;
     errdefer basis_list.deinit(gpa);

@@ -1,10 +1,10 @@
 //! Unit and lowering tests for `gpu_lower.zig` (part B: CASE bail, witness, symmetry, budgets).
 
-const std = @import("std");
 const gpu_ir = @import("gpu_ir.zig");
 const gpu_sim = @import("gpu_sim.zig");
 const jrt = @import("gpu_jit_rt.zig");
 const lower = @import("gpu_lower.zig");
+const std = @import("std");
 
 const LowerDiag = gpu_ir.LowerDiag;
 const DomPool = lower.DomPool;

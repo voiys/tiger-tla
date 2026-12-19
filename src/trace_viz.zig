@@ -5,12 +5,12 @@
 //! builds can render counterexamples directly in the browser. All tree walks use explicit bounded
 //! stacks (zero runtime recursion).
 const std = @import("std");
-const value = @import("value.zig");
 const trace_viz_anim = @import("trace_viz_anim.zig");
 const trace_viz_mermaid = @import("trace_viz_mermaid.zig");
 const trace_viz_parse = @import("trace_viz_parse.zig");
 const trace_viz_svg = @import("trace_viz_svg.zig");
 const trace_viz_types = @import("trace_viz_types.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 

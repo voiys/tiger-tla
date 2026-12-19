@@ -1,9 +1,9 @@
 //! Novelty and diversity scorer steering the guided hunters (fingerprint + bloom filters).
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const eval = @import("eval.zig");
 const simulate = @import("simulate.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;

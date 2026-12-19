@@ -5,14 +5,14 @@
 //! Zero external dependencies. Zero recursion (bounded explicit stacks only).
 //! Filesystem I/O is cleanly gated out on `wasm32-freestanding` (0 host imports),
 //! while the chunk framing and value codec remain usable and testable everywhere.
-const std = @import("std");
-const value = @import("value.zig");
-const intern = @import("intern.zig");
-const test_support = @import("test_support.zig");
-const disk_store_format = @import("disk_store_format.zig");
 const disk_store_codec = @import("disk_store_codec.zig");
+const disk_store_format = @import("disk_store_format.zig");
 const disk_store_io = @import("disk_store_io.zig");
 const disk_store_fp_util = @import("disk_store_fp_util.zig");
+const intern = @import("intern.zig");
+const std = @import("std");
+const test_support = @import("test_support.zig");
+const value = @import("value.zig");
 const disk_store_fp_run = @import("disk_store_fp_run.zig");
 const disk_store_fp = @import("disk_store_fp.zig");
 const disk_store_trace = @import("disk_store_trace.zig");

@@ -14,9 +14,9 @@ const ValuePool = value.ValuePool;
 const none = value.none;
 const eval = @import("eval.zig");
 const ModelEnv = eval.ModelEnv;
-const packed_row = @import("packed_row.zig");
-const mem_util = @import("mem_util.zig");
 const ir_types = @import("general_ir_types.zig");
+const mem_util = @import("mem_util.zig");
+const packed_row = @import("packed_row.zig");
 const invalid_pc = ir_types.invalid_pc;
 const invalid_u16 = ir_types.invalid_u16;
 const CompiledInvClause = ir_types.CompiledInvClause;
@@ -566,7 +566,8 @@ pub fn compile_unit_forall_const(
     doms: []const ValueId,
     span: NodeId,
 ) error{OutOfMemory}!u32 {
-    assert(body != invalid and names.len >= 1);
+    assert(body != invalid);
+    assert(names.len >= 1);
     assert(names.len <= 2);
     assert(doms.len == names.len);
     assert(span != invalid);

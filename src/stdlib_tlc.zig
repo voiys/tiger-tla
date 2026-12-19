@@ -1,7 +1,7 @@
 //! The TLC module builtins: Print, Assert, TLCGet, TLCSet and RandomElement.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
 const value = @import("value.zig");
@@ -83,7 +83,8 @@ fn log_values(ctx: *Ctx, a: ValueId, b: ValueId) Error!void {
 
 fn assert_builtin(ctx: *Ctx, c: ValueId, msg: ValueId) Error!ValueId {
     assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
-    assert(c != none and msg != none);
+    assert(c != none);
+    assert(msg != none);
     const p = ctx.pool;
     if (p.tag(c) != .bool_v) return arg_err(p, 0, "Assert", "boolean", c);
     if (p.bool_of(c)) return p.mk_bool(true);

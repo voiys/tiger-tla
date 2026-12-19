@@ -3,10 +3,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const lower_fused = @import("gpu_jit_lower_fused.zig");
 
 const Error = common.Error;
@@ -14,9 +14,10 @@ const GpuOp = gpu_ir.GpuOp;
 const WordVal = gpu_ir.WordVal;
 const max_stack = common.max_stack;
 
-pub fn emit_read_op(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
+pub fn emit_read_op(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
-    assert(h < max_stack and self.prog.total_bits > 0);
+    assert(h < max_stack);
+    assert(self.prog.total_bits > 0);
     const at = self.a.pos();
     switch (op) {
         .read_bit => |bit| {
@@ -80,7 +81,8 @@ pub fn emit_read_field(
     const C = @TypeOf(self.*);
     const M = C.mac;
     const f = r.field;
-    assert(h < max_stack and self.lanes >= 1);
+    assert(h < max_stack);
+    assert(self.lanes >= 1);
     const at = self.a.pos();
     if (@as(u32, f.offset) + f.width > self.prog.total_bits or f.width > 64) {
         t.cache_slot = .{ -1, -1 };
@@ -124,9 +126,10 @@ pub fn emit_read_field(
     assert(self.a.pos() > at);
 }
 
-fn emit_zero_field_check(comptime C: type, self: *C, t: anytype, r: ir.FieldRead) Error!void {
+fn emit_zero_field_check(C: type, self: *C, t: anytype, r: ir.FieldRead) Error!void {
     const M = C.mac;
-    assert(r.field.width == 0 and self.lanes >= 1);
+    assert(r.field.width == 0);
+    assert(self.lanes >= 1);
     if (comptime !M.caps.is_a64) return;
     if (r.source != .next) return;
     if (t.is_action) {
@@ -140,9 +143,10 @@ fn emit_zero_field_check(comptime C: type, self: *C, t: anytype, r: ir.FieldRead
     }
 }
 
-fn emit_check_oa_field(comptime C: type, self: *C, t: anytype, off: u16, wd: u8) Error!void {
+fn emit_check_oa_field(C: type, self: *C, t: anytype, off: u16, wd: u8) Error!void {
     const M = C.mac;
-    assert(wd > 0 and wd <= 64);
+    assert(wd > 0);
+    assert(wd <= 64);
     const at = self.a.pos();
     const ln: i32 = @intCast((off >> 6) * 8);
     const sh: u6 = @truncate(off);
@@ -165,9 +169,10 @@ fn emit_check_oa_field(comptime C: type, self: *C, t: anytype, off: u16, wd: u8)
     assert(self.a.pos() > at);
 }
 
-pub fn emit_mask_test(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
+pub fn emit_mask_test(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
-    assert(h < max_stack and self.lanes >= 1);
+    assert(h < max_stack);
+    assert(self.lanes >= 1);
     const at = self.a.pos();
     const m: WordVal = switch (op) {
         .test_mask_any, .test_mask_all, .test_mask_none => |w| w,
@@ -209,7 +214,7 @@ pub fn emit_mask_test(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32)
 }
 
 pub fn emit_ctrl_op(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     pc: u32,
@@ -217,7 +222,8 @@ pub fn emit_ctrl_op(
     h: u32,
 ) Error!void {
     const M = C.mac;
-    assert(t.ops.len > 0 and pc < t.ops.len);
+    assert(t.ops.len > 0);
+    assert(pc < t.ops.len);
     const at = self.a.pos();
     switch (op) {
         .jump => |tgt| {

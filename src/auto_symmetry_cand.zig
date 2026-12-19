@@ -252,15 +252,19 @@ fn push_value_children(
 }
 
 pub fn blocks_equal(a: *const Block, b: *const Block) bool {
-    assert(a.len >= 2 and b.len >= 2);
-    assert(a.len <= max_elems and b.len <= max_elems);
+    assert(a.len >= 2);
+    assert(b.len >= 2);
+    assert(a.len <= max_elems);
+    assert(b.len <= max_elems);
     if (a.len != b.len) return false;
     return std.mem.eql(StrId, a.slice(), b.slice());
 }
 
 fn blocks_overlap(a: *const Block, b: *const Block) bool {
-    assert(a.len >= 2 and b.len >= 2);
-    assert(a.len <= max_elems and b.len <= max_elems);
+    assert(a.len >= 2);
+    assert(b.len >= 2);
+    assert(a.len <= max_elems);
+    assert(b.len <= max_elems);
     for (a.slice()) |sa| {
         for (b.slice()) |sb| {
             if (sa == sb) return true;
@@ -289,7 +293,8 @@ fn pin_overlapping(
 }
 
 fn raw_block_less(_: void, a: RawBlock, b: RawBlock) bool {
-    assert(a.block.len >= 2 and b.block.len >= 2);
+    assert(a.block.len >= 2);
+    assert(b.block.len >= 2);
     if (a.block.elems[0] != b.block.elems[0]) return a.block.elems[0] < b.block.elems[0];
     return a.const_name < b.const_name;
 }

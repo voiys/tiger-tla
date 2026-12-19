@@ -6,8 +6,8 @@ const NodeId = ast.NodeId;
 const value = @import("value.zig");
 const ValuePool = value.ValuePool;
 const none = value.none;
-const packed_row = @import("packed_row.zig");
 const ir_types = @import("general_ir_types.zig");
+const packed_row = @import("packed_row.zig");
 const Op = ir_types.Op;
 const Inst = ir_types.Inst;
 const general_ir = @import("general_ir.zig");
@@ -68,7 +68,8 @@ pub noinline fn exec_action_jit(
     cur_pc: usize,
     st: *VmState,
 ) error{OutOfMemory}!?RunOutcome {
-    assert(cur_pc < rc.spans.len and st.sp <= max_vm_stack);
+    assert(cur_pc < rc.spans.len);
+    assert(st.sp <= max_vm_stack);
     assert(rc.pool.empty_set != none);
     inline for ([_]Op{
         .guard_check,        .assign_nxt,           .assign_nxt_set_add,

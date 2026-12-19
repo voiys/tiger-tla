@@ -7,9 +7,9 @@ const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
-const stdlib = @import("stdlib.zig");
-const packed_row = @import("packed_row.zig");
 const ir_types = @import("general_ir_types.zig");
+const packed_row = @import("packed_row.zig");
+const stdlib = @import("stdlib.zig");
 const Op = ir_types.Op;
 const Inst = ir_types.Inst;
 const general_ir = @import("general_ir.zig");
@@ -516,7 +516,8 @@ pub noinline fn exec_eq_record(
     sp: *usize,
 ) error{OutOfMemory}!StepStatus {
     const n: usize = inst.a;
-    assert(n >= 1 and n <= 16);
+    assert(n >= 1);
+    assert(n <= 16);
     assert(sp.* >= n + 1);
     const lit_first = (inst.flags & 4) != 0;
     const sorted = (inst.flags & 8) != 0;
@@ -556,7 +557,8 @@ pub noinline fn exec_eq_tuple(
     sp: *usize,
 ) error{OutOfMemory}!StepStatus {
     const n: usize = inst.a;
-    assert(n >= 1 and n <= 16);
+    assert(n >= 1);
+    assert(n <= 16);
     assert(sp.* >= n + 1);
     const lit_first = (inst.flags & 4) != 0;
     const base = sp.* - (n + 1);

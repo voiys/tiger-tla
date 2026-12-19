@@ -169,7 +169,8 @@ fn write_p_cfg(
     extra: ?[]const u8,
     view_name: ?[]const u8,
 ) Writer.Error!void {
-    assert(k >= 2 and k <= 4);
+    assert(k >= 2);
+    assert(k <= 4);
     assert(cfg.end == 0);
     try cfg.writeAll(if (extra != null) "CONSTANTS P = " else "CONSTANT P = ");
     try write_model_set(cfg, "p", k);

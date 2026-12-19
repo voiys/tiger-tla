@@ -3,13 +3,13 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
+const intern = @import("intern.zig");
 const m_resolve = @import("eval_resolve.zig");
 const m_resolve_bind = @import("eval_resolve_bind.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const Error = value.Error;
@@ -190,7 +190,8 @@ pub fn push_body(
     b: u32,
 ) Error!void {
     assert(f.vbase <= self.vstack.items.len);
-    assert(mode >= 100 and mode <= 103);
+    assert(mode >= 100);
+    assert(mode <= 103);
     const t = self.top();
     t.step = mode;
     t.a = a;
@@ -505,7 +506,8 @@ pub fn probe_op_memo(
     denv: u32,
     av: []const ValueId,
 ) Error!OpMemoProbe {
-    assert(av.len >= 1 and av.len <= 3);
+    assert(av.len >= 1);
+    assert(av.len <= 3);
     assert(d < self.store.defs.items.len);
     if (d < self.def_strict_mask.items.len and
         (self.def_strict_mask.items[d] & 0x40) != 0) return .{};
@@ -557,7 +559,8 @@ pub fn step_memo_user_def(
     denv: u32,
     args: []const NodeId,
 ) Error!void {
-    assert(args.len >= 1 and args.len <= 3);
+    assert(args.len >= 1);
+    assert(args.len <= 3);
     assert(f.vbase <= self.vstack.items.len);
     if (!try self.collect(f, args)) return;
     const av = self.args_slice(f);

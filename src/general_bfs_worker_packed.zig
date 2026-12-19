@@ -1,14 +1,14 @@
 //! Worker packed expansion, seen caches and packed batch processing.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
+const dispatch_mod = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
-const intern = @import("intern.zig");
-const general_ir = @import("general_ir.zig");
-const packed_row = @import("packed_row.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
-const dispatch_mod = @import("general_bfs_dispatch.zig");
+const general_ir = @import("general_ir.zig");
+const intern = @import("intern.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const Pred = eval.Pred;
 const invalid = intern.invalid_id;
 const no_parent = fpset_mod.no_parent;
@@ -506,7 +506,8 @@ pub fn process_succ_packed_record_atomic(
     succ_start: u32,
     old_start: u32,
 ) value.Error!bool {
-    assert(ck.record and !ck.packed_sym.active);
+    assert(ck.record);
+    assert(!ck.packed_sym.active);
     assert(afps.ids.len == afps.capacity());
     assert(s_slots.len == ck.packed_schema.total_slots);
     assert(t_slots.len == s_slots.len);
@@ -545,7 +546,8 @@ pub fn process_succ_packed_record(
     succ_start: u32,
     old_start: u32,
 ) value.Error!bool {
-    assert(ck.record and ls.active);
+    assert(ck.record);
+    assert(ls.active);
     assert(!ck.packed_sym.active);
     assert(s_slots.len == ck.packed_schema.total_slots);
     assert(t_slots.len == s_slots.len);

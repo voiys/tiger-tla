@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const Allocator = std.mem.Allocator;
 const WordVal = gpu_ir.WordVal;
 const GpuOp = gpu_ir.GpuOp;

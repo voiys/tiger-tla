@@ -146,7 +146,8 @@ pub fn check_model_compat(self: *ValuePool, a: StrId, b: StrId) Error!void {
 }
 
 pub inline fn try_cmp_scalar(self: *const ValuePool, a: ValueId, b: ValueId) ?std.math.Order {
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     if (a == b) return .eq;
     if ((is_small_int(a) and is_small_int(b)) or (is_bool(a) and is_bool(b))) {
         return std.math.order(a, b);
@@ -282,10 +283,12 @@ pub inline fn try_cmp_slice_inline(
     b_off: u32,
     count: u32,
 ) ?std.math.Order {
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     const ak = self.kids_slice(a)[a_off..][0..count];
     const bk = self.kids_slice(b)[b_off..][0..count];
-    assert(ak.len == count and bk.len == count);
+    assert(ak.len == count);
+    assert(bk.len == count);
     for (ak, bk) |va, vb| {
         const o = self.try_cmp_shallow(va, vb) orelse return null;
         if (o != .eq) return o;
@@ -299,10 +302,12 @@ pub inline fn try_cmp_record_inline(
     b: ValueId,
     n: u32,
 ) ?std.math.Order {
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     const ak = self.kids_slice(a);
     const bk = self.kids_slice(b);
-    assert(ak.len == n * 2 and bk.len == n * 2);
+    assert(ak.len == n * 2);
+    assert(bk.len == n * 2);
     return try_cmp_record_slices(self, ak, bk, n);
 }
 
@@ -312,7 +317,8 @@ inline fn try_cmp_record_slices(
     bk: []const ValueId,
     n: u32,
 ) ?std.math.Order {
-    assert(ak.len == n * 2 and bk.len == n * 2);
+    assert(ak.len == n * 2);
+    assert(bk.len == n * 2);
     assert(n > 0 or ak.len == 0);
     if (!std.mem.eql(u32, ak[0..n], bk[0..n])) {
         for (ak[0..n], bk[0..n]) |ka, kb| {
@@ -344,7 +350,8 @@ inline fn cmp_slice_fast(
     b_off: u32,
     count: u32,
 ) Error!std.math.Order {
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     assert(@as(u64, a_off) + count <= std.math.maxInt(u32));
     return self.slice_fast(false, a, a_off, b, b_off, count);
 }
@@ -361,7 +368,8 @@ pub fn slice_fast(
     b_off: u32,
     count: u32,
 ) Error!if (eq_only) bool else std.math.Order {
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     assert(@as(u64, a_off) + count <= std.math.maxInt(u32));
     const done = if (eq_only) true else std.math.Order.eq;
     const ak = self.kids_slice(a)[a_off..][0..count];
@@ -562,7 +570,8 @@ pub fn push_pairs_rev(
     ys: u32,
     count: u32,
 ) Error!void {
-    assert(x != none and y != none);
+    assert(x != none);
+    assert(y != none);
     assert(xs + count <= kid_slots(self.get(x)));
     assert(ys + count <= kid_slots(self.get(y)));
     const xk = self.kids_slice(x)[xs .. xs + count];

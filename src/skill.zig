@@ -3,8 +3,8 @@
 //!
 //! Embeds the canonical `skills/tiger-tla/` tree directly from disk via `build.zig` anonymous
 //! imports attached ONLY to the CLI executable (never to WASM or `libtiger_tla`).
-const std = @import("std");
 const build_options = @import("build_options");
+const std = @import("std");
 const assert = std.debug.assert;
 const error_codes = @import("tiger_tla_internal").error_codes;
 
@@ -95,7 +95,8 @@ comptime {
     assert(mcp_tool_names.len == 7);
     assert(guides.len == 8);
     for (guides) |g| {
-        assert(g.slug.len > 0 and g.content.len > 500);
+        assert(g.slug.len > 0);
+        assert(g.content.len > 500);
     }
 }
 

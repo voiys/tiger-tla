@@ -5,9 +5,9 @@
 //! BFS augmenting paths. No function in this file recurses.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const json_doc = @import("json_doc.zig");
 const mem_util = @import("mem_util.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;

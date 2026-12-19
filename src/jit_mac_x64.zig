@@ -4,8 +4,8 @@
 //! `r11` (TOS1), so the TOS cache must be flushed before any call.
 const std = @import("std");
 const assert = std.debug.assert;
-const x64 = @import("x64_asm.zig");
 const arch = @import("jit_arch.zig");
+const x64 = @import("x64_asm.zig");
 
 pub const Asm = x64.Asm;
 pub const Reg = x64.Reg;
@@ -157,7 +157,8 @@ pub fn ld32_pre(a: *Asm, dst: Reg, base: Reg, n: u8) Err!void {
 fn AluImm(comptime w64: bool, comptime op: x64.AluOp) type {
     return struct {
         pub fn emit(a: *Asm, r: Reg, imm: u32) Err!void {
-            assert(r != .rsp and imm <= std.math.maxInt(i32));
+            assert(r != .rsp);
+            assert(imm <= std.math.maxInt(i32));
             const at = a.pos();
             if (w64) try a.alu_ri64(op, r, @intCast(imm)) else try a.alu_ri32(op, r, @intCast(imm));
             assert(a.pos() >= at + 3);
@@ -173,7 +174,8 @@ pub const subi64 = AluImm(true, .sub).emit;
 fn Alu2(comptime op: x64.AluOp) type {
     return struct {
         pub fn emit(a: *Asm, dst: Reg, src: Reg) Err!void {
-            assert(dst != .rsp and src != .rsp);
+            assert(dst != .rsp);
+            assert(src != .rsp);
             const at = a.pos();
             try a.alu_rr32(op, dst, src);
             assert(a.pos() >= at + 2);
@@ -188,21 +190,24 @@ pub const or32 = Alu2(.or_op).emit;
 pub const xor32 = Alu2(.xor_op).emit;
 
 pub fn shli32(a: *Asm, r: Reg, n: u5) Err!void {
-    assert(r != .rsp and n > 0);
+    assert(r != .rsp);
+    assert(n > 0);
     const at = a.pos();
     try a.shift_ri32(.shl, r, n);
     assert(a.pos() >= at + 3);
 }
 
 pub fn shri32(a: *Asm, r: Reg, n: u5) Err!void {
-    assert(r != .rsp and n > 0);
+    assert(r != .rsp);
+    assert(n > 0);
     const at = a.pos();
     try a.shift_ri32(.shr, r, n);
     assert(a.pos() >= at + 3);
 }
 
 pub fn muli32(a: *Asm, r: Reg, n: u32) Err!void {
-    assert(r != .rsp and n >= 1);
+    assert(r != .rsp);
+    assert(n >= 1);
     assert(n < (1 << 20));
     const at = a.pos();
     try a.imul_rri32(r, r, @intCast(n));
@@ -234,21 +239,24 @@ pub fn cmpi32(a: *Asm, r: Reg, imm: u32) Err!void {
 }
 
 pub fn cmpi64(a: *Asm, r: Reg, imm: u32) Err!void {
-    assert(r != .rsp and imm <= std.math.maxInt(i32));
+    assert(r != .rsp);
+    assert(imm <= std.math.maxInt(i32));
     const at = a.pos();
     try a.alu_ri64(.cmp, r, @intCast(imm));
     assert(a.pos() >= at + 4);
 }
 
 pub fn cmp32(a: *Asm, x: Reg, y: Reg) Err!void {
-    assert(x != .rsp and y != .rsp);
+    assert(x != .rsp);
+    assert(y != .rsp);
     const at = a.pos();
     try a.alu_rr32(.cmp, x, y);
     assert(a.pos() >= at + 2);
 }
 
 pub fn cmp64(a: *Asm, x: Reg, y: Reg) Err!void {
-    assert(x != .rsp and y != .rsp);
+    assert(x != .rsp);
+    assert(y != .rsp);
     const at = a.pos();
     try a.alu_rr64(.cmp, x, y);
     assert(a.pos() >= at + 3);
@@ -273,7 +281,8 @@ pub fn setcc(a: *Asm, c: Cond, dst: Reg) Err!void {
 pub fn jcc(a: *Asm, c: Cond) Err!Miss {
     const at = a.pos();
     const pos = try a.jcc_rel32(cc(c));
-    assert(pos == at + 2 and a.pos() == at + 6);
+    assert(pos == at + 2);
+    assert(a.pos() == at + 6);
     return .{ .pos = pos };
 }
 
@@ -283,7 +292,8 @@ fn TestMiss(comptime is64: bool, comptime c: Cond) type {
             assert(r != .rsp);
             if (is64) try a.test_rr64(r, r) else try a.test_rr32(r, r);
             const m = try jcc(a, c);
-            assert(m.is_cond and m.pos > 0);
+            assert(m.is_cond);
+            assert(m.pos > 0);
             return m;
         }
     };
@@ -299,7 +309,8 @@ pub fn jneg32(a: *Asm, r: Reg) Err!Miss {
     assert(r != .rsp);
     try a.test_rr32(r, r);
     const m = try jcc(a, .mi);
-    assert(m.is_cond and m.pos > 0);
+    assert(m.is_cond);
+    assert(m.pos > 0);
     return m;
 }
 
@@ -308,7 +319,8 @@ pub fn jnone32(a: *Asm, r: Reg) Err!Miss {
     assert(r != .rsp);
     try a.alu_ri32(.cmp, r, -1);
     const m = try jcc(a, .eq);
-    assert(m.is_cond and m.pos > 0);
+    assert(m.is_cond);
+    assert(m.pos > 0);
     return m;
 }
 
@@ -317,7 +329,8 @@ pub fn jnz_mem32(a: *Asm, base: Reg, off: i32) Err!Miss {
     assert(base != .rsp);
     try a.alu_mi32(.cmp, base, off, 0);
     const m = try jcc(a, .ne);
-    assert(m.is_cond and m.pos > 0);
+    assert(m.is_cond);
+    assert(m.pos > 0);
     return m;
 }
 
@@ -325,7 +338,8 @@ pub fn jnz_mem32(a: *Asm, base: Reg, off: i32) Err!Miss {
 pub fn jmp(a: *Asm) Err!Miss {
     const at = a.pos();
     const pos = try a.jmp_rel32();
-    assert(pos == at + 1 and a.pos() == at + 5);
+    assert(pos == at + 1);
+    assert(a.pos() == at + 5);
     return .{ .pos = pos, .is_cond = false };
 }
 
@@ -356,7 +370,8 @@ pub fn jcc_to(a: *Asm, c: Cond, target: u32) Err!void {
 
 /// `test r, r; jnz target`.
 pub fn jnz32_to(a: *Asm, r: Reg, target: u32) Err!void {
-    assert(r != .rsp and target <= a.pos());
+    assert(r != .rsp);
+    assert(target <= a.pos());
     try a.test_rr32(r, r);
     try jcc_to(a, .ne, target);
 }
@@ -384,7 +399,8 @@ pub fn ret(a: *Asm) Err!void {
 
 /// Pops two 32-bit stack slots and pushes `src` (`mov [sp-8], src; sub sp, 4`).
 pub fn replace2(a: *Asm, src: Reg) Err!void {
-    assert(src != R.sp and src != .rsp);
+    assert(src != R.sp);
+    assert(src != .rsp);
     const at = a.pos();
     try st32(a, src, R.sp, -8);
     try subi64(a, R.sp, 4);
@@ -401,7 +417,8 @@ pub fn jmp_reg(a: *Asm, r: Reg) Err!void {
 
 /// `dst = src + disp` (32-bit `lea`, flags preserved).
 pub fn lea32(a: *Asm, dst: Reg, src: Reg, disp: i32) Err!void {
-    assert(dst != .rsp and src != .rsp);
+    assert(dst != .rsp);
+    assert(src != .rsp);
     const at = a.pos();
     try a.lea32(dst, src, disp);
     assert(a.pos() > at);
@@ -409,7 +426,8 @@ pub fn lea32(a: *Asm, dst: Reg, src: Reg, disp: i32) Err!void {
 
 /// `dst = base + disp` (64-bit `lea`, flags preserved).
 pub fn lea64(a: *Asm, dst: Reg, base: Reg, disp: u32) Err!void {
-    assert(dst != .rsp and disp <= std.math.maxInt(i32));
+    assert(dst != .rsp);
+    assert(disp <= std.math.maxInt(i32));
     const at = a.pos();
     try a.lea64(dst, base, @intCast(disp));
     assert(a.pos() > at);
@@ -417,7 +435,9 @@ pub fn lea64(a: *Asm, dst: Reg, base: Reg, disp: u32) Err!void {
 
 /// `dst = base + (idx << shift)`; shifts above 3 go through `dst` (`dst != base`, clobbers flags).
 pub fn lea_idx64(a: *Asm, dst: Reg, base: Reg, idx: Reg, shift: u6) Err!void {
-    assert(dst != .rsp and (shift <= 3 or dst != base) and idx != .rsp);
+    assert(dst != .rsp);
+    assert((shift <= 3 or dst != base));
+    assert(idx != .rsp);
     assert(shift <= 4);
     const at = a.pos();
     if (shift <= 3) {
@@ -432,8 +452,10 @@ pub fn lea_idx64(a: *Asm, dst: Reg, base: Reg, idx: Reg, shift: u6) Err!void {
 
 /// `dst = pent + idx * 24` (`@sizeOf(value.Entry)`).
 pub fn entry_addr(a: *Asm, dst: Reg, idx: Reg) Err!void {
-    assert(dst != idx and dst != R.pent);
-    assert(dst != .rsp and idx != .rsp);
+    assert(dst != idx);
+    assert(dst != R.pent);
+    assert(dst != .rsp);
+    assert(idx != .rsp);
     const at = a.pos();
     try a.lea64_sib(dst, idx, idx, 1, 0);
     try a.lea64_sib(dst, R.pent, dst, 3, 0);
@@ -442,7 +464,8 @@ pub fn entry_addr(a: *Asm, dst: Reg, idx: Reg) Err!void {
 
 /// `[base + disp] = imm` (32-bit); `t` is unused (immediate stores exist on x64).
 pub fn st32_imm(a: *Asm, base: Reg, disp: i32, imm: u32, t: Reg) Err!void {
-    assert(base != .rsp and t != base);
+    assert(base != .rsp);
+    assert(t != base);
     const at = a.pos();
     try a.mov_mi32(base, disp, imm);
     assert(a.pos() > at);
@@ -450,7 +473,8 @@ pub fn st32_imm(a: *Asm, base: Reg, disp: i32, imm: u32, t: Reg) Err!void {
 
 /// `[base + idx * 4] = src` (32-bit).
 pub fn st32_idx(a: *Asm, src: Reg, base: Reg, idx: Reg) Err!void {
-    assert(base != .rsp and idx != .rsp);
+    assert(base != .rsp);
+    assert(idx != .rsp);
     const at = a.pos();
     try a.mov_mr32_sib(base, idx, 2, 0, src);
     assert(a.pos() > at);
@@ -458,7 +482,8 @@ pub fn st32_idx(a: *Asm, src: Reg, base: Reg, idx: Reg) Err!void {
 
 /// `byte [base + idx] = imm`; `t` is unused.
 pub fn st8_idx_imm(a: *Asm, base: Reg, idx: Reg, imm: u8, t: Reg) Err!void {
-    assert(base != .rsp and idx != .rsp);
+    assert(base != .rsp);
+    assert(idx != .rsp);
     assert(t != base);
     const at = a.pos();
     try a.mov_mi8_sib(base, idx, 0, 0, imm);
@@ -467,7 +492,8 @@ pub fn st8_idx_imm(a: *Asm, base: Reg, idx: Reg, imm: u8, t: Reg) Err!void {
 
 /// Branch to `target` when `r` is zero (`test r, r; je`).
 pub fn jz64_to(a: *Asm, r: Reg, target: u32) Err!void {
-    assert(r != .rsp and target <= a.pos());
+    assert(r != .rsp);
+    assert(target <= a.pos());
     const at = a.pos();
     try a.test_rr64(r, r);
     try jcc_to(a, .eq, target);
@@ -476,7 +502,8 @@ pub fn jz64_to(a: *Asm, r: Reg, target: u32) Err!void {
 
 /// Branch to `target` when the `u32` at `[base + off]` is zero.
 pub fn jz_mem32_to(a: *Asm, base: Reg, off: i32, target: u32) Err!void {
-    assert(base != .rsp and target <= a.pos());
+    assert(base != .rsp);
+    assert(target <= a.pos());
     const at = a.pos();
     try a.alu_mi32(.cmp, base, off, 0);
     try jcc_to(a, .eq, target);
@@ -485,7 +512,8 @@ pub fn jz_mem32_to(a: *Asm, base: Reg, off: i32, target: u32) Err!void {
 
 /// Compares `r` with the `u64` at `[base + off]`.
 pub fn cmp_mem64(a: *Asm, r: Reg, base: Reg, off: i32) Err!void {
-    assert(r != .rsp and base != .rsp);
+    assert(r != .rsp);
+    assert(base != .rsp);
     const at = a.pos();
     try a.alu_rm64(.cmp, r, base, off);
     assert(a.pos() > at);
@@ -502,7 +530,8 @@ pub fn jtest_mem64(
     t1: Reg,
 ) Err!Miss {
     assert(c == .eq or c == .ne);
-    assert(t0 != base and t1 != base);
+    assert(t0 != base);
+    assert(t1 != base);
     try movi64(a, t0, mask);
     try a.test_mr64(base, off, t0);
     return jcc(a, c);
@@ -510,35 +539,40 @@ pub fn jtest_mem64(
 
 /// `[base + off] |= src`; `t` is unused (`or [mem], reg`).
 pub fn or_mem64(a: *Asm, base: Reg, off: i32, src: Reg, t: Reg) Err!void {
-    assert(base != .rsp and t != src);
+    assert(base != .rsp);
+    assert(t != src);
     const at = a.pos();
     try a.alu_mr64(.or_op, base, off, src);
     assert(a.pos() > at);
 }
 
 pub fn mul32(a: *Asm, dst: Reg, src: Reg) Err!void {
-    assert(dst != .rsp and src != .rsp);
+    assert(dst != .rsp);
+    assert(src != .rsp);
     const at = a.pos();
     try a.imul_rr32(dst, src);
     assert(a.pos() > at);
 }
 
 pub fn add64(a: *Asm, dst: Reg, src: Reg) Err!void {
-    assert(dst != .rsp and src != .rsp);
+    assert(dst != .rsp);
+    assert(src != .rsp);
     const at = a.pos();
     try a.alu_rr64(.add, dst, src);
     assert(a.pos() > at);
 }
 
 pub fn sub64(a: *Asm, dst: Reg, src: Reg) Err!void {
-    assert(dst != .rsp and src != .rsp);
+    assert(dst != .rsp);
+    assert(src != .rsp);
     const at = a.pos();
     try a.alu_rr64(.sub, dst, src);
     assert(a.pos() > at);
 }
 
 pub fn or64(a: *Asm, dst: Reg, src: Reg) Err!void {
-    assert(dst != .rsp and src != .rsp);
+    assert(dst != .rsp);
+    assert(src != .rsp);
     const at = a.pos();
     try a.alu_rr64(.or_op, dst, src);
     assert(a.pos() > at);
@@ -546,7 +580,9 @@ pub fn or64(a: *Asm, dst: Reg, src: Reg) Err!void {
 
 /// `dst = @as(u64, @as(u32, src *% imm))` (32-bit `imul` zero-extended; for bounded small indices).
 pub fn mul_idx64(a: *Asm, dst: Reg, src: Reg, imm: u32) Err!void {
-    assert(dst != .rsp and src != .rsp and imm > 0);
+    assert(dst != .rsp);
+    assert(src != .rsp);
+    assert(imm > 0);
     assert(imm <= std.math.maxInt(i32));
     const at = a.pos();
     try a.imul_rri32(dst, src, @intCast(imm));
@@ -555,21 +591,26 @@ pub fn mul_idx64(a: *Asm, dst: Reg, src: Reg, imm: u32) Err!void {
 
 /// `if (cond) dst = src` (32-bit `cmovcc`).
 pub fn cmovcc32(a: *Asm, c: Cond, dst: Reg, src: Reg) Err!void {
-    assert(dst != .rsp and src != .rsp);
+    assert(dst != .rsp);
+    assert(src != .rsp);
     const at = a.pos();
     try a.cmovcc32(cc(c), dst, src);
     assert(a.pos() > at);
 }
 
 pub fn ld8_idx(a: *Asm, dst: Reg, base: Reg, idx: Reg) Err!void {
-    assert(dst != .rsp and base != .rsp and idx != .rsp);
+    assert(dst != .rsp);
+    assert(base != .rsp);
+    assert(idx != .rsp);
     const at = a.pos();
     try a.mov_rm8_zx_sib(dst, base, idx, 0, 0);
     assert(a.pos() > at);
 }
 
 pub fn ld16_idx(a: *Asm, dst: Reg, base: Reg, idx: Reg) Err!void {
-    assert(dst != .rsp and base != .rsp and idx != .rsp);
+    assert(dst != .rsp);
+    assert(base != .rsp);
+    assert(idx != .rsp);
     const at = a.pos();
     try a.mov_rm16_zx_sib(dst, base, idx, 1, 0);
     assert(a.pos() > at);
@@ -577,7 +618,9 @@ pub fn ld16_idx(a: *Asm, dst: Reg, base: Reg, idx: Reg) Err!void {
 
 /// Compares `r` with `u32 [base + idx * 4]`.
 pub fn cmp_mem32_idx(a: *Asm, r: Reg, base: Reg, idx: Reg) Err!void {
-    assert(r != .rsp and base != .rsp and idx != .rsp);
+    assert(r != .rsp);
+    assert(base != .rsp);
+    assert(idx != .rsp);
     const at = a.pos();
     try a.alu_rm32_sib(.cmp, r, base, idx, 2, 0);
     assert(a.pos() > at);
@@ -585,21 +628,24 @@ pub fn cmp_mem32_idx(a: *Asm, r: Reg, base: Reg, idx: Reg) Err!void {
 
 /// Compares `r` with `u32 [base + off]`.
 pub fn cmp_mem32(a: *Asm, r: Reg, base: Reg, off: i32) Err!void {
-    assert(r != .rsp and base != .rsp);
+    assert(r != .rsp);
+    assert(base != .rsp);
     const at = a.pos();
     try a.alu_rm32(.cmp, r, base, off);
     assert(a.pos() > at);
 }
 
 pub fn sext32_to_64(a: *Asm, dst: Reg, src: Reg) Err!void {
-    assert(dst != .rsp and src != .rsp);
+    assert(dst != .rsp);
+    assert(src != .rsp);
     const at = a.pos();
     try a.movsx_r64_r32(dst, src);
     assert(a.pos() > at);
 }
 
 pub fn shli64(a: *Asm, r: Reg, n: u6) Err!void {
-    assert(r != .rsp and n > 0);
+    assert(r != .rsp);
+    assert(n > 0);
     const at = a.pos();
     try a.shift_ri64(.shl, r, n);
     assert(a.pos() > at);
@@ -607,7 +653,8 @@ pub fn shli64(a: *Asm, r: Reg, n: u6) Err!void {
 
 /// Count trailing zeros of non-zero 32-bit `src` (`bsf`).
 pub fn ctz32(a: *Asm, dst: Reg, src: Reg) Err!void {
-    assert(dst != .rsp and src != .rsp);
+    assert(dst != .rsp);
+    assert(src != .rsp);
     const at = a.pos();
     try a.bsf32(dst, src);
     assert(a.pos() > at);
@@ -615,7 +662,8 @@ pub fn ctz32(a: *Asm, dst: Reg, src: Reg) Err!void {
 
 /// `[base + disp] = imm` (8-bit); `t` is unused.
 pub fn st8_imm(a: *Asm, base: Reg, disp: i32, imm: u8, t: Reg) Err!void {
-    assert(base != .rsp and t != base);
+    assert(base != .rsp);
+    assert(t != base);
     const at = a.pos();
     try a.mov_mi8(base, disp, imm);
     assert(a.pos() > at);
@@ -623,7 +671,8 @@ pub fn st8_imm(a: *Asm, base: Reg, disp: i32, imm: u8, t: Reg) Err!void {
 
 /// `[base + disp] = imm` (16-bit); `t` is unused.
 pub fn st16_imm(a: *Asm, base: Reg, disp: i32, imm: u16, t: Reg) Err!void {
-    assert(base != .rsp and t != base);
+    assert(base != .rsp);
+    assert(t != base);
     const at = a.pos();
     try a.mov_mi16(base, disp, imm);
     assert(a.pos() > at);
@@ -635,7 +684,8 @@ fn MemBr(comptime is8: bool, comptime c: Cond) type {
             assert(base != .rsp);
             if (is8) try a.cmp_mi8(base, off, 0) else try a.alu_mi32(.cmp, base, off, 0);
             const m = try jcc(a, c);
-            assert(m.is_cond and m.pos > 0);
+            assert(m.is_cond);
+            assert(m.pos > 0);
             return m;
         }
     };
@@ -648,7 +698,9 @@ pub const jz_mem32 = MemBr(false, .eq).emit;
 fn Alu3(comptime op: x64.AluOp) type {
     return struct {
         pub fn emit(a: *Asm, dst: Reg, x: Reg, y: Reg) Err!void {
-            assert(dst != .rsp and x != .rsp and y != .rsp);
+            assert(dst != .rsp);
+            assert(x != .rsp);
+            assert(y != .rsp);
             assert(dst != y or x == y);
             const at = a.pos();
             if (dst != x) try a.mov_rr32(dst, x);
@@ -663,7 +715,8 @@ pub const and3_32 = Alu3(.and_op).emit;
 
 /// `dst = src >> n` (logical, 32-bit).
 pub fn shri3_32(a: *Asm, dst: Reg, src: Reg, n: u5) Err!void {
-    assert(dst != .rsp and src != .rsp);
+    assert(dst != .rsp);
+    assert(src != .rsp);
     assert(n > 0);
     const at = a.pos();
     if (dst != src) try a.mov_rr32(dst, src);
@@ -681,7 +734,8 @@ pub fn andi32(a: *Asm, r: Reg, imm: u32) Err!void {
 
 /// `r <<= cl`; the count must live in `rcx`.
 pub fn shl_var32(a: *Asm, r: Reg, cnt: Reg) Err!void {
-    assert(cnt == .rcx and r != .rcx);
+    assert(cnt == .rcx);
+    assert(r != .rcx);
     const at = a.pos();
     try a.shl_cl32(r);
     assert(a.pos() > at);
@@ -689,7 +743,8 @@ pub fn shl_var32(a: *Asm, r: Reg, cnt: Reg) Err!void {
 
 /// `r >>= cl` (logical); the count must live in `rcx`.
 pub fn shr_var32(a: *Asm, r: Reg, cnt: Reg) Err!void {
-    assert(cnt == .rcx and r != .rcx);
+    assert(cnt == .rcx);
+    assert(r != .rcx);
     const at = a.pos();
     try a.shr_cl32(r);
     assert(a.pos() > at);
@@ -697,7 +752,9 @@ pub fn shr_var32(a: *Asm, r: Reg, cnt: Reg) Err!void {
 
 /// `dst &= ~mask`; clobbers `mask` (`not` in place).
 pub fn andn32(a: *Asm, dst: Reg, mask: Reg) Err!void {
-    assert(dst != mask and dst != .rsp and mask != .rsp);
+    assert(dst != mask);
+    assert(dst != .rsp);
+    assert(mask != .rsp);
     const at = a.pos();
     try a.not_r32(mask);
     try a.alu_rr32(.and_op, dst, mask);
@@ -706,8 +763,10 @@ pub fn andn32(a: *Asm, dst: Reg, mask: Reg) Err!void {
 
 /// `dst = x + y - bias` for re-biased small ints (a single `lea`).
 pub fn add_rebias32(a: *Asm, dst: Reg, x: Reg, y: Reg, bias: u32) Err!void {
-    assert(dst != .rsp and bias <= std.math.maxInt(i32));
-    assert(x != .rsp and y != .rsp);
+    assert(dst != .rsp);
+    assert(bias <= std.math.maxInt(i32));
+    assert(x != .rsp);
+    assert(y != .rsp);
     const at = a.pos();
     try a.lea32_sib(dst, x, y, 0, -@as(i32, @intCast(bias)));
     assert(a.pos() > at);
@@ -715,7 +774,8 @@ pub fn add_rebias32(a: *Asm, dst: Reg, x: Reg, y: Reg, bias: u32) Err!void {
 
 /// `x = (x == y)` for two booleans (`xor; xor 1`).
 pub fn eq_bool32(a: *Asm, x: Reg, y: Reg) Err!void {
-    assert(x != .rsp and y != .rsp);
+    assert(x != .rsp);
+    assert(y != .rsp);
     const at = a.pos();
     try a.alu_rr32(.xor_op, x, y);
     try a.alu_ri32(.xor_op, x, 1);

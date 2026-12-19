@@ -1,10 +1,10 @@
 //! Direct symmetry orbit computation over unpacked values.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const none = value.none;
 const no_parent = fpset_mod.no_parent;
@@ -17,9 +17,9 @@ const mix128 = fast_fpset_mod.mix128;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_dsym = @import("general_bfs_dsym.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_psym = @import("general_bfs_psym.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const DirectSym = gb_dsym.DirectSym;
 const BfsError = general_bfs.BfsError;
@@ -123,7 +123,8 @@ pub fn orb_compute_set(
     out: *[max_small_group]value.Fp128,
 ) void {
     const m: usize = self.small_m;
-    assert(m >= 2 and m <= max_small_group);
+    assert(m >= 2);
+    assert(m <= max_small_group);
     assert(kids.len > 0);
     var acc: UnorderedOrbAcc = .{};
     for (kids) |kr| {
@@ -169,7 +170,9 @@ pub fn orb_compute_fcn(
     out: *[max_small_group]value.Fp128,
 ) void {
     const m: usize = self.small_m;
-    assert(m >= 2 and m <= max_small_group and kids.len >= 2);
+    assert(m >= 2);
+    assert(m <= max_small_group);
+    assert(kids.len >= 2);
     assert((kids.len & 1) == 0);
     var acc: UnorderedOrbAcc = .{};
     const half = kids.len / 2;
@@ -450,7 +453,8 @@ pub fn canonical_fp_small_delta(
     s: []const ValueId,
     t: []const ValueId,
 ) value.Error!?value.Fp128 {
-    assert(s.len == checker.n and t.len == checker.n);
+    assert(s.len == checker.n);
+    assert(t.len == checker.n);
     assert(self.small_m >= 2);
     const m: usize = self.small_m;
     if (self.orbit_parent_sid != sid or self.orbit_parent_level != self.orbit_level_epoch or
@@ -569,7 +573,8 @@ pub fn packed_eval_bitset_sym(
     words: []const packed_row.LeafId,
 ) BfsError!PackedOrbRes {
     const m: usize = plan.m;
-    assert(m >= 2 and m <= max_small_group);
+    assert(m >= 2);
+    assert(m <= max_small_group);
     assert(words.len <= packed_row.max_bitset_words);
     var acc: UnorderedOrbAcc = .{};
     var cnt: u64 = 0;

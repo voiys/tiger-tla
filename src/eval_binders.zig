@@ -3,13 +3,13 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
-const m_resolve_bind = @import("eval_resolve_bind.zig");
+const intern = @import("intern.zig");
 const m_fcns = @import("eval_fcns.zig");
+const m_resolve_bind = @import("eval_resolve_bind.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Error = value.Error;
 const NodeId = ast.NodeId;
@@ -258,7 +258,8 @@ pub fn set_filter_open_part(
     pred: NodeId,
     env: u32,
 ) Error!u32 {
-    assert(part != none and pred != invalid);
+    assert(part != none);
+    assert(pred != invalid);
     const plan = try self.extract_prefix_prune(part, bound, pred, env);
     var cur = try value.ProductCursor.init(
         &self.pool,
@@ -478,7 +479,9 @@ pub fn trim_lazy_vals(self: *ModelEnv) void {
 
 pub fn snapshot_lazy_state(self: *ModelEnv) Error!struct { off: u32, len: u16 } {
     const nv = self.var_count();
-    assert(nv > 0 and self.cur != invalid and !is_enabled_state(self.cur));
+    assert(nv > 0);
+    assert(self.cur != invalid);
+    assert(!is_enabled_state(self.cur));
     assert(self.cur + nv <= self.state_mem.items.len);
     const off: u32 = @intCast(self.lazy_state_vals.items.len);
     try self.lazy_state_vals.appendSlice(self.gpa, self.state_mem.items[self.cur..][0..nv]);
@@ -486,7 +489,8 @@ pub fn snapshot_lazy_state(self: *ModelEnv) Error!struct { off: u32, len: u16 } 
 }
 
 pub fn lazy_handle(self: *ModelEnv, n: NodeId, env: u32) Error!u32 {
-    assert(n != invalid and env < self.cells.items.len);
+    assert(n != invalid);
+    assert(env < self.cells.items.len);
     const nv = self.var_count();
     const has_cur_row = nv > 0 and self.cur != invalid and !is_enabled_state(self.cur);
     if (self.prime_depth > 0) {

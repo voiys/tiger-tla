@@ -347,7 +347,8 @@ const Encoder = struct {
         rng: []const ValueId,
         n: u32,
     ) Error!bool {
-        assert(dom.len == n and rng.len == n);
+        assert(dom.len == n);
+        assert(rng.len == n);
         assert(n > 0);
         const vbase = self.vals.items.len;
         try self.vals.resize(self.p.gpa, vbase + n);
@@ -695,7 +696,8 @@ const Decoder = struct {
     }
 
     fn build_fcn(self: *Decoder, start: usize, pairs: []const ValueId) Error!ValueId {
-        assert(pairs.len > 0 and (pairs.len % 2) == 0);
+        assert(pairs.len > 0);
+        assert((pairs.len % 2) == 0);
         const n = pairs.len / 2;
         const gpa = self.p.gpa;
         const keys = try gpa.alloc(ValueId, n);
@@ -795,7 +797,8 @@ const Decoder = struct {
         j: u32,
         what: []const u8,
     ) Error!std.math.Order {
-        assert(i < items.len and j < items.len);
+        assert(i < items.len);
+        assert(j < items.len);
         return self.p.value_cmp(items[i], items[j]) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => {
@@ -841,7 +844,8 @@ const Decoder = struct {
     }
 
     fn argument(self: *Decoder, start: usize, major: u8, ai: u8) Error!u64 {
-        assert(major <= 7 and ai <= 31);
+        assert(major <= 7);
+        assert(ai <= 31);
         if (ai < 24) return ai;
         if (ai == 31 and major >= major_bytes and major <= major_map) {
             return self.err(start, "indefinite-length items are not supported");

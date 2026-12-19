@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const rat = @import("smt_rat.zig");
 const smt = @import("smt.zig");
 const types = @import("smt_types.zig");
-const rat = @import("smt_rat.zig");
 
 const Solver = smt.Solver;
 const Lit = types.Lit;
@@ -119,7 +119,8 @@ pub fn mk_ge(
     rhs_c: i128,
 ) Error!Lit {
     assert(self.trail_lim.items.len == 0);
-    assert(lhs.len < (1 << 24) and rhs.len < (1 << 24));
+    assert(lhs.len < (1 << 24));
+    assert(rhs.len < (1 << 24));
     return self.mk_le(rhs, rhs_c, lhs, lhs_c);
 }
 
@@ -131,7 +132,8 @@ pub fn mk_gt(
     rhs_c: i128,
 ) Error!Lit {
     assert(self.trail_lim.items.len == 0);
-    assert(lhs.len < (1 << 24) and rhs.len < (1 << 24));
+    assert(lhs.len < (1 << 24));
+    assert(rhs.len < (1 << 24));
     return self.mk_lt(rhs, rhs_c, lhs, lhs_c);
 }
 
@@ -299,7 +301,8 @@ fn hash_slack_terms(terms: []const LinTerm) u64 {
 }
 
 fn terms_eql(a: []const LinTerm, b: []const LinTerm) bool {
-    assert(a.len < (1 << 24) and b.len < (1 << 24));
+    assert(a.len < (1 << 24));
+    assert(b.len < (1 << 24));
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
         if (x.var_id != y.var_id or x.coeff != y.coeff) return false;

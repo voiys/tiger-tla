@@ -1,13 +1,13 @@
 //! Checker serial packed successor commit, predicates and violations.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const value = @import("value.zig");
+const dispatch_mod = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
-const dispatch_mod = @import("general_bfs_dispatch.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Pred = eval.Pred;
 const no_parent = fpset_mod.no_parent;
@@ -15,10 +15,10 @@ const materialize_row_buf = dispatch_mod.materialize_row_buf;
 const PackedFpKey = dispatch_mod.PackedFpKey;
 
 const gb_checker = @import("general_bfs_checker.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_pool = @import("general_bfs_pool.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const BfsError = general_bfs.BfsError;
 const GeneralWorkerPool = gb_pool.GeneralWorkerPool;

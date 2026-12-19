@@ -6,15 +6,15 @@ const std = @import("std");
 const assert = std.debug.assert;
 const gpu_ir = @import("gpu_ir.zig");
 
-const types = @import("gpu_msl_types.zig");
-const words = @import("gpu_msl_emit_words.zig");
-const hash = @import("gpu_msl_emit_hash.zig");
-const tables = @import("gpu_msl_emit_tables.zig");
-const vm = @import("gpu_msl_emit_vm.zig");
 const guard = @import("gpu_msl_emit_guard.zig");
-const update = @import("gpu_msl_emit_update.zig");
+const hash = @import("gpu_msl_emit_hash.zig");
 const kernel = @import("gpu_msl_emit_kernel.zig");
+const tables = @import("gpu_msl_emit_tables.zig");
+const types = @import("gpu_msl_types.zig");
 const direct = @import("gpu_msl_emit_direct.zig");
+const update = @import("gpu_msl_emit_update.zig");
+const vm = @import("gpu_msl_emit_vm.zig");
+const words = @import("gpu_msl_emit_words.zig");
 const direct_ops = @import("gpu_msl_emit_direct_ops.zig");
 const direct_wr = @import("gpu_msl_emit_direct_wr.zig");
 

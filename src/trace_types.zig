@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const intern = @import("intern.zig");
+const types = @import("types.zig");
 const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;

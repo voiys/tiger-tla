@@ -9,9 +9,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const community = @import("community.zig");
 const mem_util = @import("mem_util.zig");
 const value = @import("value.zig");
-const community = @import("community.zig");
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
 const Error = value.Error;

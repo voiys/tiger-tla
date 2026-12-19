@@ -2,10 +2,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const schema_mod = @import("symbolic_schema.zig");
-const th = @import("symbolic_tests_prove.zig");
 const sym = @import("symbolic.zig");
+const th = @import("symbolic_tests_prove.zig");
+const types = @import("types.zig");
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;

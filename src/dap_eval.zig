@@ -2,17 +2,17 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const parser = @import("parser.zig");
-const value = @import("value.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const lsp_text = @import("lsp_text.zig");
+const parser = @import("parser.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const get_str = jsonrpc.get_str;
 const get_int = jsonrpc.get_int;
-const DapSession = @import("dap.zig").DapSession;
 const dap_types = @import("dap_types.zig");
 const dap_util = @import("dap_util.zig");
+const DapSession = @import("dap.zig").DapSession;
 const ModelBundle = dap_types.ModelBundle;
 const EvalOutcome = dap_types.EvalOutcome;
 const max_eval_promoted = dap_types.max_eval_promoted;
@@ -56,7 +56,8 @@ pub fn handle_meta_repl_command(
     cmd: []const u8,
     out_msgs: *std.ArrayList([]u8),
 ) !void {
-    assert(cmd.len > 0 and cmd[0] == ':');
+    assert(cmd.len > 0);
+    assert(cmd[0] == ':');
     assert(out_msgs.items.len <= 1024);
     var reply: std.ArrayList(u8) = .empty;
     defer reply.deinit(self.gpa);

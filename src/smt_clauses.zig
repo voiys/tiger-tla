@@ -17,7 +17,8 @@ const neg = types.neg;
 const var_of = types.var_of;
 
 pub fn heap_less(self: *const Solver, a: BoolVar, b: BoolVar) bool {
-    assert(a < self.activity.items.len and b < self.activity.items.len);
+    assert(a < self.activity.items.len);
+    assert(b < self.activity.items.len);
     const aa = self.activity.items[a];
     const ab = self.activity.items[b];
     if (aa != ab) return aa > ab;
@@ -296,7 +297,8 @@ pub fn mk_iff(self: *Solver, a: Lit, b: Lit) Error!Lit {
 
 pub fn mk_ite_bool(self: *Solver, cond: Lit, t: Lit, e: Lit) Error!Lit {
     assert(var_of(cond) < self.vals.items.len);
-    assert(var_of(t) < self.vals.items.len and var_of(e) < self.vals.items.len);
+    assert(var_of(t) < self.vals.items.len);
+    assert(var_of(e) < self.vals.items.len);
     if (cond == lit_true) return t;
     if (cond == lit_false) return e;
     if (t == e) return t;

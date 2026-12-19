@@ -3,20 +3,23 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const common = @import("gpu_jit_common.zig");
 const ir = @import("bitpack_ir.zig");
 const jrt = @import("gpu_jit_rt.zig");
-const common = @import("gpu_jit_common.zig");
 
 const Error = common.Error;
 
 fn sym_load_state_x64(
-    comptime M: type,
+    M: type,
     a: *M.Asm,
     regs: anytype,
     dst: M.Reg,
     ln: usize,
 ) Error!void {
-    assert(ln < regs.active and dst != .rdi and dst != .rsi and dst != .rdx);
+    assert(ln < regs.active);
+    assert(dst != .rdi);
+    assert(dst != .rsi);
+    assert(dst != .rdx);
     const at = a.pos();
     if (regs.state_in_regs) {
         try a.mov_rr64(dst, regs.state[ln]);
@@ -26,8 +29,10 @@ fn sym_load_state_x64(
     assert(a.pos() > at);
 }
 
-fn sym_mask_low_x64(comptime M: type, a: *M.Asm, dst: M.Reg, width: u8) Error!void {
-    assert(width >= 1 and width <= 63 and dst != .rcx);
+fn sym_mask_low_x64(M: type, a: *M.Asm, dst: M.Reg, width: u8) Error!void {
+    assert(width >= 1);
+    assert(width <= 63);
+    assert(dst != .rcx);
     const at = a.pos();
     if (width <= 31) {
         try a.alu_ri32(.and_op, dst, @intCast(ir.mask64(width)));
@@ -41,14 +46,15 @@ fn sym_mask_low_x64(comptime M: type, a: *M.Asm, dst: M.Reg, width: u8) Error!vo
 }
 
 fn sym_extract(
-    comptime M: type,
+    M: type,
     a: *M.Asm,
     regs: anytype,
     dst: M.Reg,
     off: u16,
     width: u8,
 ) Error!void {
-    assert(width >= 1 and width <= 64);
+    assert(width >= 1);
+    assert(width <= 64);
     const ln: usize = off >> 6;
     const sh: u6 = @truncate(off);
     const at = a.pos();
@@ -63,7 +69,8 @@ fn sym_extract(
             if (width < 64) try a.ubfx64(dst, dst, 0, @intCast(width));
         }
     } else {
-        assert(dst != .rcx and @as(u32, off) + width <= regs.active * 64);
+        assert(dst != .rcx);
+        assert(@as(u32, off) + width <= regs.active * 64);
         try sym_load_state_x64(M, a, regs, dst, ln);
         if (@as(u32, sh) + width <= 64) {
             if (sh > 0) try a.shift_ri64(.shr, dst, sh);
@@ -81,19 +88,21 @@ fn sym_extract(
 }
 
 fn sym_insert(
-    comptime M: type,
+    M: type,
     a: *M.Asm,
     regs: anytype,
     off: u16,
     width: u8,
     val: M.Reg,
 ) Error!void {
-    assert(width >= 1 and width <= 64);
+    assert(width >= 1);
+    assert(width <= 64);
     const ln: usize = off >> 6;
     const sh: u6 = @truncate(off);
     const at = a.pos();
     if (comptime M.caps.is_a64) {
-        assert(val != .x16 and @as(u32, off) + width <= 256);
+        assert(val != .x16);
+        assert(@as(u32, off) + width <= 256);
         if (@as(u32, sh) + width <= 64) {
             if (width == 64) try a.mov_rr64(regs.cand[ln], val) else {
                 try a.bfi64(regs.cand[ln], val, sh, @intCast(width));
@@ -106,7 +115,8 @@ fn sym_insert(
             try a.bfi64(regs.cand[ln + 1], .x16, 0, hi_w);
         }
     } else {
-        assert(val != .rcx and @as(u32, off) + width <= regs.active * 64);
+        assert(val != .rcx);
+        assert(@as(u32, off) + width <= regs.active * 64);
         if (@as(u32, sh) + width <= 64) {
             if (width == 64) {
                 try a.mov_rr64(regs.cand[ln], val);
@@ -130,7 +140,7 @@ fn sym_insert(
     assert(a.pos() > at);
 }
 
-fn sym_map_enum(comptime M: type, a: *M.Asm, byte_off: u64, idx: M.Reg) Error!void {
+fn sym_map_enum(M: type, a: *M.Asm, byte_off: u64, idx: M.Reg) Error!void {
     assert(idx == M.R.sym_val);
     const at = a.pos();
     if (comptime M.caps.is_a64) {
@@ -155,14 +165,15 @@ fn sym_map_enum(comptime M: type, a: *M.Asm, byte_off: u64, idx: M.Reg) Error!vo
 }
 
 fn sym_map_subset(
-    comptime M: type,
+    M: type,
     a: *M.Asm,
     regs: anytype,
     sym: *const jrt.JitSym,
     ms: anytype,
     shift: u16,
 ) Error!void {
-    assert(ms.len <= 32 and shift < 256);
+    assert(ms.len <= 32);
+    assert(shift < 256);
     const at = a.pos();
     if (comptime M.caps.is_a64) {
         for (0..ms.len) |b| {
@@ -194,13 +205,14 @@ fn sym_map_subset(
 }
 
 fn sym_init_cand(
-    comptime M: type,
+    M: type,
     a: *M.Asm,
     regs: anytype,
     active: usize,
     inv: *const [8]u64,
 ) Error!void {
-    assert(active >= 1 and active <= 4);
+    assert(active >= 1);
+    assert(active <= 4);
     const at = a.pos();
     for (0..active) |i| {
         const m = inv[i];
@@ -232,7 +244,7 @@ fn sym_init_cand(
 }
 
 fn emit_sym_leaf(
-    comptime C: type,
+    C: type,
     self: *C,
     regs: anytype,
     sym: *const jrt.JitSym,
@@ -267,7 +279,7 @@ fn emit_sym_leaf(
 }
 
 fn emit_sym_seq(
-    comptime C: type,
+    C: type,
     self: *C,
     regs: anytype,
     sym: *const jrt.JitSym,
@@ -309,9 +321,10 @@ fn emit_sym_seq(
     assert(n_exits == sq.capacity);
 }
 
-fn emit_sym_min_update(comptime C: type, self: *C, regs: anytype, active: usize) Error!void {
+fn emit_sym_min_update(C: type, self: *C, regs: anytype, active: usize) Error!void {
     const M = C.mac;
-    assert(active >= 1 and active <= 4);
+    assert(active >= 1);
+    assert(active <= 4);
     const at = self.a.pos();
     if (active == 1) {
         try M.cmp64(&self.a, regs.cand[0], regs.best[0]);
@@ -340,14 +353,16 @@ fn emit_sym_min_update(comptime C: type, self: *C, regs: anytype, active: usize)
     for (0..active) |i| try M.mov64(&self.a, regs.best[i], regs.cand[i]);
     const done_pos = self.a.pos();
     for (skips[0..n_skips]) |sp| M.patch_cond(&self.a, sp, done_pos);
-    assert(n_skips == active and self.a.pos() > at);
+    assert(n_skips == active);
+    assert(self.a.pos() > at);
 }
 
 /// Emits a native `SymCanonFn(state, out, maps) -> u32` for `L <= 4`; null declines to interp.
 pub fn compile_sym_canon(self: anytype, sym: *const jrt.JitSym) Error!?u32 {
     const C = @TypeOf(self.*);
     const M = C.mac;
-    assert(self.lanes >= 1 and self.lanes <= 8);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     if (self.lanes > 4) return null;
     const active: usize = @min(
         @as(usize, self.lanes),

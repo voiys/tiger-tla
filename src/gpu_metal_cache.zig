@@ -110,7 +110,8 @@ fn archive_path_for(buf: []u8, msl_source: []const u8) ?[:0]const u8 {
 
 pub fn cache_status_of(ctx: *const MetalCtx) CacheStatus {
     const raw = MetalBridge.ttla_metal_cache_status(ctx);
-    assert(raw >= 0 and raw <= @backingInt(CacheStatus.write_failed));
+    assert(raw >= 0);
+    assert(raw <= @backingInt(CacheStatus.write_failed));
     return @fromBackingInt(@intCast(raw));
 }
 

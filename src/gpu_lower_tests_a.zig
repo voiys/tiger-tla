@@ -1,9 +1,9 @@
 //! Unit and lowering tests for `gpu_lower.zig` (part A: invariants, guards, coercion).
 
-const std = @import("std");
 const gpu_ir = @import("gpu_ir.zig");
 const gpu_sim = @import("gpu_sim.zig");
 const lower = @import("gpu_lower.zig");
+const std = @import("std");
 
 const LowerDiag = gpu_ir.LowerDiag;
 const try_lower_extended = lower.try_lower_extended;

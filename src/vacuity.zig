@@ -886,7 +886,8 @@ const QualityCli = struct {
         val: []const u8,
         w: *std.Io.Writer,
     ) !bool {
-        assert(arg.len > 0 and arg[0] == '-');
+        assert(arg.len > 0);
+        assert(arg[0] == '-');
         assert(cpu_count >= 1);
         if (trf.parse_config_flag(arg, val, &self.config)) |ok| return ok;
         if (std.mem.eql(u8, arg, "--observation") or std.mem.eql(u8, arg, "-observation")) {

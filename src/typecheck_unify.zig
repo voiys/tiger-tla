@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
+const intern = @import("intern.zig");
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
 const SrcLoc = ast.SrcLoc;
@@ -41,7 +41,8 @@ pub fn unify_types(
     loc: SrcLoc,
     context: []const u8,
 ) !void {
-    assert(a0 < ts.nodes.items.len and b0 < ts.nodes.items.len);
+    assert(a0 < ts.nodes.items.len);
+    assert(b0 < ts.nodes.items.len);
     assert(context.len > 0);
     var work: std.ArrayList(UnifyPair) = .empty;
     defer work.deinit(gpa);
@@ -83,7 +84,8 @@ fn unify_concrete(
     const na = ts.nodes.items[a];
     const nb = ts.nodes.items[b];
     assert(a != b);
-    assert(na != .meta_var and nb != .meta_var);
+    assert(na != .meta_var);
+    assert(nb != .meta_var);
     switch (na) {
         .int => if (nb == .int) return,
         .bool_t => if (nb == .bool_t) return,
@@ -128,7 +130,8 @@ fn unify_compound(
     const na = ts.nodes.items[a];
     const nb = ts.nodes.items[b];
     assert(a != b);
-    assert(a < ts.nodes.items.len and b < ts.nodes.items.len);
+    assert(a < ts.nodes.items.len);
+    assert(b < ts.nodes.items.len);
     switch (na) {
         .tuple => |ra| switch (nb) {
             .seq => |eb| {
@@ -223,7 +226,8 @@ fn unify_rows(
 ) !void {
     const fa = ts.get_fields(spec.fa);
     const fb = ts.get_fields(spec.fb);
-    assert(fa.len <= 1 << 16 and fb.len <= 1 << 16);
+    assert(fa.len <= 1 << 16);
+    assert(fb.len <= 1 << 16);
     var only_a: std.ArrayList(TypeField) = .empty;
     defer only_a.deinit(gpa);
     var only_b: std.ArrayList(TypeField) = .empty;
@@ -316,7 +320,8 @@ fn report_mismatch(
     loc: SrcLoc,
     context: []const u8,
 ) !void {
-    assert(a < ts.nodes.items.len and b < ts.nodes.items.len);
+    assert(a < ts.nodes.items.len);
+    assert(b < ts.nodes.items.len);
     const sa = try format_type(gpa, ts, strings, a);
     defer gpa.free(sa);
     const sb = try format_type(gpa, ts, strings, b);
@@ -362,7 +367,8 @@ pub fn add_diag(
     comptime fmt: []const u8,
     args: anytype,
 ) !void {
-    assert(line >= 1 and col >= 1);
+    assert(line >= 1);
+    assert(col >= 1);
     assert(diags.items.len <= 1 << 18);
     const msg = try std.fmt.allocPrint(gpa, fmt, args);
     try diags.append(gpa, .{

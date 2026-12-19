@@ -5,8 +5,8 @@ const intern = @import("intern.zig");
 const invalid = intern.invalid_id;
 const value = @import("value.zig");
 const ValuePool = value.ValuePool;
-const packed_row = @import("packed_row.zig");
 const packed_dom = @import("general_ir_packed_dom.zig");
+const packed_row = @import("packed_row.zig");
 const FoldMatch = packed_dom.FoldMatch(Inst);
 const build_node_dom_val = packed_dom.build_node_dom_val;
 const resolve_packed_const = packed_dom.resolve_packed_const;
@@ -286,7 +286,8 @@ pub fn inst_jmp_target(bi: Inst) usize {
 }
 
 pub fn has_ext_jump_into(body: []const Inst, i: usize, i_end: usize, k: usize) bool {
-    assert(i <= k and k < i_end);
+    assert(i <= k);
+    assert(k < i_end);
     assert(i_end <= body.len);
     for (body, 0..) |bi, bp| {
         if (bp >= i and bp < i_end) continue;
@@ -471,7 +472,8 @@ pub fn try_fold_packed_any(
     i: usize,
     cur_ev: u16,
 ) error{OutOfMemory}!?FoldMatch {
-    assert(i < sc.body.len and sc.tgt.len == sc.body.len + 1);
+    assert(i < sc.body.len);
+    assert(sc.tgt.len == sc.body.len + 1);
     assert(sc.schema.active);
     if (try try_fold_packed_type_or_dom(sc, i)) |m| return m;
     if (sc.schema.has_raw_slots) {

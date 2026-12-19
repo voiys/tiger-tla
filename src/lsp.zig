@@ -1,8 +1,8 @@
 //! Pure-Zig LSP 3.17 server core shared identically by native `tiger-tla lsp` (stdio) and
 //! zero-import WASM (`wasm_lsp_handle`).
-const std = @import("std");
-const builtin = @import("builtin");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 /// Shared JSON-RPC framing and accessors (also used by the MCP server).
 pub const jsonrpc = @import("jsonrpc.zig");

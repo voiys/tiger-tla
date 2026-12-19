@@ -1,13 +1,13 @@
 //! Checker checkpoint decoding and parallel-level readiness.
-const std = @import("std");
-const builtin = @import("builtin");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
 const disk_store = @import("disk_store.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const no_parent = fpset_mod.no_parent;
 const disk_seen_id = fpset_mod.disk_seen_id;
@@ -15,8 +15,8 @@ const Frontier = frontier_mod.Frontier;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const parallel_frontier_min_default = gb_common.parallel_frontier_min_default;
 const parallel_packed_large_frontier = gb_common.parallel_packed_large_frontier;

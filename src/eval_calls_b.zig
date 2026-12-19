@@ -3,13 +3,13 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const general_ir = @import("general_ir.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
+const intern = @import("intern.zig");
 const m_resolve_bind = @import("eval_resolve_bind.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const Error = value.Error;
@@ -132,7 +132,8 @@ pub fn start_memo_call(
     denv: u32,
     args: []const NodeId,
 ) Error!void {
-    assert(args.len >= 1 and args.len <= 4);
+    assert(args.len >= 1);
+    assert(args.len <= 4);
     assert(f.vbase <= self.vstack.items.len);
     self.top().step = 100;
     try self.push_op(.memo_call, f.lazy, d, denv);
@@ -230,7 +231,8 @@ pub fn memo_args_hash(
     lazy: bool,
     xs: []const ValueId,
 ) Error!?u64 {
-    assert(xs.len >= 1 and xs.len <= 4);
+    assert(xs.len >= 1);
+    assert(xs.len <= 4);
     assert(d < self.store.defs.items.len);
     var h: u64 = (@as(u64, d) *% 0x9E37_79B9_7F4A_7C15) ^
         (@as(u64, denv) *% 0xBF58_476D_1CE4_E5B9) ^
@@ -249,7 +251,8 @@ pub fn memo_args_hash(
 
 pub fn memo_lookup(self: *ModelEnv, key: OpMemoKey, xs: []const ValueId) Error!?ValueId {
     assert(xs.len == key.argc);
-    assert(xs.len >= 1 and xs.len <= 4);
+    assert(xs.len >= 1);
+    assert(xs.len <= 4);
     const hit = if (key.denv < self.cells_frozen)
         self.perm_op_memo.get(key)
     else
@@ -292,7 +295,8 @@ pub fn memo_store(self: *ModelEnv, key: OpMemoKey, xs: []const ValueId, res: Val
 
 pub fn step_memo_call(self: *ModelEnv, f: Frame) Error!void {
     assert(f.op == .memo_call);
-    assert(f.d >= 1 and f.d <= 4);
+    assert(f.d >= 1);
+    assert(f.d <= 4);
     if (f.step == 2) return self.finish(self.take());
     if (f.step == 1) {
         const res = self.take();

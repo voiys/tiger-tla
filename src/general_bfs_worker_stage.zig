@@ -1,11 +1,11 @@
 //! Worker lifecycle and value staging into the worker arena.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const eval = @import("eval.zig");
+const frontier_mod = @import("general_bfs_frontier.zig");
 const general_ir = @import("general_ir.zig");
 const mem_util = @import("mem_util.zig");
-const frontier_mod = @import("general_bfs_frontier.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
 const Pred = eval.Pred;
@@ -15,10 +15,10 @@ const StoredValue = frontier_mod.StoredValue;
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
 const gb_dsym = @import("general_bfs_dsym.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const StageFrame = gb_common.StageFrame;
 const DirectSym = gb_dsym.DirectSym;

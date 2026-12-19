@@ -1,8 +1,8 @@
 //! The `-json` result line and the `--perf-report` text writer.
 
-const std = @import("std");
-const builtin = @import("builtin");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const tiger_tla = @import("tiger_tla_internal");
 const types = tiger_tla.types;

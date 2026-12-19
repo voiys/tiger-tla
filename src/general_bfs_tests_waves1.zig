@@ -1,13 +1,13 @@
 //! Packed BFS wave E, G, 14, and 15 regression tests.
 const std = @import("std");
 const testing = std.testing;
+const cfg_parser = @import("cfg_parser.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
+const general_bfs = @import("general_bfs.zig");
+const parser = @import("parser.zig");
+const th = @import("general_bfs_test_helpers.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
-const parser = @import("parser.zig");
-const cfg_parser = @import("cfg_parser.zig");
-const general_bfs = @import("general_bfs.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
-const th = @import("general_bfs_test_helpers.zig");
 const FpSet128 = fpset_mod.FpSet128;
 const run_general_bfs = general_bfs.run_general_bfs;
 

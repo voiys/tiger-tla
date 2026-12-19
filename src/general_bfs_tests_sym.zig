@@ -2,14 +2,14 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
+const eval = @import("eval.zig");
+const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
+const general_bfs = @import("general_bfs.zig");
 const intern = @import("intern.zig");
+const th = @import("general_bfs_test_helpers.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
-const eval = @import("eval.zig");
-const general_bfs = @import("general_bfs.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
-const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
-const th = @import("general_bfs_test_helpers.zig");
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
 const none = value.none;
@@ -26,11 +26,13 @@ fn brute_canonical_direct(
     ds: *DirectSym,
     out: []ValueId,
 ) !void {
-    assert(base.len == out.len and base.len == checker.n);
+    assert(base.len == out.len);
+    assert(base.len == checker.n);
     assert(ds.block_count == 2);
     const n0 = ds.block_len[0];
     const n1 = ds.block_len[1];
-    assert(n0 == 4 and n1 == 3);
+    assert(n0 == 4);
+    assert(n1 == 3);
     @memcpy(out, base);
     try checker.perm_order.resize(checker.gpa, base.len);
     for (checker.perm_order.items, 0..) |*slot, i| slot.* = @intCast(i);
@@ -61,7 +63,8 @@ fn brute_canonical_direct(
 }
 
 fn next_perm_u8(a: []u8) bool {
-    assert(a.len >= 2 and a.len <= 16);
+    assert(a.len >= 2);
+    assert(a.len <= 16);
     var i: usize = a.len - 1;
     while (i > 0 and a[i - 1] >= a[i]) i -= 1;
     if (i == 0) return false;
@@ -82,7 +85,8 @@ fn make_rand_sym_state(
     f_names: [3]intern.StrId,
     out: *[6]ValueId,
 ) !void {
-    assert(a_mvs[0] != none and b_mvs[0] != none);
+    assert(a_mvs[0] != none);
+    assert(b_mvs[0] != none);
     assert(fixed_mv != none);
     // Var 0: scalar model value from A or integer
     out[0] = if (rnd.boolean())
@@ -172,7 +176,8 @@ fn sym_atoms(env: *ModelEnv) !struct { [4]ValueId, [3]ValueId, ValueId, [3]inter
         env.strings.lookup("kb").?,
         env.strings.lookup("kn").?,
     };
-    assert(a_mvs[0] != a_mvs[1] and a_mvs[0] != b_mvs[0]);
+    assert(a_mvs[0] != a_mvs[1]);
+    assert(a_mvs[0] != b_mvs[0]);
     return .{ a_mvs, b_mvs, fixed_mv, keys };
 }
 

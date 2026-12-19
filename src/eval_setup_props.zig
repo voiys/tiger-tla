@@ -3,15 +3,15 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const stdlib = @import("stdlib.zig");
-const general_ir = @import("general_ir.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
+const intern = @import("intern.zig");
 const m_init = @import("eval_init.zig");
 const m_setup_spec = @import("eval_setup_spec.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const Error = value.Error;
@@ -273,7 +273,8 @@ pub fn bind_frozen_val(
 ) error{OutOfMemory}!u32 {
     assert(self.frozen);
     assert(parent_env < self.cells_frozen);
-    assert(name != invalid and val != none);
+    assert(name != invalid);
+    assert(val != none);
     assert(self.cells.items.len == self.cells_frozen);
     const sc = self.scope_of(parent_env);
     const idx: u32 = @intCast(self.cells.items.len);
@@ -345,7 +346,8 @@ pub fn capture_reuse_snapshot(
     self: *const ModelEnv,
     gpa: std.mem.Allocator,
 ) error{OutOfMemory}!ReuseSnapshot {
-    assert(self.frozen and !self.is_worker);
+    assert(self.frozen);
+    assert(!self.is_worker);
     assert(self.frames.items.len == 0);
     var pool_snap = try self.pool.capture_perm_snapshot(gpa);
     errdefer pool_snap.deinit(gpa);
@@ -370,7 +372,8 @@ pub fn capture_reuse_snapshot(
         scope_keys[si] = e.key_ptr.*;
         scope_vals[si] = e.value_ptr.*;
     }
-    assert(di == dn and si == sn);
+    assert(di == dn);
+    assert(si == sn);
     return .{
         .pool = pool_snap,
         .def_cache_keys = def_keys,
@@ -384,7 +387,8 @@ pub fn capture_reuse_snapshot(
 
 /// Infallibly resets all mutable evaluator, cache, and permanent-pool state back to `snap`.
 pub fn restore_reuse_snapshot(self: *ModelEnv, snap: *const ReuseSnapshot) void {
-    assert(self.frozen and !self.is_worker);
+    assert(self.frozen);
+    assert(!self.is_worker);
     assert(snap.def_cache_keys.len <= self.def_cache.capacity());
     self.abort();
     self.pool.restore_perm_snapshot(&snap.pool);
@@ -452,9 +456,12 @@ pub fn mark_scratch(self: *const ModelEnv) ScratchMark {
 
 /// Restores scratch cells, scopes, and lazy function handles back to `mark`.
 pub fn restore_scratch_env(self: *ModelEnv, mark: ScratchMark) void {
-    assert(mark.cells >= self.cells_frozen and mark.cells <= self.cells.items.len);
-    assert(mark.scopes >= self.scopes_frozen and mark.scopes <= self.scopes.items.len);
-    assert(mark.lazy >= self.lazy_frozen and mark.lazy <= self.lazy_fns.items.len);
+    assert(mark.cells >= self.cells_frozen);
+    assert(mark.cells <= self.cells.items.len);
+    assert(mark.scopes >= self.scopes_frozen);
+    assert(mark.scopes <= self.scopes.items.len);
+    assert(mark.lazy >= self.lazy_frozen);
+    assert(mark.lazy <= self.lazy_fns.items.len);
     const scopes_shrank = mark.scopes < self.scopes.items.len;
     const lazy_shrank = mark.lazy < self.lazy_fns.items.len;
     value.truncate_list(&self.cells, mark.cells);
@@ -510,8 +517,10 @@ pub fn rewind_to_state(
     scopes_len: u32,
     lazy_len: u32,
 ) void {
-    assert(!self.is_worker and self.pool.shared_perm == null);
-    assert(cells_len >= self.cells_frozen and cells_len <= self.cells.items.len);
+    assert(!self.is_worker);
+    assert(self.pool.shared_perm == null);
+    assert(cells_len >= self.cells_frozen);
+    assert(cells_len <= self.cells.items.len);
     const scopes_shrank = scopes_len < self.scopes.items.len;
     const lazy_shrank = lazy_len < self.lazy_fns.items.len;
     self.pool.rewind_scratch(pm);

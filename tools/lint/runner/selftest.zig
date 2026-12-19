@@ -13,6 +13,7 @@ const jscpd = @import("jscpd.zig");
 const tools = @import("tools.zig");
 const task = @import("task.zig");
 const zigmax = @import("zigmax.zig");
+const xfile_recursion = @import("xfile_recursion.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Job = proc.Job;
@@ -361,17 +362,23 @@ fn zigmaxCanary(job: *Job, args: *const Args) !bool {
     return zigmax.canary(job);
 }
 
-/// The six self-test tasks in report order; the suppression canary runs only after the
+fn xfileCanary(job: *Job, args: *const Args) !bool {
+    assert(args.files.len == 0);
+    return xfile_recursion.canary(job);
+}
+
+/// The seven self-test tasks in report order; the suppression canary runs only after the
 /// zlinter tests pass so both never race on `tools/lint/.zig-cache`.
 pub fn build(a: Allocator, ctx: *const proc.Ctx, args: *const Args) ![]task.Task {
     assert(args.files.len == 0);
-    const tasks = try a.alloc(task.Task, 6);
+    const tasks = try a.alloc(task.Task, 7);
     tasks[0] = task.Task.init(ctx, "ast-grep test", astGrepTest, args);
     tasks[1] = task.Task.init(ctx, "zlinter tests", zlinterTests, args);
     tasks[2] = task.Task.init(ctx, "suppression canary", suppressionCanary, args);
     tasks[3] = task.Task.init(ctx, "zwanzig canary", zwanzigCanary, args);
     tasks[4] = task.Task.init(ctx, "jscpd canary", jscpdCanary, args);
     tasks[5] = task.Task.init(ctx, "zigmax policy", zigmaxCanary, args);
+    tasks[6] = task.Task.init(ctx, "xfile recursion", xfileCanary, args);
     task.chain(&tasks[1], &tasks[2]);
     return tasks;
 }

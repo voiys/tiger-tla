@@ -5,12 +5,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
-const jrt = @import("gpu_jit_rt.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
+const jrt = @import("gpu_jit_rt.zig");
 const lower_fused = @import("gpu_jit_lower_fused.zig");
 const lower_ops = @import("gpu_jit_lower_ops.zig");
 const lower_rules = @import("gpu_jit_lower_rules.zig");
@@ -31,13 +31,14 @@ const is_branch_op = common.is_branch_op;
 
 /// Dispatches on `C.mac.R.val`: linear compares, dense jump table, or sparse binary search.
 pub fn emit_val_dispatch(
-    comptime C: type,
+    C: type,
     self: *C,
     act_offs: []const u32,
     cases: []const ValCase,
     fails: *std.ArrayList(u32),
 ) Error!void {
-    assert(cases.len >= 1 and act_offs.len > 0);
+    assert(cases.len >= 1);
+    assert(act_offs.len > 0);
     if (cases.len < C.mac.caps.linear_below) {
         return emit_val_linear(C, self, act_offs, cases, fails);
     }
@@ -55,14 +56,15 @@ pub fn emit_val_dispatch(
 }
 
 fn emit_val_linear(
-    comptime C: type,
+    C: type,
     self: *C,
     act_offs: []const u32,
     cases: []const ValCase,
     fails: *std.ArrayList(u32),
 ) Error!void {
     const M = C.mac;
-    assert(cases.len >= 1 and cases.len <= M.caps.linear_cap);
+    assert(cases.len >= 1);
+    assert(cases.len <= M.caps.linear_cap);
     var done_jmps: [M.caps.linear_cap]u32 = undefined;
     var nd: usize = 0;
     for (cases, 0..) |cs, ci| {
@@ -82,7 +84,7 @@ fn emit_val_linear(
 }
 
 fn emit_val_jtab(
-    comptime C: type,
+    C: type,
     self: *C,
     act_offs: []const u32,
     cases: []const ValCase,
@@ -91,7 +93,9 @@ fn emit_val_jtab(
     fails: *std.ArrayList(u32),
 ) Error!void {
     const M = C.mac;
-    assert(cases.len >= 4 and span >= cases.len and span <= max_jtab_span);
+    assert(cases.len >= 4);
+    assert(span >= cases.len);
+    assert(span <= max_jtab_span);
     assert(span <= std.math.maxInt(usize));
     const j_oob = try M.jtab_open(&self.a, min_v, span);
     const tbl_pos = self.a.pos();
@@ -102,7 +106,8 @@ fn emit_val_jtab(
     var filled: [max_jtab_span]bool = @splat(false);
     for (cases, 0..) |cs, ci| {
         const idx: usize = @intCast(cs.val - min_v);
-        assert(idx < span_u and !filled[idx]);
+        assert(idx < span_u);
+        assert(!filled[idx]);
         filled[idx] = true;
         const off: u32 = self.a.pos() - tbl_pos;
         const bytes: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, off));
@@ -111,7 +116,8 @@ fn emit_val_jtab(
         if (ci + 1 < cases.len) try done_jmps.append(self.gpa, try M.jump_fwd(&self.a, null));
     }
     const done_pos = self.a.pos();
-    assert(done_pos >= tbl_pos and done_pos - tbl_pos <= std.math.maxInt(i32));
+    assert(done_pos >= tbl_pos);
+    assert(done_pos - tbl_pos <= std.math.maxInt(i32));
     M.patch_fwd(&self.a, j_oob, done_pos);
     for (done_jmps.items) |p| M.patch_fwd(&self.a, p, done_pos);
     const done_bytes: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, done_pos - tbl_pos));
@@ -121,7 +127,7 @@ fn emit_val_jtab(
 }
 
 fn emit_val_bsearch(
-    comptime C: type,
+    C: type,
     self: *C,
     act_offs: []const u32,
     cases: []const ValCase,
@@ -163,7 +169,7 @@ fn emit_val_bsearch(
 
 /// Fuses `read_field; push; eq; <branch>` into one compare-and-branch; false if not fusable.
 pub fn try_fuse_read_field_eq(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     i: usize,
@@ -196,7 +202,7 @@ pub fn try_fuse_read_field_eq(
 }
 
 pub fn emit_expand_call(
-    comptime C: type,
+    C: type,
     self: *C,
     off: u32,
     fails: *std.ArrayList(u32),
@@ -266,7 +272,7 @@ pub fn compile_expand_all(
 }
 
 pub fn emit_expand_actions(
-    comptime C: type,
+    C: type,
     self: *C,
     act_offs: []const u32,
     act_guards: []const LeadingGuard,
@@ -297,7 +303,7 @@ pub fn emit_expand_actions(
 }
 
 fn emit_bit_test_action(
-    comptime C: type,
+    C: type,
     self: *C,
     act_off: u32,
     bt: BitTest,
@@ -306,7 +312,8 @@ fn emit_bit_test_action(
 ) Error!void {
     const M = C.mac;
     assert(act_off < self.a.pos());
-    assert(self.lanes >= 1 and (bt.bit >> 6) < self.lanes);
+    assert(self.lanes >= 1);
+    assert((bt.bit >> 6) < self.lanes);
     const j_skip = try M.bit_test_skip(&self.a, self.lanes, bt);
     var j_skip2: ?u32 = null;
     if (bt.then_fe) |fe| {
@@ -325,7 +332,7 @@ fn emit_bit_test_action(
 }
 
 fn emit_field_eq_run(
-    comptime C: type,
+    C: type,
     self: *C,
     act_offs: []const u32,
     act_guards: []const LeadingGuard,
@@ -335,7 +342,8 @@ fn emit_field_eq_run(
     bails: *std.ArrayList(u32),
 ) Error!usize {
     const M = C.mac;
-    assert(start_i < act_offs.len and first.width > 0);
+    assert(start_i < act_offs.len);
+    assert(first.width > 0);
     var cases: std.ArrayList(ValCase) = .empty;
     defer cases.deinit(self.gpa);
     var i = start_i;
@@ -363,7 +371,7 @@ fn emit_field_eq_run(
 }
 
 fn emit_guard_mask_run(
-    comptime C: type,
+    C: type,
     self: *C,
     act_offs: []const u32,
     act_guards: []const LeadingGuard,
@@ -372,7 +380,8 @@ fn emit_guard_mask_run(
     fails: *std.ArrayList(u32),
 ) Error!usize {
     const M = C.mac;
-    assert(start_i < act_offs.len and self.lanes >= 1);
+    assert(start_i < act_offs.len);
+    assert(self.lanes >= 1);
     if (single_active_lane(self.lanes, mask)) |ln| {
         const m = mask[ln];
         const tz: u6 = @intCast(@ctz(m));
@@ -412,9 +421,10 @@ fn emit_guard_mask_run(
     return start_i + 1;
 }
 
-pub fn emit_zero_action_ctx(comptime C: type, self: *C) Error!void {
+pub fn emit_zero_action_ctx(C: type, self: *C) Error!void {
     const M = C.mac;
-    assert(self.lanes >= 1 and self.lanes <= 8);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     try M.set_bool(&self.a, M.R.acc, false);
     if (comptime M.caps.is_a64) {
         if (self.lanes == 1) {
@@ -429,7 +439,8 @@ pub fn emit_zero_action_ctx(comptime C: type, self: *C) Error!void {
         }
         comptime {
             assert(arch.off_lm + 8 == arch.off_lg);
-            assert(arch.off_ath + 4 == arch.off_emit_cnt and (arch.off_ath & 7) == 0);
+            assert(arch.off_ath + 4 == arch.off_emit_cnt);
+            assert((arch.off_ath & 7) == 0);
         }
         try self.a.stp_off(.x0, .x0, M.R.ctx, arch.off_lm);
         try M.st64(&self.a, M.R.ctx, arch.off_ath, M.R.zr);
@@ -446,7 +457,7 @@ pub fn emit_zero_action_ctx(comptime C: type, self: *C) Error!void {
     assert(self.a.pos() > 0);
 }
 
-pub fn emit_action_tail_check(comptime C: type, self: *C, t: anytype) Error!void {
+pub fn emit_action_tail_check(C: type, self: *C, t: anytype) Error!void {
     const M = C.mac;
     assert(t.is_action);
     const j_emitted = try M.cmp_mem_zero(&self.a, M.R.ctx, arch.off_emit_cnt);
@@ -467,8 +478,9 @@ pub fn emit_action_tail_check(comptime C: type, self: *C, t: anytype) Error!void
     assert(t.done_patches.items.len > 0);
 }
 
-pub fn emit_tape_body(comptime C: type, self: *C, t: anytype) Error!void {
-    assert(t.ops.len > 0 and t.entry <= t.ops.len);
+pub fn emit_tape_body(C: type, self: *C, t: anytype) Error!void {
+    assert(t.ops.len > 0);
+    assert(t.entry <= t.ops.len);
     var i: usize = t.entry;
     while (i < t.ops.len) {
         const ih = t.in_h[i];
@@ -590,7 +602,8 @@ pub fn compile_action(
 
 /// Linear (no-loop) stack-height analysis used by `gpu_jit_x64`.
 pub fn analyze_tape_linear(_: anytype, t: anytype) Error!void {
-    assert(t.ops.len > 0 and t.entry <= t.ops.len);
+    assert(t.ops.len > 0);
+    assert(t.entry <= t.ops.len);
     @memset(t.in_h, -1);
     t.in_h[t.entry] = 0;
     for (t.ops[t.entry..], t.entry..) |op, i| {

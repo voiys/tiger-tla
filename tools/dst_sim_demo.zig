@@ -9,8 +9,8 @@
 //!   3. Injects a minority-quorum leader promotion bug on a known step and verifies the online
 //!      oracle halts on that exact step with structured variable diffs.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const ttla = @import("tiger_tla");
 
@@ -318,7 +318,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const cli = try parse_args(gpa, init);
     const seeds = cli.seeds;
     const steps = cli.steps;
-    assert(seeds >= 1 and steps >= 1);
+    assert(seeds >= 1);
+    assert(steps >= 1);
     var io_threaded: std.Io.Threaded = .init(gpa, .{});
     defer io_threaded.deinit();
     const io = io_threaded.io();

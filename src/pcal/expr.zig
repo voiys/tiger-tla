@@ -1,7 +1,7 @@
 //! Renders TLA+ token spans, replacing free PlusCal identifiers with their current values.
-const std = @import("std");
-const lx = @import("lexer.zig");
 const ast = @import("ast.zig");
+const lx = @import("lexer.zig");
+const std = @import("std");
 const syntax = @import("parser.zig");
 const Text = @import("emit.zig").Text;
 const assert = std.debug.assert;
@@ -122,7 +122,8 @@ fn headers(
     start: usize,
     image: ?usize,
 ) Error!void {
-    assert(start > 0 and start < x.len);
+    assert(start > 0);
+    assert(start < x.len);
     assert(bounds.items.len <= x.len);
     const end = region_end(x, start, false);
     const before = bounds.items.len;

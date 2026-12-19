@@ -1,6 +1,6 @@
 //! Bounded output buffer shared by expression and action generation.
-const std = @import("std");
 const lx = @import("lexer.zig");
+const std = @import("std");
 const assert = std.debug.assert;
 
 pub const output_max = 64 * 1024 * 1024;

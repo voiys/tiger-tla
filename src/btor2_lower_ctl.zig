@@ -1,11 +1,11 @@
 //! `ExprLowerer` IF/CASE, records, function definition/application and EXCEPT.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
+const btor2_types = @import("btor2_types.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 
 const Binder = btor2_types.Binder;
 const BtorError = btor2_types.BtorError;

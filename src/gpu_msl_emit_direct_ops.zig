@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const Allocator = std.mem.Allocator;
 const GpuOp = gpu_ir.GpuOp;
 
@@ -165,7 +165,8 @@ pub fn emit_direct_int_bin(
     comptime bad: []const u8,
     comptime expr: []const u8,
 ) Allocator.Error!void {
-    assert(sp >= 2 and sp <= 64);
+    assert(sp >= 2);
+    assert(sp <= 64);
     assert(self.buf.items.len <= self.buf.capacity);
     try self.fmt(
         "    {{ i32 r = 0, l = 0;\n" ++
@@ -328,7 +329,8 @@ pub fn emit_direct_field_write(
     is_patch: bool,
     fast: bool,
 ) Allocator.Error!void {
-    assert(sp >= 1 and sp <= 64);
+    assert(sp >= 1);
+    assert(sp <= 64);
     assert(self.buf.items.len <= self.buf.capacity);
     try self.fmt(
         "    {{ u64 enc = 0ULL;\n" ++

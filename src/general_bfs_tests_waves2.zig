@@ -1,12 +1,12 @@
 //! Packed BFS wave 16, 17, 19, 21, 22, and 30 regression tests.
 const std = @import("std");
 const testing = std.testing;
+const fpset_mod = @import("general_bfs_fpset.zig");
+const general_bfs = @import("general_bfs.zig");
+const test_support = @import("test_support.zig");
+const th = @import("general_bfs_test_helpers.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
-const test_support = @import("test_support.zig");
-const general_bfs = @import("general_bfs.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
-const th = @import("general_bfs_test_helpers.zig");
 const ValueId = value.ValueId;
 const FpSet128 = fpset_mod.FpSet128;
 const AtomicInsertResult = fpset_mod.AtomicInsertResult;

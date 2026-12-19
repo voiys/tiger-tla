@@ -1,9 +1,9 @@
 //! Direct symmetry value refinement, canonical search and value flattening.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const none = value.none;
 const mix64 = fast_fpset_mod.mix64;
@@ -11,8 +11,8 @@ const StoredValue = frontier_mod.StoredValue;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_dsym = @import("general_bfs_dsym.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const DirectSym = gb_dsym.DirectSym;
 const BfsError = general_bfs.BfsError;

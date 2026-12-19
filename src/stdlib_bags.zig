@@ -112,7 +112,8 @@ fn bag_pairs(
 
 pub fn call_bags(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
     assert(ctx.reg_keys.items.len == ctx.reg_vals.items.len);
-    assert(args.len >= 1 and args.len <= 5);
+    assert(args.len >= 1);
+    assert(args.len <= 5);
     const p = ctx.pool;
     return switch (id) {
         .is_a_bag => is_a_bag(p, args[0]),

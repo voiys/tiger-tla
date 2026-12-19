@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const eval = @import("eval.zig");
 const types = @import("types.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
 
@@ -49,7 +49,8 @@ pub fn verify_counterexample_trace(
 ) error{OutOfMemory}!void {
     const n = env.var_count();
     assert(n > 0);
-    assert(path.len >= n and path.len % n == 0);
+    assert(path.len >= n);
+    assert(path.len % n == 0);
     assert(!value.ValuePool.is_scratch(path[0]));
     assert(status == .invariant or status == .deadlock);
     var saved_arena: ValueArena = .{};

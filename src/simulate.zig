@@ -19,14 +19,14 @@
 //! Memory is O(depth) per behaviour: the current behaviour is a list of promoted rows and the
 //! scratch arena is reset after every step. Promoted values are hash-consed, so the permanent
 //! arena grows only with the distinct values the run meets. No function here recurses.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const simulate_fmt = @import("simulate_fmt.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -705,7 +705,8 @@ const Sim = struct {
         t: []const ValueId,
         ai: i32,
     ) Error!?types.CheckResult {
-        assert(s.len == self.n and t.len == self.n);
+        assert(s.len == self.n);
+        assert(t.len == self.n);
         assert(ai >= 0);
         const env = self.env;
         var which: usize = 0;

@@ -4,11 +4,11 @@
 //! the backend's Tier A/B cold path.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 
 const PackedSchema = packed_row.PackedSchema;
 const Inst = general_ir.Inst;
@@ -35,10 +35,15 @@ pub fn emit_key_to_dom_perm(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(node_idx < sc.nodes.len and key_reg != out_reg);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(node_idx < sc.nodes.len);
+    assert(key_reg != out_reg);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
-    assert(key_reg != w.w4 and out_reg != w.w4 and key_reg != w.entry and out_reg != w.entry);
+    assert(key_reg != w.w4);
+    assert(out_reg != w.w4);
+    assert(key_reg != w.entry);
+    assert(out_reg != w.entry);
     const nd = sc.nodes[node_idx];
     if (nd.len == 0) return false;
     const keys = sc.dom_keys[nd.key_start..][0..nd.len];
@@ -80,8 +85,10 @@ pub fn emit_key_to_dom_idx(
 ) Err!bool {
     const C = @TypeOf(self.*);
     const m = C.mac;
-    assert(node_idx < sc.nodes.len and key_reg != out_reg);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(node_idx < sc.nodes.len);
+    assert(key_reg != out_reg);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const nd = sc.nodes[node_idx];
     switch (nd.dom_kind) {
@@ -119,8 +126,10 @@ pub fn emit_dom_idx(
     abs_pc: u32,
     rel: u32,
 ) Err!bool {
-    assert(node_idx < sc.nodes.len and key != out);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(node_idx < sc.nodes.len);
+    assert(key != out);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     return emit_key_to_dom_idx(self, sc, node_idx, key, out, .tier_a_load_var, abs_pc, rel);
 }
@@ -140,7 +149,8 @@ pub fn emit_load_base_reg(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     assert(!is_nxt or self.tos_depth == 0);
     if (!is_nxt) return w.cur;
@@ -164,7 +174,8 @@ pub fn emit_eq_cur_bitset_const(self: anytype, inst: Inst, abs_pc: u32) Err!void
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(abs_pc < self.code.len and inst.op == .eq_cur_bitset_const);
+    assert(abs_pc < self.code.len);
+    assert(inst.op == .eq_cur_bitset_const);
     assert(self.tos_depth <= 2);
     if (comptime !C.mac.caps.eq_cur_bitset_const_inline) {
         return self.emit_tier_a_load_var_inline(inst, abs_pc);
@@ -195,7 +206,8 @@ pub fn emit_in_cur_bitset(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const is_nxt = (inst.flags & 2) != 0;
     if (comptime !C.mac.caps.in_nxt_bitset) {
@@ -238,7 +250,8 @@ pub fn emit_inline_rec_field_w0(self: anytype, fname: u32, misses: *[4]Miss) Err
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(self.code.len > 0 and self.shared_resolve_scratch_pos > 0);
+    assert(self.code.len > 0);
+    assert(self.shared_resolve_scratch_pos > 0);
     assert(a.pos() > 0);
     try self.emit_resolve_entry();
     try m.ld8(a, w.w2, w.entry, jc.entry_off_tag);
@@ -291,7 +304,8 @@ pub fn emit_inline_apply1_w0_w1(self: anytype, misses: *[5]Miss) Err!void {
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(self.code.len > 0 and self.shared_resolve_scratch_pos > 0);
+    assert(self.code.len > 0);
+    assert(self.shared_resolve_scratch_pos > 0);
     assert(a.pos() > 0);
     try self.emit_resolve_entry();
     try m.ld8(a, w.w2, w.entry, jc.entry_off_tag);
@@ -344,7 +358,8 @@ fn emit_check_packed_type_slot(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const j1 = try m.jneg32(a, w.w0);
     try m.ld64(a, w.entry, w.ctx, jc.off_tcache);
@@ -373,7 +388,8 @@ fn emit_check_packed_type_slot(
 
 pub fn emit_check_packed_type(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const sc = self.schema orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);
     const pc = self.pcode orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);
@@ -391,7 +407,8 @@ pub fn emit_check_packed_type_idx1(self: anytype, inst: Inst, abs_pc: u32, rel: 
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const sc = self.schema orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);
     const pc = self.pcode orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);

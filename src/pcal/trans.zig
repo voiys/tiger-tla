@@ -1,7 +1,7 @@
 //! Computes atomic steps and resolves sequence continuations without recursion.
-const std = @import("std");
 const ast = @import("ast.zig");
 const lx = @import("lexer.zig");
+const std = @import("std");
 const assert = std.debug.assert;
 const eq = std.mem.eql;
 const Error = lx.Error;

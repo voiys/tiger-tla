@@ -6,12 +6,12 @@
 //! `jit_lower_tos`, cold stubs and Tier-B dispatch in `jit_lower_cold`.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
-const general_ir = @import("general_ir.zig");
-const rt = @import("jit_rt.zig");
-const ll = @import("jit_lower_load.zig");
 const exec_mem = @import("jit_exec_mem.zig");
+const general_ir = @import("general_ir.zig");
+const ll = @import("jit_lower_load.zig");
+const packed_row = @import("packed_row.zig");
+const rt = @import("jit_rt.zig");
+const value = @import("value.zig");
 
 const PackedSchema = packed_row.PackedSchema;
 const Inst = general_ir.Inst;
@@ -189,18 +189,29 @@ pub const layout_ok: bool = blk: {
     assert(@sizeOf([]u32) == 16);
     assert(@sizeOf(rt.JitBitsetDesc) == 32);
     assert(@sizeOf(packed_row.RecBitSlot) == 16);
-    assert(tag_tuple + 1 == tag_record and tag_record + 1 == tag_fcn);
+    assert(tag_tuple + 1 == tag_record);
+    assert(tag_record + 1 == tag_fcn);
     for (std.meta.tags(value.Tag)) |t| {
         const u = @backingInt(t);
         const in_range = u >= tag_set_enum and u <= tag_any_set;
         assert(in_range == value.ValuePool.is_set_tag(t));
     }
-    assert(ev_rel_nodes >= 0 and ev_rel_nodes + 32 <= 4000 and (ev_rel_nodes & 1) == 0);
-    assert(ev_rel_slots >= 0 and ev_rel_slots + 32 <= 4000 and (ev_rel_slots & 1) == 0);
-    assert(ev_rel_var >= 0 and ev_rel_var <= 4000 and (ev_rel_var & 1) == 0);
-    assert(ev_rel_ldepth >= 0 and ev_rel_ldepth <= 4000 and (ev_rel_ldepth & 1) == 0);
-    assert(ev_rel_packed >= 0 and ev_rel_packed <= 4000);
-    assert(ev_rel_direct >= 0 and ev_rel_direct <= 4000);
+    assert(ev_rel_nodes >= 0);
+    assert(ev_rel_nodes + 32 <= 4000);
+    assert((ev_rel_nodes & 1) == 0);
+    assert(ev_rel_slots >= 0);
+    assert(ev_rel_slots + 32 <= 4000);
+    assert((ev_rel_slots & 1) == 0);
+    assert(ev_rel_var >= 0);
+    assert(ev_rel_var <= 4000);
+    assert((ev_rel_var & 1) == 0);
+    assert(ev_rel_ldepth >= 0);
+    assert(ev_rel_ldepth <= 4000);
+    assert((ev_rel_ldepth & 1) == 0);
+    assert(ev_rel_packed >= 0);
+    assert(ev_rel_packed <= 4000);
+    assert(ev_rel_direct >= 0);
+    assert(ev_rel_direct <= 4000);
     break :blk true;
 };
 
@@ -225,7 +236,8 @@ pub fn collect_model_units(
     model: *const CompiledModel,
     out: *std.ArrayList(UnitSpan),
 ) error{OutOfMemory}!void {
-    assert(model.code.len > 0 and out.items.len == 0);
+    assert(model.code.len > 0);
+    assert(out.items.len == 0);
     const clen = model.code.len;
     for (model.invariants) |p| try add_unit(gpa, out, clen, p.entry, p.code_len);
     for (model.constraints) |p| try add_unit(gpa, out, clen, p.entry, p.code_len);
@@ -248,7 +260,8 @@ pub fn collect_packed_units(
     pcode: *const PackedCode,
     out: *std.ArrayList(UnitSpan),
 ) error{OutOfMemory}!void {
-    assert(pcode.code.len > 0 and out.items.len == 0);
+    assert(pcode.code.len > 0);
+    assert(out.items.len == 0);
     var entries: std.ArrayList(u32) = .empty;
     defer entries.deinit(gpa);
     const arrays = [_][]const u32{
@@ -281,7 +294,8 @@ pub fn sort_rec_fields_perm(
     sorted: *[8]value.StrId,
     perm: *[8]u8,
 ) void {
-    assert(raw.len >= 1 and raw.len <= 8);
+    assert(raw.len >= 1);
+    assert(raw.len <= 8);
     assert(sorted.len == 8);
     for (raw, 0..) |nm, k| {
         var j = k;
@@ -301,7 +315,8 @@ pub fn bitset_mask_bounds(
     sc: *const PackedSchema,
     desc_idx: u16,
 ) BitsetBounds {
-    assert(desc_idx < pc.bitset_descs.len and sc.active);
+    assert(desc_idx < pc.bitset_descs.len);
+    assert(sc.active);
     const desc = pc.bitset_descs[desc_idx];
     const cnt: u32 = sc.var_slot_count[desc.vi];
     if (desc.mask_off == invalid_u16) {
@@ -357,7 +372,8 @@ pub fn mark_branch_targets(
     u: UnitSpan,
     is_target: *std.ArrayList(bool),
 ) error{OutOfMemory}!void {
-    assert(u.len > 0 and @as(usize, u.entry) + u.len <= code.len);
+    assert(u.len > 0);
+    assert(@as(usize, u.entry) + u.len <= code.len);
     try is_target.resize(gpa, u.len);
     @memset(is_target.items, false);
     is_target.items[0] = true;
@@ -552,7 +568,8 @@ pub fn build_packed_buf(
     pcode: *const PackedCode,
     schema: *const PackedSchema,
 ) error{OutOfMemory}!rt.CodeBuf {
-    assert(schema.active and pcode.code.len == pcode.spans.len);
+    assert(schema.active);
+    assert(pcode.code.len == pcode.spans.len);
     assert(value.small_int_base == small_int_base);
     if (comptime !supported) return .{};
     if (pcode.code.len == 0) return .{};
@@ -574,7 +591,8 @@ pub fn build_live_buf(
     schema: ?*const PackedSchema,
 ) error{OutOfMemory}!rt.CodeBuf {
     assert(model.code.len == model.spans.len);
-    assert(pool.bool_ids[0] == 0 and pool.bool_ids[1] == 1);
+    assert(pool.bool_ids[0] == 0);
+    assert(pool.bool_ids[1] == 1);
     if (comptime !supported) return .{};
     if (model.code.len == 0) return .{};
     var units: std.ArrayList(UnitSpan) = .empty;
@@ -633,7 +651,8 @@ pub fn NativeJit(
             pool: *const value.ValuePool,
         ) error{OutOfMemory}!Self {
             assert(model.code.len == model.spans.len);
-            assert(pool.bool_ids[0] == 0 and pool.bool_ids[1] == 1);
+            assert(pool.bool_ids[0] == 0);
+            assert(pool.bool_ids[1] == 1);
             return .{ .buf = try build_model_buf(supported, compile_units, gpa, model, pool) };
         }
 
@@ -644,8 +663,10 @@ pub fn NativeJit(
             pcode: *const PackedCode,
             schema: *const PackedSchema,
         ) error{OutOfMemory}!Self {
-            assert(schema.active and pcode.code.len == pcode.spans.len);
-            assert(pool.bool_ids[0] == 0 and pool.bool_ids[1] == 1);
+            assert(schema.active);
+            assert(pcode.code.len == pcode.spans.len);
+            assert(pool.bool_ids[0] == 0);
+            assert(pool.bool_ids[1] == 1);
             const cu = compile_units;
             return .{ .buf = try build_packed_buf(supported, cu, gpa, model, pool, pcode, schema) };
         }
@@ -658,7 +679,8 @@ pub fn NativeJit(
             schema: ?*const PackedSchema,
         ) error{OutOfMemory}!Self {
             assert(model.code.len == model.spans.len);
-            assert(pool.bool_ids[0] == 0 and pool.bool_ids[1] == 1);
+            assert(pool.bool_ids[0] == 0);
+            assert(pool.bool_ids[1] == 1);
             const cu = compile_units;
             return .{ .buf = try build_live_buf(supported, cu, gpa, model, atoms, pool, schema) };
         }
@@ -698,7 +720,9 @@ pub fn resolve_compound_leaf_slots(
     n: usize,
     out_slots: *[16]u16,
 ) bool {
-    assert(target_node < sc.nodes.len and n >= 1 and n <= 16);
+    assert(target_node < sc.nodes.len);
+    assert(n >= 1);
+    assert(n <= 16);
     const nd = sc.nodes[target_node];
     if (nd.len != n) return false;
     if (is_rec) {
@@ -726,7 +750,8 @@ pub fn resolve_compound_leaf_slots(
 }
 
 pub fn emit_check_cur_fcn(self: anytype, inst: Inst, abs_pc: u32) error{OutOfMemory}!void {
-    assert(abs_pc < self.code.len and inst.op == .check_cur_fcn);
+    assert(abs_pc < self.code.len);
+    assert(inst.op == .check_cur_fcn);
     assert(self.code.len > 0);
     if (self.schema) |sc| {
         if (inst.a < sc.n_vars) {
@@ -737,8 +762,17 @@ pub fn emit_check_cur_fcn(self: anytype, inst: Inst, abs_pc: u32) error{OutOfMem
     return self.emit_tier_a_load_var_inline(inst, abs_pc);
 }
 
+fn clear_cur_ev(self: anytype) void {
+    assert(@hasField(@TypeOf(self.*), "cur_ev"));
+    assert(@hasField(@TypeOf(self.*), "cur_ev_child"));
+    self.cur_ev = invalid_u16;
+    self.cur_ev_child = invalid_u16;
+    self.cur_ev_nodes = @splat(invalid_u16);
+}
+
 pub fn emit_inst(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     switch (inst.op) {
         .emit_action,
@@ -749,11 +783,7 @@ pub fn emit_inst(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMe
         .fallback_ast,
         .ret_val,
         .ret_bool,
-        => {
-            self.cur_ev = invalid_u16;
-            self.cur_ev_child = invalid_u16;
-            self.cur_ev_nodes = @splat(invalid_u16);
-        },
+        => clear_cur_ev(self),
         else => {},
     }
     switch (inst.op) {

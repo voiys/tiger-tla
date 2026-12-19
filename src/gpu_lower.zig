@@ -7,7 +7,6 @@
 //! Lowers any finite-domain TLA+ safety specification generally (zero spec-name hacks, zero
 //! runtime recursion) into `gpu_ir.GpuProgram`, ready for MSL 3.1 / CUDA codegen and `gpu_sim`.
 
-const std = @import("std");
 const actions_mod = @import("gpu_lower_actions.zig");
 const apply_mod = @import("gpu_lower_apply.zig");
 const assign_mod = @import("gpu_lower_assign.zig");
@@ -22,6 +21,7 @@ const emit_mod = @import("gpu_lower_emit.zig");
 const except_mod = @import("gpu_lower_except.zig");
 const fold_mod = @import("gpu_lower_fold.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const std = @import("std");
 const GpuOp = gpu_ir.GpuOp;
 const WordKind = gpu_ir.WordKind;
 const WordVal = gpu_ir.WordVal;

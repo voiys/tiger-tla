@@ -1,14 +1,14 @@
 //! `ModelCompiler` action branch expansion over primed assignments and guards.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const eval = @import("eval.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_builder = @import("btor2_builder.zig");
 const btor2_compiler = @import("btor2_compiler.zig");
 const btor2_limits = @import("btor2_limits.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
+const btor2_types = @import("btor2_types.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
 
 const BranchWork = btor2_compiler.BranchWork;
 const BtorError = btor2_types.BtorError;

@@ -53,7 +53,8 @@ pub const PortfolioOptions = struct {
         else
             1;
         const clamped = @min(raw, max_hunters);
-        assert(clamped >= 1 and clamped <= max_hunters);
+        assert(clamped >= 1);
+        assert(clamped <= max_hunters);
         return clamped;
     }
 };

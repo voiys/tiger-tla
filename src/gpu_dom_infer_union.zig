@@ -4,8 +4,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const lower = @import("gpu_lower.zig");
+const value = @import("value.zig");
 
 const Id = value.ValueId;
 const none = ast.invalid_id;
@@ -65,7 +65,8 @@ pub fn infer_static_unions(
 ) Err!void {
     assert(vars.len == ctx.env.var_count());
     const nvars = vars.len;
-    assert(init_rows.len > 0 and init_rows.len % nvars == 0);
+    assert(init_rows.len > 0);
+    assert(init_rows.len % nvars == 0);
 
     const sets = try ctx.gpa.alloc(std.ArrayList(Id), nvars);
     const is_set_var = try ctx.gpa.alloc(bool, nvars);

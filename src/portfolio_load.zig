@@ -1,15 +1,15 @@
 //! Isolated spec loading: each portfolio worker parses its own pools (no shared state).
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const eval = @import("eval.zig");
-const types = @import("types.zig");
 const btor2 = @import("btor2.zig");
+const cfg_parser = @import("cfg_parser.zig");
+const eval = @import("eval.zig");
 const module_loader = @import("module_loader.zig");
 const parser = @import("parser.zig");
-const cfg_parser = @import("cfg_parser.zig");
 const spec_load = @import("spec_load.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const ModelEnv = eval.ModelEnv;

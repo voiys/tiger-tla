@@ -39,7 +39,8 @@ pub const SlotTable = struct {
     var_all_mask: [max_por_vars]u128 = @splat(0),
 
     pub fn init(n_vars: u32) SlotTable {
-        assert(n_vars >= 1 and n_vars <= max_por_vars);
+        assert(n_vars >= 1);
+        assert(n_vars <= max_por_vars);
         var st: SlotTable = .{
             .n_vars = n_vars,
             .total_slots = @intCast(n_vars),

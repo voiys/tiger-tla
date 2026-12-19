@@ -1,6 +1,6 @@
 //! Shared CLI parsing, timing, and JSON/text report helpers for `mutate`, `vacuity`, and `suite`.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const json_doc = @import("json_doc.zig");
 
@@ -47,7 +47,7 @@ pub const CliText = struct {
 /// options with one. Returns the exit code when the command is already decided (help, bad
 /// usage, missing positional), or null when `cli.base.positional` is ready to run.
 pub fn start_cli(
-    comptime Cli: type,
+    Cli: type,
     gpa: Allocator,
     cpu_count: u32,
     env_libs: []const []const u8,
@@ -74,7 +74,7 @@ pub fn start_cli(
 
 /// Shared entrypoint for `mutate`, `quality`, and `suite` CLI drivers.
 pub fn run_tool_cli(
-    comptime Cli: type,
+    Cli: type,
     gpa: Allocator,
     io: std.Io,
     cpu_count: u32,
@@ -94,7 +94,7 @@ pub fn run_tool_cli(
 }
 
 fn parse_cli_argv(
-    comptime Cli: type,
+    Cli: type,
     gpa: Allocator,
     cpu_count: u32,
     argv: []const []const u8,
@@ -135,7 +135,7 @@ fn parse_cli_argv(
 }
 
 fn parse_valued_cli(
-    comptime Cli: type,
+    Cli: type,
     gpa: Allocator,
     cpu_count: u32,
     argv: []const []const u8,
@@ -200,7 +200,7 @@ pub fn append_lib_list(gpa: Allocator, list: *std.ArrayList([]const u8), raw: []
 
 /// `val` as an unsigned integer; null (after reporting `--name`) when it is not one.
 pub fn parse_uint_option(
-    comptime T: type,
+    T: type,
     name: []const u8,
     val: []const u8,
     w: *std.Io.Writer,
@@ -214,7 +214,7 @@ pub fn parse_uint_option(
 }
 
 /// Emits `res` using `mod.write_json` or `mod.write_text` and returns `res.exit_code()`.
-pub fn write_report(w: *std.Io.Writer, json: bool, res: anytype, comptime mod: type) !u8 {
+pub fn write_report(w: *std.Io.Writer, json: bool, res: anytype, mod: type) !u8 {
     comptime assert(@hasDecl(mod, "write_json"));
     comptime assert(@hasDecl(mod, "write_text"));
     assert(res.elapsed_ms < 1 << 50);

@@ -4,9 +4,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const ast_kids = @import("ast_kids.zig");
-const stdlib = @import("stdlib.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const lower = @import("gpu_lower.zig");
+const stdlib = @import("stdlib.zig");
 
 const Allocator = std.mem.Allocator;
 const none = ast.invalid_id;
@@ -267,7 +267,7 @@ pub fn term_any(
     ctx: ExtCtx,
     root: Term,
     comptime opts: TermWalkOpts,
-    comptime P: type,
+    P: type,
     p: *P,
 ) Err!bool {
     assert(root.node < ctx.store.nodes.items.len);
@@ -413,7 +413,8 @@ pub const PositiveExistsScan = struct {
 };
 
 pub fn has_missing_dom(vars: []const VarLayoutInfo) bool {
-    assert(vars.len > 0 and vars.len <= 64);
+    assert(vars.len > 0);
+    assert(vars.len <= 64);
     for (vars) |v| if (v.dom == none) return true;
     assert(vars[0].dom != none);
     return false;

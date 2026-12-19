@@ -2,12 +2,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
+const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const value = @import("value.zig");
 
 const lookup_bind_entry = @import("symbolic_types.zig").lookup_bind_entry;
 const push_bind_entry = @import("symbolic_types.zig").push_bind_entry;
@@ -24,11 +24,11 @@ const SymError = schema_mod.SymError;
 const EnumTable = schema_mod.EnumTable;
 const SchemaPool = schema_mod.SchemaPool;
 
-const infer_scan = @import("symbolic_infer_scan.zig");
-const infer_expr = @import("symbolic_infer_expr.zig");
-const infer_compound = @import("symbolic_infer_compound.zig");
 const infer_close = @import("symbolic_infer_close.zig");
 const infer_closure = @import("symbolic_infer_closure.zig");
+const infer_compound = @import("symbolic_infer_compound.zig");
+const infer_expr = @import("symbolic_infer_expr.zig");
+const infer_scan = @import("symbolic_infer_scan.zig");
 
 pub const max_schema_rounds: u32 = 64;
 
@@ -353,7 +353,7 @@ pub const SchemaInfer = struct {
     };
 
     /// Explicit walk state shared by the schema walks: task stack, result stack, domain keys.
-    pub fn TaskWalk(comptime Task: type) type {
+    pub fn TaskWalk(Task: type) type {
         return struct {
             const Self = @This();
 

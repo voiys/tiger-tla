@@ -2,18 +2,18 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
-const aot = @import("aot.zig");
 const a64 = @import("a64_asm.zig");
-const jrt = @import("gpu_jit_rt.zig");
+const aot = @import("aot.zig");
 const common = @import("gpu_jit_common.zig");
-const lower_tape = @import("gpu_jit_lower_tape.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const gpu_sim = @import("gpu_sim.zig");
+const ir = @import("bitpack_ir.zig");
 const jit = @import("gpu_jit_a64.zig");
 const jit_common = @import("jit_common.zig");
-const gpu_sim = @import("gpu_sim.zig");
-const types = @import("types.zig");
+const jrt = @import("gpu_jit_rt.zig");
+const lower_tape = @import("gpu_jit_lower_tape.zig");
 const th = @import("gpu_jit_tests_ops.zig");
+const types = @import("types.zig");
 
 const GpuOp = gpu_ir.GpuOp;
 const WordVal = gpu_ir.WordVal;

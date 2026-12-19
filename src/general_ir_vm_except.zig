@@ -7,8 +7,8 @@ const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
-const packed_row = @import("packed_row.zig");
 const ir_types = @import("general_ir_types.zig");
+const packed_row = @import("packed_row.zig");
 const invalid_u16 = ir_types.invalid_u16;
 const Inst = ir_types.Inst;
 const general_ir = @import("general_ir.zig");
@@ -108,7 +108,8 @@ pub fn pack_record_fields_into(
     vals: []const ValueId,
     dst: []packed_row.LeafId,
 ) packed_row.PackError!bool {
-    assert(fnames.len == vals.len and fnames.len >= 1);
+    assert(fnames.len == vals.len);
+    assert(fnames.len >= 1);
     assert(fnames.len <= 16);
     assert(target_node < schema.nodes.len);
     const nd = schema.nodes[target_node];
@@ -145,7 +146,10 @@ pub noinline fn exec_except_var_write_compound(
 ) error{OutOfMemory}!StepStatus {
     const depth: u16 = inst.a;
     const n: usize = inst.c;
-    assert(depth >= 1 and depth <= 16 and n >= 1 and n <= 16);
+    assert(depth >= 1);
+    assert(depth <= 16);
+    assert(n >= 1);
+    assert(n <= 16);
     assert(st.sp >= n);
     const base = st.sp - n;
     const vals = self.stack[base .. base + n];
@@ -378,7 +382,7 @@ pub fn exec_except_var_end(
 
 /// Maps a packed-row error onto the interpreter outcome `R`, recording shape mismatches.
 pub fn map_pack_err_to(
-    comptime R: type,
+    R: type,
     pctx: *PackedExecCtx,
     vi: u16,
     err: packed_row.PackError,

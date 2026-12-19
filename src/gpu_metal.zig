@@ -266,7 +266,8 @@ const test_deadlock_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
 /// that the final table holds exactly those keys (CPU probe oracle) with no duplicates.
 fn expect_gpu_rehash_preserves(ctx: *MetalCtx, prog: *const GpuProgram, n: u32) !void {
     const testing = std.testing;
-    assert(n > 0 and n < (1 << 20));
+    assert(n > 0);
+    assert(n < (1 << 20));
     var bufs = try MetalBuffers.init(ctx, prog, .hash, 8, 1024);
     defer bufs.deinit();
     const kind = prog.word_kind;

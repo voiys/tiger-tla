@@ -681,7 +681,8 @@ fn run_case_mutation_gate(
     cr: *CaseResult,
 ) !void {
     assert(cr.passed);
-    assert(min_score >= 0.0 and min_score <= 100.0);
+    assert(min_score >= 0.0);
+    assert(min_score <= 100.0);
     var mres = try mutate.run_file(gpa, io, paths.spec_path, paths.config_path, .{
         .max_mutants = c.max_mutants,
         .timeout_ms = c.timeout_ms,
@@ -914,7 +915,8 @@ const SuiteCli = struct {
         w: *std.Io.Writer,
     ) !bool {
         _ = gpa;
-        assert(arg.len > 0 and arg[0] == '-');
+        assert(arg.len > 0);
+        assert(arg[0] == '-');
         assert(cpu_count >= 1);
         if (std.mem.eql(u8, arg, "--filter") or std.mem.eql(u8, arg, "-filter")) {
             if (val.len == 0) return false;

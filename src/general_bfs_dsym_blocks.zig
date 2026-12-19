@@ -1,12 +1,12 @@
 //! Direct symmetry setup, block bookkeeping, forward permutation and fast refinement.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
+const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
+const frontier_mod = @import("general_bfs_frontier.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
-const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
-const frontier_mod = @import("general_bfs_frontier.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const none = value.none;
 const no_parent = fpset_mod.no_parent;
@@ -14,9 +14,9 @@ const mix128 = fast_fpset_mod.mix128;
 const StoredValue = frontier_mod.StoredValue;
 
 const gb_dsym = @import("general_bfs_dsym.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const DirectSym = gb_dsym.DirectSym;
 const BfsError = general_bfs.BfsError;
 const max_sym_elems = general_bfs.max_sym_elems;

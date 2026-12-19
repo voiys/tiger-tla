@@ -3,12 +3,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Blake3 = std.crypto.hash.Blake3;
-const types = @import("types.zig");
-const intern = @import("intern.zig");
-const value = @import("value.zig");
-const eval = @import("eval.zig");
-const disk_store = @import("disk_store.zig");
 const cache_types = @import("cache_types.zig");
+const disk_store = @import("disk_store.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;

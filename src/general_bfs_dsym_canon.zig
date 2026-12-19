@@ -1,9 +1,9 @@
 //! Direct symmetry canonical fingerprints for packed and flat rows.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const var_term128 = fast_fpset_mod.var_term128;
 const fp128_add = fast_fpset_mod.fp128_add;
@@ -11,9 +11,9 @@ const fp128_delta = fast_fpset_mod.fp128_delta;
 const mix128 = fast_fpset_mod.mix128;
 
 const gb_dsym = @import("general_bfs_dsym.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_psym = @import("general_bfs_psym.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const DirectSym = gb_dsym.DirectSym;
 const BfsError = general_bfs.BfsError;
 const PackedSymPlan = gb_psym.PackedSymPlan;
@@ -74,7 +74,8 @@ pub fn packed_orbit_delta_flat(
     t_slots: []const packed_row.LeafId,
 ) BfsError!PackedOrbitDelta {
     const m: usize = self.small_m;
-    assert(plan.flat_active and m >= 2);
+    assert(plan.flat_active);
+    assert(m >= 2);
     assert(s_slots.len == schema.total_slots);
     assert(t_slots.len == s_slots.len);
     if (self.orbit_parent_sid != sid or self.orbit_parent_level != self.orbit_level_epoch) {

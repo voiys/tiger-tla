@@ -12,19 +12,19 @@
 //! - All `std.Thread` usage is guarded at comptime for `wasm32-freestanding`.
 //! - Zero runtime recursion.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const types = @import("types.zig");
 const btor2 = @import("btor2.zig");
 const general_bfs = @import("general_bfs.zig");
-const pipeline = @import("pipeline.zig");
-const pt = @import("portfolio_types.zig");
-const pc = @import("portfolio_coord.zig");
-const pl = @import("portfolio_load.zig");
-const pw = @import("portfolio_walk.zig");
+const intern = @import("intern.zig");
 const pb = @import("portfolio_beam.zig");
+const pc = @import("portfolio_coord.zig");
+const pipeline = @import("pipeline.zig");
+const pl = @import("portfolio_load.zig");
+const pt = @import("portfolio_types.zig");
+const pw = @import("portfolio_walk.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const invalid = intern.invalid_id;
@@ -204,7 +204,8 @@ fn run_portfolio_threaded(
     if (comptime builtin.target.os.tag == .freestanding or builtin.single_threaded) unreachable;
     assert(bfs_model.env_ready);
     const n_hunters = opts.resolved_hunters();
-    assert(n_hunters >= 1 and n_hunters <= max_hunters);
+    assert(n_hunters >= 1);
+    assert(n_hunters <= max_hunters);
 
     var coord: RaceCoord = .{
         .stop_bfs = &bfs_model.env.ctx.stop_requested,

@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const intern = @import("intern.zig");
+const value = @import("value.zig");
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
 const Error = value.Error;
@@ -166,7 +166,8 @@ const JsonReader = struct {
     }
 
     fn unicode(self: *JsonReader) Error!void {
-        assert(self.pos >= 3 and self.text[self.pos - 1] == 'u');
+        assert(self.pos >= 3);
+        assert(self.text[self.pos - 1] == 'u');
         var cp = try self.hex4();
         const high = cp >= 0xD800 and cp < 0xDC00;
         if (high and std.mem.startsWith(u8, self.text[self.pos..], "\\u")) {
@@ -178,7 +179,8 @@ const JsonReader = struct {
         if (cp >= 0xD800 and cp < 0xE000) cp = 0xFFFD;
         var out: [4]u8 = undefined;
         const n = std.unicode.utf8Encode(cp, &out) catch return self.fail("bad code point");
-        assert(n > 0 and n <= 4);
+        assert(n > 0);
+        assert(n <= 4);
         try self.buf.appendSlice(self.p.gpa, out[0..n]);
     }
 

@@ -491,7 +491,8 @@ pub fn step_except_update_impl(
     path: []const ast.ExceptPathElem,
     val_node: NodeId,
 ) error{OutOfMemory}!void {
-    assert(ti < self.tasks.items.len and path.len > 0);
+    assert(ti < self.tasks.items.len);
+    assert(path.len > 0);
     assert(path.len <= 16);
     const t = self.tasks.items[ti];
     const p_idx = t.aux4;

@@ -1,6 +1,6 @@
 id: zig-assert-compound-and
 language: zig
-severity: warning
+severity: error
 message: "assert(A and B) hides which half failed."
 note: "Split into `assert(A); assert(B);` so a failure names the broken condition."
 files:
@@ -33,7 +33,7 @@ fix: |-
 ---
 id: zig-assert-compound-and-unbraced
 language: zig
-severity: warning
+severity: error
 message: "assert(A and B) hides which half failed."
 note: "Wrap the statement in braces, then split into `assert(A); assert(B);`."
 files:

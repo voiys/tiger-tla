@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const seq_ops = @import("gpu_sim_seq.zig");
 
 const WordVal = gpu_ir.WordVal;
@@ -354,7 +354,8 @@ pub const GpuVm = struct {
         const kind = self.prog.word_kind;
         const mask = try self.field_mask(field);
         const raw = try field.encode(v);
-        assert(field.width <= 64 and raw <= ir.mask64(field.width));
+        assert(field.width <= 64);
+        assert(raw <= ir.mask64(field.width));
         const bits = gpu_ir.word_set_field(kind, gpu_ir.word_zero, field.offset, field.width, raw);
         try self.write_mask(bits, mask, patch);
         if (field.assignment) |slot| self.output.logical |= @as(u64, 1) << slot;
@@ -414,7 +415,8 @@ pub const GpuVm = struct {
     }
 
     fn restore_stores(self: *GpuVm, f: *LoopFrame) void {
-        assert(self.loop_count > 0 and self.loop_count <= self.loops.len);
+        assert(self.loop_count > 0);
+        assert(self.loop_count <= self.loops.len);
         assert((f.stored_present & ~f.stored) == 0);
         self.local_mask &= ~f.stored;
         self.local_mask |= f.stored_present;

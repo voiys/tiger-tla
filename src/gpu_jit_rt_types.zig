@@ -1,10 +1,10 @@
 //! Shared constants, symmetry plan (`JitSym`), `ExecCtx`, and `JitProg` for the GPU-IR JIT runtime.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
+const gpu_ir = @import("gpu_ir.zig");
 const Allocator = std.mem.Allocator;
 const GpuProgram = gpu_ir.GpuProgram;
 const rt_sym_lower = @import("gpu_jit_rt_sym_lower.zig");
@@ -77,7 +77,8 @@ pub const JitSym = struct {
     maps: []const u16,
 
     pub fn deinit(self: *JitSym, gpa: Allocator) void {
-        assert(self.perm_count >= 1 and self.perm_count <= max_sym_perms);
+        assert(self.perm_count >= 1);
+        assert(self.perm_count <= max_sym_perms);
         assert(self.instrs.len > 0);
         gpa.free(self.instrs);
         if (self.seq_body.len > 0) gpa.free(self.seq_body);
@@ -196,7 +197,8 @@ pub const JitProg = struct {
     sym_fn: ?SymCanonFn = null,
 
     pub fn deinit(self: *JitProg, gpa: Allocator) void {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         assert(self.code_len % page_size == 0);
         if (comptime supported) {
             if (self.code_ptr) |ptr| {
@@ -215,7 +217,8 @@ pub const JitProg = struct {
     }
 
     pub fn make_library(self: *const JitProg) aot.Library {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         assert(self.code_ptr != null);
         return .{
             .work = work_entry,

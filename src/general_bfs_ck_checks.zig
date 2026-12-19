@@ -1,13 +1,13 @@
 //! Checker worker-state storage, edges, failures and initial states.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const value = @import("value.zig");
+const disk_store = @import("disk_store.zig");
 const eval = @import("eval.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
 const intern = @import("intern.zig");
 const simulate = @import("simulate.zig");
-const disk_store = @import("disk_store.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Pred = eval.Pred;
 const invalid = intern.invalid_id;
@@ -15,9 +15,9 @@ const no_parent = fpset_mod.no_parent;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const PendingSucc = gb_common.PendingSucc;
 const BfsError = general_bfs.BfsError;

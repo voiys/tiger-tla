@@ -3,9 +3,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
-const eval = @import("eval.zig");
 const AstStore = ast.AstStore;
 const NodeId = ast.NodeId;
 const StrId = intern.StrId;
@@ -74,7 +74,8 @@ fn rhs_preserves_domain(
     cur_env: u32,
 ) error{OutOfMemory}!bool {
     assert(vi < env.var_count());
-    assert(dom.kind != .none and dom.keys != none);
+    assert(dom.kind != .none);
+    assert(dom.keys != none);
     var cur = root;
     const ce = cur_env;
     var hop: u8 = 0;
@@ -109,7 +110,8 @@ fn leaf_preserves_domain(
     dom: VarDomain,
 ) error{OutOfMemory}!bool {
     assert(vi < env.var_count());
-    assert(dom.kind != .none and dom.keys != none);
+    assert(dom.kind != .none);
+    assert(dom.keys != none);
     switch (kind) {
         .unchanged => return unchanged_mentions_var(env, args[0], cur_env, vi),
         .eq => {
@@ -161,7 +163,8 @@ fn push_dom_children(
     depth: u8,
     is_and: bool,
 ) bool {
-    assert(wsp.* > 0 and wsp.* <= work.len);
+    assert(wsp.* > 0);
+    assert(wsp.* <= work.len);
     assert(kids.len > 0);
     if (kids.len > std.math.maxInt(u8) or wsp.* + kids.len > work.len) return false;
     parent.step = 1;
@@ -185,7 +188,8 @@ fn step_dom_case(
     res: *[64]bool,
     rsp: *usize,
 ) error{OutOfMemory}!bool {
-    assert(wsp.* > 0 and rsp.* < res.len);
+    assert(wsp.* > 0);
+    assert(rsp.* < res.len);
     assert(f.env < env.cells.items.len);
     const arms = AstStore.get_slice(ast.CaseArm, &env.store.case_arms, c.arms);
     const total = arms.len + @intFromBool(c.other != invalid);
@@ -218,7 +222,8 @@ fn reduce_dom_frame(
     rsp: *usize,
 ) void {
     assert(f.n_kids > 0);
-    assert(rsp.* >= f.n_kids and rsp.* <= res.len);
+    assert(rsp.* >= f.n_kids);
+    assert(rsp.* <= res.len);
     var acc = !f.is_and;
     var i: u8 = 0;
     while (i < f.n_kids) : (i += 1) {
@@ -239,7 +244,8 @@ fn step_dom_open(
     res: *[64]bool,
     rsp: *usize,
 ) error{OutOfMemory}!bool {
-    assert(wsp.* > 0 and rsp.* < res.len);
+    assert(wsp.* > 0);
+    assert(rsp.* < res.len);
     assert(vi < env.var_count());
     const f = &work[wsp.* - 1];
     switch (env.node(f.node)) {
@@ -308,7 +314,8 @@ fn action_preserves_domain(
     dom: VarDomain,
 ) error{OutOfMemory}!bool {
     assert(vi < env.var_count());
-    assert(dom.kind != .none and dom.keys != none);
+    assert(dom.kind != .none);
+    assert(dom.keys != none);
     var work: [64]DomCheckFrame = undefined;
     var res: [64]bool = undefined;
     var wsp: usize = 1;

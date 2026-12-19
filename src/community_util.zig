@@ -1,11 +1,11 @@
 //! Constants and value helpers shared by the community builtins (records, fields, text append).
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
+const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
-const intern = @import("intern.zig");
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
 const Error = value.Error;
@@ -52,7 +52,8 @@ pub fn name_id(p: *ValuePool, text: []const u8) Error!StrId {
 /// A record from field names and values in any order.
 pub fn record(p: *ValuePool, names: []const []const u8, vals: []const ValueId) Error!ValueId {
     assert(names.len == vals.len);
-    assert(names.len > 0 and names.len <= 8);
+    assert(names.len > 0);
+    assert(names.len <= 8);
     var ids: [8]StrId = undefined;
     for (names, 0..) |n, k| ids[k] = try name_id(p, n);
     return p.mk_record(ids[0..names.len], vals);

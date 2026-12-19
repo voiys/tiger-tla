@@ -176,7 +176,8 @@ fn lazy_cursor_for(self: *const ValuePool, id: ValueId, e: Entry) ?LazyCursor {
             return .{ .id = id, .next = 0, .end = 0, .extra1 = e.a, .extra2 = none };
         },
         .fcn_set, .cup, .cap, .diff => {
-            assert(e.a != none and e.b != none);
+            assert(e.a != none);
+            assert(e.b != none);
             return .{ .id = id, .next = 0, .end = 0, .extra1 = e.a, .extra2 = e.b };
         },
         else => return null,
@@ -194,7 +195,8 @@ inline fn pro_worklist(
     v: ValueId,
     allow_lazy: bool,
 ) Error!void {
-    assert(v != none and is_scratch(v));
+    assert(v != none);
+    assert(is_scratch(v));
     assert(mode == .promote_self or !allow_lazy);
     const base = self.pro_stack.items.len;
     defer truncate_list(&self.pro_stack, base);
@@ -359,7 +361,8 @@ fn intern_promoted(
     e: Entry,
     kids: []const u32,
 ) Error!ValueId {
-    assert(x != none and src != none);
+    assert(x != none);
+    assert(src != none);
     assert(self.consistent());
     const h = self.struct_hash(e, kids);
     if (self.intern_find(h, e, kids)) |found| return found;
@@ -395,7 +398,8 @@ fn promote_from_build(
     x: ValueId,
     src: ValueId,
 ) Error!ValueId {
-    assert(x != none and src != none);
+    assert(x != none);
+    assert(src != none);
     assert(self.shared_perm == null);
     if (!is_scratch(src)) return src;
     var e = src_pool.get(src);
@@ -409,7 +413,8 @@ fn promote_from_build(
 /// Copies a value from `src_pool` (sharing the same permanent arena) into `self`'s scratch
 /// arena. Permanent values are returned unchanged; caller ensures no lazy nodes (`min=0`).
 fn try_clone_flat(self: *ValuePool, src_pool: *const ValuePool, v: ValueId) Error!?ValueId {
-    assert(is_scratch(v) and self.consistent());
+    assert(is_scratch(v));
+    assert(self.consistent());
     const e = src_pool.get(v);
     if (e.tag != .record and e.tag != .fcn and e.tag != .tuple) return null;
     const kids = src_pool.kids_slice(v);
@@ -427,7 +432,8 @@ pub fn clone_to_scratch_from(
     v: ValueId,
 ) Error!ValueId {
     assert(v != none);
-    assert(self.consistent() and src_pool.consistent());
+    assert(self.consistent());
+    assert(src_pool.consistent());
     assert((self.shared_perm orelse &self.arenas[0]) ==
         (src_pool.shared_perm orelse &src_pool.arenas[0]));
     if (!is_scratch(v)) return v;
@@ -464,9 +470,12 @@ fn clone_build_node(
     x: ValueId,
     src: ValueId,
 ) Error!ValueId {
-    assert(x != none and src != none and is_scratch(src));
+    assert(x != none);
+    assert(src != none);
+    assert(is_scratch(src));
     var e = src_pool.get(src);
-    assert(e.tag != .filter_set and e.tag != .lazy_fcn);
+    assert(e.tag != .filter_set);
+    assert(e.tag != .lazy_fcn);
     const kbase = self.kid_buf.items.len;
     defer truncate_list(&self.kid_buf, kbase);
     if (has_kids(e.tag)) {

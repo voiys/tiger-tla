@@ -96,7 +96,8 @@ fn parseArgs(
     cfg: *Config,
     roots: *std.ArrayList([]const u8),
 ) !void {
-    assert(cfg.min_sim > 0.0 and cfg.min_sim <= 1.0);
+    assert(cfg.min_sim > 0.0);
+    assert(cfg.min_sim <= 1.0);
     assert(cfg.min_nodes > 0);
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
@@ -411,7 +412,8 @@ pub fn findClonePairs(
     funcs: []const FnRecord,
     cfg: Config,
 ) ![]ClonePair {
-    assert(cfg.min_sim > 0.0 and cfg.min_sim <= 1.0);
+    assert(cfg.min_sim > 0.0);
+    assert(cfg.min_sim <= 1.0);
     if (funcs.len < 2) return &.{};
 
     var postings: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
@@ -459,7 +461,8 @@ fn scoreBucket(
     seen_pairs: *std.AutoHashMapUnmanaged(u64, void),
     out: *std.ArrayList(ClonePair),
 ) !void {
-    assert(bucket.len >= 2 and bucket.len <= max_posting_df);
+    assert(bucket.len >= 2);
+    assert(bucket.len <= max_posting_df);
     const min_shared_uniq: u32 = @max(1, cfg.min_unique / 2);
     for (bucket, 0..) |a, ai| {
         for (bucket[ai + 1 ..]) |b| {
@@ -486,7 +489,8 @@ fn scoreBucket(
 }
 
 fn sizeCompatible(n: usize, m: usize, min_sim: f64) bool {
-    assert(n > 0 and m > 0);
+    assert(n > 0);
+    assert(m > 0);
     const lo: f64 = @floatFromInt(@min(n, m));
     const hi: f64 = @floatFromInt(@max(n, m));
     return lo >= min_sim * hi;
@@ -498,7 +502,8 @@ const JaccardMetrics = struct {
 };
 
 fn multisetJaccard(a: []const u64, b: []const u64) JaccardMetrics {
-    assert(a.len > 0 and b.len > 0);
+    assert(a.len > 0);
+    assert(b.len > 0);
     var i: usize = 0;
     var j: usize = 0;
     var inter: usize = 0;
@@ -522,7 +527,8 @@ fn multisetJaccard(a: []const u64, b: []const u64) JaccardMetrics {
         }
     }
     const uni = a.len + b.len - inter;
-    assert(uni >= inter and uni > 0);
+    assert(uni >= inter);
+    assert(uni > 0);
     return .{
         .sim = @as(f64, @floatFromInt(inter)) / @as(f64, @floatFromInt(uni)),
         .shared_unique = shared_unique,
@@ -590,7 +596,8 @@ fn ufFind(parent: []u32, x_in: u32) u32 {
 }
 
 fn ufUnion(parent: []u32, a: u32, b: u32) void {
-    assert(a < parent.len and b < parent.len);
+    assert(a < parent.len);
+    assert(b < parent.len);
     const ra = ufFind(parent, a);
     const rb = ufFind(parent, b);
     if (ra != rb) parent[ra] = rb;

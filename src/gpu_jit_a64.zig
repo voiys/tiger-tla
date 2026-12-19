@@ -4,21 +4,21 @@
 //! and Linux ARM64 (`aarch64-linux` with `mmap`/`mprotect` + `dc cvau`/`ic ivau`).
 //! Tape/rule/write/seq/sym lowering lives in `gpu_jit_lower_*` via `gpu_jit_mac_a64`.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
 const a64 = @import("a64_asm.zig");
-const jrt = @import("gpu_jit_rt.zig");
 const arch = @import("gpu_jit_arch.zig");
-const M = @import("gpu_jit_mac_a64.zig");
 const common = @import("gpu_jit_common.zig");
-const lower_tape = @import("gpu_jit_lower_tape.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
+const jrt = @import("gpu_jit_rt.zig");
 const lower_read = @import("gpu_jit_lower_read.zig");
 const lower_rules = @import("gpu_jit_lower_rules.zig");
 const lower_sym = @import("gpu_jit_lower_sym.zig");
 const jit_common = @import("jit_common.zig");
+const lower_tape = @import("gpu_jit_lower_tape.zig");
+const M = @import("gpu_jit_mac_a64.zig");
 
 const Allocator = std.mem.Allocator;
 const GpuProgram = gpu_ir.GpuProgram;
@@ -73,7 +73,8 @@ pub fn compile_with_sym(
 
 /// Frees AArch64 executable memory (`MAP_JIT` / Linux `mmap`) before releasing `JitProg` slices.
 pub fn deinit_prog(jp: *jrt.JitProg, gpa: Allocator) void {
-    assert(jp.lanes >= 1 and jp.lanes <= 8);
+    assert(jp.lanes >= 1);
+    assert(jp.lanes <= 8);
     assert(jp.code_len % page_size == 0);
     if (comptime supported) {
         if (jp.code_ptr) |ptr| {
@@ -172,8 +173,10 @@ pub fn finalize_code(
     sym_plan: ?jrt.JitSym,
     offs: FinalOffs,
 ) Error!jrt.JitProg {
-    assert(bytes.len > 0 and (bytes.len & 3) == 0);
-    assert(lanes >= 1 and lanes <= 8);
+    assert(bytes.len > 0);
+    assert((bytes.len & 3) == 0);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     const mem = jit_common.alloc_exec_mem(bytes) orelse return error.Unsupported;
     errdefer jit_common.free_a64_exec_mem(mem.ptr, mem.len);
     return common.link_prog(gpa, prog, lanes, mem.ptr[0..mem.len], sym_plan, offs);
@@ -210,7 +213,8 @@ pub const TapeCtx = struct {
     jmp_patches: std.ArrayList(JumpPatch) = .empty,
 
     pub fn can_emit(self: *const TapeCtx, pc: u32) bool {
-        assert(pc <= self.ops.len and self.ctx.len == self.ops.len + 1);
+        assert(pc <= self.ops.len);
+        assert(self.ctx.len == self.ops.len + 1);
         if (!self.is_action) return false;
         const k = self.ctx[pc];
         assert(k < 0 or @as(usize, @intCast(k)) < self.loops.items.len);
@@ -218,7 +222,8 @@ pub const TapeCtx = struct {
     }
 
     pub fn reject(self: *const TapeCtx, reason: []const u8) error{Unsupported} {
-        assert(reason.len > 0 and self.ops.len > 0);
+        assert(reason.len > 0);
+        assert(self.ops.len > 0);
         assert(self.entry <= self.ops.len);
         return error.Unsupported;
     }
@@ -233,7 +238,9 @@ pub const Compiler = struct {
     a: Asm,
 
     pub fn init(gpa: Allocator, prog: *const GpuProgram, lanes: u8) Compiler {
-        assert(lanes >= 1 and lanes <= 8 and prog.vars.len > 0);
+        assert(lanes >= 1);
+        assert(lanes <= 8);
+        assert(prog.vars.len > 0);
         assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
         return .{
             .gpa = gpa,
@@ -245,7 +252,9 @@ pub const Compiler = struct {
     }
 
     pub fn deinit(self: *Compiler) void {
-        assert(self.lanes >= 1 and self.lanes <= 8 and self.prog.vars.len > 0);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
+        assert(self.prog.vars.len > 0);
         self.a.deinit();
     }
 
@@ -254,7 +263,9 @@ pub const Compiler = struct {
     }
 
     pub fn tape_frame_size(_: *const Compiler, t: *const TapeCtx) u32 {
-        assert(t.max_h >= 0 and t.max_h <= max_stack and (t.loop_bytes & 7) == 0);
+        assert(t.max_h >= 0);
+        assert(t.max_h <= max_stack);
+        assert((t.loop_bytes & 7) == 0);
         const raw: u32 = @as(u32, @intCast(t.max_h)) * 8 + t.loop_bytes;
         const aligned: u32 = std.mem.alignForward(u32, raw, 16);
         assert((aligned & 15) == 0);
@@ -293,7 +304,8 @@ pub const Compiler = struct {
     }
 
     pub fn emit_popcnt_acc(self: *Compiler) Error!void {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         try self.a.popcnt64_neon(.x0, .x0);
         assert(self.a.pos() > 0);
     }
@@ -337,7 +349,11 @@ pub const Compiler = struct {
         slot: u4,
         val: Reg,
     ) Error!void {
-        assert(pc < t.ops.len and val != .x2 and val != .x3 and val != .x4 and val != .x17);
+        assert(pc < t.ops.len);
+        assert(val != .x2);
+        assert(val != .x3);
+        assert(val != .x4);
+        assert(val != .x17);
         const at = self.a.pos();
         const k = t.ctx[pc];
         if (k >= 0) {
@@ -367,7 +383,8 @@ pub const Compiler = struct {
     pub const emit_read_field = lower_read.emit_read_field;
 
     pub fn emit_ctx_prologue(self: *Compiler, save_extra: bool) Error!void {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         const at = self.a.pos();
         const bytes: i32 = if (save_extra) 48 else 32;
         try self.a.stp_pre(.fp, .lr, a64.sp, -bytes);
@@ -380,7 +397,8 @@ pub const Compiler = struct {
     }
 
     pub fn emit_ctx_epilogue(self: *Compiler, save_extra: bool) Error!void {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         const at = self.a.pos();
         const bytes: i32 = if (save_extra) 48 else 32;
         if (save_extra) try self.a.ldp_off(.x21, .x22, a64.sp, 32);
@@ -430,7 +448,9 @@ pub const Compiler = struct {
     }
 
     fn emit_adj_sp(self: *Compiler, comptime dir: SpDir, bytes: u32) Error!void {
-        assert((bytes & 15) == 0 and bytes <= 65536 and bytes > 0);
+        assert((bytes & 15) == 0);
+        assert(bytes <= 65536);
+        assert(bytes > 0);
         const at = self.a.pos();
         const hi = bytes & ~@as(u32, 0xFFF);
         const lo = bytes & 0xFFF;
@@ -443,8 +463,9 @@ pub const Compiler = struct {
         assert(self.a.pos() > at);
     }
 
-    pub fn emit_sym_prologue(self: *Compiler, comptime regs: type, active: usize) Error!void {
-        assert(active >= 1 and active <= 4);
+    pub fn emit_sym_prologue(self: *Compiler, regs: type, active: usize) Error!void {
+        assert(active >= 1);
+        assert(active <= 4);
         const at = self.a.pos();
         for (0..active) |i| {
             try self.a.ldr_u64(regs.state[i], .x0, @intCast(i * 8));
@@ -453,8 +474,9 @@ pub const Compiler = struct {
         assert(self.a.pos() > at);
     }
 
-    pub fn emit_sym_epilogue_ok(self: *Compiler, comptime regs: type, active: usize) Error!void {
-        assert(active >= 1 and active <= 4);
+    pub fn emit_sym_epilogue_ok(self: *Compiler, regs: type, active: usize) Error!void {
+        assert(active >= 1);
+        assert(active <= 4);
         const at = self.a.pos();
         for (0..active) |i| try self.a.str_u64(regs.best[i], .x1, @intCast(i * 8));
         for (active..self.lanes) |i| try self.a.str_u64(a64.xzr, .x1, @intCast(i * 8));
@@ -463,8 +485,9 @@ pub const Compiler = struct {
         assert(self.a.pos() > at);
     }
 
-    pub fn emit_sym_epilogue_bail(self: *Compiler, comptime _: type) Error!void {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+    pub fn emit_sym_epilogue_bail(self: *Compiler, _: type) Error!void {
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         const at = self.a.pos();
         try self.a.movz(false, .x0, 0, 0);
         try self.a.ret();
@@ -563,7 +586,8 @@ pub const Compiler = struct {
                 break :blk je;
             },
         };
-        assert(j_empty >= at and self.a.pos() > at);
+        assert(j_empty >= at);
+        assert(self.a.pos() > at);
         return j_empty;
     }
 
@@ -607,11 +631,13 @@ pub const Compiler = struct {
         ));
         self.a.patch_b(j_body);
         l.body_pos = self.a.pos();
-        assert(l.body_pos > 0 and (l.body_pos & 3) == 0);
+        assert(l.body_pos > 0);
+        assert((l.body_pos & 3) == 0);
     }
 
     fn emit_loop_save_hdr(self: *Compiler, l: LoopInfo, base_off: i32) Error!void {
-        assert((base_off & 7) == 0 and self.lanes >= 1);
+        assert((base_off & 7) == 0);
+        assert(self.lanes >= 1);
         const at = self.a.pos();
         try self.a.ldr_u64(.x2, r_ctx, arch.off_locals + @as(i32, l.slot) * 8);
         try self.a.str_u64(.x2, a64.sp, base_off + 16);
@@ -638,7 +664,9 @@ pub const Compiler = struct {
         ctx_off: i32,
         sp_off: i32,
     ) Error!void {
-        assert(ctx_off >= 0 and sp_off >= 0 and ((ctx_off | sp_off) & 7) == 0);
+        assert(ctx_off >= 0);
+        assert(sp_off >= 0);
+        assert(((ctx_off | sp_off) & 7) == 0);
         const at = self.a.pos();
         if (dir == .save) {
             try self.a.ldr_u64(.x4, r_ctx, ctx_off);
@@ -651,7 +679,9 @@ pub const Compiler = struct {
     }
 
     fn emit_loop_xfer_out(self: *Compiler, comptime dir: XferDir, base_off: i32) Error!void {
-        assert(self.lanes >= 1 and self.lanes <= 8 and (base_off & 7) == 0);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
+        assert((base_off & 7) == 0);
         const at = self.a.pos();
         try self.emit_ctx_word_xfer(dir, arch.off_lg, base_off + 40);
         const os_off = base_off + 48;
@@ -665,7 +695,8 @@ pub const Compiler = struct {
     }
 
     fn emit_loop_restore_locals(self: *Compiler, l: LoopInfo, base_off: i32) Error!void {
-        assert(l.stored != 0 and (base_off & 7) == 0);
+        assert(l.stored != 0);
+        assert((base_off & 7) == 0);
         const at = self.a.pos();
         try self.a.ldr_u64(.x2, a64.sp, base_off + 32);
         try self.a.ubfx64(.x3, .x2, 16, 16);
@@ -690,7 +721,8 @@ pub const Compiler = struct {
     }
 
     pub fn emit_loop_end(self: *Compiler, t: *TapeCtx, pc: u32) Error!void {
-        assert(pc < t.ops.len and t.ctx.len == t.ops.len + 1);
+        assert(pc < t.ops.len);
+        assert(t.ctx.len == t.ops.len + 1);
         const k_i = t.ctx[pc];
         if (k_i < 0) {
             if (t.in_h[pc] >= 0) try self.emit_bail_jmp(t);
@@ -746,7 +778,8 @@ pub const Compiler = struct {
     // ---------------------------------------------------------------- static analysis
 
     pub fn analyze_tape(self: *Compiler, t: *TapeCtx) Error!void {
-        assert(t.ops.len > 0 and t.entry <= t.ops.len);
+        assert(t.ops.len > 0);
+        assert(t.entry <= t.ops.len);
         @memset(t.in_h, -1);
         @memset(t.ctx, -1);
         @memset(t.bail_at, false);
@@ -772,7 +805,8 @@ pub const Compiler = struct {
         const op = t.ops[pc];
         const h = t.in_h[pc];
         assert(pc < t.ops.len);
-        assert(h >= 0 and h <= max_stack);
+        assert(h >= 0);
+        assert(h <= max_stack);
         if (h > t.max_h) t.max_h = h;
         const e = common.stack_effect(op);
         if (t.bail_at[pc] or h - @as(i32, e.pop) < common.floor_at(t, pc) or
@@ -799,7 +833,8 @@ pub const Compiler = struct {
 
     fn analyze_loop_begin(self: *Compiler, t: *TapeCtx, pc: u32, h0: i32) Error!void {
         assert(pc < t.ops.len);
-        assert(h0 >= 0 and h0 <= max_stack);
+        assert(h0 >= 0);
+        assert(h0 <= max_stack);
         const li = common.find_loop(t, pc) orelse unreachable;
         const loop = &t.loops.items[li];
         if (loop.mode == .emit and !t.can_emit(pc)) {
@@ -833,7 +868,9 @@ pub const Compiler = struct {
 };
 
 fn loop_frame_bytes(l: LoopInfo, lanes: u8) u32 {
-    assert(lanes >= 1 and lanes <= 8 and l.end > l.pc);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
+    assert(l.end > l.pc);
     var sz: u32 = 40;
     if (l.mode == .emit) sz += 8 + @as(u32, lanes) * 16;
     sz += @as(u32, @popCount(l.stored)) * 8;
@@ -842,11 +879,14 @@ fn loop_frame_bytes(l: LoopInfo, lanes: u8) u32 {
 }
 
 fn saved_local_off(l: LoopInfo, slot: u4, lanes: u8) i32 {
-    assert((l.stored & (@as(u16, 1) << slot)) != 0 and lanes >= 1 and lanes <= 8);
+    assert((l.stored & (@as(u16, 1) << slot)) != 0);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     var off: u32 = l.frame_off + 40;
     if (l.mode == .emit) off += 8 + @as(u32, lanes) * 16;
     const below_mask: u16 = (@as(u16, 1) << slot) - 1;
     off += @as(u32, @popCount(l.stored & below_mask)) * 8;
-    assert(off <= 32760 and (off & 7) == 0);
+    assert(off <= 32760);
+    assert((off & 7) == 0);
     return @intCast(off);
 }

@@ -21,11 +21,11 @@ const assert = std.debug.assert;
 const eval = @import("eval.zig");
 const json_doc = @import("json_doc.zig");
 const json_parse = @import("json_parse.zig");
-const trace_types = @import("trace_types.zig");
+const trace_engine = @import("trace_engine.zig");
 const trace_format = @import("trace_format.zig");
 const trace_model = @import("trace_model.zig");
 const trace_parse = @import("trace_parse.zig");
-const trace_engine = @import("trace_engine.zig");
+const trace_types = @import("trace_types.zig");
 
 const Allocator = std.mem.Allocator;
 const ModelEnv = eval.ModelEnv;
@@ -149,7 +149,8 @@ pub const Session = struct {
         self.doc.clear_retaining_capacity();
         self.eng.reset_retaining_capacity();
         self.state = .ready;
-        assert(self.eng.obs.items.len == 0 and self.eng.frontier.items.len == 0);
+        assert(self.eng.obs.items.len == 0);
+        assert(self.eng.frontier.items.len == 0);
     }
 
     /// Pushes one JSON observation object and advances the consistent candidate frontier.

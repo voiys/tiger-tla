@@ -5,8 +5,8 @@ const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
-const stdlib = @import("stdlib.zig");
 const ir_types = @import("general_ir_types.zig");
+const stdlib = @import("stdlib.zig");
 const Op = ir_types.Op;
 const Inst = ir_types.Inst;
 const general_ir = @import("general_ir.zig");
@@ -170,7 +170,8 @@ pub inline fn step_loop_next(
     pctx: ?*const PackedExecCtx,
     st: *VmState,
 ) error{OutOfMemory}!StepStatus {
-    assert(st.sp > 0 and st.lp > 0);
+    assert(st.sp > 0);
+    assert(st.lp > 0);
     assert(st.lp <= max_vm_loops);
     st.sp -= 1;
     const bv = self.stack[st.sp];

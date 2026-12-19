@@ -117,7 +117,8 @@ pub fn int_fp(v: i64) Fp128 {
     const u: u64 = @bitCast(v);
     const lo = 1 ^ (u << 4);
     const hi = mix_finish2(hash_seed2 ^ u) | 1;
-    assert(lo & 1 == 1 and hi & 1 == 1);
+    assert(lo & 1 == 1);
+    assert(hi & 1 == 1);
     return .{ .lo = lo, .hi = hi };
 }
 
@@ -396,7 +397,8 @@ fn try_fp_record_or_push(
 }
 
 noinline fn try_fp_nested(self: *ValuePool, v: ValueId, first_need: ValueId) Error!?Fp128 {
-    assert(v != none and first_need != none);
+    assert(v != none);
+    assert(first_need != none);
     assert(self.empty_set != none);
     var stack: [64]ValueId = undefined;
     var sp: usize = 2;

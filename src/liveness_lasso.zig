@@ -300,7 +300,8 @@ pub fn counterexample(self: *Search, cid: u32) Error!Counterexample {
 pub fn is_nonstutter_self_loop(self: *Search, state: u32, edge: u32) Error!bool {
     const live = self.chk.live;
     assert(state < live.state_count);
-    assert(edge >= live.edge_start[state] and edge < live.edge_start[state + 1]);
+    assert(edge >= live.edge_start[state]);
+    assert(edge < live.edge_start[state + 1]);
     assert(live.edge_to[edge] == state);
     if (live.edge_act[edge] < 0) return false;
     if (live.edge_csr.len > 0) return live.edge_csr[edge] != invalid_id;

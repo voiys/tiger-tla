@@ -1,15 +1,15 @@
 //! Shared packed evaluation: packed predicates and packed action expansion.
-const std = @import("std");
 const ast = @import("ast.zig");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const eval = @import("eval.zig");
-const intern = @import("intern.zig");
-const general_ir = @import("general_ir.zig");
-const packed_row = @import("packed_row.zig");
-const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const dispatch_mod = @import("general_bfs_dispatch.zig");
+const eval = @import("eval.zig");
+const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const general_ir = @import("general_ir.zig");
 const inc_packed_mod = @import("general_bfs_inc_packed.zig");
+const intern = @import("intern.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Pred = eval.Pred;
 const invalid = intern.invalid_id;
@@ -20,8 +20,8 @@ const LeafPredCache = dispatch_mod.LeafPredCache;
 const eval_clauses_packed = inc_packed_mod.eval_clauses_packed;
 
 const gb_checker = @import("general_bfs_checker.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_psym = @import("general_bfs_psym.zig");
+const general_bfs = @import("general_bfs.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");

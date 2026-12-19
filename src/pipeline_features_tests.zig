@@ -1,10 +1,10 @@
 //! End-to-end pipeline tests for Wave F parity, auto-symmetry, prove/trace APIs, POR, and INSTANCE.
 const std = @import("std");
 const testing = std.testing;
+const cache_tests = @import("pipeline_cache_tests.zig");
+const core_tests = @import("pipeline_core_tests.zig");
 const pipeline = @import("pipeline.zig");
 const symbolic = @import("symbolic.zig");
-const core_tests = @import("pipeline_core_tests.zig");
-const cache_tests = @import("pipeline_cache_tests.zig");
 const test_support = @import("test_support.zig");
 const trace_mod = @import("trace.zig");
 const types = @import("types.zig");

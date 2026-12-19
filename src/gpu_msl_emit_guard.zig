@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const Allocator = std.mem.Allocator;
 
 const plan_pat = @import("gpu_msl_plan_pat.zig");
@@ -52,7 +52,8 @@ pub fn emit_compact_guard_cond(
     cg: ir.CompactGuard,
     svar: []const u8,
 ) Allocator.Error!void {
-    assert(cg.width_a > 0 and cg.width_a <= 64);
+    assert(cg.width_a > 0);
+    assert(cg.width_a <= 64);
     assert(svar.len > 0);
     if (cg.kind == .membership and cg.width_a <= 6) {
         try self.fmt(
@@ -110,7 +111,8 @@ pub fn emit_swar_2bit_all(
     fail_stmt: []const u8,
 ) Allocator.Error!void {
     assert(lo_mask != 0);
-    assert(indent.len > 0 and fail_stmt.len > 0);
+    assert(indent.len > 0);
+    assert(fail_stmt.len > 0);
     const full: u64 = lo_mask * 3;
     const hi_m: u64 = lo_mask << 1;
     try self.fmt("{s}{{ u64 lw = ", .{indent});
@@ -166,7 +168,8 @@ pub fn emit_compact_guards_opt(
     indent: []const u8,
     fail_stmt: []const u8,
 ) Allocator.Error!void {
-    assert(svar.len > 0 and fail_stmt.len > 0);
+    assert(svar.len > 0);
+    assert(fail_stmt.len > 0);
     assert(indent.len > 0);
     var i: usize = 0;
     while (i < guards.len) {
@@ -205,8 +208,10 @@ pub fn emit_swar_disj_check(
     swar: SwarDisj,
     out_var: []const u8,
 ) Allocator.Error!void {
-    assert(swar.width >= 1 and swar.width <= 8);
-    assert(swar.active_lanes != 0 and out_var.len > 0);
+    assert(swar.width >= 1);
+    assert(swar.width <= 8);
+    assert(swar.active_lanes != 0);
+    assert(out_var.len > 0);
     try self.fmt("    bool {s} = false;\n", .{out_var});
     const lanes = gpu_ir.kind_lanes(self.prog.word_kind);
     for (0..lanes) |li| {
@@ -233,7 +238,8 @@ pub fn emit_pat_group_any(
     pats: []const MaskPat,
     out_var: []const u8,
 ) Allocator.Error!void {
-    assert(pats.len > 0 and out_var.len > 0);
+    assert(pats.len > 0);
+    assert(out_var.len > 0);
     assert(svar.len > 0);
     if (try_swar_lane_disj(self.prog.word_kind, pats)) |swar| {
         try self.emit_swar_disj_check(svar, swar, out_var);

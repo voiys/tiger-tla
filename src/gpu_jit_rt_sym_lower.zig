@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const Allocator = std.mem.Allocator;
 const rt_fields = @import("gpu_jit_rt_fields.zig");
 const rt_types = @import("gpu_jit_rt_types.zig");
@@ -21,7 +21,8 @@ fn is_identity_map(map: []const u16) bool {
 }
 
 fn is_full_width_enum(width: u8, domain_len: u16) bool {
-    assert(width > 0 and width <= 64);
+    assert(width > 0);
+    assert(width <= 64);
     assert(domain_len > 0);
     return width < 16 and @as(u32, domain_len) == (@as(u32, 1) << @intCast(width));
 }

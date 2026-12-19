@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const Allocator = std.mem.Allocator;
 
 const plan_pat = @import("gpu_msl_plan_pat.zig");
@@ -146,7 +146,8 @@ pub fn emit_seq_update_dense(
     dst_lmax: u32,
     tot_w: u32,
 ) Allocator.Error!void {
-    assert(tot_w <= 64 and src.first.width == dst.first.width);
+    assert(tot_w <= 64);
+    assert(src.first.width == dst.first.width);
     assert(dst.first.offset == @as(u32, dst.len.offset) + dst.len.width);
     const ew: u32 = dst.first.width;
     const doff = dst.len.offset;
@@ -204,8 +205,10 @@ pub fn emit_reencode_elem(
     df: ir.Field,
     out_var: []const u8,
 ) Allocator.Error!void {
-    assert(raw_expr.len > 0 and out_var.len > 0);
-    assert(sf.width <= 64 and df.width <= 64);
+    assert(raw_expr.len > 0);
+    assert(out_var.len > 0);
+    assert(sf.width <= 64);
+    assert(df.width <= 64);
     if (sf.int_base == df.int_base) {
         const lim = @min(sf.max_code, @min(df.max_code, ir.mask64(df.width)));
         try self.fmt(
@@ -290,7 +293,8 @@ pub fn emit_seq_update_slow(
     src_str: u32,
     dst_str: u32,
 ) Allocator.Error!void {
-    assert(src_str <= 512 and dst_str <= 512);
+    assert(src_str <= 512);
+    assert(dst_str <= 512);
     assert(dst_lmax <= dst.capacity);
     if (!try self.emit_seq_update_slow_hdr(su, dst, dst_lmax)) return;
     const is_tail = su.operation == .tail;

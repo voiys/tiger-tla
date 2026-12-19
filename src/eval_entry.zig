@@ -3,12 +3,12 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const general_ir = @import("general_ir.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Error = value.Error;
 const NodeId = ast.NodeId;

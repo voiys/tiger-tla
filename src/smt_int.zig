@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const rat = @import("smt_rat.zig");
 const smt = @import("smt.zig");
 const types = @import("smt_types.zig");
-const rat = @import("smt_rat.zig");
 
 const Solver = smt.Solver;
 const Lit = types.Lit;
@@ -101,7 +101,8 @@ pub fn patch_int_vars(self: *Solver) void {
 }
 
 pub fn try_patch_col(self: *Solver, col: u32) void {
-    assert(col < self.svars.items.len and !self.svars.items[col].is_basic);
+    assert(col < self.svars.items.len);
+    assert(!self.svars.items[col].is_basic);
     for (self.col_rows.items[col].items) |ridx| {
         const row = &self.rows.items[ridx];
         const bval = self.svars.items[row.basic].val;
@@ -127,7 +128,8 @@ pub fn try_patch_col(self: *Solver, col: u32) void {
 }
 
 pub fn delta_keeps_bounds(self: *const Solver, col: u32, delta: i128) ArithError!bool {
-    assert(col < self.svars.items.len and delta != 0);
+    assert(col < self.svars.items.len);
+    assert(delta != 0);
     const csv = self.svars.items[col];
     const nv = try checked_add(csv.val.num, delta);
     if (csv.lb) |lb| if (nv < lb.val) return false;
@@ -145,7 +147,8 @@ pub fn delta_keeps_bounds(self: *const Solver, col: u32, delta: i128) ArithError
 }
 
 pub fn apply_col_delta(self: *Solver, col: u32, delta: i128) void {
-    assert(col < self.svars.items.len and !self.svars.items[col].is_basic);
+    assert(col < self.svars.items.len);
+    assert(!self.svars.items[col].is_basic);
     const csv = &self.svars.items[col];
     assert(csv.val.is_int());
     csv.val = Rat.from_int(checked_add(csv.val.num, delta) catch unreachable);
@@ -284,7 +287,8 @@ pub fn build_gmi_row_cut(
     assert(ridx < self.rows.items.len);
     const row = &self.rows.items[ridx];
     const f0 = self.svars.items[row.basic].val.frac();
-    assert(f0.num > 0 and f0.num < f0.den);
+    assert(f0.num > 0);
+    assert(f0.num < f0.den);
     const one_m_f0: Rat = .{ .num = f0.den - f0.num, .den = f0.den };
     var gterms: std.ArrayList(GmiTerm) = .empty;
     defer gterms.deinit(self.gpa);
@@ -329,7 +333,8 @@ pub fn scale_gmi_terms(
     lcm: i128,
     cut_terms: *std.ArrayList(LinTerm),
 ) Error!?i128 {
-    assert(lcm >= 1 and cut_terms.items.len == 0);
+    assert(lcm >= 1);
+    assert(cut_terms.items.len == 0);
     const max_cut_coeff: i128 = 1000;
     if (lcm > max_cut_coeff) return null;
     var offset: i128 = lcm;
@@ -358,7 +363,8 @@ pub fn append_svar_to_orig(
     mult: i128,
     out: *std.ArrayList(LinTerm),
 ) Error!bool {
-    assert(svar < self.svars.items.len and mult != 0);
+    assert(svar < self.svars.items.len);
+    assert(mult != 0);
     const sv = self.svars.items[svar];
     if (sv.is_orig) {
         try out.append(self.gpa, .{ .var_id = sv.slack_def_idx, .coeff = mult });

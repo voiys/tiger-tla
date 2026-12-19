@@ -3,13 +3,13 @@
 //! x64-only `dirty_flags` and `dense_check` fast paths stay behind comptime `caps`.
 const std = @import("std");
 const assert = std.debug.assert;
-const packed_row = @import("packed_row.zig");
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
-const rt = @import("jit_rt.zig");
 const le = @import("jit_lower_ev.zig");
 const lpk = @import("jit_lower_fused_packed.zig");
+const packed_row = @import("packed_row.zig");
+const rt = @import("jit_rt.zig");
 
 const PackedSchema = packed_row.PackedSchema;
 const Inst = general_ir.Inst;
@@ -21,7 +21,8 @@ const Err = error{OutOfMemory};
 
 pub fn emit_unchanged_var(self: anytype, vi: u16, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     if (self.schema == null or vi >= 64) {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
@@ -37,7 +38,8 @@ pub fn emit_unchanged_mask(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     if (self.schema == null) {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
@@ -72,7 +74,8 @@ pub fn emit_assign_set_add(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     const sc = self.schema orelse {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
@@ -116,7 +119,9 @@ fn emit_assign_set_add_dyn(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and vi < sc.n_vars and vi < 64);
+    assert(abs_pc < self.code.len);
+    assert(vi < sc.n_vars);
+    assert(vi < 64);
     assert(self.tos_depth == 0);
     const univ = sc.bitset_univ_of_var(vi) orelse {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
@@ -158,7 +163,9 @@ pub fn emit_assign_nxt_rec(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and inst.flags >= 1 and inst.flags <= 16);
+    assert(abs_pc < self.code.len);
+    assert(inst.flags >= 1);
+    assert(inst.flags <= 16);
     assert(self.tos_depth == 0);
     const sc = self.schema orelse {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
@@ -197,7 +204,8 @@ fn emit_assign_nxt_unpacked(self: anytype, vi: u16, abs_pc: u32, rel: u32) Err!v
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.schema == null);
     if (vi >= general_ir.max_mask_vars) {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
@@ -236,7 +244,9 @@ pub fn emit_assign_nxt_leaf(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and vi < sc.n_vars and vi < 64);
+    assert(abs_pc < self.code.len);
+    assert(vi < sc.n_vars);
+    assert(vi < 64);
     assert(sc.nodes[sc.var_roots[vi]].kind == .leaf);
     try self.flush_to_max(1);
     const tos_in = self.tos_depth;
@@ -271,7 +281,8 @@ pub fn emit_assign_nxt_leaf(
 }
 
 pub fn emit_assign_nxt(self: anytype, vi: u16, abs_pc: u32, rel: u32) Err!void {
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const sc = self.schema orelse return emit_assign_nxt_unpacked(self, vi, abs_pc, rel);
     if (vi >= sc.n_vars or vi >= 64 or sc.nodes[sc.var_roots[vi]].kind != .leaf) {
@@ -287,7 +298,8 @@ fn emit_emit_action_finish(self: anytype, abs_pc: u32) Err!void {
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and self.exit_action_done_pos > 0);
+    assert(abs_pc < self.code.len);
+    assert(self.exit_action_done_pos > 0);
     assert(self.shared_guard_fail_pos > 0);
     try m.ld32(a, w.w0, w.ctx, jc.off_cp);
     try m.ld32(a, w.w2, w.ctx, jc.off_nvars);
@@ -316,8 +328,10 @@ fn emit_emit_action_enabled(self: anytype, abs_pc: u32, rel: u32) Err!void {
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
-    assert(self.exit_epilogue_pos > 0 and self.shared_guard_fail_pos > 0);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
+    assert(self.exit_epilogue_pos > 0);
+    assert(self.shared_guard_fail_pos > 0);
     try m.ld32(a, w.w0, w.ctx, jc.off_en_mode);
     const j_tb1 = try m.jz32(a, w.w0);
     try m.cmpi32(a, w.w0, 2);
@@ -358,7 +372,8 @@ fn emit_action_dense_check(self: anytype, total_slots: u32) Err![2]?Miss {
     const w = C.R;
     const a = &self.a;
     assert(comptime C.mac.caps.dense_check);
-    assert(self.tos_depth == 0 and total_slots > 0);
+    assert(self.tos_depth == 0);
+    assert(total_slots > 0);
     const j_d1 = try m.jnz_mem32(a, w.ctx, jc.off_nxt_dirty);
     const j_d2 = try m.jz_mem32(a, w.ctx, jc.off_stutter_ok);
     try m.ld32(a, w.w0, w.ctx, jc.off_stutter_cnt);
@@ -388,7 +403,8 @@ pub fn emit_emit_action(self: anytype, abs_pc: u32, rel: u32) Err!void {
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     const sc = self.schema orelse {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);

@@ -2,13 +2,13 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
+const intern = @import("intern.zig");
 const json_match = @import("json_match.zig");
-const trace_types = @import("trace_types.zig");
 const trace_engine = @import("trace_engine.zig");
+const trace_types = @import("trace_types.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;

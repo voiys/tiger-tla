@@ -130,8 +130,11 @@ pub fn find_perm_record2(
     v0: ValueId,
     v1: ValueId,
 ) ?ValueId {
-    assert(f0 != f1 and v0 != none and v1 != none);
-    assert(!is_scratch(v0) and !is_scratch(v1));
+    assert(f0 != f1);
+    assert(v0 != none);
+    assert(v1 != none);
+    assert(!is_scratch(v0));
+    assert(!is_scratch(v1));
     const p = self.shared_perm_pool orelse self;
     if (p.buckets.items.len == 0) return null;
     if (!p.get(v0).deep or !p.get(v1).deep) return null;
@@ -462,8 +465,10 @@ pub fn set_lower_bound(
 
 /// Compares two already-deep values without re-running `ensure(.deep)`.
 pub fn core_cmp_deep(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
-    assert(a != none and self.task_done(.deep, a));
-    assert(b != none and self.task_done(.deep, b));
+    assert(a != none);
+    assert(self.task_done(.deep, a));
+    assert(b != none);
+    assert(self.task_done(.deep, b));
     if (a == b) return .eq;
     return self.core_cmp(a, b);
 }
@@ -472,7 +477,8 @@ pub fn core_cmp_deep(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Or
 pub fn mk_set_sorted(self: *ValuePool, where: Where, items: []const ValueId) Error!ValueId {
     assert(items.len <= std.math.maxInt(u32));
     if (items.len == 0) return self.empty_set;
-    assert(self.task_done(.deep, items[0]) and self.task_done(.deep, items[items.len - 1]));
+    assert(self.task_done(.deep, items[0]));
+    assert(self.task_done(.deep, items[items.len - 1]));
     const e: Entry = .{
         .tag = .set_enum,
         .n = @intCast(items.len),

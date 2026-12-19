@@ -3,9 +3,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
-const value = @import("value.zig");
-const pr_types = @import("packed_row_types.zig");
 const pr_builder = @import("packed_row_builder.zig");
+const pr_types = @import("packed_row_types.zig");
+const value = @import("value.zig");
 
 const StrId = intern.StrId;
 const ValueId = value.ValueId;
@@ -260,7 +260,8 @@ pub const PackedSchema = struct {
         k2: ValueId,
     ) ?u16 {
         assert(node_idx < self.nodes.len);
-        assert(k1 != none and k2 != none);
+        assert(k1 != none);
+        assert(k2 != none);
         const nd = self.nodes[node_idx];
         if (nd.dom_kind != .perm_keys) return null;
         const keys = self.dom_keys[nd.key_start..][0..nd.len];
@@ -446,7 +447,8 @@ pub const PackedSchema = struct {
         b: *SchemaBuilder,
         schema: *PackedSchema,
     ) error{OutOfMemory}!PackedSchema {
-        assert(schema.n_vars > 0 and schema.total_slots <= max_flat_slots);
+        assert(schema.n_vars > 0);
+        assert(schema.total_slots <= max_flat_slots);
         assert(b.nodes.items.len > 0);
         schema.nodes = try b.nodes.toOwnedSlice(gpa);
         errdefer gpa.free(schema.nodes);

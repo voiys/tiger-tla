@@ -1,11 +1,11 @@
 //! Unit tests for `cache.zig` (part B: payload codecs, AST hashing, metadata, multi-module).
-const std = @import("std");
-const types = @import("types.zig");
-const value = @import("value.zig");
+const a_tests = @import("cache_tests_a.zig");
 const cache = @import("cache.zig");
 const general_bfs = @import("general_bfs.zig");
+const std = @import("std");
 const test_support = @import("test_support.zig");
-const a_tests = @import("cache_tests_a.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 
 const testing = std.testing;
 const ValueId = value.ValueId;

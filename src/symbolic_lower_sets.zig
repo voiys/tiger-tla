@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const smt = @import("smt.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const smt = @import("smt.zig");
+const value = @import("value.zig");
 
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
 const Range = @import("symbolic_types.zig").Range;

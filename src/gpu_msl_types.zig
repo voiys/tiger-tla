@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const WordVal = gpu_ir.WordVal;
 
 pub const Target = enum {
@@ -15,7 +15,8 @@ pub const Target = enum {
         assert(text.len < std.math.maxInt(u32));
         if (std.mem.eql(u8, text, "msl") or std.mem.eql(u8, text, "metal")) return .msl;
         if (std.mem.eql(u8, text, "cuda") or std.mem.eql(u8, text, "cu")) return .cuda;
-        assert(!std.mem.eql(u8, text, "msl") and !std.mem.eql(u8, text, "cuda"));
+        assert(!std.mem.eql(u8, text, "msl"));
+        assert(!std.mem.eql(u8, text, "cuda"));
         return null;
     }
 
@@ -115,6 +116,7 @@ pub fn cmp_str(c: ir.IntCmp) []const u8 {
         .gt => ">",
         .ge => ">=",
     };
-    assert(s.len >= 1 and s.len <= 2);
+    assert(s.len >= 1);
+    assert(s.len <= 2);
     return s;
 }

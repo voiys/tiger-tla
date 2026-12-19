@@ -1,7 +1,7 @@
 //! CLI option types, exit codes, and spec/config path resolution.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const tiger_tla = @import("tiger_tla_internal");
 const types = tiger_tla.types;

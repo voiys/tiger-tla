@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const Allocator = std.mem.Allocator;
 const GpuOp = gpu_ir.GpuOp;
 
@@ -23,7 +23,8 @@ pub fn emit_direct_action_sig(self: *Emitter, idx: usize) Allocator.Error!void {
     const fq = self.fn_qual();
     const tr = self.thr_ref();
     const vp = self.vis_param_type();
-    assert(fq.len > 0 and vp.len > 0);
+    assert(fq.len > 0);
+    assert(vp.len > 0);
     assert(idx < self.prog.actions.len);
     if (self.target == .msl) {
         try self.fmt(
@@ -85,7 +86,8 @@ pub fn emit_direct_action_body(
     plan: *const DirectActPlan,
 ) Allocator.Error!void {
     const tape = self.prog.ops[act.ops.start..][0..act.ops.len];
-    assert(act.entry < tape.len and tape.len <= max_direct_ops);
+    assert(act.entry < tape.len);
+    assert(tape.len <= max_direct_ops);
     assert(plan.sp_at[act.entry] == 0);
     if (plan.uses_jumps) {
         try self.emit_direct_action_cfg(tape, act.entry, plan);
@@ -127,8 +129,10 @@ pub fn emit_direct_action_cfg(
     entry: u32,
     plan: *const DirectActPlan,
 ) Allocator.Error!void {
-    assert(!plan.uses_loops and plan.uses_jumps);
-    assert(entry < tape.len and tape.len <= max_direct_ops);
+    assert(!plan.uses_loops);
+    assert(plan.uses_jumps);
+    assert(entry < tape.len);
+    assert(tape.len <= max_direct_ops);
     try self.fmt(
         "    u32 bb = {d}u;\n    while (true) {{\n    switch (bb) {{\n    case {d}u:\n",
         .{ entry, entry },

@@ -1,12 +1,12 @@
 //! Checker packed tables, master expansion and fast fingerprint sets.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
+const dispatch_mod = @import("general_bfs_dispatch.zig");
+const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
-const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
-const dispatch_mod = @import("general_bfs_dispatch.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const none = value.none;
 const tag_byte = fpset_mod.tag_byte;
@@ -17,10 +17,10 @@ const materialize_row_buf = dispatch_mod.materialize_row_buf;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_psym = @import("general_bfs_psym.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const FastConSlot = gb_common.FastConSlot;
 const maybe_reset_packed_scratch_env = gb_common.maybe_reset_packed_scratch_env;
@@ -482,7 +482,8 @@ pub inline fn recent_fp_insert(self: *Checker, fp: value.Fp128) void {
 }
 
 pub fn ensure_fast_fps(self: *Checker) BfsError!void {
-    assert(self.packed_active and !self.record);
+    assert(self.packed_active);
+    assert(!self.record);
     assert(!self.dense_active);
     assert(self.n == self.env.var_count());
     if (self.fast_fps_active or self.total_distinct < fast_fp_min_states) return;

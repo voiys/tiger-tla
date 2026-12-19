@@ -3,9 +3,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
-const eval = @import("eval.zig");
 const NodeId = ast.NodeId;
 const StrId = intern.StrId;
 const ValueId = value.ValueId;
@@ -13,10 +13,10 @@ const ModelEnv = eval.ModelEnv;
 const invalid = intern.invalid_id;
 const none = value.none;
 
-const por_scope = @import("por_scope.zig");
-const por_types = @import("por_types.zig");
 const action_ops = @import("por_analyzer_action.zig");
 const expr_ops = @import("por_analyzer_expr.zig");
+const por_scope = @import("por_scope.zig");
+const por_types = @import("por_types.zig");
 
 const ActionMask = por_types.ActionMask;
 const BranchFrame = por_types.BranchFrame;

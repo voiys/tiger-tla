@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const trace_types = @import("trace_types.zig");
 const trace_engine = @import("trace_engine.zig");
+const trace_types = @import("trace_types.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const Error = trace_types.Error;

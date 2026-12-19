@@ -3,9 +3,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const ast = @import("ast.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
-const ast = @import("ast.zig");
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
 const RangeSlice = ast.RangeSlice;
@@ -454,7 +454,8 @@ fn fmt_push_seq(
     close: []const u8,
     stack: *std.ArrayList(FmtFrame),
 ) !void {
-    assert(open.len > 0 and close.len > 0);
+    assert(open.len > 0);
+    assert(close.len > 0);
     assert(ids.len <= 1 << 16);
     try stack.append(gpa, .{ .text = close });
     var i: usize = ids.len;

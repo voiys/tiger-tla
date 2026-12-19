@@ -1,13 +1,13 @@
 //! Cache constants, public entry/option types, and digest helpers for `cache.zig`.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const Blake3 = std.crypto.hash.Blake3;
+const disk_store = @import("disk_store.zig");
+const eval = @import("eval.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
-const eval = @import("eval.zig");
-const disk_store = @import("disk_store.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;

@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
+const gpu_ir = @import("gpu_ir.zig");
 const rt_tab = @import("gpu_jit_rt_tab.zig");
 const rt_types = @import("gpu_jit_rt_types.zig");
 
@@ -25,7 +25,8 @@ const topk = rt_types.topk;
 fn jp_of(sh: *aot.Shared) *const JitProg {
     const raw = sh.jit_ctx orelse unreachable;
     const jp: *const JitProg = @ptrCast(@alignCast(raw));
-    assert(jp.lanes >= 1 and jp.lanes <= 8);
+    assert(jp.lanes >= 1);
+    assert(jp.lanes <= 8);
     assert(jp.code_ptr != null);
     return jp;
 }
@@ -115,7 +116,8 @@ fn finish_work_err(comptime L: usize, ctx: *ExecCtx, r: c_int) c_int {
 }
 
 pub fn work_chunk(comptime L: usize, ctx: *ExecCtx, lo: u64, hi: u64) c_int {
-    assert(lo < hi and hi <= ctx.sh.front_len);
+    assert(lo < hi);
+    assert(hi <= ctx.sh.front_len);
     const sh = ctx.sh;
     const w = ctx.w;
     const jp = ctx.jp;
@@ -168,7 +170,8 @@ pub fn work_chunk(comptime L: usize, ctx: *ExecCtx, lo: u64, hi: u64) c_int {
 
 fn work_lanes(comptime L: usize, sh: *aot.Shared, w: *aot.Worker, jp: *const JitProg) c_int {
     const single = sh.single_worker != 0;
-    assert(sh.chunk >= 1 and jp.lanes == L);
+    assert(sh.chunk >= 1);
+    assert(jp.lanes == L);
     var ctx: ExecCtx = .{
         .sh = sh,
         .w = w,

@@ -1,6 +1,6 @@
 //! Arena-owned syntax and translation inputs.
-const std = @import("std");
 const lex = @import("lexer.zig");
+const std = @import("std");
 const assert = std.debug.assert;
 
 pub const Expr = []const lex.Token;

@@ -1,8 +1,8 @@
 //! Compiler lexical binds, task kinds and per-construct lowering contexts.
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
 const ast = @import("ast.zig");
+const builtin = @import("builtin");
 const NodeId = ast.NodeId;
 const DefId = ast.DefId;
 const intern = @import("intern.zig");
@@ -11,8 +11,8 @@ const invalid = intern.invalid_id;
 const value = @import("value.zig");
 const ValueId = value.ValueId;
 const none = value.none;
-const stdlib = @import("stdlib.zig");
 const ir_types = @import("general_ir_types.zig");
+const stdlib = @import("stdlib.zig");
 const invalid_u16 = ir_types.invalid_u16;
 const Op = ir_types.Op;
 

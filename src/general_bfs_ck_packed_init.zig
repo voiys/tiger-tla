@@ -1,19 +1,19 @@
 //! Checker packed-mode setup: view vars, dense bitmap and packed symmetry.
-const std = @import("std");
 const ast = @import("ast.zig");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const intern = @import("intern.zig");
-const general_ir = @import("general_ir.zig");
-const packed_row = @import("packed_row.zig");
 const dispatch_mod = @import("general_bfs_dispatch.zig");
+const general_ir = @import("general_ir.zig");
+const intern = @import("intern.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const none = value.none;
 const node_all_direct_leaves = dispatch_mod.node_all_direct_leaves;
 
 const gb_checker = @import("general_bfs_checker.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_psym = @import("general_bfs_psym.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const BfsError = general_bfs.BfsError;
 const PackedSymPlan = gb_psym.PackedSymPlan;

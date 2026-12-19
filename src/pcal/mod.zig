@@ -1,10 +1,10 @@
 //! In-memory PlusCal translation. The caller owns the returned buffers.
-const std = @import("std");
+const expand = @import("expand.zig");
+const gen = @import("gen.zig");
 const lx = @import("lexer.zig");
 const parser = @import("parser.zig");
-const expand = @import("expand.zig");
+const std = @import("std");
 const trans = @import("trans.zig");
-const gen = @import("gen.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
@@ -152,8 +152,10 @@ fn rewrite(
     pcal_crc: u32,
     tla_crc: u32,
 ) TranslateError![]u8 {
-    assert(span.replace_from <= span.replace_to and span.replace_to <= src.len);
-    assert(tla.len != 0 and tla[tla.len - 1] == '\n');
+    assert(span.replace_from <= span.replace_to);
+    assert(span.replace_to <= src.len);
+    assert(tla.len != 0);
+    assert(tla[tla.len - 1] == '\n');
     const crlf = if (std.mem.indexOfScalar(u8, src, '\n')) |first| first > 0 and
         src[first - 1] == '\r' else false;
     const line_end = if (crlf) "\r\n" else "\n";

@@ -41,8 +41,11 @@ fn seed_dense_u32_fast(
     bufs: *MetalBuffers,
     res: *GpuRunResult,
 ) u32 {
-    assert(bufs.mode == .dense_bitmap and prog.word_kind == .w32);
-    assert(prog.constraints == null and prog.constraints_fast == null and prog.view == null);
+    assert(bufs.mode == .dense_bitmap);
+    assert(prog.word_kind == .w32);
+    assert(prog.constraints == null);
+    assert(prog.constraints_fast == null);
+    assert(prog.view == null);
     const f_u32 = buf_as([*]u32, bufs.frontier_a);
     const words = buf_as([*]u32, bufs.vis_primary)[0..gpu_ir.dense_visited_words(prog.total_bits)];
     const shift: u5 = @intCast(prog.total_bits);

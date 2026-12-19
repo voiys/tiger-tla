@@ -3,16 +3,16 @@
 //! `Sum` lowering, flat `SYMMETRY`/`VIEW` lowering, and the retained BTOR2 static layout.
 //! Imports `gpu_lower.zig` for the shared compiler types (circular imports are fine in Zig).
 
-const std = @import("std");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
-const lower = @import("gpu_lower.zig");
 const fold = @import("gpu_lower_rules_fold.zig");
-const pat = @import("gpu_lower_rules_pat.zig");
-const sym = @import("gpu_lower_rules_sym.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
+const lower = @import("gpu_lower.zig");
 const btor = @import("gpu_lower_rules_btor.zig");
+const pat = @import("gpu_lower_rules_pat.zig");
+const std = @import("std");
+const sym = @import("gpu_lower_rules_sym.zig");
+const value = @import("value.zig");
 
 const assert = std.debug.assert;
 const Id = value.ValueId;

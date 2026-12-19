@@ -1,8 +1,8 @@
 //! Unit tests for `conform.zig` (trace conformance checker and JSON matcher).
 const std = @import("std");
 const assert = std.debug.assert;
-const simulate = @import("simulate.zig");
 const conform = @import("conform.zig");
+const simulate = @import("simulate.zig");
 
 const testing = std.testing;
 const TestModel = simulate.TestModel;
@@ -28,7 +28,8 @@ fn conform_text(
     trace: []const u8,
     opts: ConformOptions,
 ) !ConformResult {
-    assert(tla.len > 0 and cfg.len > 0);
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
     assert(opts.limit >= 1);
     const m = try TestModel.create(testing.allocator, tla, cfg);
     defer m.destroy(testing.allocator);
@@ -139,7 +140,8 @@ test "conform: traces are JSON Lines (blank lines skipped) or one array" {
 
 /// Parses `json` and converts it, then reports whether `matches(match_json, value)`.
 fn match_case(m: *TestModel, json: []const u8, match_json: []const u8) !bool {
-    assert(json.len > 0 and match_json.len > 0);
+    assert(json.len > 0);
+    assert(match_json.len > 0);
     assert(m.env.frozen);
     var doc: JsonDoc = .{};
     defer doc.deinit(testing.allocator);

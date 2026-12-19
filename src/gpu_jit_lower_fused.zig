@@ -3,20 +3,21 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
-const lower_tape = @import("gpu_jit_lower_tape.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const lower_seq = @import("gpu_jit_lower_seq.zig");
+const lower_tape = @import("gpu_jit_lower_tape.zig");
 
 const Error = common.Error;
 const GpuOp = gpu_ir.GpuOp;
 const WordVal = gpu_ir.WordVal;
 const max_stack = common.max_stack;
 
-pub fn can_fuse(comptime C: type, t: anytype, next_i: usize) bool {
-    assert(t.ops.len > 0 and t.in_h.len == t.ops.len + 1);
+pub fn can_fuse(C: type, t: anytype, next_i: usize) bool {
+    assert(t.ops.len > 0);
+    assert(t.in_h.len == t.ops.len + 1);
     if (next_i >= t.ops.len or t.is_target[next_i]) return false;
     if (comptime C.mac.caps.has_loops) {
         if (t.bail_at[next_i]) return false;
@@ -25,9 +26,10 @@ pub fn can_fuse(comptime C: type, t: anytype, next_i: usize) bool {
     return t.in_h[next_i] >= 0;
 }
 
-pub fn try_emit_fused(comptime C: type, self: *C, t: anytype, i: usize, h: u32) Error!usize {
+pub fn try_emit_fused(C: type, self: *C, t: anytype, i: usize, h: u32) Error!usize {
     const M = C.mac;
-    assert(i < t.ops.len and h <= max_stack);
+    assert(i < t.ops.len);
+    assert(h <= max_stack);
     if (!can_fuse(C, t, i + 1)) return 0;
     const op0 = t.ops[i];
     const op1 = t.ops[i + 1];
@@ -83,7 +85,7 @@ pub fn try_emit_fused(comptime C: type, self: *C, t: anytype, i: usize, h: u32) 
 }
 
 fn try_fuse_push(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     i: usize,
@@ -92,7 +94,8 @@ fn try_fuse_push(
     op1: GpuOp,
 ) Error!usize {
     const M = C.mac;
-    assert(i + 1 < t.ops.len and h <= max_stack);
+    assert(i + 1 < t.ops.len);
+    assert(h <= max_stack);
     switch (op1) {
         .seq_index => |r| {
             const fused = try lower_seq.try_emit_const_seq_index(C, self, t, r, v, h);
@@ -111,7 +114,7 @@ fn try_fuse_push(
 }
 
 fn try_fuse_push_addsub(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     h: u32,
@@ -119,7 +122,8 @@ fn try_fuse_push_addsub(
     is_add: bool,
 ) Error!usize {
     const M = C.mac;
-    assert(h >= 1 and h <= max_stack);
+    assert(h >= 1);
+    assert(h <= max_stack);
     const sv: i64 = @bitCast(v);
     const iv = std.math.cast(i32, sv) orelse return 0;
     try self.load_slot(t, M.R.acc, h - 1);
@@ -147,7 +151,7 @@ fn try_fuse_push_addsub(
 }
 
 fn emit_fuse_push_cmp(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     i: usize,
@@ -156,7 +160,8 @@ fn emit_fuse_push_cmp(
     int_cmp: ?ir.IntCmp,
 ) Error!usize {
     const M = C.mac;
-    assert(i + 1 < t.ops.len and h >= 1);
+    assert(i + 1 < t.ops.len);
+    assert(h >= 1);
     const cond: arch.Cond = if (int_cmp) |c| arch.cmp_cond(c) else .eq;
     const iv_opt: ?i32 = if (int_cmp != null)
         std.math.cast(i32, @as(i64, @bitCast(v)))
@@ -190,7 +195,7 @@ fn emit_fuse_push_cmp(
 }
 
 fn emit_fused_read_bit_br(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     br_pc: u32,
@@ -220,7 +225,7 @@ fn emit_fused_read_bit_br(
 }
 
 fn emit_fused_mask_br(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     br_pc: u32,
@@ -249,7 +254,7 @@ fn emit_fused_mask_br(
 }
 
 pub fn emit_branch_cc(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     br_pc: u32,
@@ -257,7 +262,8 @@ pub fn emit_branch_cc(
     cond_true: arch.Cond,
 ) Error!void {
     const M = C.mac;
-    assert(common.is_branch_op(br) and br_pc < t.ops.len);
+    assert(common.is_branch_op(br));
+    assert(br_pc < t.ops.len);
     switch (br) {
         .jump_if_true => |tgt| {
             const far = if (comptime M.caps.use_far_patches) t.use_far else false;

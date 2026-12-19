@@ -3,16 +3,16 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
-const value = @import("value.zig");
-const smt = @import("smt.zig");
-const schema_mod = @import("symbolic_schema.zig");
-const replay_mod = @import("symbolic_replay.zig");
 const prover_types = @import("symbolic_prover_types.zig");
+const replay_mod = @import("symbolic_replay.zig");
+const schema_mod = @import("symbolic_schema.zig");
+const smt = @import("smt.zig");
+const value = @import("value.zig");
 
+const collect_lowerer_witnesses = @import("symbolic_driver.zig").collect_lowerer_witnesses;
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
 const Prover = @import("symbolic_prover.zig").Prover;
 const SymValId = @import("symbolic_types.zig").SymValId;
-const collect_lowerer_witnesses = @import("symbolic_driver.zig").collect_lowerer_witnesses;
 const StrId = intern.StrId;
 const ValueId = value.ValueId;
 const invalid = schema_mod.invalid;
@@ -36,7 +36,8 @@ pub fn decode_and_verify_reach(
     last_act: ?i32,
 ) SymError!?ReachTrace {
     const n = self.env.var_count();
-    assert(tlow.solver.has_model and states.len == d + 1);
+    assert(tlow.solver.has_model);
+    assert(states.len == d + 1);
     assert((extra_row == null) == (last_act == null));
     const trace_len: usize = @as(usize, d) + 1 + @intFromBool(extra_row != null);
     const rows = try self.gpa.alloc(ValueId, trace_len * n);
@@ -72,7 +73,8 @@ pub fn finish_bmc_reachable(
     d: u32,
     inv_lits: []const smt.Lit,
 ) SymError!ProveResult {
-    assert(tlow.solver.has_model and d >= 1);
+    assert(tlow.solver.has_model);
+    assert(d >= 1);
     assert(states.len == d + 1);
     assert(inv_lits.len == self.env.invariants.items.len);
     const n = self.env.var_count();

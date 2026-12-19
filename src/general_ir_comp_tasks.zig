@@ -107,7 +107,8 @@ pub fn step_flat_bounds(
     bounds: []const ast.Bound,
     enum_const_next: bool,
 ) error{OutOfMemory}!bool {
-    assert(ti < self.tasks.items.len and t.step >= 1);
+    assert(ti < self.tasks.items.len);
+    assert(t.step >= 1);
     assert(t.step <= bounds.len);
     const is_dom = self.unwrap_domain_arg(bounds[t.step - 1].set_node) != null;
     _ = try self.emit(.{ .op = .check_set, .flags = @intFromBool(is_dom) }, t.node);

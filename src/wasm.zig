@@ -1,7 +1,7 @@
 //! Single-threaded buffer ABI for wasm32-freestanding. Results are caller-owned byte slices.
-const std = @import("std");
 const builtin = @import("builtin");
 const internal = @import("tiger_tla_internal");
+const std = @import("std");
 const types = internal.types;
 const pipeline = internal.pipeline;
 const pcal = internal.pcal;
@@ -161,7 +161,8 @@ export fn wasm_check(
     if ((mode == .force_bitpack or mode == .compare_tiers) and !pipeline.supports_bitpack) {
         return invalid("Bitpack tier is unsupported in this build; use auto or general");
     }
-    assert(tla_len > 0 and tla_len <= buffer_max);
+    assert(tla_len > 0);
+    assert(tla_len <= buffer_max);
     assert(cfg_len == 0 or cfg.?.len == cfg_len);
     const opts: types.CheckOptions = .{
         .workers = 1,
@@ -222,7 +223,8 @@ const cfg_bad = cfg_ok ++ "INVARIANT Small\n";
 fn decode(ptr: ?[*]u8, len: usize) !std.json.Parsed(std.json.Value) {
     const bytes = ptr orelse return error.MissingResult;
     assert(len >= 2);
-    assert(bytes[0] == '{' and bytes[len - 1] == '}');
+    assert(bytes[0] == '{');
+    assert(bytes[len - 1] == '}');
     defer wasm_free(bytes, len);
     return std.json.parseFromSlice(
         std.json.Value,

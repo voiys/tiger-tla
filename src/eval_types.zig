@@ -1,8 +1,8 @@
 //! Core data types and constants shared by `eval.zig` and its sibling modules.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
+const intern = @import("intern.zig");
 const value = @import("value.zig");
 
 const ValueId = value.ValueId;
@@ -29,7 +29,8 @@ comptime {
     assert(at_name != invalid);
     assert(frames_max < invalid);
     assert(binder_width == 5);
-    assert(enabled_state_base > 0 and enabled_state_base < invalid - 8);
+    assert(enabled_state_base > 0);
+    assert(enabled_state_base < invalid - 8);
 }
 
 /// `inst`: a named instance that has no definition node (only an `InstNode` with an alias).

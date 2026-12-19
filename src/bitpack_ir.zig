@@ -81,7 +81,7 @@ pub fn as_bool(value: u64) Bail!bool {
     return boolean;
 }
 
-pub fn pool_slice(comptime T: type, pool: []const T, range: Range) Bail![]const T {
+pub fn pool_slice(T: type, pool: []const T, range: Range) Bail![]const T {
     if (range.start > pool.len or range.len > pool.len - range.start) return error.Bail;
     assert(range.start <= pool.len);
     const suffix = pool[range.start..];

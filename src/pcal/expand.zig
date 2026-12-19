@@ -1,8 +1,8 @@
 //! Flattens statement groups and expands macro invocations with an explicit work stack.
-const std = @import("std");
-const lx = @import("lexer.zig");
 const ast = @import("ast.zig");
 const expr = @import("expr.zig");
+const lx = @import("lexer.zig");
+const std = @import("std");
 const syntax = @import("parser.zig");
 const assert = std.debug.assert;
 const eq = std.mem.eql;

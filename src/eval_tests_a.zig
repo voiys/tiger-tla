@@ -1,10 +1,10 @@
 //! Unit tests and shared model harness for `eval.zig` (part A: core eval, INSTANCE, actions).
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 
 const testing = std.testing;
 const ValueId = value.ValueId;

@@ -43,8 +43,10 @@ fn build_wave_args(
     chk_dl: u32,
     cfg: GpuRunConfig,
 ) WaveArgsC {
-    assert(bufs.table_pow2 >= 8 and bufs.table_pow2 <= max_metal_table_pow2);
-    assert(flen > 0 and flen <= bufs.frontier_cap);
+    assert(bufs.table_pow2 >= 8);
+    assert(bufs.table_pow2 <= max_metal_table_pow2);
+    assert(flen > 0);
+    assert(flen <= bufs.frontier_cap);
     return .{
         .params = .{
             .frontier_in_len = flen,
@@ -72,7 +74,8 @@ fn run_commit_rounds(
     cand_len: u32,
     cfg: GpuRunConfig,
 ) MetalError!void {
-    assert(cand_len > 0 and cand_len <= wide.cap);
+    assert(cand_len > 0);
+    assert(cand_len <= wide.cap);
     assert(bufs.mode == .hash);
     const vflag = buf_as(*u32, bufs.viol_flag);
     const ind = buf_as(*const CommitIndirectStateC, wide.indirect);
@@ -143,7 +146,8 @@ fn commit_wide_candidates(
 ) MetalError!u32 {
     assert(cand_len <= wide.cap);
     assert(prog.hash_layout.strategy != .exact_u32);
-    assert(in_len <= bufs.frontier_cap and out_base <= bufs.frontier_cap);
+    assert(in_len <= bufs.frontier_cap);
+    assert(out_base <= bufs.frontier_cap);
     if (cand_len == 0) return out_base;
     const occupied = res.distinct + out_base;
     const grew = if (bufs.table_pow2 >= 23)
@@ -183,7 +187,8 @@ fn dispatch_wide_wave(
     max_pow: u6,
     res: *GpuRunResult,
 ) MetalError!u32 {
-    assert(flen > 0 and flen <= bufs.frontier_cap);
+    assert(flen > 0);
+    assert(flen <= bufs.frontier_cap);
     assert(w.chunk >= 1);
     const vflag = buf_as(*u32, bufs.viol_flag);
     const wb = word_bytes(prog.word_kind);
@@ -248,8 +253,10 @@ fn dispatch_bfs_batch(
     max_pow: u6,
     res: *GpuRunResult,
 ) MetalError!u32 {
-    assert(flen > 0 and flen <= bufs.frontier_cap);
-    assert(bufs.table_pow2 >= 8 and bufs.table_pow2 <= max_pow);
+    assert(flen > 0);
+    assert(flen <= bufs.frontier_cap);
+    assert(bufs.table_pow2 >= 8);
+    assert(bufs.table_pow2 <= max_pow);
     const ind = buf_as(*BfsIndirectStateC, bufs.bfs_indirect);
     const cap_u64: u64 = @as(u64, 1) << bufs.table_pow2;
     const load_num = table_load_num(bufs.table_pow2);
@@ -311,8 +318,10 @@ fn step_wide_wave(
     max_pow: u6,
     res: *GpuRunResult,
 ) MetalError!u32 {
-    assert(flen > 0 and flen <= bufs.frontier_cap);
-    assert(bufs.table_pow2 >= 8 and bufs.table_pow2 <= max_pow);
+    assert(flen > 0);
+    assert(flen <= bufs.frontier_cap);
+    assert(bufs.table_pow2 >= 8);
+    assert(bufs.table_pow2 <= max_pow);
     res.depth += 1;
     res.waves += 1;
     res.peak_frontier = @max(res.peak_frontier, flen);
@@ -351,7 +360,8 @@ pub fn run_metal_waves(
     max_pow: u6,
 ) MetalError!GpuRunResult {
     assert(prog.init_states.len <= bufs.frontier_cap);
-    assert(bufs.table_pow2 >= 8 and bufs.table_pow2 <= max_pow);
+    assert(bufs.table_pow2 >= 8);
+    assert(bufs.table_pow2 <= max_pow);
     var res: GpuRunResult = .{};
     var flen = seed_init_into_metal(prog, bufs, &res);
     if (res.status != .ok) {
@@ -419,7 +429,8 @@ fn decode_metal_violation(
     assert(flag != 0);
     const kind = prog.word_kind;
     const wb = word_bytes(kind);
-    assert(wb >= 4 and wb <= 64);
+    assert(wb >= 4);
+    assert(wb <= 64);
     res.violation_state = load_word_at(kind, vout, 0);
     res.violation_parent = load_word_at(kind, vout, 1);
     var inv_idx: u32 = 0;

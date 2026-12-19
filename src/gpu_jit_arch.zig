@@ -3,11 +3,11 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const aot = @import("aot.zig");
-const jrt = @import("gpu_jit_rt.zig");
 const common = @import("gpu_jit_common.zig");
+const ir = @import("bitpack_ir.zig");
 const jit_arch = @import("jit_arch.zig");
+const jrt = @import("gpu_jit_rt.zig");
 
 pub const Cond = jit_arch.Cond;
 pub const LogicOp = enum { and_, orr, bic, sub };
@@ -52,7 +52,7 @@ pub fn ucmp_cond(cmp: ir.IntCmp) Cond {
 }
 
 /// Comptime check that a GPU JIT macro backend satisfies the shared lowering contract.
-pub fn conform_mac(comptime M: type) void {
+pub fn conform_mac(M: type) void {
     comptime assert(@typeInfo(M) == .@"struct");
     const req = [_][]const u8{
         "Asm",           "Reg",            "R",             "caps",
@@ -94,7 +94,8 @@ pub fn flush_cache(self: anytype, t: anytype, live_h: u32) common.Error!void {
             t.cache_slot[k] = -1;
         }
     }
-    assert(t.cache_slot[0] == -1 and t.cache_slot[1] == -1);
+    assert(t.cache_slot[0] == -1);
+    assert(t.cache_slot[1] == -1);
 }
 
 fn alloc_cache_slot(self: anytype, t: anytype, h: u32) common.Error!@TypeOf(self.*).mac.Reg {
@@ -129,7 +130,9 @@ pub fn load_slot(
 ) common.Error!void {
     const C = @TypeOf(self.*);
     const M = C.mac;
-    assert(h < common.max_stack and dst != M.R.tos[0] and dst != M.R.tos[1]);
+    assert(h < common.max_stack);
+    assert(dst != M.R.tos[0]);
+    assert(dst != M.R.tos[1]);
     const at = self.a.pos();
     const hi: i32 = @intCast(h);
     if (t.cache_slot[0] == hi) {
@@ -149,7 +152,9 @@ pub fn store_slot(
     src: @TypeOf(self.*).mac.Reg,
 ) common.Error!void {
     const M = @TypeOf(self.*).mac;
-    assert(h < common.max_stack and src != M.R.tos[0] and src != M.R.tos[1]);
+    assert(h < common.max_stack);
+    assert(src != M.R.tos[0]);
+    assert(src != M.R.tos[1]);
     const at = self.a.pos();
     const dst = try alloc_cache_slot(self, t, h);
     try M.mov64(&self.a, dst, src);

@@ -151,7 +151,8 @@ const SymPermBuilder = struct {
         out: *std.ArrayList(jrt.SymInstr),
         bits_track: ?*SymBitRange,
     ) Err!bool {
-        assert(node.bits > 0 and node.bits < 512);
+        assert(node.bits > 0);
+        assert(node.bits < 512);
         assert(it.src_off + node.bits < 512);
         assert(it.dst_off + node.bits < 512);
         switch (node.kind) {
@@ -172,45 +173,63 @@ const SymPermBuilder = struct {
                 if (node.bits > 64) return error.Bail;
                 const tstart: u32 = @intCast(self.maps.items.len);
                 try self.maps.appendSlice(self.gpa, m.vals);
-                try out.append(self.gpa, .{ .map_enum = .{
-                    .src_off = it.src_off,
-                    .dst_off = it.dst_off,
-                    .width = @intCast(node.bits),
-                    .table_start = tstart,
-                    .domain_len = @intCast(xs.len),
-                } });
+                try out.append(self.gpa, .{
+                    .map_enum = .{
+                        .src_off = it.src_off,
+                        .dst_off = it.dst_off,
+                        .width = @intCast(node.bits),
+                        .table_start = tstart,
+                        .domain_len = @intCast(xs.len),
+                    },
+                });
                 return true;
             },
             .subset => |xs| return self.step_subset_item(it, node, xs, in_seq, out, bits_track),
-            .record => |fields| {
-                var i = fields.len;
-                while (i > 0) {
-                    i -= 1;
-                    const rf = fields[i];
-                    try work.append(self.ctx.gpa, .{
-                        .dom = rf.dom,
-                        .src_off = it.src_off + rf.rel_off,
-                        .dst_off = it.dst_off + rf.rel_off,
-                    });
-                }
-                return false;
-            },
-            .function => |f| {
-                const km = try self.build_map(f.keys);
-                var k = f.keys.len;
-                while (k > 0) {
-                    k -= 1;
-                    const dk: u16 = km.vals[k];
-                    try work.append(self.ctx.gpa, .{
-                        .dom = f.elem,
-                        .src_off = it.src_off + @as(u16, @intCast(k)) * f.elem_bits,
-                        .dst_off = it.dst_off + dk * f.elem_bits,
-                    });
-                }
-                return km.changed;
-            },
+            .record => |fields| return self.push_rec_items(it, fields, work),
+            .function => |f| return self.push_fcn_items(it, f, work),
             .sequence => unreachable, // Both walkers route sequences away from here.
         }
+    }
+
+    fn push_rec_items(
+        self: *SymPermBuilder,
+        it: SymWorkItem,
+        fields: anytype,
+        work: *std.ArrayList(SymWorkItem),
+    ) Err!bool {
+        assert(fields.len > 0);
+        assert(it.src_off < 512);
+        var i = fields.len;
+        while (i > 0) : (i -= 1) {
+            const rf = fields[i - 1];
+            try work.append(self.ctx.gpa, .{
+                .dom = rf.dom,
+                .src_off = it.src_off + rf.rel_off,
+                .dst_off = it.dst_off + rf.rel_off,
+            });
+        }
+        return false;
+    }
+
+    fn push_fcn_items(
+        self: *SymPermBuilder,
+        it: SymWorkItem,
+        f: anytype,
+        work: *std.ArrayList(SymWorkItem),
+    ) Err!bool {
+        assert(f.keys.len > 0);
+        assert(it.dst_off < 512);
+        const km = try self.build_map(f.keys);
+        var k = f.keys.len;
+        while (k > 0) : (k -= 1) {
+            const dk: u16 = km.vals[k - 1];
+            try work.append(self.ctx.gpa, .{
+                .dom = f.elem,
+                .src_off = it.src_off + @as(u16, @intCast(k - 1)) * f.elem_bits,
+                .dst_off = it.dst_off + dk * f.elem_bits,
+            });
+        }
+        return km.changed;
     }
 
     fn step_subset_item(

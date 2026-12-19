@@ -17,19 +17,19 @@
 //!
 //! `ValuePool` keeps its fields here; its methods live in the `value_*.zig` siblings and are
 //! bound back below as one-line `pub const` aliases.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
-const value_fmt = @import("value_fmt.zig");
+const v_agg = @import("value_agg.zig");
+const v_ensure = @import("value_ensure.zig");
+const v_fcn = @import("value_fcn.zig");
+const v_lazy = @import("value_lazy.zig");
 const v_life = @import("value_life.zig");
 const v_make = @import("value_make.zig");
-const v_agg = @import("value_agg.zig");
-const v_lazy = @import("value_lazy.zig");
-const v_fcn = @import("value_fcn.zig");
 const v_pair = @import("value_pair.zig");
-const v_ensure = @import("value_ensure.zig");
+const value_fmt = @import("value_fmt.zig");
 const v_mat = @import("value_mat.zig");
 const v_cmp = @import("value_cmp.zig");
 const v_eq = @import("value_eq.zig");

@@ -26,7 +26,8 @@ inline fn lanes_less_than(comptime L: usize, a: *const [L]u64, b: *const [L]u64)
 }
 
 inline fn or_bits_lanes(comptime L: usize, dst: *[L]u64, off: u16, wd: u8, val: u64) void {
-    assert(wd > 0 and wd <= 64);
+    assert(wd > 0);
+    assert(wd <= 64);
     assert(@as(u32, off) + wd <= L * 64);
     assert((val & ~ir.mask64(wd)) == 0);
     const ln: usize = off >> 6;
@@ -46,7 +47,8 @@ inline fn exec_sym_leaf(
     instr: SymInstr,
     shift: u16,
 ) bool {
-    assert(L >= 1 and L <= 8);
+    assert(L >= 1);
+    assert(L <= 8);
     assert(shift < L * 64);
     switch (instr) {
         .copy_field => |cf| {
@@ -100,7 +102,8 @@ inline fn exec_sym_seq(
     cand: *[L]u64,
     sq: @FieldType(SymInstr, "map_seq"),
 ) bool {
-    assert(L >= 1 and L <= 8);
+    assert(L >= 1);
+    assert(L <= 8);
     assert(sq.body_start + sq.body_len <= sym.seq_body.len);
     const len = get_bits(state, sq.src_len_off, sq.len_width);
     if (len > sq.capacity) return false;
@@ -147,7 +150,8 @@ pub fn canonicalize_lanes(
     state: *const [L]u64,
     out: *[L]u64,
 ) bool {
-    assert(sym.perm_count >= 1 and sym.perm_count <= max_sym_perms);
+    assert(sym.perm_count >= 1);
+    assert(sym.perm_count <= max_sym_perms);
     assert((state[L - 1] & topk) == 0);
     var best: [L]u64 = state.*;
     for (0..sym.perm_count) |p| {

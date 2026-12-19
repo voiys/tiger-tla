@@ -2,11 +2,11 @@
 
 const std = @import("std");
 const testing = std.testing;
-const value = @import("value.zig");
+const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
 const test_support = @import("test_support.zig");
-const general_ir = @import("general_ir.zig");
 const th = @import("general_ir_tests_common.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const TestModel = test_support.TestModel;

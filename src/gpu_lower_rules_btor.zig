@@ -1,13 +1,13 @@
 //! Transactional compile scope and retained BTOR2 static layout inference.
 
-const std = @import("std");
 const ast = @import("ast.zig");
-const eval = @import("eval.zig");
-const value = @import("value.zig");
-const ir = @import("bitpack_ir.zig");
-const intern = @import("intern.zig");
 const dom_infer = @import("gpu_dom_infer.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
+const std = @import("std");
+const value = @import("value.zig");
 
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -44,7 +44,8 @@ pub const CompileScope = struct {
     scratch_fps: []const value.Fp128,
 
     pub fn begin(scratch: Allocator, env: *eval.ModelEnv) Allocator.Error!CompileScope {
-        assert(env.frozen and env.frames.items.len == 0);
+        assert(env.frozen);
+        assert(env.frames.items.len == 0);
         assert(env.drivers.items.len == 0);
         const pool = &env.pool.arenas[1];
         const saved: CompileScope = .{
@@ -356,7 +357,8 @@ fn retain_btor_layout(
     vars: []const VarLayoutInfo,
 ) Err!RetainedBtorLayout {
     assert(vars.len == original.var_count());
-    assert(vars.len > 0 and vars.len <= 64);
+    assert(vars.len > 0);
+    assert(vars.len <= 64);
     const arena = try gpa.create(std.heap.ArenaAllocator);
     errdefer gpa.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(gpa);

@@ -12,14 +12,14 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const eval = @import("eval.zig");
-const intern = @import("intern.zig");
-const types = @import("types.zig");
-const value = @import("value.zig");
 const cand_mod = @import("auto_symmetry_cand.zig");
 const checker_mod = @import("auto_symmetry_checker.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
 const parse_mod = @import("auto_symmetry_parse.zig");
 const replay_mod = @import("auto_symmetry_replay.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const NodeId = ast.NodeId;
@@ -157,7 +157,8 @@ fn install_synthetic_symmetry(
     env: *ModelEnv,
     setup: *SymmetrySetup,
 ) OomError!void {
-    assert(setup.active and setup.block_count > 0);
+    assert(setup.active);
+    assert(setup.block_count > 0);
     assert(!strings.read_only);
     env.reset_scratch();
     const alias_sid = try strings.intern(gpa, "__tiger_auto_sym__");
@@ -202,8 +203,8 @@ fn install_synthetic_symmetry(
 }
 
 const testing = std.testing;
-const parser = @import("parser.zig");
 const cfg_parser = @import("cfg_parser.zig");
+const parser = @import("parser.zig");
 
 const TestHarness = struct {
     strings: intern.StringPool,
@@ -213,7 +214,8 @@ const TestHarness = struct {
     env_ready: bool = false,
 
     fn init_in_place(h: *TestHarness, tla_src: []const u8, cfg_src: []const u8) !void {
-        assert(tla_src.len > 0 and cfg_src.len > 0);
+        assert(tla_src.len > 0);
+        assert(cfg_src.len > 0);
         try intern.StringPool.init_in_place(&h.strings, testing.allocator);
         errdefer h.strings.deinit(testing.allocator);
         AstStore.init_in_place(&h.store);

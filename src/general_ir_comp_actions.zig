@@ -36,7 +36,8 @@ pub fn compile_unit_expr_with_locals(
     root_env: u32,
     names: []const StrId,
 ) error{OutOfMemory}!u32 {
-    assert(root != invalid and names.len >= 1);
+    assert(root != invalid);
+    assert(names.len >= 1);
     assert(names.len <= 2);
     assert(root_env < self.env.cells.items.len);
     const mark = if (self.env.frozen) self.env.mark_scratch() else null;

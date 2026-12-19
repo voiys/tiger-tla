@@ -7,10 +7,10 @@
 //! Exit codes: 0 green, 1 hard regression / parity failure / fatal error, 2 warnings only
 //! (usage errors also exit 2).
 
-const std = @import("std");
-const proc = @import("proc.zig");
 const cli = @import("cli.zig");
 const gates = @import("gates.zig");
+const proc = @import("proc.zig");
+const std = @import("std");
 
 const root_env = "TTLA_GATE_ROOT";
 const root_marker = "bench/holdout/holdout.json";

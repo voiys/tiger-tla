@@ -11,10 +11,11 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
-const value = @import("value.zig");
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
 const general_ir = @import("general_ir.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const gpu_host_rt_encode = @import("gpu_host_rt_encode.zig");
+const ir = @import("bitpack_ir.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const Id = value.ValueId;
@@ -110,7 +111,8 @@ pub const HostRuntime = struct {
         n_workers: u32,
     ) Allocator.Error!HostRuntime {
         assert(master.frozen);
-        assert(n_workers >= 1 and n_workers <= 256);
+        assert(n_workers >= 1);
+        assert(n_workers <= 256);
         assert(prog.host_regions.len > 0);
         var built = try compile_regions_vm(gpa, master, prog.host_regions);
         errdefer {
@@ -140,7 +142,8 @@ pub const HostRuntime = struct {
 
     pub fn deinit(self: *HostRuntime) void {
         assert(self.workers.len >= 1);
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         deinit_workers(self.gpa, self.workers);
         self.gpa.free(self.workers);
         free_subset_meta(self.gpa, self.subset_meta);
@@ -213,15 +216,18 @@ pub const HostRuntime = struct {
     }
 
     fn worker_memo_cap(self: *const HostRuntime) usize {
-        assert(self.workers.len >= 1 and self.workers.len <= 256);
+        assert(self.workers.len >= 1);
+        assert(self.workers.len <= 256);
         const per = @max(memo_init_slots, memo_max_slots / self.workers.len);
         const cap = @as(usize, 1) << std.math.log2_int(usize, per);
-        assert(cap >= memo_init_slots and std.math.isPowerOfTwo(cap));
+        assert(cap >= memo_init_slots);
+        assert(std.math.isPowerOfTwo(cap));
         return cap;
     }
 
     pub fn ensure_worker_memo(self: *const HostRuntime, hw: *HostWorker) Allocator.Error!void {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         const cap = self.worker_memo_cap();
         if (hw.memo.len == 0) {
             const mem = try self.gpa.alloc(MemoEntry, memo_init_slots);
@@ -295,7 +301,8 @@ pub const HostRuntime = struct {
         oa_ptr: ?[*]u64,
         out_val: ?*u64,
     ) bool {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         if (reg.kind == .eval_scalar) {
             const dst = out_val orelse return false;
             dst.* = res[0];
@@ -437,7 +444,8 @@ pub const HostRuntime = struct {
 };
 
 pub fn hash_key(group: u16, key: *const WordVal, lanes: usize) u64 {
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     var h: u64 = ir.mix64(@as(u64, group) ^ 0x9e3779b97f4a7c15);
     for (0..lanes) |i| h = ir.mix64(h ^ key[i]);
     assert(lanes <= 8);
@@ -452,7 +460,8 @@ fn memo_probe_slot(
     h: u64,
     tag: u64,
 ) struct { idx: usize, hit: bool, empty: bool } {
-    assert(memo.len > 0 and std.math.isPowerOfTwo(memo.len));
+    assert(memo.len > 0);
+    assert(std.math.isPowerOfTwo(memo.len));
     assert(tag >= 2);
     const mask = memo.len - 1;
     const base: usize = @intCast(h & mask);
@@ -579,7 +588,8 @@ fn write_packed_bits(
     bits: u16,
     patch: bool,
 ) bool {
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     assert(bits <= 511);
     const kind_bits: u32 = @as(u32, lanes) * 64;
     if (@as(u32, off) + bits > kind_bits) return false;
@@ -622,7 +632,9 @@ fn write_packed_bits(
 // Iterative Packed State <-> ValueId Codec (Zero Recursion)
 // =========================================================================
 
-const CodecErr = error{ Bail, EvalFailed, OutOfMemory };
+const CodecErr = gpu_host_rt_encode.CodecErr;
+const find_val_idx = gpu_host_rt_encode.find_val_idx;
+const encode_dom = gpu_host_rt_encode.encode_dom;
 
 /// Maps a codec failure to `false` (value not representable) while forwarding OOM.
 fn codec_failed(err: CodecErr) Allocator.Error!bool {
@@ -770,7 +782,8 @@ fn step_decode_rec(
     f: anytype,
     fields: []const gpu_ir.HostRecField,
 ) CodecErr!void {
-    assert(fields.len > 0 and fields.len <= 64);
+    assert(fields.len > 0);
+    assert(fields.len <= 64);
     if (f.phase == 0) f.base = vp.*;
     if (f.phase < fields.len) {
         const rf = fields[f.phase];
@@ -797,7 +810,8 @@ fn step_decode_fcn(
     f: anytype,
     fn_d: anytype,
 ) CodecErr!void {
-    assert(fn_d.keys.len > 0 and fn_d.keys.len <= 256);
+    assert(fn_d.keys.len > 0);
+    assert(fn_d.keys.len <= 256);
     if (f.phase == 0) f.base = vp.*;
     if (f.phase < fn_d.keys.len) {
         const ki = f.phase;
@@ -866,128 +880,6 @@ fn encode_scalar(p: *value.ValuePool, doms: []const HostDom, dom: u32, val: Id) 
         },
         else => error.Bail,
     };
-}
-
-fn find_val_idx(p: *value.ValuePool, xs: []const Id, needle: Id) CodecErr!u64 {
-    assert(needle != none);
-    assert(xs.len <= 512);
-    for (xs, 0..) |x, i| {
-        if (x == needle or try p.value_eq(x, needle)) return @intCast(i);
-    }
-    return error.Bail;
-}
-
-fn push_encode(stk: anytype, sp: *usize, dom: u32, off: u16, val: Id) CodecErr!void {
-    if (sp.* >= stk.len) return error.Bail;
-    stk[sp.*] = .{ .dom = dom, .off = off, .val = val };
-    sp.* += 1;
-}
-
-fn push_encode_rec(
-    p: *value.ValuePool,
-    stk: anytype,
-    sp: *usize,
-    fields: []const gpu_ir.HostRecField,
-    off: u16,
-    val: Id,
-) CodecErr!void {
-    assert(fields.len > 0);
-    if (p.tag(val) != .record) return error.Bail;
-    const re = p.get(val);
-    if (re.n != fields.len) return error.Bail;
-    for (fields, 0..) |rf, i| {
-        if (p.kid(val, @intCast(i)) != rf.name) return error.Bail;
-        try push_encode(stk, sp, rf.dom, off + rf.rel_off, p.kid(val, @intCast(re.n + i)));
-    }
-    assert(sp.* <= stk.len);
-}
-
-fn push_encode_fcn(
-    p: *value.ValuePool,
-    stk: anytype,
-    sp: *usize,
-    fd: anytype,
-    off: u16,
-    val: Id,
-) CodecErr!void {
-    assert(fd.keys.len > 0);
-    if (p.tag(val) != .fcn) return error.Bail;
-    const fe = p.get(val);
-    if (fe.n != fd.keys.len) return error.Bail;
-    for (fd.keys, 0..) |k, ki| {
-        var found: ?Id = null;
-        for (0..fe.n) |j| {
-            if (try p.value_eq(p.kid(val, @intCast(j)), k)) {
-                found = p.kid(val, @intCast(fe.n + j));
-                break;
-            }
-        }
-        const fv = found orelse return error.Bail;
-        try push_encode(stk, sp, fd.elem, off + @as(u16, @intCast(ki)) * fd.elem_bits, fv);
-    }
-    assert(sp.* <= stk.len);
-}
-
-fn encode_dom(
-    p: *value.ValuePool,
-    doms: []const HostDom,
-    kind: gpu_ir.WordKind,
-    root_dom: u32,
-    root_off: u16,
-    root_val: Id,
-    word: *WordVal,
-) CodecErr!void {
-    assert(root_dom < doms.len);
-    assert(root_val != none);
-    const Task = struct { dom: u32, off: u16, val: Id };
-    var stk: [256]Task = undefined;
-    var sp: usize = 1;
-    stk[0] = .{ .dom = root_dom, .off = root_off, .val = root_val };
-
-    while (sp > 0) {
-        sp -= 1;
-        const t = stk[sp];
-        const node = doms[t.dom];
-        switch (node.kind) {
-            .boolean => {
-                if (p.tag(t.val) != .bool_v) return error.Bail;
-                const b: u64 = @intFromBool(p.get(t.val).i != 0);
-                word.* = gpu_ir.word_set_field(kind, word.*, t.off, 1, b);
-            },
-            .integer => |r| {
-                if (p.tag(t.val) != .int_v) return error.Bail;
-                const iv = p.int_of(t.val);
-                if (iv < r.lo or iv > r.hi) return error.Bail;
-                const code: u64 = @intCast(iv - r.lo);
-                word.* = gpu_ir.word_set_field(kind, word.*, t.off, node.bits, code);
-            },
-            .enumeration => |xs| {
-                const idx = try find_val_idx(p, xs, t.val);
-                word.* = gpu_ir.word_set_field(kind, word.*, t.off, node.bits, idx);
-            },
-            .subset => |xs| {
-                if (!p.is_set(t.val) or !p.enumerable(t.val)) return error.Bail;
-                const set = try p.elems(t.val);
-                const cnt = p.elem_count(set);
-                for (0..cnt) |i| {
-                    const idx = try find_val_idx(p, xs, p.elem_at(set, @intCast(i)));
-                    word.* = gpu_ir.word_set_bit(kind, word.*, t.off + @as(u32, @intCast(idx)));
-                }
-            },
-            .sequence => |sd| {
-                if (p.tag(t.val) != .tuple) return error.Bail;
-                const te = p.get(t.val);
-                if (te.n > sd.capacity) return error.Bail;
-                word.* = gpu_ir.word_set_field(kind, word.*, t.off, sd.len_bits, te.n);
-                for (0..te.n) |ei| {
-                    const el_off = t.off + sd.len_bits + @as(u16, @intCast(ei)) * sd.elem_bits;
-                    try push_encode(&stk, &sp, sd.elem, el_off, p.kid(t.val, @intCast(ei)));
-                }
-            },
-            .record => |fields| try push_encode_rec(p, &stk, &sp, fields, t.off, t.val),
-            .function => |fd| try push_encode_fcn(p, &stk, &sp, fd, t.off, t.val),
-        }
-    }
 }
 
 test {

@@ -1,15 +1,15 @@
 //! x86_64 GPU JIT encoding tests and host-independent lowering smoke test.
 
-const std = @import("std");
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
-const x64 = @import("x64_asm.zig");
-const jrt = @import("gpu_jit_rt.zig");
 const common = @import("gpu_jit_common.zig");
-const lower_tape = @import("gpu_jit_lower_tape.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
+const jrt = @import("gpu_jit_rt.zig");
 const lower_ops = @import("gpu_jit_lower_ops.zig");
-const mac = @import("gpu_jit_mac_x64.zig");
+const lower_tape = @import("gpu_jit_lower_tape.zig");
 const jit = @import("gpu_jit_x64.zig");
+const mac = @import("gpu_jit_mac_x64.zig");
+const std = @import("std");
+const x64 = @import("x64_asm.zig");
 
 const GpuOp = gpu_ir.GpuOp;
 const WordVal = gpu_ir.WordVal;

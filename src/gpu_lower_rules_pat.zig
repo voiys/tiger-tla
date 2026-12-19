@@ -1,10 +1,10 @@
 //! Reject-pattern invariant folding: expands junctions and quantifiers into mask paths.
 
-const std = @import("std");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const lower = @import("gpu_lower.zig");
+const std = @import("std");
+const value = @import("value.zig");
 
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;

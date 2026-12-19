@@ -1,9 +1,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const mem_util = @import("mem_util.zig");
 const disk_store_codec = @import("disk_store_codec.zig");
 const disk_store_format = @import("disk_store_format.zig");
+const mem_util = @import("mem_util.zig");
+const value = @import("value.zig");
 
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
@@ -32,7 +32,8 @@ pub fn join_path(
     dir: []const u8,
     name: []const u8,
 ) error{OutOfMemory}![]u8 {
-    assert(dir.len > 0 and name.len > 0);
+    assert(dir.len > 0);
+    assert(name.len > 0);
     const sep: []const u8 = if (dir[dir.len - 1] == '/') "" else "/";
     const out = try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ dir, sep, name });
     assert(out.len >= dir.len + name.len);
@@ -48,7 +49,8 @@ pub fn write_atomic_file(
     kind: FileKind,
     payload: []const u8,
 ) StoreError!void {
-    assert(dir_path.len > 0 and file_name.len > 0);
+    assert(dir_path.len > 0);
+    assert(file_name.len > 0);
     if (comptime is_wasm) return error.Unsupported;
     const io = io_opt orelse return error.Unsupported;
     const cwd = std.Io.Dir.cwd();
@@ -96,7 +98,8 @@ pub fn read_verified_file(
     file_name: []const u8,
     kind: FileKind,
 ) StoreError![]u8 {
-    assert(dir_path.len > 0 and file_name.len > 0);
+    assert(dir_path.len > 0);
+    assert(file_name.len > 0);
     if (comptime is_wasm) return error.Unsupported;
     const io = io_opt orelse return error.Unsupported;
     const full = try join_path(gpa, dir_path, file_name);
@@ -204,7 +207,8 @@ pub const DiskLevelWriter = struct {
 
     pub fn flush_chunk(self: *DiskLevelWriter, slice: []const u8) StoreError!void {
         assert(self.open);
-        assert(slice.len > 0 and slice.len <= chunk_payload_max);
+        assert(slice.len > 0);
+        assert(slice.len <= chunk_payload_max);
         const ch = format_chunk_header(
             @intCast(slice.len),
             self.chunk_idx,

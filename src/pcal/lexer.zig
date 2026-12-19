@@ -157,7 +157,8 @@ pub fn find(src: []const u8) Error!?Comment {
             const found = try comment(src, i, true);
             assert(found.end >= i + 4);
             if (found.algorithm) |begin| {
-                assert(begin >= i + 2 and begin < found.end - 2);
+                assert(begin >= i + 2);
+                assert(begin < found.end - 2);
                 return .{ .start = i, .end = found.end, .content = src[begin .. found.end - 2] };
             }
             i = found.end;

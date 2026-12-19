@@ -1,19 +1,19 @@
 //! Internal engine & tooling barrel imported only by `ttla`, `fuzzer`, tests, and adapters.
 //! External Zig consumers import `src/root.zig` (`@import("tiger_tla")`) instead.
 
-pub const mem_util = @import("mem_util.zig");
-pub const intern = @import("intern.zig");
-pub const types = @import("types.zig");
 pub const ast = @import("ast.zig");
 pub const ast_kids = @import("ast_kids.zig");
+pub const intern = @import("intern.zig");
 pub const lexer = @import("lexer.zig");
+pub const mem_util = @import("mem_util.zig");
 pub const parser = @import("parser.zig");
 pub const parser_bounds = @import("parser_bounds.zig");
+pub const cfg_parser = @import("cfg_parser.zig");
 pub const parser_defs = @import("parser_defs.zig");
 pub const parser_expr = @import("parser_expr.zig");
 pub const parser_module = @import("parser_module.zig");
 pub const parser_types = @import("parser_types.zig");
-pub const cfg_parser = @import("cfg_parser.zig");
+pub const types = @import("types.zig");
 pub const bundled = @import("bundled.zig");
 pub const module_loader = @import("module_loader.zig");
 pub const value = @import("value.zig");
@@ -269,6 +269,7 @@ pub const gpu_dom_infer_obs = @import("gpu_dom_infer_obs.zig");
 pub const gpu_dom_infer_scan = @import("gpu_dom_infer_scan.zig");
 pub const gpu_dom_infer_union = @import("gpu_dom_infer_union.zig");
 pub const gpu_ir = @import("gpu_ir.zig");
+pub const gpu_ir_tests = @import("gpu_ir_tests.zig");
 pub const gpu_lower = @import("gpu_lower.zig");
 pub const gpu_lower_actions = @import("gpu_lower_actions.zig");
 pub const gpu_lower_apply = @import("gpu_lower_apply.zig");
@@ -334,6 +335,7 @@ pub const gpu_metal_words = @import("gpu_metal_words.zig");
 pub const aot = @import("aot.zig");
 pub const aot_tests = @import("aot_tests.zig");
 pub const gpu_host_rt = @import("gpu_host_rt.zig");
+pub const gpu_host_rt_encode = @import("gpu_host_rt_encode.zig");
 pub const gpu_host_rt_tests = @import("gpu_host_rt_tests.zig");
 pub const gpu_jit_rt = @import("gpu_jit_rt.zig");
 pub const gpu_jit_rt_fields = @import("gpu_jit_rt_fields.zig");

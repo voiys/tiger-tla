@@ -1,9 +1,9 @@
 //! Packed symmetry plan leaf headers, orbit entries and worker leaf sync.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const mix64 = fast_fpset_mod.mix64;
 const mix64_b = fast_fpset_mod.mix64_b;
 
@@ -26,7 +26,9 @@ pub fn init_flat_perm(
 ) error{OutOfMemory}!void {
     const m: usize = self.m;
     const ts: usize = schema.total_slots;
-    assert(self.active and m >= 2 and ts > 0);
+    assert(self.active);
+    assert(m >= 2);
+    assert(ts > 0);
     assert(ts <= packed_row.max_flat_slots);
     assert(m <= max_small_group);
     const sperm = try gpa.alloc(u16, ts * m);
@@ -137,7 +139,8 @@ pub fn append_compact_leaf_flat(
     pm_lo: *std.ArrayList(u64),
     pm_hi: *std.ArrayList(u64),
 ) error{OutOfMemory}!void {
-    assert(m >= 2 and m <= max_small_group);
+    assert(m >= 2);
+    assert(m <= max_small_group);
     assert(m_pad == pad_group_m(m));
     assert(pm_lo.items.len == pm_hi.items.len);
     assert(pm_lo.items.len % m_pad == 0);

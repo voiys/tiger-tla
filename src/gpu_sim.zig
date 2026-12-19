@@ -6,12 +6,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
-const types = @import("types.zig");
-const vm_mod = @import("gpu_sim_vm.zig");
 const eval_mod = @import("gpu_sim_eval.zig");
 const expand_mod = @import("gpu_sim_expand.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
+const types = @import("types.zig");
+const vm_mod = @import("gpu_sim_vm.zig");
 
 const Allocator = std.mem.Allocator;
 const WordKind = gpu_ir.WordKind;
@@ -160,7 +160,8 @@ pub const GpuVisitedTable = struct {
         layout: gpu_ir.HashLayout,
         total_bits: u32,
     ) Allocator.Error!GpuVisitedTable {
-        assert(total_bits >= 1 and total_bits <= gpu_ir.dense_visited_max_bits);
+        assert(total_bits >= 1);
+        assert(total_bits <= gpu_ir.dense_visited_max_bits);
         assert(layout.strategy == .exact_u32);
         const pow: u6 = @intCast(@max(total_bits, 4));
         const words = try gpa.alloc(u32, gpu_ir.dense_visited_words(total_bits));
@@ -199,8 +200,10 @@ pub const GpuVisitedTable = struct {
         max_pow2: u6,
         max_probe: u32,
     ) Allocator.Error!GpuVisitedTable {
-        assert(initial_pow2 >= 4 and initial_pow2 <= max_pow2);
-        assert(max_pow2 <= 26 and max_probe > 0);
+        assert(initial_pow2 >= 4);
+        assert(initial_pow2 <= max_pow2);
+        assert(max_pow2 <= 26);
+        assert(max_probe > 0);
         var tbl: GpuVisitedTable = .{
             .kind = layout.word_kind,
             .strategy = layout.strategy,
@@ -213,7 +216,8 @@ pub const GpuVisitedTable = struct {
     }
 
     pub fn deinit(self: *GpuVisitedTable, gpa: Allocator) void {
-        assert(self.pow2 >= 4 and self.pow2 <= self.max_pow2);
+        assert(self.pow2 >= 4);
+        assert(self.pow2 <= self.max_pow2);
         assert(self.count <= (@as(u64, 1) << self.pow2));
         if (self.slots_u32.len > 0) gpa.free(self.slots_u32);
         if (self.slots_u64.len > 0) gpa.free(self.slots_u64);
@@ -224,7 +228,8 @@ pub const GpuVisitedTable = struct {
     }
 
     fn alloc_storage(self: *GpuVisitedTable, gpa: Allocator, pow2: u6) Allocator.Error!void {
-        assert(pow2 >= 4 and pow2 <= 26);
+        assert(pow2 >= 4);
+        assert(pow2 <= 26);
         const cap: usize = @as(usize, 1) << pow2;
         assert(cap >= 16);
         switch (self.strategy) {
@@ -499,7 +504,8 @@ pub fn run_sim(
     cfg: GpuRunConfig,
 ) Allocator.Error!GpuRunResult {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    assert(cfg.initial_table_pow2 >= 4 and cfg.initial_table_pow2 <= cfg.max_table_pow2);
+    assert(cfg.initial_table_pow2 >= 4);
+    assert(cfg.initial_table_pow2 <= cfg.max_table_pow2);
 
     var result: GpuRunResult = .{};
     const mode = gpu_ir.select_visited_mode(prog, cfg.visited_mode == .hash);

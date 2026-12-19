@@ -14,11 +14,11 @@
 //!
 //! Zero runtime recursion. OS process/file I/O is guarded for `wasm32-freestanding`.
 
-const btor2_types = @import("btor2_types.zig");
 const btor2_compiler = @import("btor2_compiler.zig");
 const btor2_decode = @import("btor2_decode.zig");
 const btor2_loaded = @import("btor2_loaded.zig");
 const btor2_solver = @import("btor2_solver.zig");
+const btor2_types = @import("btor2_types.zig");
 const btor2_witness = @import("btor2_witness.zig");
 
 pub const BtorError = btor2_types.BtorError;

@@ -8,8 +8,8 @@ const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
-const packed_row = @import("packed_row.zig");
 const packed_dom = @import("general_ir_packed_dom.zig");
+const packed_row = @import("packed_row.zig");
 const FoldMatch = packed_dom.FoldMatch(Inst);
 const build_node_dom_val = packed_dom.build_node_dom_val;
 const build_packed_type_check = packed_dom.build_packed_type_check;
@@ -188,7 +188,8 @@ pub fn try_fold_schema_dom(
 
 pub fn try_fold_packed_type_or_dom(sc: *const SpecCtx, i: usize) error{OutOfMemory}!?FoldMatch {
     const body = sc.body;
-    assert(i < body.len and sc.tgt.len == body.len + 1);
+    assert(i < body.len);
+    assert(sc.tgt.len == body.len + 1);
     assert(sc.schema.active);
     const cur = body[i];
     if (cur.op == .load_def_cache) {

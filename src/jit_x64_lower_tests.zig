@@ -3,15 +3,15 @@
 //! fusion bookkeeping.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const intern = @import("intern.zig");
-const packed_row = @import("packed_row.zig");
 const general_ir = @import("general_ir.zig");
-const stdlib = @import("stdlib.zig");
-const x64 = @import("x64_asm.zig");
-const rt = @import("jit_rt.zig");
-const lc = @import("jit_lower_cold.zig");
+const intern = @import("intern.zig");
 const jit_x64 = @import("jit_x64.zig");
+const lc = @import("jit_lower_cold.zig");
+const packed_row = @import("packed_row.zig");
+const rt = @import("jit_rt.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
+const x64 = @import("x64_asm.zig");
 
 const ValueId = value.ValueId;
 const PackedSchema = packed_row.PackedSchema;
@@ -49,7 +49,8 @@ const Env = struct {
         const pure: general_ir.CompiledDef = .{ .is_pure = true };
         env.defs = .{ pure, .{}, .{ .arity = 1, .is_pure = true }, .{ .arity = 1 } };
         env.model = .{ .consts = &env.consts, .field_names = &env.fields, .rec_defs = &env.defs };
-        assert(env.model.consts.len == 9 and env.model.field_names.len == 1);
+        assert(env.model.consts.len == 9);
+        assert(env.model.field_names.len == 1);
         assert(env.model.rec_defs.len == 4);
     }
 
@@ -63,7 +64,8 @@ const Env = struct {
 
 /// Parses `op [a [b [flags]]]` statements separated by `;` or newlines into `buf`.
 fn prog(buf: []Inst, text: []const u8) []Inst {
-    assert(buf.len > 0 and text.len > 0);
+    assert(buf.len > 0);
+    assert(text.len > 0);
     var n: usize = 0;
     var stmts = std.mem.tokenizeAny(u8, text, ";\n");
     while (stmts.next()) |stmt| : (n += 1) {
@@ -74,7 +76,8 @@ fn prog(buf: []Inst, text: []const u8) []Inst {
         if (f.next()) |t| inst.flags = std.fmt.parseInt(u8, t, 10) catch unreachable;
         buf[n] = inst;
     }
-    assert(n > 0 and n <= buf.len);
+    assert(n > 0);
+    assert(n <= buf.len);
     return buf[0..n];
 }
 
@@ -178,7 +181,8 @@ const TestSchema = struct {
     }
 
     fn init_vars(ts: *TestSchema, env: *Env) void {
-        assert(env.fields.len == 1 and ts.nodes[0].kind == .fixed_record);
+        assert(env.fields.len == 1);
+        assert(ts.nodes[0].kind == .fixed_record);
         ts.sc = .{
             .active = true,
             .n_vars = 7,
@@ -237,7 +241,8 @@ const TestSchema = struct {
         }};
         ts.init_nodes(env);
         ts.init_vars(env);
-        assert(ts.sc.active and env.model.consts.len == 10);
+        assert(ts.sc.active);
+        assert(env.model.consts.len == 10);
     }
 };
 

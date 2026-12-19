@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const rt_sym = @import("gpu_jit_rt_sym.zig");
 const rt_types = @import("gpu_jit_rt_types.zig");
 
@@ -45,7 +45,8 @@ pub inline fn call_pred_safe(
     nx: ?[*]const u64,
     out_ok: *u32,
 ) c_int {
-    assert(ctx.jp.lanes >= 1 and ctx.jp.lanes <= 8);
+    assert(ctx.jp.lanes >= 1);
+    assert(ctx.jp.lanes <= 8);
     assert(ctx.ath <= 1);
     const save_lm = ctx.lm;
     const save_ath = ctx.ath;
@@ -67,7 +68,8 @@ pub inline fn call_pred_safe(
 
 /// Checks `dom_fn` on a table miss: 1=ok, -2=bail.
 fn check_miss_dom(comptime L: usize, ctx: *ExecCtx, k: *const [L]u64) c_int {
-    assert((k[L - 1] & topk) == 0 and ctx.jp.lanes == L);
+    assert((k[L - 1] & topk) == 0);
+    assert(ctx.jp.lanes == L);
     assert(ctx.jp.dom_fn != null);
     var ok: u32 = 0;
     if (call_pred_safe(ctx, ctx.jp.dom_fn.?, k, null, &ok) != 0 or ok == 0) return -2;
@@ -77,7 +79,8 @@ fn check_miss_dom(comptime L: usize, ctx: *ExecCtx, k: *const [L]u64) c_int {
 /// Control word that beat us when claiming empty slot `e` for `k`, or null when this thread
 /// published `k`: one-lane keys claim with the tag itself, wider keys park `busyk` first.
 inline fn tab_claim(comptime L: usize, e: [*]u64, k: *const [L]u64, tag: u64) ?u64 {
-    assert((k[L - 1] & topk) == 0 and tag == (k[L - 1] | topk));
+    assert((k[L - 1] & topk) == 0);
+    assert(tag == (k[L - 1] | topk));
     const want = if (L == 1) tag else busyk;
     if (@cmpxchgStrong(u64, &e[L - 1], emptyk, want, .acq_rel, .acquire)) |prev| {
         assert(prev != emptyk);
@@ -98,7 +101,8 @@ inline fn tab_key_eq(
     k: *const [L]u64,
     ctl: u64,
 ) bool {
-    assert((k[L - 1] & topk) == 0 and ctl == (k[L - 1] | topk));
+    assert((k[L - 1] & topk) == 0);
+    assert(ctl == (k[L - 1] | topk));
     var eq = true;
     inline for (0..L - 1) |i| {
         const word = if (atomic) @atomicLoad(u64, &e[i], .monotonic) else e[i];
@@ -126,7 +130,8 @@ fn tab_insert(
     const tag = k[L - 1] | topk;
     var slot = h & mask;
     var dom_ok = false;
-    assert(mask > 0 and (k[L - 1] & topk) == 0);
+    assert(mask > 0);
+    assert((k[L - 1] & topk) == 0);
     assert(std.math.isPowerOfTwo(mask + 1));
     var p: u64 = 0;
     while (p <= mask) : (p += 1) {
@@ -241,7 +246,8 @@ fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
     const has_impl = jp.impl_fns.len > 0;
     const has_sym = jp.sym != null;
     const pend_n = ctx.pend_tail -% ctx.pend_head;
-    assert(count <= pend_n and pend_n <= ring_cap);
+    assert(count <= pend_n);
+    assert(pend_n <= ring_cap);
     var done: u32 = 0;
     while (done < count) : (done += 1) {
         const idx = ctx.pend_head & ring_mask;
@@ -347,7 +353,8 @@ fn check_filtered_cand(comptime L: usize, ctx: *ExecCtx, nx: [*]const u64, im: u
 }
 
 inline fn lanes_eql(comptime L: usize, a: [*]const u64, b: [*]const u64) bool {
-    comptime assert(L >= 1 and L <= 8);
+    comptime assert(L >= 1);
+    comptime assert(L <= 8);
     assert(@intFromPtr(a) % @alignOf(u64) == 0);
     assert(@intFromPtr(b) % @alignOf(u64) == 0);
     inline for (0..L) |i| {

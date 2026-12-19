@@ -2,12 +2,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const smt = @import("smt.zig");
+const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const smt = @import("smt.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
@@ -32,7 +32,7 @@ pub fn active_def_override(
 }
 
 pub fn push_bind_entry(
-    comptime T: type,
+    T: type,
     gpa: Allocator,
     list: *std.ArrayList(T),
     b: T,
@@ -45,7 +45,7 @@ pub fn push_bind_entry(
 }
 
 pub fn lookup_bind_entry(
-    comptime T: type,
+    T: type,
     items: []const T,
     head: u32,
     name: StrId,
@@ -210,7 +210,8 @@ pub const Frame = struct {
     /// Copy of this frame with scratch slots `a`, `b` and `c` set.
     pub fn abc(f: Frame, a: u32, b: u32, c: u32) Frame {
         assert(f.kind != .eval_node);
-        assert(f.a == 0 and f.b == 0);
+        assert(f.a == 0);
+        assert(f.b == 0);
         assert(f.c == 0);
         var out = f;
         out.a = a;

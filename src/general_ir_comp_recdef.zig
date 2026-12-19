@@ -534,7 +534,8 @@ pub fn finish_rec_def(
 pub fn compile_rec_fcn_def(self: *Compiler, idx: usize) error{OutOfMemory}!void {
     assert(idx < self.rec_defs.items.len);
     const rd = self.rec_defs.items[idx];
-    assert(rd.kind == .rec_fcn and rd.arity >= 1);
+    assert(rd.kind == .rec_fcn);
+    assert(rd.arity >= 1);
     assert(rd.arity <= 4);
     const mark = self.env.mark_scratch();
     const fd = self.env.node(rd.node).fcn_def;

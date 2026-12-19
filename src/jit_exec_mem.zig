@@ -1,7 +1,7 @@
 //! Executable-memory mapping and instruction-cache maintenance shared by all native JIT backends
 //! (`jit_a64`, `jit_x64`, `gpu_jit_a64`, `gpu_jit_x64`).
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 
 pub const page_size: usize = std.heap.page_size_min;

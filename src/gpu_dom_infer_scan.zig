@@ -6,8 +6,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const lower = @import("gpu_lower.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const Id = value.ValueId;
@@ -70,7 +70,7 @@ pub const ExtraBounds = struct {
 };
 
 /// Forwards `error.OutOfMemory` and maps a `Bail` to `fallback` (shape not statically known).
-pub fn oom_or(comptime T: type, err: Err, fallback: T) Allocator.Error!T {
+pub fn oom_or(T: type, err: Err, fallback: T) Allocator.Error!T {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Bail => fallback,
@@ -84,7 +84,8 @@ pub fn var_needs_seq_cap(pool: *const DomPool, v: VarLayoutInfo) bool {
 }
 
 pub fn has_unresolved(pool: *const DomPool, vars: []const VarLayoutInfo) bool {
-    assert(vars.len > 0 and vars.len <= 64);
+    assert(vars.len > 0);
+    assert(vars.len <= 64);
     var missing: u32 = 0;
     for (vars) |v| {
         if (v.dom == none or var_needs_seq_cap(pool, v)) missing += 1;
@@ -94,7 +95,8 @@ pub fn has_unresolved(pool: *const DomPool, vars: []const VarLayoutInfo) bool {
 }
 
 pub fn known_static_bits(pool: *const DomPool, vars: []const VarLayoutInfo) u32 {
-    assert(vars.len > 0 and vars.len <= 64);
+    assert(vars.len > 0);
+    assert(vars.len <= 64);
     var total: u32 = 0;
     for (vars) |v| {
         if (v.dom != none) total +|= pool.min_dom_bits(v.dom, v.seq_cap);
@@ -128,7 +130,8 @@ fn scan_extra_type_ok(
     vars: []VarLayoutInfo,
     extra: *ExtraBounds,
 ) Err!void {
-    assert(vars.len > 0 and vars.len <= 64);
+    assert(vars.len > 0);
+    assert(vars.len <= 64);
     assert(vars.len == ctx.env.var_count());
     const root = (try lower.unconfigured_type_ok(ctx)) orelse return;
     var before: [64]DomId = undefined;
@@ -239,7 +242,8 @@ fn step_extra_card_eq(
     }
     const vi = vi_opt orelse return;
     const hi = hi_opt orelse return;
-    assert(vi < vars.len and hi >= 0);
+    assert(vi < vars.len);
+    assert(hi >= 0);
     vars[vi].int_lo = @max(vars[vi].int_lo, 0);
     vars[vi].int_hi = @min(vars[vi].int_hi, hi);
 }
@@ -251,7 +255,8 @@ pub fn materialize_bounded_ints(
     init_rows: []const Id,
 ) Err!void {
     const nvars = vars.len;
-    assert(nvars > 0 and init_rows.len % nvars == 0);
+    assert(nvars > 0);
+    assert(init_rows.len % nvars == 0);
     const n_init = init_rows.len / nvars;
     const p = &ctx.env.pool;
     for (vars, 0..) |*v, vi| {

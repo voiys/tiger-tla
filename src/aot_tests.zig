@@ -134,7 +134,8 @@ test "aot declines options it does not reproduce" {
 
 fn expect_jit_decline(io: std.Io, tla: []const u8, cfg_text: []const u8, needle: []const u8) !void {
     assert(needle.len > 0);
-    assert(tla.len > 0 and cfg_text.len > 0);
+    assert(tla.len > 0);
+    assert(cfg_text.len > 0);
     const gpa = testing.allocator;
     var loaded: gpu_ir.LoadedEnv = undefined;
     try loaded.load_buffers(gpa, io, tla, cfg_text);

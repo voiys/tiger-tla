@@ -51,7 +51,8 @@ pub const MetalBuffers = struct {
 
     /// Byte size of the visited "primary" buffer: dense bitmap words or hash tags/keys.
     pub fn primary_bytes(prog: *const GpuProgram, mode: VisitedMode, table_pow2: u6) usize {
-        assert(table_pow2 >= 8 and table_pow2 <= max_metal_table_pow2);
+        assert(table_pow2 >= 8);
+        assert(table_pow2 <= max_metal_table_pow2);
         assert(mode == .hash or gpu_ir.dense_visited_eligible(prog));
         if (mode == .dense_bitmap) return gpu_ir.dense_visited_words(prog.total_bits) * 4;
         return (@as(usize, 1) << table_pow2) * 4;
@@ -66,7 +67,8 @@ pub const MetalBuffers = struct {
     }
 
     pub fn visited_bytes(self: *const MetalBuffers, prog: *const GpuProgram) u64 {
-        assert(self.table_pow2 >= 8 and self.table_pow2 <= max_metal_table_pow2);
+        assert(self.table_pow2 >= 8);
+        assert(self.table_pow2 <= max_metal_table_pow2);
         const wb = word_bytes(prog.word_kind);
         const tcap: usize = @as(usize, 1) << self.table_pow2;
         const exact_slots = prog.hash_layout.strategy == .exact_u32;
@@ -75,7 +77,8 @@ pub const MetalBuffers = struct {
         else
             tcap * wb;
         const pbytes = primary_bytes(prog, self.mode, self.table_pow2);
-        assert(pbytes > 0 and slots_bytes > 0);
+        assert(pbytes > 0);
+        assert(slots_bytes > 0);
         return @intCast(pbytes + slots_bytes);
     }
 
@@ -86,8 +89,10 @@ pub const MetalBuffers = struct {
         table_pow2: u6,
         frontier_cap: u32,
     ) MetalError!MetalBuffers {
-        assert(table_pow2 >= 8 and table_pow2 <= max_metal_table_pow2);
-        assert(frontier_cap >= 1024 and frontier_cap <= max_metal_frontier_cap);
+        assert(table_pow2 >= 8);
+        assert(table_pow2 <= max_metal_table_pow2);
+        assert(frontier_cap >= 1024);
+        assert(frontier_cap <= max_metal_frontier_cap);
         const wb = word_bytes(prog.word_kind);
         const tcap: usize = @as(usize, 1) << table_pow2;
         const exact_slots = prog.hash_layout.strategy == .exact_u32;
@@ -160,7 +165,8 @@ pub const MetalBuffers = struct {
         new_pow2: u6,
         expected_keys: u64,
     ) MetalError!void {
-        assert(new_pow2 > self.table_pow2 and new_pow2 <= max_metal_table_pow2);
+        assert(new_pow2 > self.table_pow2);
+        assert(new_pow2 <= max_metal_table_pow2);
         assert(self.mode == .hash);
         const wb = word_bytes(prog.word_kind);
         const is_exact_u32 = prog.hash_layout.strategy == .exact_u32;
@@ -212,8 +218,10 @@ pub const MetalBuffers = struct {
         load_num: u64,
         max_pow: u6,
     ) MetalError!bool {
-        assert(load_num >= 1 and load_num < 10);
-        assert(self.table_pow2 <= max_pow and occupied <= projected);
+        assert(load_num >= 1);
+        assert(load_num < 10);
+        assert(self.table_pow2 <= max_pow);
+        assert(occupied <= projected);
         if (self.mode == .dense_bitmap) return false;
         var target = self.table_pow2;
         while (projected * 10 >= (@as(u64, 1) << target) * load_num and target < max_pow) {
@@ -234,8 +242,10 @@ pub const MetalBuffers = struct {
         out_len: u32,
         new_cap: u32,
     ) MetalError!void {
-        assert(new_cap > self.frontier_cap and new_cap <= max_metal_frontier_cap);
-        assert(in_len <= self.frontier_cap and out_len <= self.frontier_cap);
+        assert(new_cap > self.frontier_cap);
+        assert(new_cap <= max_metal_frontier_cap);
+        assert(in_len <= self.frontier_cap);
+        assert(out_len <= self.frontier_cap);
         const wb = word_bytes(prog.word_kind);
         const new_fa = try alloc_one(ctx, @as(usize, new_cap) * wb);
         errdefer MetalBridge.ttla_metal_buf_free(new_fa);
@@ -277,7 +287,8 @@ pub const WideCommitBufs = struct {
     chunk: u32 = max_metal_frontier_cap,
 
     pub fn init(ctx: *MetalCtx, prog: *const GpuProgram, cap: u32) MetalError!WideCommitBufs {
-        assert(cap >= 1024 and cap <= max_metal_frontier_cap);
+        assert(cap >= 1024);
+        assert(cap <= max_metal_frontier_cap);
         assert(prog.hash_layout.strategy != .exact_u32);
         const wb = word_bytes(prog.word_kind);
         const cand = try MetalBuffers.alloc_one(ctx, @as(usize, cap) * wb);
@@ -307,7 +318,8 @@ pub const WideCommitBufs = struct {
     }
 
     pub fn deinit(self: *WideCommitBufs) void {
-        assert(self.cap >= 1024 and self.cap <= max_metal_frontier_cap);
+        assert(self.cap >= 1024);
+        assert(self.cap <= max_metal_frontier_cap);
         assert(MetalBridge.ttla_metal_buf_contents(self.cand) != null);
         MetalBridge.ttla_metal_buf_free(self.indirect);
         MetalBridge.ttla_metal_buf_free(self.residual_count);
@@ -324,7 +336,8 @@ pub const WideCommitBufs = struct {
         prog: *const GpuProgram,
         new_cap: u32,
     ) MetalError!void {
-        assert(new_cap > self.cap and new_cap <= max_metal_frontier_cap);
+        assert(new_cap > self.cap);
+        assert(new_cap <= max_metal_frontier_cap);
         assert(prog.hash_layout.strategy != .exact_u32);
         const wb = word_bytes(prog.word_kind);
         const cand = try MetalBuffers.alloc_one(ctx, @as(usize, new_cap) * wb);
@@ -348,7 +361,8 @@ pub const WideCommitBufs = struct {
 };
 
 pub fn table_load_num(table_pow2: u6) u64 {
-    assert(table_pow2 >= 8 and table_pow2 <= max_metal_table_pow2);
+    assert(table_pow2 >= 8);
+    assert(table_pow2 <= max_metal_table_pow2);
     const num: u64 = if (table_pow2 >= 23) 7 else 5;
     assert(num == 5 or num == 7);
     return num;
@@ -366,7 +380,8 @@ pub fn maybe_grow_buffers(
     max_pow: u6,
     table_resizes: *u32,
 ) MetalError!void {
-    assert(bufs.table_pow2 >= 8 and bufs.table_pow2 <= max_pow);
+    assert(bufs.table_pow2 >= 8);
+    assert(bufs.table_pow2 <= max_pow);
     assert(flen <= bufs.frontier_cap);
     const load_num = table_load_num(bufs.table_pow2);
     if (try bufs.grow_for_load(ctx, prog, distinct, distinct, load_num, max_pow)) {
@@ -390,7 +405,7 @@ pub fn maybe_grow_buffers(
     }
 }
 
-pub fn buf_as(comptime T: type, b: *MetalBuf) T {
+pub fn buf_as(T: type, b: *MetalBuf) T {
     const raw = MetalBridge.ttla_metal_buf_contents(b);
     assert(raw != null);
     assert(@typeInfo(T) == .pointer);

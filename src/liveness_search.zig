@@ -286,7 +286,7 @@ pub const Search = struct {
 
     inline fn tarjan_open(
         self: *Search,
-        comptime Adapter: type,
+        Adapter: type,
         n: u32,
     ) Error!void {
         const st = Adapter.state(self);
@@ -304,7 +304,7 @@ pub const Search = struct {
 
     pub fn tarjan_visit(
         self: *Search,
-        comptime Adapter: type,
+        Adapter: type,
         root: u32,
         gen: u32,
     ) Error!Adapter.Result {

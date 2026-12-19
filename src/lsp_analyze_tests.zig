@@ -1,7 +1,7 @@
 //! Unit tests for `lsp_analyze.zig`.
-const std = @import("std");
 const lsp_an = @import("lsp_analyze.zig");
 const lsp_catalog = @import("lsp_catalog.zig");
+const std = @import("std");
 
 const testing = std.testing;
 const DocAnalysis = lsp_an.DocAnalysis;

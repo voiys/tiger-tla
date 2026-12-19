@@ -1,14 +1,14 @@
 //! Parallel BFS worker pool: thread gates, level tasks and chunked commits.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const intern = @import("intern.zig");
-const packed_row = @import("packed_row.zig");
-const spin_barrier = @import("spin_barrier.zig");
 const disk_store = @import("disk_store.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
+const intern = @import("intern.zig");
+const packed_row = @import("packed_row.zig");
+const spin_barrier = @import("spin_barrier.zig");
+const value = @import("value.zig");
 const invalid = intern.invalid_id;
 const no_parent = fpset_mod.no_parent;
 const max_general_workers = fpset_mod.max_general_workers;
@@ -18,8 +18,8 @@ const AtomicLevelSet = frontier_mod.AtomicLevelSet;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_worker = @import("general_bfs_worker.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const ChunkMeta = gb_common.ChunkMeta;
 const PoolTask = gb_common.PoolTask;

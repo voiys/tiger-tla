@@ -1,7 +1,7 @@
 //! Iterative statement parser. TLA+ expressions are preserved as token spans.
-const std = @import("std");
-const lx = @import("lexer.zig");
 const ast = @import("ast.zig");
+const lx = @import("lexer.zig");
+const std = @import("std");
 const assert = std.debug.assert;
 const eq = std.mem.eql;
 const Error = lx.Error;

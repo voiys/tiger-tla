@@ -423,7 +423,8 @@ const ControlHandleV1 = struct {
 };
 
 fn map_api_error_v1(err: api.Error) i32 {
-    comptime assert(v1_invalid < 0 and v1_busy < 0);
+    comptime assert(v1_invalid < 0);
+    comptime assert(v1_busy < 0);
     const code: i32 = switch (err) {
         error.OutOfMemory => v1_oom,
         error.Unsupported => v1_unsupported,
@@ -873,7 +874,8 @@ export fn tiger_tla_session_finish_v1(
 }
 
 export fn tiger_tla_session_reset_v1(session_ptr: ?*TigerTlaSessionV1) i32 {
-    comptime assert(v1_ok == 0 and v1_busy < 0);
+    comptime assert(v1_ok == 0);
+    comptime assert(v1_busy < 0);
     const raw_sess = session_ptr orelse return v1_invalid;
     const sess: *api.TraceSession = @ptrCast(raw_sess);
     sess.reset() catch |err| return map_api_error_v1(err);

@@ -11,8 +11,8 @@ const invalid = intern.invalid_id;
 const value = @import("value.zig");
 const ValueId = value.ValueId;
 const none = value.none;
-const stdlib = @import("stdlib.zig");
 const eval = @import("eval.zig");
+const stdlib = @import("stdlib.zig");
 const ModelEnv = eval.ModelEnv;
 const ir_types = @import("general_ir_types.zig");
 const invalid_pc = ir_types.invalid_pc;
@@ -491,7 +491,7 @@ pub fn emit(self: *Compiler, inst: Inst, span: NodeId) error{OutOfMemory}!u32 {
 
 pub fn intern_u16_key(
     self: *Compiler,
-    comptime T: type,
+    T: type,
     list: *std.ArrayList(T),
     val: T,
 ) error{OutOfMemory}!?u16 {

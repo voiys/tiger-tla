@@ -129,8 +129,10 @@ fn svg_inner_text(p: *ValuePool, text_v: ValueId, out: *std.ArrayList(u8)) Error
 }
 
 fn point(p: *ValuePool, x: i64, y: i64) Error!ValueId {
-    assert(x >= std.math.minInt(i32) and x <= std.math.maxInt(i32));
-    assert(y >= std.math.minInt(i32) and y <= std.math.maxInt(i32));
+    assert(x >= std.math.minInt(i32));
+    assert(x <= std.math.maxInt(i32));
+    assert(y >= std.math.minInt(i32));
+    assert(y <= std.math.maxInt(i32));
     const vals = [_]ValueId{ try p.mk_int(x), try p.mk_int(y) };
     return record(p, &.{ "x", "y" }, &vals);
 }
@@ -142,7 +144,8 @@ fn java_int(d: f64) i64 {
     const lo: f64 = std.math.minInt(i32);
     const hi: f64 = std.math.maxInt(i32);
     const r: i64 = @intFromFloat(@trunc(std.math.clamp(d, lo, hi)));
-    assert(r >= std.math.minInt(i32) and r <= std.math.maxInt(i32));
+    assert(r >= std.math.minInt(i32));
+    assert(r <= std.math.maxInt(i32));
     return r;
 }
 
@@ -156,14 +159,17 @@ pub fn node_of_ring_network(p: *ValuePool, args: []const ValueId) Error!ValueId 
     const angle = (2.0 * std.math.pi / v[4]) * v[3];
     const x = java_int(v[0] + v[2] * @cos(angle));
     const y = java_int(v[1] + v[2] * @sin(angle));
-    assert(x >= std.math.minInt(i32) and y >= std.math.minInt(i32));
+    assert(x >= std.math.minInt(i32));
+    assert(y >= std.math.minInt(i32));
     return point(p, x, y);
 }
 
 /// `PointOnLine(from, to, segment)`: `from + (to - from) / segment`, per coordinate.
 pub fn point_on_line(p: *ValuePool, from: ValueId, to: ValueId, seg: ValueId) Error!ValueId {
     const op = "PointOnLine";
-    assert(from != none and to != none and seg != none);
+    assert(from != none);
+    assert(to != none);
+    assert(seg != none);
     assert(p.consistent());
     const fx: f64 = @floatFromInt(try int_field(p, from, "x", op));
     const fy: f64 = @floatFromInt(try int_field(p, from, "y", op));
@@ -184,7 +190,10 @@ const Graph = struct {
 
     fn deinit(self: *Graph, gpa: std.mem.Allocator) void {
         assert(self.arcs.items.len <= std.math.maxInt(u32));
-        for (self.arcs.items) |arc| assert(arc[0] < self.n and arc[1] < self.n);
+        for (self.arcs.items) |arc| {
+            assert(arc[0] < self.n);
+            assert(arc[1] < self.n);
+        }
         self.arcs.deinit(gpa);
     }
 };
@@ -200,7 +209,8 @@ fn graph_kind(id: Fn) []const u8 {
 }
 
 pub fn compatible_tag(p: *const ValuePool, a: ValueId, b: ValueId) bool {
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     assert(p.consistent());
     return p.tag(a) == p.tag(b) or (p.is_set(a) and p.is_set(b)) or
         (p.is_fcn_like(a) and p.is_fcn_like(b));
@@ -309,7 +319,8 @@ pub fn strongly_connected(p: *ValuePool, gv: ValueId) Error!ValueId {
     defer p.gpa.free(seen);
     if (try reach(p.gpa, &g, 0, false, seen) != g.n) return p.mk_bool(false);
     const back = try reach(p.gpa, &g, 0, true, seen);
-    assert(back >= 1 and back <= g.n);
+    assert(back >= 1);
+    assert(back <= g.n);
     return p.mk_bool(back == g.n);
 }
 

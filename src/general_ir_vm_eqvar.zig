@@ -5,9 +5,9 @@ const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
-const stdlib = @import("stdlib.zig");
-const packed_row = @import("packed_row.zig");
 const ir_types = @import("general_ir_types.zig");
+const packed_row = @import("packed_row.zig");
+const stdlib = @import("stdlib.zig");
 const invalid_u16 = ir_types.invalid_u16;
 const Op = ir_types.Op;
 const Inst = ir_types.Inst;
@@ -348,7 +348,8 @@ pub fn eq_fcn_except1_inplace(
     k: u32,
     tgt: Except1Target,
 ) error{OutOfMemory}!?bool {
-    assert(lhs_val != none and base_val != none);
+    assert(lhs_val != none);
+    assert(base_val != none);
     assert(tgt != .eval_failed);
     const bt = pool.tag(base_val);
     if (pool.tag(lhs_val) != bt) return null;

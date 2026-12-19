@@ -284,7 +284,8 @@ fn format_prove_outcome(
     const base = try pr.format_json(gpa);
     if (!spec.inferred_cfg) return .{ .payload = base, .is_error = false };
     defer gpa.free(base);
-    assert(base.len >= 2 and base[base.len - 1] == '}');
+    assert(base.len >= 2);
+    assert(base[base.len - 1] == '}');
     var aw: std.Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
     const w = &aw.writer;

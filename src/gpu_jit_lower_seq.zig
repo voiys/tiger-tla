@@ -3,11 +3,11 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
-const jrt = @import("gpu_jit_rt.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
+const jrt = @import("gpu_jit_rt.zig");
 
 const Error = common.Error;
 const GpuOp = gpu_ir.GpuOp;
@@ -16,7 +16,7 @@ const max_stack = common.max_stack;
 /// Constant 1-based `seq[idx_v]`: bounds-checks the length field, then reads element `idx_v`
 /// directly. False (nothing emitted) when the index or element offset is out of range.
 pub fn try_emit_const_seq_index(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     r: ir.SequenceRead,
@@ -47,7 +47,7 @@ pub fn try_emit_const_seq_index(
 }
 
 pub fn emit_src_ptr(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     src: ir.StateSource,
@@ -69,7 +69,7 @@ pub fn emit_src_ptr(
     return 0;
 }
 
-pub fn emit_helper_op(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
+pub fn emit_helper_op(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
     assert(t.ops.len > 0);
     switch (op) {
@@ -112,7 +112,7 @@ pub fn emit_helper_op(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32)
 }
 
 fn emit_seq_len_head(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     r: ir.SequenceRead,
@@ -120,7 +120,8 @@ fn emit_seq_len_head(
     is_head: bool,
 ) Error!void {
     const M = C.mac;
-    assert(t.ops.len > 0 and h < max_stack);
+    assert(t.ops.len > 0);
+    assert(h < max_stack);
     const at = self.a.pos();
     if (r.layout >= self.prog.sequences.len) {
         t.cache_slot = .{ -1, -1 };
@@ -137,7 +138,7 @@ fn emit_seq_len_head(
     assert(self.a.pos() > at);
 }
 
-fn emit_seq_fcn_helper(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
+fn emit_seq_fcn_helper(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
     assert(t.ops.len > 0);
     switch (op) {

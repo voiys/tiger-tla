@@ -3,13 +3,13 @@
 //! (`*ModelEnv` / `*const ModelEnv`) so `eval_levels.zig` never imports `eval.zig`.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const stdlib = @import("stdlib.zig");
 const community = @import("community.zig");
-const mem_util = @import("mem_util.zig");
 const et = @import("eval_types.zig");
+const intern = @import("intern.zig");
+const mem_util = @import("mem_util.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 
 const StrId = intern.StrId;
 const NodeId = ast.NodeId;

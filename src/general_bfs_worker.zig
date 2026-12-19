@@ -1,12 +1,12 @@
 //! Per-thread BFS worker state for parallel level expansion.
-const std = @import("std");
-const value = @import("value.zig");
+const disk_store = @import("disk_store.zig");
 const eval = @import("eval.zig");
+const dispatch_mod = @import("general_bfs_dispatch.zig");
+const frontier_mod = @import("general_bfs_frontier.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
-const disk_store = @import("disk_store.zig");
-const frontier_mod = @import("general_bfs_frontier.zig");
-const dispatch_mod = @import("general_bfs_dispatch.zig");
+const std = @import("std");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
 const Pred = eval.Pred;

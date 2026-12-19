@@ -1,8 +1,8 @@
 //! Shared generation-based spin/futex barrier for parallel BFS engines (`aot` and
 //! `general_bfs`).
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 
 const is_wasm = builtin.target.cpu.arch == .wasm32;

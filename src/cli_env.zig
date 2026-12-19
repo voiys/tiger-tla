@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const tiger_tla = @import("tiger_tla_internal");
 const localtime = @import("localtime.zig");
+const tiger_tla = @import("tiger_tla_internal");
 const types = tiger_tla.types;
 
 // ---- engine hook ----

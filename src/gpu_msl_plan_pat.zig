@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const WordKind = gpu_ir.WordKind;
 const GpuProgram = gpu_ir.GpuProgram;
 const GpuFastPred = gpu_ir.GpuFastPred;
@@ -86,7 +86,8 @@ pub fn collect_partners(
     out: *[max_pat_opt]MaskPat,
     out_len: *usize,
 ) bool {
-    assert(pats.len <= max_pat_opt and out_len.* <= max_pat_opt);
+    assert(pats.len <= max_pat_opt);
+    assert(out_len.* <= max_pat_opt);
     assert(seeds.len > 0);
     for (seeds) |s| {
         for (pats) |p| {
@@ -139,7 +140,8 @@ pub fn verify_bipartite(
     b_set: []const MaskPat,
 ) bool {
     assert(pats.len <= max_pat_opt);
-    assert(a_set.len >= 2 and b_set.len >= 2);
+    assert(a_set.len >= 2);
+    assert(b_set.len >= 2);
     var covered: [max_pat_opt]bool = @splat(false);
     for (a_set) |a| {
         for (b_set) |b| {
@@ -170,7 +172,8 @@ pub fn verify_bipartite(
 pub fn try_swar_lane_disj(kind: WordKind, pats: []const MaskPat) ?SwarDisj {
     assert(pats.len > 0);
     const lanes = gpu_ir.kind_lanes(kind);
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     var res: SwarDisj = .{
         .width = 0,
         .lane_lo = @splat(0),

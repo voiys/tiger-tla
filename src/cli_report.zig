@@ -1,7 +1,7 @@
 //! TLC-compatible text report writer for check results.
 
-const std = @import("std");
 const build_options = @import("build_options");
+const std = @import("std");
 const assert = std.debug.assert;
 const tiger_tla = @import("tiger_tla_internal");
 const types = tiger_tla.types;

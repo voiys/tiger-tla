@@ -1,11 +1,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const mem_util = @import("mem_util.zig");
 const disk_store_format = @import("disk_store_format.zig");
 const disk_store_fp_run = @import("disk_store_fp_run.zig");
 const disk_store_fp_util = @import("disk_store_fp_util.zig");
 const disk_store_io = @import("disk_store_io.zig");
+const mem_util = @import("mem_util.zig");
+const value = @import("value.zig");
 
 const Cursor = disk_store_format.Cursor;
 const StoreError = disk_store_format.StoreError;
@@ -158,7 +158,8 @@ pub const DiskFpStore = struct {
         run: *const FpRunMeta,
         cidx: u32,
     ) StoreError!*const FpCacheSlot {
-        assert(part < fp_num_partitions and run.count > 0);
+        assert(part < fp_num_partitions);
+        assert(run.count > 0);
         const si = self.cache_index(part, run.gen, cidx);
         const sl = &self.cache[si];
         if (sl.valid and sl.part == part and sl.gen == run.gen and sl.chunk_idx == cidx) {
@@ -246,7 +247,8 @@ pub const DiskFpStore = struct {
         hits: []bool,
         scratch: *LookupScratch,
     ) StoreError!void {
-        assert(run.count > 0 and sorted_queries.len > 0);
+        assert(run.count > 0);
+        assert(sorted_queries.len > 0);
         var nb: [32]u8 = undefined;
         const full = try join_path(gpa, self.dir_path, fp_run_filename(&nb, part_id, run.gen));
         defer gpa.free(full);
@@ -343,7 +345,8 @@ pub const DiskFpStore = struct {
         sorted_in: []const value.Fp128,
         obsolete: *std.ArrayList(ObsoleteRun),
     ) StoreError!void {
-        assert(part_id < fp_num_partitions and sorted_in.len > 0);
+        assert(part_id < fp_num_partitions);
+        assert(sorted_in.len > 0);
         const part = &self.parts[part_id];
         for (sorted_in) |fp| bloom_set(part.bloom, fp, self.bloom_bit_mask);
         var target: usize = 0;
@@ -415,7 +418,8 @@ pub const DiskFpStore = struct {
         dir_path: []const u8,
         file_name: []const u8,
     ) StoreError!void {
-        assert(dir_path.len > 0 and file_name.len > 0);
+        assert(dir_path.len > 0);
+        assert(file_name.len > 0);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         var run_count: u32 = 0;
@@ -512,7 +516,8 @@ pub const DiskFpStore = struct {
         budget: FpBudget,
         pin_loaded: bool,
     ) StoreError!DiskFpStore {
-        assert(manifest_dir.len > 0 and manifest_name.len > 0);
+        assert(manifest_dir.len > 0);
+        assert(manifest_name.len > 0);
         if (comptime is_wasm) return error.Unsupported;
         const io = io_opt orelse return error.Unsupported;
         const payload = try read_verified_file(gpa, io, manifest_dir, manifest_name, .fp_manifest);
@@ -593,7 +598,8 @@ pub const DiskFpStore = struct {
         want_min: value.Fp128,
         want_max: value.Fp128,
     ) StoreError!FpRunMeta {
-        assert(part_id < fp_num_partitions and want_count > 0);
+        assert(part_id < fp_num_partitions);
+        assert(want_count > 0);
         var rd = try FpRunReader.init(gpa, self.io, self.dir_path, part_id, gen);
         defer rd.deinit(gpa);
         var mins: std.ArrayList(value.Fp128) = .empty;

@@ -1,9 +1,9 @@
 //! Parity verdicts, the zero-jitter structural comparison and the WASM byte/import budget.
 
-const std = @import("std");
-const proc = @import("proc.zig");
 const models = @import("models.zig");
+const proc = @import("proc.zig");
 const report = @import("report.zig");
+const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ctx = proc.Ctx;
 const Json = proc.Json;

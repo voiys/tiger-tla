@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const rat = @import("smt_rat.zig");
 const smt = @import("smt.zig");
 const types = @import("smt_types.zig");
-const rat = @import("smt_rat.zig");
 
 const Solver = smt.Solver;
 const BoolVar = types.BoolVar;

@@ -128,7 +128,8 @@ fn row_in_list(
     n: u32,
     target: []const ValueId,
 ) OomError!bool {
-    assert(n > 0 and target.len == n);
+    assert(n > 0);
+    assert(target.len == n);
     assert(rows.len % n == 0);
     var off: usize = 0;
     while (off < rows.len) : (off += n) {
@@ -220,7 +221,8 @@ fn verify_action_prop_violated(
     cur: []const ValueId,
     res: *const types.CheckResult,
 ) OomError!bool {
-    assert(prev.len == env.var_count() and cur.len == env.var_count());
+    assert(prev.len == env.var_count());
+    assert(cur.len == env.var_count());
     assert(res.status == .action_property);
     const want = res.violated_name;
     for (env.implied_actions.items) |ap| {

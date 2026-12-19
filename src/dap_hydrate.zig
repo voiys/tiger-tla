@@ -1,21 +1,21 @@
 //! DAP session model hydration: trace replay rows, explorer init, and predicate locations.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
+const intern = @import("intern.zig");
 const parser = @import("parser.zig");
-const value = @import("value.zig");
 const trace_viz = @import("trace_viz.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 const promote_row = trace_viz.promote_row;
 const find_matching_row = trace_viz.find_matching_row;
 
 const ValueId = value.ValueId;
 const StrId = intern.StrId;
 const invalid = intern.invalid_id;
-const DapSession = @import("dap.zig").DapSession;
 const dap_types = @import("dap_types.zig");
 const dap_util = @import("dap_util.zig");
+const DapSession = @import("dap.zig").DapSession;
 const DebugStep = dap_types.DebugStep;
 const max_history_steps = dap_types.max_history_steps;
 const parse_line_number_from_loc = dap_util.parse_line_number_from_loc;

@@ -2,11 +2,11 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const smt = @import("smt.zig");
+const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const smt = @import("smt.zig");
+const value = @import("value.zig");
 
 const Frame = @import("symbolic_types.zig").Frame;
 const Lowerer = @import("symbolic_lower.zig").Lowerer;

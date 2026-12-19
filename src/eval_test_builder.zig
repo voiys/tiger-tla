@@ -1,8 +1,8 @@
 //! Hand-built `AstStore` module builder used by evaluator and BFS unit tests.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
+const intern = @import("intern.zig");
 
 const StrId = intern.StrId;
 const NodeId = ast.NodeId;

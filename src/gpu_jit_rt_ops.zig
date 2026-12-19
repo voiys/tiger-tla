@@ -22,42 +22,50 @@ const write_raw_field = rt_fields.write_raw_field;
 // =========================================================================
 
 pub fn jit_emit_cand_1(ctx: *ExecCtx, aid: u32, im: u64, mult: u64) callconv(.c) c_int {
-    assert(ctx.jp.lanes == 1 and aid < 1 << 24);
+    assert(ctx.jp.lanes == 1);
+    assert(aid < 1 << 24);
     return cand_lanes(1, false, ctx, aid, im, mult);
 }
 
 pub fn jit_emit_cand_2(ctx: *ExecCtx, aid: u32, im: u64, mult: u64) callconv(.c) c_int {
-    assert(ctx.jp.lanes == 2 and aid < 1 << 24);
+    assert(ctx.jp.lanes == 2);
+    assert(aid < 1 << 24);
     return cand_lanes(2, false, ctx, aid, im, mult);
 }
 
 pub fn jit_emit_cand_4(ctx: *ExecCtx, aid: u32, im: u64, mult: u64) callconv(.c) c_int {
-    assert(ctx.jp.lanes == 4 and aid < 1 << 24);
+    assert(ctx.jp.lanes == 4);
+    assert(aid < 1 << 24);
     return cand_lanes(4, false, ctx, aid, im, mult);
 }
 
 pub fn jit_emit_cand_8(ctx: *ExecCtx, aid: u32, im: u64, mult: u64) callconv(.c) c_int {
-    assert(ctx.jp.lanes == 8 and aid < 1 << 24);
+    assert(ctx.jp.lanes == 8);
+    assert(aid < 1 << 24);
     return cand_lanes(8, false, ctx, aid, im, mult);
 }
 
 pub fn jit_emit_cand_fast_1(ctx: *ExecCtx, aid: u32, im: u64, mult: u64) callconv(.c) c_int {
-    assert(ctx.jp.lanes == 1 and aid < 1 << 24);
+    assert(ctx.jp.lanes == 1);
+    assert(aid < 1 << 24);
     return cand_lanes(1, true, ctx, aid, im, mult);
 }
 
 pub fn jit_emit_cand_fast_2(ctx: *ExecCtx, aid: u32, im: u64, mult: u64) callconv(.c) c_int {
-    assert(ctx.jp.lanes == 2 and aid < 1 << 24);
+    assert(ctx.jp.lanes == 2);
+    assert(aid < 1 << 24);
     return cand_lanes(2, true, ctx, aid, im, mult);
 }
 
 pub fn jit_emit_cand_fast_4(ctx: *ExecCtx, aid: u32, im: u64, mult: u64) callconv(.c) c_int {
-    assert(ctx.jp.lanes == 4 and aid < 1 << 24);
+    assert(ctx.jp.lanes == 4);
+    assert(aid < 1 << 24);
     return cand_lanes(4, true, ctx, aid, im, mult);
 }
 
 pub fn jit_emit_cand_fast_8(ctx: *ExecCtx, aid: u32, im: u64, mult: u64) callconv(.c) c_int {
-    assert(ctx.jp.lanes == 8 and aid < 1 << 24);
+    assert(ctx.jp.lanes == 8);
+    assert(aid < 1 << 24);
     return cand_lanes(8, true, ctx, aid, im, mult);
 }
 
@@ -69,7 +77,8 @@ pub fn jit_int_in_slice(
     out: *u64,
 ) callconv(.c) c_int {
     const vals = ctx.jp.prog.values;
-    assert(start <= vals.len and len <= vals.len - start);
+    assert(start <= vals.len);
+    assert(len <= vals.len - start);
     const iv = as_int(v) orelse return 1;
     const enc = ir.int_value(iv);
     for (vals[start..][0..len]) |x| {
@@ -103,7 +112,8 @@ pub fn jit_int_mod(a: u64, b: u64, out: *u64) callconv(.c) c_int {
     const r32 = std.math.cast(i32, r) orelse return 1;
     out.* = ir.int_value(r32);
     assert(bi > 0);
-    assert(r32 >= 0 and r32 < bi);
+    assert(r32 >= 0);
+    assert(r32 < bi);
     return 0;
 }
 
@@ -115,7 +125,8 @@ pub fn jit_lut_lookup(
     out: *u64,
 ) callconv(.c) c_int {
     const vals = ctx.jp.prog.values;
-    assert(start <= vals.len and len <= vals.len - start);
+    assert(start <= vals.len);
+    assert(len <= vals.len - start);
     if (idx_v >= len) return 1;
     out.* = vals[start + @as(usize, @intCast(idx_v))];
     assert(idx_v < len);
@@ -125,7 +136,8 @@ pub fn jit_lut_lookup(
 pub fn jit_patch_bit_set_dyn(ctx: *ExecCtx, bit_v: u64) callconv(.c) c_int {
     const prog = ctx.jp.prog;
     const lanes: usize = ctx.jp.lanes;
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     if (bit_v >= prog.total_bits) return 1;
     const ln: usize = @intCast(bit_v >> 6);
     const bit: u64 = @as(u64, 1) << @as(u6, @truncate(bit_v));
@@ -145,7 +157,8 @@ pub fn jit_seq_index(
     out: *u64,
 ) callconv(.c) c_int {
     const seqs = ctx.jp.prog.sequences;
-    assert(ctx.jp.lanes >= 1 and ctx.jp.lanes <= 8);
+    assert(ctx.jp.lanes >= 1);
+    assert(ctx.jp.lanes <= 8);
     if (layout >= seqs.len) return 1;
     const seq = seqs[layout];
     const oa_opt: ?[*]const u64 = if (check_oa != 0) &ctx.oa else null;
@@ -169,7 +182,8 @@ pub fn jit_seq_tail(
     patch: u32,
 ) callconv(.c) c_int {
     const seqs = ctx.jp.prog.sequences;
-    assert(ctx.jp.lanes >= 1 and ctx.jp.lanes <= 8);
+    assert(ctx.jp.lanes >= 1);
+    assert(ctx.jp.lanes <= 8);
     if (from_layout >= seqs.len or to_layout >= seqs.len) return 1;
     const src = seqs[from_layout];
     const dst = seqs[to_layout];
@@ -207,7 +221,8 @@ pub fn jit_seq_append(
     flags: u32,
 ) callconv(.c) c_int {
     const seqs = ctx.jp.prog.sequences;
-    assert(ctx.jp.lanes >= 1 and ctx.jp.lanes <= 8);
+    assert(ctx.jp.lanes >= 1);
+    assert(ctx.jp.lanes <= 8);
     if (from_layout >= seqs.len or to_layout >= seqs.len) return 1;
     const src = seqs[from_layout];
     const dst = seqs[to_layout];
@@ -243,7 +258,8 @@ pub fn jit_seq_copy(
     patch: u32,
 ) callconv(.c) c_int {
     const seqs = ctx.jp.prog.sequences;
-    assert(ctx.jp.lanes >= 1 and ctx.jp.lanes <= 8);
+    assert(ctx.jp.lanes >= 1);
+    assert(ctx.jp.lanes <= 8);
     if (from_layout >= seqs.len or to_layout >= seqs.len) return 1;
     const src = seqs[from_layout];
     const dst = seqs[to_layout];
@@ -277,7 +293,8 @@ pub fn jit_fcn_index(
     out: *u64,
 ) callconv(.c) c_int {
     const prog = ctx.jp.prog;
-    assert(ctx.jp.lanes >= 1 and ctx.jp.lanes <= 8);
+    assert(ctx.jp.lanes >= 1);
+    assert(ctx.jp.lanes <= 8);
     const f = fcn_field_rt(prog, layout, key_v) orelse return 1;
     const oa_opt: ?[*]const u64 = if (check_oa != 0) &ctx.oa else null;
     const v = read_field_rt(prog, src_ptr, oa_opt, f) orelse return 1;
@@ -293,7 +310,8 @@ pub fn jit_except_update(
     val_v: u64,
 ) callconv(.c) c_int {
     const prog = ctx.jp.prog;
-    assert(ctx.jp.lanes >= 1 and ctx.jp.lanes <= 8);
+    assert(ctx.jp.lanes >= 1);
+    assert(ctx.jp.lanes <= 8);
     const f = fcn_field_rt(prog, layout, key_v) orelse return 1;
     const raw = encode_field(f, val_v) orelse return 1;
     if (!write_raw_field(prog, &ctx.os, &ctx.oa, f, raw, true)) return 1;

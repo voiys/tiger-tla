@@ -1,8 +1,8 @@
 //! Unit tests for `gpu_host_rt.zig`.
-const std = @import("std");
 const gpu_ir = @import("gpu_ir.zig");
 const gpu_lower = @import("gpu_lower.zig");
 const host_rt = @import("gpu_host_rt.zig");
+const std = @import("std");
 
 const WordVal = gpu_ir.WordVal;
 const HostRuntime = host_rt.HostRuntime;

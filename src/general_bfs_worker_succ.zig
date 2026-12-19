@@ -1,12 +1,12 @@
 //! Worker unpacked successor processing, POR and seen-set probes.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const intern = @import("intern.zig");
-const general_ir = @import("general_ir.zig");
-const packed_row = @import("packed_row.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
+const general_ir = @import("general_ir.zig");
+const intern = @import("intern.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const none = value.none;
 const invalid = intern.invalid_id;
@@ -14,8 +14,8 @@ const no_parent = fpset_mod.no_parent;
 const AtomicLevelSet = frontier_mod.AtomicLevelSet;
 
 const gb_checker = @import("general_bfs_checker.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_worker = @import("general_bfs_worker.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const FpSet128 = general_bfs.FpSet128;
 const GeneralWorker = gb_worker.GeneralWorker;
@@ -406,7 +406,8 @@ pub fn process_succ_level_set(
     succ_start: u32,
     key: Checker.StateKey,
 ) value.Error!bool {
-    assert(ls.active and s.len == self.n);
+    assert(ls.active);
+    assert(s.len == self.n);
     assert(t.len == self.n);
     assert((!ck.has_symmetry() or ck.direct_sym.active()));
     assert(self.env.view == null);

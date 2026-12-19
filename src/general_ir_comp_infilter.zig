@@ -152,7 +152,8 @@ pub fn try_compile_in_apply_filter(
     rhs0: NodeId,
     negate: bool,
 ) error{OutOfMemory}!bool {
-    assert(ti < self.tasks.items.len and elem_node != invalid);
+    assert(ti < self.tasks.items.len);
+    assert(elem_node != invalid);
     assert(rhs0 != invalid);
     const t = self.tasks.items[ti];
     assert(t.step == 0);

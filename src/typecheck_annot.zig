@@ -92,7 +92,8 @@ fn advance_char(ch: u8, line: *u32, col: *u32) void {
 }
 
 fn skip_tla_string(src: []const u8, pos: *usize, line: *u32, col: *u32) void {
-    assert(pos.* < src.len and src[pos.*] == '"');
+    assert(pos.* < src.len);
+    assert(src[pos.*] == '"');
     advance_char('"', line, col);
     pos.* += 1;
     while (pos.* < src.len) {
@@ -117,7 +118,9 @@ fn read_line_comment_group(
     col: *u32,
     chunks: *std.ArrayList(CommentChunk),
 ) !void {
-    assert(pos.* + 1 < src.len and src[pos.*] == '\\' and src[pos.* + 1] == '*');
+    assert(pos.* + 1 < src.len);
+    assert(src[pos.*] == '\\');
+    assert(src[pos.* + 1] == '*');
     const start_line = line.*;
     const start_col = col.*;
     var buf: std.ArrayList(u8) = .empty;
@@ -169,7 +172,9 @@ fn read_block_comment(
     col: *u32,
     chunks: *std.ArrayList(CommentChunk),
 ) !void {
-    assert(pos.* + 1 < src.len and src[pos.*] == '(' and src[pos.* + 1] == '*');
+    assert(pos.* + 1 < src.len);
+    assert(src[pos.*] == '(');
+    assert(src[pos.* + 1] == '*');
     const start_line = line.*;
     const start_col = col.*;
     pos.* += 2;

@@ -290,7 +290,8 @@ const SetDelAdd = struct { del_node: NodeId, add_node: NodeId };
 const SetBulkOp = struct { set_node: NodeId, is_del: bool };
 
 pub fn as_self_set_del_add(self: *Compiler, rhs: NodeId, vi: u32, env_id: u32, bl: u16) ?SetDelAdd {
-    assert(rhs != invalid and env_id < self.env.cells.items.len);
+    assert(rhs != invalid);
+    assert(env_id < self.env.cells.items.len);
     assert(vi < max_mask_vars);
     const op = self.as_self_bin_op(rhs, .cup) orelse return null;
     const del_n = self.as_self_set_del(op.args[0], vi, env_id, bl) orelse return null;
@@ -299,7 +300,8 @@ pub fn as_self_set_del_add(self: *Compiler, rhs: NodeId, vi: u32, env_id: u32, b
 }
 
 pub fn as_self_set_bulk(self: *Compiler, rhs: NodeId, vi: u32, env_id: u32, bl: u16) ?SetBulkOp {
-    assert(rhs != invalid and env_id < self.env.cells.items.len);
+    assert(rhs != invalid);
+    assert(env_id < self.env.cells.items.len);
     assert(vi < max_mask_vars);
     if (self.var_subset_univ[vi] == none) return null;
     const op = self.as_self_bin_op(rhs, null) orelse return null;

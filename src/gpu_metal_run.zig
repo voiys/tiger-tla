@@ -42,7 +42,8 @@ pub fn run_metal(
     err_out: ?*[]u8,
 ) MetalError!GpuRunResult {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    assert(cfg.initial_table_pow2 >= 4 and cfg.initial_table_pow2 <= cfg.max_table_pow2);
+    assert(cfg.initial_table_pow2 >= 4);
+    assert(cfg.initial_table_pow2 <= cfg.max_table_pow2);
     return run_metal_archive(gpa, prog, cfg, .from_env, err_out);
 }
 
@@ -55,7 +56,8 @@ pub fn run_metal_archive(
     err_out: ?*[]u8,
 ) MetalError!GpuRunResult {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    assert(cfg.initial_table_pow2 >= 4 and cfg.initial_table_pow2 <= cfg.max_table_pow2);
+    assert(cfg.initial_table_pow2 >= 4);
+    assert(cfg.initial_table_pow2 <= cfg.max_table_pow2);
     if (comptime !is_supported_platform) return error.MetalUnavailable;
     if (!is_available()) return error.MetalUnavailable;
     if (prog.symmetry != null or

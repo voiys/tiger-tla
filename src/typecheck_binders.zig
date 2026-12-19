@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
+const intern = @import("intern.zig");
 const StrId = intern.StrId;
 const NodeId = ast.NodeId;
 const DefId = ast.DefId;

@@ -90,7 +90,8 @@ pub fn cc(c: Cond) Cc {
 fn Rrr(comptime op: anytype) type {
     return struct {
         pub fn emit(a: *Asm, d: Reg, l: Reg, r: Reg) Error!void {
-            assert(d != .sp_zr and l != .sp_zr);
+            assert(d != .sp_zr);
+            assert(l != .sp_zr);
             const at = a.pos();
             try op(a, d, l, r);
             assert(a.pos() == at + 4);
@@ -101,7 +102,8 @@ fn Rrr(comptime op: anytype) type {
 fn Rr(comptime op: anytype) type {
     return struct {
         pub fn emit(a: *Asm, d: Reg, s: Reg) Error!void {
-            assert(d != .sp_zr and s != .sp_zr);
+            assert(d != .sp_zr);
+            assert(s != .sp_zr);
             const at = a.pos();
             try op(a, d, s);
             assert(a.pos() == at + 4);
@@ -109,10 +111,11 @@ fn Rr(comptime op: anytype) type {
     };
 }
 
-fn Rri(comptime op: anytype, comptime Imm: type) type {
+fn Rri(comptime op: anytype, Imm: type) type {
     return struct {
         pub fn emit(a: *Asm, d: Reg, s: Reg, imm: Imm) Error!void {
-            assert(d != .sp_zr and s != .sp_zr);
+            assert(d != .sp_zr);
+            assert(s != .sp_zr);
             const at = a.pos();
             try op(a, d, s, imm);
             assert(a.pos() == at + 4);
@@ -123,7 +126,8 @@ fn Rri(comptime op: anytype, comptime Imm: type) type {
 fn Ld(comptime op: anytype) type {
     return struct {
         pub fn emit(a: *Asm, dst: Reg, base: Reg, disp: i32) Error!void {
-            assert(disp >= 0 and base != .x17);
+            assert(disp >= 0);
+            assert(base != .x17);
             assert(dst != .sp_zr);
             const at = a.pos();
             try op(a, dst, base, disp);
@@ -135,7 +139,8 @@ fn Ld(comptime op: anytype) type {
 fn St(comptime op: anytype) type {
     return struct {
         pub fn emit(a: *Asm, base: Reg, disp: i32, src: Reg) Error!void {
-            assert(disp >= 0 and base != .x17);
+            assert(disp >= 0);
+            assert(base != .x17);
             assert(src != .x17);
             const at = a.pos();
             try op(a, src, base, disp);
@@ -166,7 +171,8 @@ pub const st32 = St(Asm.str_u32).emit;
 pub const st64 = St(Asm.str_u64).emit;
 
 pub fn mov64(a: *Asm, dst: Reg, src: Reg) Error!void {
-    assert(dst != .sp_zr and src != .sp_zr);
+    assert(dst != .sp_zr);
+    assert(src != .sp_zr);
     if (dst == src) return;
     const at = a.pos();
     try a.mov_rr64(dst, src);
@@ -174,7 +180,8 @@ pub fn mov64(a: *Asm, dst: Reg, src: Reg) Error!void {
 }
 
 pub fn shl_i64(a: *Asm, dst: Reg, src: Reg, sh: u6) Error!void {
-    assert(dst != .sp_zr and src != .sp_zr);
+    assert(dst != .sp_zr);
+    assert(src != .sp_zr);
     if (dst == src and sh == 0) return;
     const at = a.pos();
     try a.lsl_ri64(dst, src, sh);
@@ -182,7 +189,8 @@ pub fn shl_i64(a: *Asm, dst: Reg, src: Reg, sh: u6) Error!void {
 }
 
 pub fn shr_i64(a: *Asm, dst: Reg, src: Reg, sh: u6) Error!void {
-    assert(dst != .sp_zr and src != .sp_zr);
+    assert(dst != .sp_zr);
+    assert(src != .sp_zr);
     if (dst == src and sh == 0) return;
     const at = a.pos();
     try a.lsr_ri64(dst, src, sh);
@@ -211,14 +219,19 @@ pub fn set_bool(a: *Asm, dst: Reg, v: bool) Error!void {
 }
 
 pub fn lea64(a: *Asm, dst: Reg, base: Reg, disp: i32) Error!void {
-    assert(dst != .sp_zr and disp >= 0 and disp <= 4095);
+    assert(dst != .sp_zr);
+    assert(disp >= 0);
+    assert(disp <= 4095);
     const at = a.pos();
     try a.add_ri64(dst, base, @intCast(disp));
     assert(a.pos() == at + 4);
 }
 
 pub fn add_i64_imm(a: *Asm, dst: Reg, src: Reg, delta: i64) Error!void {
-    assert(dst != .x17 and src != .x17 and dst != .sp_zr and src != .sp_zr);
+    assert(dst != .x17);
+    assert(src != .x17);
+    assert(dst != .sp_zr);
+    assert(src != .sp_zr);
     if (delta == 0) {
         if (dst != src) try a.mov_rr64(dst, src);
         return;
@@ -236,7 +249,10 @@ pub fn add_i64_imm(a: *Asm, dst: Reg, src: Reg, delta: i64) Error!void {
 }
 
 fn logic_imm(a: *Asm, comptime op: LogicOp, dst: Reg, src: Reg, v: u64) Error!void {
-    assert(dst != .x17 and src != .x17 and dst != .sp_zr and src != .sp_zr);
+    assert(dst != .x17);
+    assert(src != .x17);
+    assert(dst != .sp_zr);
+    assert(src != .sp_zr);
     const identity: u64 = if (op == .and_) std.math.maxInt(u64) else 0;
     if (v == identity) {
         if (dst != src) try a.mov_rr64(dst, src);
@@ -262,7 +278,10 @@ fn logic_imm(a: *Asm, comptime op: LogicOp, dst: Reg, src: Reg, v: u64) Error!vo
 fn LogicImm(comptime op: LogicOp) type {
     return struct {
         pub fn emit(a: *Asm, dst: Reg, src: Reg, v: u64) Error!void {
-            assert(dst != .x17 and src != .x17 and dst != .sp_zr and src != .sp_zr);
+            assert(dst != .x17);
+            assert(src != .x17);
+            assert(dst != .sp_zr);
+            assert(src != .sp_zr);
             try logic_imm(a, op, dst, src, v);
             assert((a.pos() & 3) == 0);
         }
@@ -275,7 +294,9 @@ pub const bic_imm64 = LogicImm(.bic).emit;
 pub const sub_imm64 = LogicImm(.sub).emit;
 
 pub fn or_mem64_imm(a: *Asm, base: Reg, disp: i32, scratch: Reg, v: u64) Error!void {
-    assert(base != scratch and scratch != .x17 and disp >= 0);
+    assert(base != scratch);
+    assert(scratch != .x17);
+    assert(disp >= 0);
     const at = a.pos();
     try a.ldr_u64(scratch, base, disp);
     try logic_imm(a, .orr, scratch, scratch, v);
@@ -284,7 +305,8 @@ pub fn or_mem64_imm(a: *Asm, base: Reg, disp: i32, scratch: Reg, v: u64) Error!v
 }
 
 pub fn inc_mem32(a: *Asm, base: Reg, disp: i32, scratch: Reg) Error!void {
-    assert(base != scratch and disp >= 0);
+    assert(base != scratch);
+    assert(disp >= 0);
     const at = a.pos();
     try a.ldr_u32(scratch, base, disp);
     try a.add_ri32(scratch, scratch, 1);
@@ -293,7 +315,8 @@ pub fn inc_mem32(a: *Asm, base: Reg, disp: i32, scratch: Reg) Error!void {
 }
 
 pub fn cmp_u64_imm(a: *Asm, reg: Reg, v: u64) Error!void {
-    assert(reg != .x17 and reg != .sp_zr);
+    assert(reg != .x17);
+    assert(reg != .sp_zr);
     const at = a.pos();
     if (v <= 4095) {
         try a.cmp_ri64(reg, @intCast(v));
@@ -305,7 +328,8 @@ pub fn cmp_u64_imm(a: *Asm, reg: Reg, v: u64) Error!void {
 }
 
 pub fn cmp_i32_imm(a: *Asm, reg: Reg, iv: i32) Error!void {
-    assert(reg != .x17 and reg != .sp_zr);
+    assert(reg != .x17);
+    assert(reg != .sp_zr);
     const at = a.pos();
     if (iv >= 0 and iv <= 4095) {
         try a.cmp_ri32(reg, @intCast(iv));
@@ -340,7 +364,9 @@ pub fn setcc32(a: *Asm, dst: Reg, c: Cond) Error!void {
 }
 
 pub fn cmov64(a: *Asm, dst: Reg, src_t: Reg, src_f: Reg, c: Cond) Error!void {
-    assert(dst != .sp_zr and src_t != .sp_zr and src_f != .sp_zr);
+    assert(dst != .sp_zr);
+    assert(src_t != .sp_zr);
+    assert(src_f != .sp_zr);
     const at = a.pos();
     try a.csel64(dst, src_t, src_f, cc(c));
     assert(a.pos() == at + 4);
@@ -349,14 +375,17 @@ pub fn cmov64(a: *Asm, dst: Reg, src_t: Reg, src_f: Reg, c: Cond) Error!void {
 pub fn jump_fwd(a: *Asm, c: ?Cond) Error!u32 {
     const at = a.pos();
     const p = if (c) |cond| try jcc_far(a, cond) else try a.b_placeholder();
-    assert((p & 3) == 0 and p >= at and p + 4 == a.pos());
+    assert((p & 3) == 0);
+    assert(p >= at);
+    assert(p + 4 == a.pos());
     return p;
 }
 
 pub fn jcc_fwd(a: *Asm, c: Cond) Error!u32 {
     const at = a.pos();
     const p = try a.b_cond_placeholder(cc(c));
-    assert(p == at and p + 4 == a.pos());
+    assert(p == at);
+    assert(p + 4 == a.pos());
     return p;
 }
 
@@ -365,7 +394,8 @@ pub fn jcc_far(a: *Asm, c: Cond) Error!u32 {
     const skip = try a.b_cond_placeholder(cc(c).invert());
     const p = try a.b_placeholder();
     a.patch_cond(skip);
-    assert(p == at + 4 and a.pos() == p + 4);
+    assert(p == at + 4);
+    assert(a.pos() == p + 4);
     return p;
 }
 
@@ -399,25 +429,32 @@ pub fn patch_jcc(a: *Asm, use_far: bool, c: Cond) Error!Patch {
     const at = a.pos();
     if (use_far) return .{ .pos = try jcc_far(a, c), .is_cond = false };
     const p = try a.b_cond_placeholder(cc(c));
-    assert(p == at and p + 4 == a.pos());
+    assert(p == at);
+    assert(p + 4 == a.pos());
     return .{ .pos = p, .is_cond = true };
 }
 
 pub fn patch_fwd(a: *Asm, p: u32, target: u32) void {
-    assert(p < a.pos() and target <= a.pos());
-    assert((p & 3) == 0 and (target & 3) == 0);
+    assert(p < a.pos());
+    assert(target <= a.pos());
+    assert((p & 3) == 0);
+    assert((target & 3) == 0);
     a.patch_b_to(p, target);
 }
 
 pub fn patch_cond(a: *Asm, p: u32, target: u32) void {
-    assert(p < a.pos() and target <= a.pos());
-    assert((p & 3) == 0 and (target & 3) == 0);
+    assert(p < a.pos());
+    assert(target <= a.pos());
+    assert((p & 3) == 0);
+    assert((target & 3) == 0);
     a.patch_cond_to(p, target);
 }
 
 pub fn patch_handle(a: *Asm, p: Patch, target: u32) void {
-    assert((p.pos & 3) == 0 and (target & 3) == 0);
-    assert(p.pos < a.pos() and target <= a.pos());
+    assert((p.pos & 3) == 0);
+    assert((target & 3) == 0);
+    assert(p.pos < a.pos());
+    assert(target <= a.pos());
     if (p.is_cond) a.patch_cond_to(p.pos, target) else a.patch_b_to(p.pos, target);
 }
 
@@ -454,7 +491,9 @@ pub fn as_bool_jcc(a: *Asm, reg: Reg) Error!void {
 }
 
 pub fn as_int_jcc(a: *Asm, reg: Reg, tmp: Reg) Error!void {
-    assert(reg != tmp and reg != .sp_zr and tmp != .sp_zr);
+    assert(reg != tmp);
+    assert(reg != .sp_zr);
+    assert(tmp != .sp_zr);
     const at = a.pos();
     try a.sxtw(tmp, reg);
     try a.cmp_rr64(reg, tmp);
@@ -462,7 +501,10 @@ pub fn as_int_jcc(a: *Asm, reg: Reg, tmp: Reg) Error!void {
 }
 
 pub fn gf(a: *Asm, base: Reg, off: u16, width: u8, dst: Reg, tmp: Reg) Error!void {
-    assert(dst != base and tmp != base and dst != tmp and width <= 64);
+    assert(dst != base);
+    assert(tmp != base);
+    assert(dst != tmp);
+    assert(width <= 64);
     const at = a.pos();
     if (width == 0) {
         try a.movz(false, dst, 0, 0);
@@ -483,7 +525,10 @@ pub fn gf(a: *Asm, base: Reg, off: u16, width: u8, dst: Reg, tmp: Reg) Error!voi
 }
 
 pub fn setf_os(a: *Asm, off: u16, width: u8, val: Reg) Error!void {
-    assert(width <= 64 and val != .x2 and val != .x3 and val != .sp_zr);
+    assert(width <= 64);
+    assert(val != .x2);
+    assert(val != .x3);
+    assert(val != .sp_zr);
     if (width == 0) return;
     const at = a.pos();
     const ln: usize = off >> 6;
@@ -553,7 +598,8 @@ pub fn test_bit_skip(a: *Asm, bit_reg: Reg) Error!u32 {
 }
 
 pub fn cmp_mem_zero(a: *Asm, base: Reg, disp: i32) Error!u32 {
-    assert(disp >= 0 and base != .x17);
+    assert(disp >= 0);
+    assert(base != .x17);
     try a.ldr_u32(.x0, base, disp);
     const p = try a.cbnz_placeholder(false, .x0);
     assert(p + 4 == a.pos());

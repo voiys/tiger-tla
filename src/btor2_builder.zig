@@ -198,7 +198,8 @@ pub const BtorBuilder = struct {
     /// Emits a `state` or `input` node of `width` bits named after the sanitized `sym`.
     fn emit_named(self: *BtorBuilder, op: BtorOp, width: u32, sym: []const u8) BtorError!NamedNode {
         assert(op == .state or op == .input);
-        assert(width >= 1 and width <= max_bv_bits);
+        assert(width >= 1);
+        assert(width <= max_bv_bits);
         assert(sym.len > 0);
         const sid = try self.sort(width);
         const clean = try sanitize_sym(self.arena, sym);

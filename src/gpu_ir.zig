@@ -8,15 +8,15 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const eval = @import("eval.zig");
-const intern = @import("intern.zig");
-const value = @import("value.zig");
-const ir = @import("bitpack_ir.zig");
-const gpu_lower = @import("gpu_lower.zig");
-const types = @import("types.zig");
-const module_loader = @import("module_loader.zig");
 const cfg_parser = @import("cfg_parser.zig");
+const eval = @import("eval.zig");
+const gpu_lower = @import("gpu_lower.zig");
+const intern = @import("intern.zig");
+const ir = @import("bitpack_ir.zig");
+const module_loader = @import("module_loader.zig");
 const parser = @import("parser.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const Id = value.ValueId;
@@ -53,7 +53,8 @@ pub fn kind_lanes(kind: WordKind) u8 {
         .w256 => 4,
         .w512 => 8,
     };
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     return lanes;
 }
 
@@ -85,9 +86,11 @@ pub fn word_low_mask(kind: WordKind, width: u32) WordVal {
 
 pub fn word_eql(kind: WordKind, a: WordVal, b: WordVal) bool {
     const lanes = kind_lanes(kind);
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     if (kind == .w32) {
-        assert((a[0] >> 32) == 0 and (b[0] >> 32) == 0);
+        assert((a[0] >> 32) == 0);
+        assert((b[0] >> 32) == 0);
         return @as(u32, @truncate(a[0])) == @as(u32, @truncate(b[0]));
     }
     return std.mem.eql(u64, a[0..lanes], b[0..lanes]);
@@ -95,9 +98,11 @@ pub fn word_eql(kind: WordKind, a: WordVal, b: WordVal) bool {
 
 pub fn word_less_than(kind: WordKind, a: WordVal, b: WordVal) bool {
     const lanes = kind_lanes(kind);
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     if (kind == .w32) {
-        assert((a[0] >> 32) == 0 and (b[0] >> 32) == 0);
+        assert((a[0] >> 32) == 0);
+        assert((b[0] >> 32) == 0);
         return @as(u32, @truncate(a[0])) < @as(u32, @truncate(b[0]));
     }
     var lane: usize = lanes;
@@ -110,7 +115,8 @@ pub fn word_less_than(kind: WordKind, a: WordVal, b: WordVal) bool {
 
 fn word_bin_op(kind: WordKind, a: WordVal, b: WordVal, comptime op: u8) WordVal {
     const lanes = kind_lanes(kind);
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     var out = word_zero;
     for (0..lanes) |i| out[i] = switch (op) {
         '&' => a[i] & b[i],
@@ -138,7 +144,8 @@ pub fn word_not(kind: WordKind, a: WordVal) WordVal {
 pub fn word_get_field(kind: WordKind, value_: WordVal, offset: u32, width: u32) u64 {
     const bits = kind_bits(kind);
     assert(width <= 64);
-    assert(offset <= bits and width <= bits - offset);
+    assert(offset <= bits);
+    assert(width <= bits - offset);
     if (width == 0) return 0;
     const lane = offset / 64;
     const shift: u6 = @truncate(offset);
@@ -152,7 +159,8 @@ pub fn word_get_field(kind: WordKind, value_: WordVal, offset: u32, width: u32) 
 pub fn word_set_field(kind: WordKind, value_: WordVal, offset: u32, width: u32, raw: u64) WordVal {
     const bits = kind_bits(kind);
     assert(width <= 64);
-    assert(offset <= bits and width <= bits - offset);
+    assert(offset <= bits);
+    assert(width <= bits - offset);
     assert(raw & ~ir.mask64(width) == 0);
     if (width == 0) return value_;
     var next = value_;
@@ -192,7 +200,8 @@ pub fn word_clear_bit(kind: WordKind, value_: WordVal, bit: u32) WordVal {
 pub fn word_popcount(kind: WordKind, value_: WordVal, mask: WordVal) u32 {
     const masked = word_and(kind, value_, mask);
     const lanes = kind_lanes(kind);
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     var count: u32 = 0;
     for (0..lanes) |i| count += @popCount(masked[i]);
     assert(count <= kind_bits(kind));
@@ -631,7 +640,8 @@ pub fn select_visited_mode(prog: *const GpuProgram, force_hash: bool) VisitedMod
 
 /// Number of u32 words backing a dense bitmap over `2^total_bits` keys (min 1 word).
 pub fn dense_visited_words(total_bits: u32) usize {
-    assert(total_bits >= 1 and total_bits <= dense_visited_max_bits);
+    assert(total_bits >= 1);
+    assert(total_bits <= dense_visited_max_bits);
     const keys: usize = @as(usize, 1) << @intCast(total_bits);
     const words = @max(@as(usize, 1), keys / 32);
     assert(words * 32 >= keys);
@@ -761,7 +771,8 @@ pub const LoadedEnv = struct {
         cfg_path_opt: ?[]const u8,
         library_dirs: []const []const u8,
     ) !void {
-        assert(spec_path.len > 0 and library_dirs.len <= 64);
+        assert(spec_path.len > 0);
+        assert(library_dirs.len <= 64);
         return self.load_into(gpa, io, spec_path, cfg_path_opt, library_dirs, "", "");
     }
 
@@ -772,7 +783,8 @@ pub const LoadedEnv = struct {
         tla_src: []const u8,
         cfg_src: []const u8,
     ) !void {
-        assert(tla_src.len > 0 and cfg_src.len > 0);
+        assert(tla_src.len > 0);
+        assert(cfg_src.len > 0);
         return self.load_into(gpa, io, null, null, &.{}, tla_src, cfg_src);
     }
 
@@ -819,177 +831,6 @@ fn parse_cfg_for_file(
     try cfg_parser.parse(gpa, strings, cfg_text, cfg);
 }
 
-// =========================================================================
-// Tests
-// =========================================================================
-
-test "WordVal field, bit, popcount and hash invariants hold across all widths" {
-    const testing = std.testing;
-    inline for (.{ .w32, .w64, .w128, .w256, .w512 }) |kind| {
-        const offset: u32 = if (kind == .w32) 11 else if (kind == .w64) 29 else 58;
-        const width: u32 = if (kind == .w32 or kind == .w64) 17 else 61;
-        const raw: u64 = ir.mask64(width) ^ 0x5A5;
-
-        const w = word_set_field(kind, word_zero, offset, width, raw);
-        try testing.expectEqual(raw, word_get_field(kind, w, offset, width));
-        try testing.expectEqual(@as(u64, 0), word_get_field(kind, w, 0, offset));
-        try testing.expectEqual(@as(u32, @popCount(raw)), word_popcount(kind, w, word_empty(kind)));
-        const cleared = word_set_field(kind, w, offset, width, 0);
-        try testing.expect(word_eql(kind, cleared, word_zero));
-
-        const bit = kind_bits(kind) - 2;
-        const with_bit = word_set_bit(kind, w, bit);
-        try testing.expect(word_test_bit(kind, with_bit, bit));
-        try testing.expect(!word_test_bit(kind, w, bit));
-        try testing.expect(word_eql(kind, w, word_clear_bit(kind, with_bit, bit)));
-        try testing.expectEqual(@as(u32, @popCount(raw)) + 1, word_popcount(
-            kind,
-            with_bit,
-            word_empty(kind),
-        ));
-
-        const low = word_low_mask(kind, bit + 1);
-        try testing.expectEqual(bit + 1, word_popcount(kind, low, word_empty(kind)));
-        try testing.expect(word_eql(kind, word_low_mask(kind, kind_bits(kind)), word_empty(kind)));
-
-        const mixed = word_mix64(kind, w);
-        try testing.expect(mixed != word_mix64(kind, with_bit));
-        try testing.expectEqual(mixed, word_mix64(kind, word_clear_bit(kind, with_bit, bit)));
-        const folded: u32 = @truncate(mixed ^ (mixed >> 32));
-        try testing.expectEqual(folded, word_hash32(kind, w));
-    }
-    try testing.expectEqual(ir.mix64(0x1234), word_mix64(.w64, .{ 0x1234, 0, 0, 0, 0, 0, 0, 0 }));
-    const lanes4: WordVal = .{ 1, 2, 3, 4, 0, 0, 0, 0 };
-    try testing.expectEqual(ir.mix_words(&.{ 1, 2, 3, 4 }), word_mix64(.w256, lanes4));
-}
-
-test "lower_env lowers DieHard and bitpack example specs cleanly" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    const diehard_tla =
-        \\---- MODULE DieHard ----
-        \\EXTENDS Naturals
-        \\VARIABLES small, big
-        \\TypeOK == small \in 0..3 /\ big \in 0..5
-        \\Init == small = 0 /\ big = 0
-        \\FillSmall == small' = 3 /\ big' = big
-        \\FillBig == big' = 5 /\ small' = small
-        \\EmptySmall == small' = 0 /\ big' = big
-        \\EmptyBig == big' = 0 /\ small' = small
-        \\SmallToBig ==
-        \\    IF big + small <= 5
-        \\    THEN /\ big' = big + small /\ small' = 0
-        \\    ELSE /\ big' = 5 /\ small' = small - (5 - big)
-        \\BigToSmall ==
-        \\    IF small + big <= 3
-        \\    THEN /\ small' = small + big /\ big' = 0
-        \\    ELSE /\ small' = 3 /\ big' = big - (3 - small)
-        \\Next == FillSmall \/ FillBig \/ EmptySmall \/ EmptyBig \/ SmallToBig \/ BigToSmall
-        \\NotSolved == big /= 4
-        \\====
-    ;
-    const diehard_cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK NotSolved\n";
-    var loaded: LoadedEnv = undefined;
-    try loaded.load_buffers(gpa, io, diehard_tla, diehard_cfg);
-    defer loaded.deinit(gpa);
-    var diag: LowerDiag = .{};
-    var prog = try lower_env(gpa, &loaded.env, .{}, &diag);
-    defer prog.deinit(gpa);
-    try testing.expectEqual(WordKind.w32, prog.word_kind);
-    try testing.expectEqual(@as(usize, 1), prog.init_states.len);
-    try testing.expect(prog.action_count() > 0);
-    try testing.expectEqual(@as(usize, 1), prog.invariants.len);
-    try testing.expectEqualStrings("NotSolved", prog.invariants[0].name);
-    try testing.expect(dense_visited_eligible(&prog));
-    try testing.expectEqual(VisitedMode.dense_bitmap, select_visited_mode(&prog, false));
-    try testing.expectEqual(VisitedMode.hash, select_visited_mode(&prog, true));
-    try testing.expectEqual(@as(usize, 1), dense_visited_words(1));
-    try testing.expectEqual(@as(usize, 1), dense_visited_words(5));
-    try testing.expectEqual(@as(usize, 2), dense_visited_words(6));
-    try testing.expectEqual(@as(usize, 1) << 23, dense_visited_words(dense_visited_max_bits));
-
-    const specs = [_][]const u8{
-        "examples/tlaplus-examples/transaction_commit/TCommit.tla",
-        "examples/tlaplus-examples/transaction_commit/TwoPhase.tla",
-        "examples/fast-suite/Commit/Commit.tla",
-        "examples/fast-suite/Pipeline36/Pipeline36.tla",
-        "examples/fast-suite/Queue/Queue.tla",
-        "examples/fast-suite/GameOfLife/GameOfLife.tla",
-        "examples/fast-suite/Philosophers/Philosophers.tla",
-        "examples/tlaplus-examples/PaxosHowToWinATuringAward/MCVoting.tla",
-        "examples/tlaplus-examples/transaction_commit/PaxosCommit.tla",
-        "examples/tlaplus-examples/lamport_mutex/MCLamportMutex.tla",
-    };
-    for (specs) |spec_path| {
-        std.Io.Dir.cwd().access(io, spec_path, .{}) catch continue;
-        var file_env: LoadedEnv = undefined;
-        try file_env.load_file(gpa, io, spec_path, null, &.{});
-        defer file_env.deinit(gpa);
-        var fdiag: LowerDiag = .{};
-        var fprog = try lower_env(gpa, &file_env.env, .{}, &fdiag);
-        defer fprog.deinit(gpa);
-        try testing.expect(fprog.init_states.len > 0);
-        try testing.expect(fprog.action_count() > 0);
-        const dense_ok = fprog.hash_layout.strategy == .exact_u32 and
-            fprog.total_bits <= dense_visited_max_bits;
-        if (!dense_ok) try testing.expect(!dense_visited_eligible(&fprog));
-        if (!dense_visited_eligible(&fprog)) {
-            try testing.expectEqual(VisitedMode.hash, select_visited_mode(&fprog, false));
-        }
-    }
-
-    // Store.tla lacks TypeOK bounds -> must decline cleanly with explicit diagnostic reason.
-    const store_path = "examples/fast-suite/Store/Store.tla";
-    if (std.Io.Dir.cwd().access(io, store_path, .{})) |_| {
-        var senv: LoadedEnv = undefined;
-        try senv.load_file(gpa, io, store_path, null, &.{});
-        defer senv.deinit(gpa);
-        var sdiag: LowerDiag = .{};
-        try testing.expectError(error.GpuUnsupported, lower_env(gpa, &senv.env, .{}, &sdiag));
-        try testing.expect(sdiag.reason.len > 0);
-    } else |_| {}
-}
-
-fn expect_unsupported(tla: []const u8, cfg: []const u8, needle: ?[]const u8) !void {
-    const gpa = std.testing.allocator;
-    var env: LoadedEnv = undefined;
-    try env.load_buffers(gpa, std.testing.io, tla, cfg);
-    defer env.deinit(gpa);
-    var diag: LowerDiag = .{};
-    try std.testing.expectError(error.GpuUnsupported, lower_env(gpa, &env.env, .{}, &diag));
-    try std.testing.expect(diag.reason.len > 0);
-    if (needle) |s| try std.testing.expect(std.mem.indexOf(u8, diag.reason, s) != null);
-}
-
-test "gpu_ir: O(1) pre-decline on ACTION_CONSTRAINT, missing Next, extended VIEW/liveness" {
-    const act_c_tla =
-        \\---- MODULE ActConstr ----
-        \\EXTENDS Naturals
-        \\VARIABLE x
-        \\Init == x = 0
-        \\Next == x' = (x + 1) % 3
-        \\AC == x' /= x
-        \\====
-    ;
-    try expect_unsupported(act_c_tla, "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n", null);
-    const no_next_tla = "---- MODULE NoNext ----\nVARIABLE x\nInit == x = 0\n====";
-    try expect_unsupported(no_next_tla, "INIT Init\n", null);
-    // Composite nested function with VIEW declines before invoking gpu_dom_infer.
-    const view_tla =
-        \\---- MODULE CompView ----
-        \\EXTENDS Naturals
-        \\VARIABLE f
-        \\Init == f = [i \in 1..2 |-> [j \in 1..2 |-> 0]]
-        \\Next == f' = [f EXCEPT ![1][1] = (@ + 1) % 3]
-        \\TypeOK == f \in [1..2 -> [1..2 -> 0..2]]
-        \\V == f[1][1]
-        \\====
-    ;
-    try expect_unsupported(
-        view_tla,
-        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nVIEW V\n",
-        "symmetry/view",
-    );
+test {
+    _ = @import("gpu_ir_tests.zig");
 }

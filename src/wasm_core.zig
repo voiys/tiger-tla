@@ -4,8 +4,8 @@
 //! Shares workspace validation and `json_v1` output with Zig and C ABI v1, using an explicit
 //! `{ptr, len}` output descriptor rather than global result-length state.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const api = @import("tiger_tla");
 
@@ -109,7 +109,7 @@ const Target = union(enum) { ws: api.Workspace, model: *api.Model };
 
 /// Parses a strict JSON v1 request of `1..buffer_max` bytes; caller `deinit`s the result.
 fn parse_req(
-    comptime T: type,
+    T: type,
     req_ptr: ?[*]const u8,
     req_len: usize,
 ) ParseError!std.json.Parsed(T) {
@@ -125,7 +125,8 @@ fn parse_req(
 }
 
 fn parse_rc(err: ParseError) i32 {
-    comptime assert(rc_invalid < 0 and rc_oom < 0);
+    comptime assert(rc_invalid < 0);
+    comptime assert(rc_oom < 0);
     const code: i32 = switch (err) {
         error.Invalid => rc_invalid,
         error.Oom => rc_oom,
@@ -198,7 +199,8 @@ export fn wasm_run_v1(
 }
 
 fn run_request(req: *const WasmRequestV1, out_desc: [*]u32) i32 {
-    assert(out_desc[0] == 0 and out_desc[1] == 0);
+    assert(out_desc[0] == 0);
+    assert(out_desc[1] == 0);
     if (req.version != 1) return rc_invalid;
     const mods = alloc_sources(req.modules) catch |err| return parse_rc(err);
     defer allocator.free(mods);
@@ -207,7 +209,8 @@ fn run_request(req: *const WasmRequestV1, out_desc: [*]u32) i32 {
 
 /// Dispatches `req.op` on `target` and publishes the JSON result into `out_desc`.
 fn run_op(req: anytype, target: Target, out_desc: [*]u32) i32 {
-    assert(out_desc[0] == 0 and out_desc[1] == 0);
+    assert(out_desc[0] == 0);
+    assert(out_desc[1] == 0);
     if (req.version != 1) return rc_invalid;
     const json_bytes = if (std.mem.eql(u8, req.op, "check"))
         run_check(req, target)
@@ -428,7 +431,8 @@ export fn wasm_session_finish_v1(session_handle: u32, out_desc_ptr: ?[*]u32) i32
 
 /// Resets an online trace session retaining buffer capacity for the next execution.
 export fn wasm_session_reset_v1(session_handle: u32) i32 {
-    comptime assert(rc_ok == 0 and rc_busy < 0);
+    comptime assert(rc_ok == 0);
+    comptime assert(rc_busy < 0);
     if (session_handle == 0) return rc_invalid;
     const sess: *api.TraceSession = @ptrFromInt(@as(usize, session_handle));
     assert(@intFromPtr(sess) == session_handle);
@@ -446,7 +450,10 @@ export fn wasm_session_free_v1(session_handle: u32) void {
 }
 
 fn map_err(err: api.Error) i32 {
-    comptime assert(rc_invalid < 0 and rc_oom < 0 and rc_unsupported < 0 and rc_busy < 0);
+    comptime assert(rc_invalid < 0);
+    comptime assert(rc_oom < 0);
+    comptime assert(rc_unsupported < 0);
+    comptime assert(rc_busy < 0);
     const code: i32 = switch (err) {
         error.OutOfMemory => rc_oom,
         error.Unsupported => rc_unsupported,

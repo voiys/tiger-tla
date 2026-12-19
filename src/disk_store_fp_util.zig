@@ -1,9 +1,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const mem_util = @import("mem_util.zig");
 const disk_store_format = @import("disk_store_format.zig");
 const disk_store_io = @import("disk_store_io.zig");
+const mem_util = @import("mem_util.zig");
+const value = @import("value.zig");
 
 const FileKind = disk_store_format.FileKind;
 const StoreError = disk_store_format.StoreError;
@@ -183,7 +183,8 @@ pub fn run_chunk_count(count: u64, chunk_idx: u32, num_chunks: u32) u16 {
     assert(chunk_idx < num_chunks);
     if (chunk_idx + 1 < num_chunks) return @intCast(fp_per_chunk);
     const full = @as(u64, chunk_idx) * fp_per_chunk;
-    assert(count > full and count - full <= fp_per_chunk);
+    assert(count > full);
+    assert(count - full <= fp_per_chunk);
     return @intCast(count - full);
 }
 
@@ -197,7 +198,8 @@ pub fn read_verified_fp_chunk(
     out_fps: *[fp_per_chunk]value.Fp128,
 ) StoreError!void {
     assert(chunk_idx < num_chunks);
-    assert(expect_n > 0 and expect_n <= fp_per_chunk);
+    assert(expect_n > 0);
+    assert(expect_n <= fp_per_chunk);
     const off: u64 = file_header_len + @as(u64, chunk_idx) * fp_chunk_size;
     const expect_bytes: usize = @as(usize, expect_n) * 16;
     const read_bytes = chunk_header_len + expect_bytes;
@@ -271,7 +273,8 @@ pub fn stream_copy_atomic(
     file_name: []const u8,
     buf: []u8,
 ) StoreError!void {
-    assert(src_dir.len > 0 and dst_dir.len > 0);
+    assert(src_dir.len > 0);
+    assert(dst_dir.len > 0);
     assert(buf.len >= 4096);
     const cwd = std.Io.Dir.cwd();
     mem_util.ensure_dir_path(io, dst_dir) catch return error.IoError;

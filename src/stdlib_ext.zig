@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const community = @import("community.zig");
+const value = @import("value.zig");
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
 const Error = value.Error;
@@ -284,7 +284,9 @@ pub fn is_prefix(p: *ValuePool, a: ValueId, b: ValueId, suffix: bool) Error!Valu
 /// `SequencesExt!ReplaceAllSubSeqs(r, s, t)` on both strings and sequences.
 pub fn replace_all_subseqs(p: *ValuePool, r: ValueId, s: ValueId, t: ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(r != none and s != none and t != none);
+    assert(r != none);
+    assert(s != none);
+    assert(t != none);
     if (p.tag(r) == .str_v and p.tag(s) == .str_v and p.tag(t) == .str_v) {
         return replace_all_strings(p, r, s, t);
     }
@@ -327,7 +329,9 @@ fn tuple_match_at(p: *ValuePool, t: ValueId, off: u32, s: ValueId, sn: u32) Erro
 }
 
 fn replace_all_strings(p: *ValuePool, r: ValueId, s: ValueId, t: ValueId) Error!ValueId {
-    assert(p.tag(r) == .str_v and p.tag(s) == .str_v and p.tag(t) == .str_v);
+    assert(p.tag(r) == .str_v);
+    assert(p.tag(s) == .str_v);
+    assert(p.tag(t) == .str_v);
     if (try p.value_eq(s, t)) return r;
     if (try p.value_eq(r, s)) return t;
     var ru: std.ArrayList(u16) = .empty;

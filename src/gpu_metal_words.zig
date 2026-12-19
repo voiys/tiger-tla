@@ -15,7 +15,8 @@ pub fn word_bytes(kind: WordKind) usize {
 
 pub fn store_word_at(kind: WordKind, dst: [*]u8, index: usize, w: WordVal) void {
     const stride = word_bytes(kind);
-    assert(stride >= 4 and stride <= 64);
+    assert(stride >= 4);
+    assert(stride <= 64);
     assert(@backingInt(kind) <= @backingInt(WordKind.w512));
     const ptr = dst + index * stride;
     switch (kind) {
@@ -32,7 +33,8 @@ pub fn store_word_at(kind: WordKind, dst: [*]u8, index: usize, w: WordVal) void 
 
 pub fn load_word_at(kind: WordKind, src: [*]const u8, index: usize) WordVal {
     const stride = word_bytes(kind);
-    assert(stride >= 4 and stride <= 64);
+    assert(stride >= 4);
+    assert(stride <= 64);
     assert(@backingInt(kind) <= @backingInt(WordKind.w512));
     const ptr = src + index * stride;
     var w = gpu_ir.word_zero;
@@ -59,7 +61,8 @@ pub fn insert_visited_slot(
     mask: usize,
     st: WordVal,
 ) ?bool {
-    assert(mask > 0 and (mask & (mask + 1)) == 0);
+    assert(mask > 0);
+    assert((mask & (mask + 1)) == 0);
     assert(@backingInt(kind) <= @backingInt(WordKind.w512));
     const mix = gpu_ir.word_mix64(kind, st);
     var slot: usize = @as(usize, @truncate(mix ^ (mix >> 32))) & mask;
@@ -101,8 +104,10 @@ pub fn rehash_visited_entries(
     new_s: [*]u8,
     new_cap: usize,
 ) void {
-    assert(new_cap > old_cap and (new_cap & (new_cap - 1)) == 0);
-    assert(old_cap > 0 and (old_cap & (old_cap - 1)) == 0);
+    assert(new_cap > old_cap);
+    assert((new_cap & (new_cap - 1)) == 0);
+    assert(old_cap > 0);
+    assert((old_cap & (old_cap - 1)) == 0);
     const mask = new_cap - 1;
     if (strategy == .exact_u32) {
         const old_arr: [*]const u32 = @ptrCast(@alignCast(old_p));
@@ -130,7 +135,8 @@ pub fn rehash_visited_entries(
 /// Host-side dense bitmap claim, bit-identical to the emitted `atomic_fetch_or` kernel path.
 /// Returns null for an out-of-range key (the kernel reports that as table-full).
 pub fn dense_bitmap_claim(words: []u32, total_bits: u32, key: u32) ?bool {
-    assert(total_bits >= 1 and total_bits <= gpu_ir.dense_visited_max_bits);
+    assert(total_bits >= 1);
+    assert(total_bits <= gpu_ir.dense_visited_max_bits);
     assert(words.len == gpu_ir.dense_visited_words(total_bits));
     if ((key >> @intCast(total_bits)) != 0) return null;
     const idx: usize = key >> 5;

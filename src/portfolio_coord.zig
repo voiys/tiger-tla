@@ -2,10 +2,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const eval = @import("eval.zig");
-const types = @import("types.zig");
 const btor2 = @import("btor2.zig");
+const eval = @import("eval.zig");
 const pt = @import("portfolio_types.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const ModelEnv = eval.ModelEnv;

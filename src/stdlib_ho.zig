@@ -2,10 +2,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const apalache_ops = @import("apalache_ops.zig");
+const community = @import("community.zig");
 const mem_util = @import("mem_util.zig");
 const value = @import("value.zig");
-const community = @import("community.zig");
-const apalache_ops = @import("apalache_ops.zig");
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
 const Error = value.Error;
@@ -386,7 +386,8 @@ fn ho_fold_bag(p: *ValuePool, st: *HoState) Error!HoStep {
 }
 
 fn fold_bag_count_err(p: *ValuePool, v: ValueId, bag: ValueId) Error {
-    assert(v != none and bag != none);
+    assert(v != none);
+    assert(bag != none);
     p.msg_reset();
     try p.msg_text("Applying FoldBag to the following value,\nwhich is not an element of Nat:\n");
     try p.msg_val(v);

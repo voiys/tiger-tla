@@ -5,12 +5,12 @@
 //! Backends expose these as methods with `pub const emit_fused_not_br = lf.emit_fused_not_br;`.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
-const rt = @import("jit_rt.zig");
 const lo = @import("jit_lower_ops.zig");
+const rt = @import("jit_rt.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const Inst = general_ir.Inst;
@@ -39,8 +39,10 @@ pub fn emit_fused_add_const(
 ) Err!void {
     const C = @TypeOf(self.*);
     const w = C.R;
-    assert(c_vid >= jc.small_int_base and c_vid < jc.small_int_base + jc.small_int_count);
-    assert(arith_abs < self.code.len and arith_rel < self.unit_len);
+    assert(c_vid >= jc.small_int_base);
+    assert(c_vid < jc.small_int_base + jc.small_int_count);
+    assert(arith_abs < self.code.len);
+    assert(arith_rel < self.unit_len);
     const tos_in = self.tos_depth;
     const signed_c: i32 = @as(i32, @intCast(c_vid)) - @as(i32, @intCast(jc.small_int_zero));
     const delta: i32 = if (is_add) signed_c else -signed_c;
@@ -64,7 +66,8 @@ pub fn emit_fused_add_const(
 
 pub fn emit_fused_not_br(self: anytype, br: Inst, not_abs: u32, not_rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(not_abs + 1 < self.code.len and not_rel + 1 < self.unit_len);
+    assert(not_abs + 1 < self.code.len);
+    assert(not_rel + 1 < self.unit_len);
     assert(br.op == .jmp_false or br.op == .jmp_true or br.op == .guard_check);
     try self.flush_to_max(1);
     try self.tos_load_1(C.R.w0);
@@ -85,7 +88,8 @@ const CmpTail = struct { fall_pos: u32, take_pos: u32 };
 /// Flags are set: branch to the taken block on `cc`, otherwise fall through to `fall_pos`.
 fn emit_cmp_tail(self: anytype, cc: arch.Cond, br: Inst, abs: u32, rel: u32) Err!CmpTail {
     const C = @TypeOf(self.*);
-    assert(abs + 1 < self.code.len and rel + 1 < self.unit_len);
+    assert(abs + 1 < self.code.len);
+    assert(rel + 1 < self.unit_len);
     assert(self.tos_depth == 0);
     const j_take = try C.mac.jcc(&self.a, cc);
     const fall_pos = self.a.pos();
@@ -106,8 +110,10 @@ pub fn emit_fused_cmp_const_br(
     cmp_rel: u32,
 ) Err!void {
     const C = @TypeOf(self.*);
-    assert(cmp_abs + 1 < self.code.len and cmp_rel + 1 < self.unit_len);
-    assert(c_vid >= jc.small_int_base and c_vid < jc.small_int_base + jc.small_int_count);
+    assert(cmp_abs + 1 < self.code.len);
+    assert(cmp_rel + 1 < self.unit_len);
+    assert(c_vid >= jc.small_int_base);
+    assert(c_vid < jc.small_int_base + jc.small_int_count);
     try self.flush_to_max(1);
     const tos_in = self.tos_depth;
     try self.tos_load_1(C.R.w0);
@@ -132,7 +138,8 @@ pub fn emit_fused_cmp_br(
     cmp_rel: u32,
 ) Err!void {
     const C = @TypeOf(self.*);
-    assert(cmp_abs + 1 < self.code.len and cmp_rel + 1 < self.unit_len);
+    assert(cmp_abs + 1 < self.code.len);
+    assert(cmp_rel + 1 < self.unit_len);
     assert(self.unit_base + cmp_rel == cmp_abs);
     const tos_in = self.tos_depth;
     try self.tos_load_2(C.R.w0, C.R.w1);
@@ -207,7 +214,8 @@ fn emit_eq_const_tag_guard(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(self.code.len > 0 and self.a.pos() > 0);
+    assert(self.code.len > 0);
+    assert(self.a.pos() > 0);
     assert(!value.ValuePool.is_scratch(c_vid));
     if (c_vid <= 1) {
         slow_j[0] = try lo.bool_miss(self, w.w0);
@@ -259,7 +267,8 @@ pub fn try_emit_fused_eq_const_br(
 ) Err!bool {
     const C = @TypeOf(self.*);
     const m = C.mac;
-    assert(eq_abs + 1 < self.code.len and eq_rel + 1 < self.unit_len);
+    assert(eq_abs + 1 < self.code.len);
+    assert(eq_rel + 1 < self.unit_len);
     assert(self.unit_base + eq_rel == eq_abs);
     if (value.ValuePool.is_scratch(c_vid)) return false;
     const ce = self.pool.get(c_vid);
@@ -311,7 +320,8 @@ pub fn emit_fused_eq_br(
 ) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
-    assert(eq_abs + 1 < self.code.len and eq_rel + 1 < self.unit_len);
+    assert(eq_abs + 1 < self.code.len);
+    assert(eq_rel + 1 < self.unit_len);
     assert(br.op == .jmp_false or br.op == .jmp_true or br.op == .guard_check);
     const tos_in = self.tos_depth;
     const on_eq = take_on_eq(is_eq, br.op);
@@ -353,7 +363,8 @@ pub fn try_emit_fused_pair_in_set(
     const C = @TypeOf(self.*);
     const m = C.mac;
     const ar = C.R.arg;
-    assert(abs_pc + 1 < self.code.len and rel + 1 < self.unit_len);
+    assert(abs_pc + 1 < self.code.len);
+    assert(rel + 1 < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     if (op0.op != .mk_tuple or op0.a != 2) return false;
     if (rel + 2 >= self.unit_len or self.is_target.items[rel + 2]) return false;

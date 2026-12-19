@@ -1,18 +1,18 @@
 //! Direct symmetry orbit evaluation over packed rows and flat term mixing.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const mix64 = fast_fpset_mod.mix64;
 const mix64_b = fast_fpset_mod.mix64_b;
 const fp128_add = fast_fpset_mod.fp128_add;
 const mix128 = fast_fpset_mod.mix128;
 
 const gb_dsym = @import("general_bfs_dsym.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_psym = @import("general_bfs_psym.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const DirectSym = gb_dsym.DirectSym;
 const BfsError = general_bfs.BfsError;
 const PackedSymPlan = gb_psym.PackedSymPlan;
@@ -152,7 +152,8 @@ pub fn packed_compute_fcn(
 ) void {
     const m: usize = self.small_m;
     const k_off = plan.node_meta_off[node_idx];
-    assert(m >= 2 and m <= max_small_group);
+    assert(m >= 2);
+    assert(m <= max_small_group);
     assert(kids.len > 0);
     var acc: UnorderedOrbAcc = .{};
     for (kids, 0..) |vr, c| {
@@ -343,7 +344,8 @@ pub inline fn mix64_b_v4(x0: FlatV4) FlatV4 {
 pub inline fn flat_premix(fp: value.Fp128) value.Fp128 {
     comptime {
         assert(((flat_rot_a + flat_rot_b) & 1) == 1);
-        assert(flat_rot_a > 0 and flat_rot_b > 0);
+        assert(flat_rot_a > 0);
+        assert(flat_rot_b > 0);
         assert(flat_rot_a != flat_rot_b);
     }
     const u = fp.lo ^ std.math.rotl(u64, fp.hi, flat_rot_a);
@@ -480,7 +482,8 @@ pub inline fn flat_bitset_word_from(
     dst: *FlatAcc,
 ) void {
     const m_pad: usize = plan.m_pad;
-    assert(plan.flat_active and m_pad >= 4);
+    assert(plan.flat_active);
+    assert(m_pad >= 4);
     assert((m_pad & 3) == 0);
     assert(si < packed_row.max_flat_slots);
     const uo = plan.univ_off[plan.raw_slot_ui[si]];
@@ -547,7 +550,8 @@ pub inline fn packed_orb_pm_ptrs(
 }
 
 pub fn ensure_term_cache(self: *DirectSym, gpa: std.mem.Allocator, m_pad: usize) BfsError!void {
-    assert(m_pad >= 4 and m_pad <= max_small_group);
+    assert(m_pad >= 4);
+    assert(m_pad <= max_small_group);
     assert((m_pad & 3) == 0);
     assert(self.small_m >= 2);
     if (self.term_cache_keys.len == term_cache_size and self.term_cache_m_pad == m_pad) return;

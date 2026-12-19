@@ -1,7 +1,7 @@
 //! Packed symmetry plan: per-slot orbit tables for packed-row canonicalization.
+const packed_row = @import("packed_row.zig");
 const std = @import("std");
 const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
 
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const OrbRes = gb_sym_util.OrbRes;

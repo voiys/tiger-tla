@@ -10,18 +10,18 @@
 //! Anything the JIT cannot reproduce exactly (unsupported constructs or options, liveness,
 //! a bail of the compiled code, or any violation, whose TLC-exact trace the default engine
 //! renders) declines with a reason, and the caller runs the default engine from scratch.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const gpu_ir = @import("gpu_ir.zig");
-const gpu_lower = @import("gpu_lower.zig");
 const eval = @import("eval.zig");
-const host_rt = @import("gpu_host_rt.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const gpu_jit_a64 = @import("gpu_jit_a64.zig");
 const gpu_jit_rt = @import("gpu_jit_rt.zig");
 const gpu_jit_x64 = @import("gpu_jit_x64.zig");
-const gpu_jit_a64 = @import("gpu_jit_a64.zig");
+const gpu_lower = @import("gpu_lower.zig");
+const host_rt = @import("gpu_host_rt.zig");
 const SpinBarrier = @import("spin_barrier.zig").SpinBarrier;
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -383,7 +383,8 @@ pub const Engine = struct {
         deadlock: bool,
         n_init: usize,
     ) Error!void {
-        assert(workers >= 1 and workers <= workers_max);
+        assert(workers >= 1);
+        assert(workers <= workers_max);
         assert(lib.lanes >= 1);
         const n_slots = table_slots(workers, n_init);
         self.* = .{
@@ -601,7 +602,8 @@ pub const Engine = struct {
     pub fn prepare_round(self: *Engine, rest: []const u64, active: usize) Error!void {
         const n: u64 = rest.len / self.lanes;
         assert(n > 0);
-        assert(active >= 1 and active <= self.ws.len);
+        assert(active >= 1);
+        assert(active <= self.ws.len);
         const block: u64 = reserve_block;
         while (self.total_distinct() + @as(u64, active) * 2 * block >
             grow_limit(self.slots(), self.lanes))
@@ -706,7 +708,8 @@ pub const Engine = struct {
     fn run_rehash(self: *Engine, id: u32) void {
         const slots_old: u64 = self.old_tab.len / self.lanes;
         const old_bytes: u64 = @as(u64, self.old_tab.len) * @sizeOf(u64);
-        assert(slots_old > 0 and std.math.isPowerOfTwo(slots_old));
+        assert(slots_old > 0);
+        assert(std.math.isPowerOfTwo(slots_old));
         assert(id < self.ws.len);
         if (old_bytes < rehash_dontneed_min_bytes) {
             const n_w: u64 = if (self.shared.single_worker != 0) 1 else self.ws.len;
@@ -836,7 +839,9 @@ fn table_free(tab: []u64) void {
 }
 
 pub fn grow_limit(n_slots: u64, lanes: usize) u64 {
-    assert(n_slots >= 8 and lanes >= 1 and lanes <= 8);
+    assert(n_slots >= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     assert(std.math.isPowerOfTwo(n_slots));
     const bytes = n_slots * lanes * @sizeOf(u64);
     return if (bytes >= dense_load_min_bytes) (n_slots >> 3) * 5 else n_slots >> 1;
@@ -849,7 +854,8 @@ pub fn grow_factor(table_bytes: u64) u64 {
 }
 
 pub fn next_out_cap(cur_cap: u64, min_states: u64, lanes: usize) u64 {
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     assert(min_states > 0);
     if (cur_cap == 0) return min_states;
     const cur_bytes = cur_cap * lanes * @sizeOf(u64);

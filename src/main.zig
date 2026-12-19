@@ -5,9 +5,9 @@
 //! and exits with TLC's exit codes. The checking pipeline is reached through `EngineRunner`, so the
 //! CLI, its formatting and its exit codes are testable without a model.
 
-const std = @import("std");
-const builtin = @import("builtin");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const localtime = @import("localtime.zig");
 const mcp = @import("mcp.zig");

@@ -2,13 +2,13 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const smt = @import("smt.zig");
+const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const smt = @import("smt.zig");
+const value = @import("value.zig");
 
 const Frame = @import("symbolic_types.zig").Frame;
 const LinExpr = @import("symbolic_types.zig").LinExpr;
@@ -36,13 +36,13 @@ const SchemaNode = schema_mod.SchemaNode;
 const SchemaPool = schema_mod.SchemaPool;
 
 const lower_encode = @import("symbolic_lower_encode.zig");
-const lower_sets = @import("symbolic_lower_sets.zig");
-const lower_rel = @import("symbolic_lower_rel.zig");
+const lower_fcn = @import("symbolic_lower_fcn.zig");
 const lower_frame = @import("symbolic_lower_frame.zig");
 const lower_ops = @import("symbolic_lower_ops.zig");
-const lower_struct = @import("symbolic_lower_struct.zig");
-const lower_fcn = @import("symbolic_lower_fcn.zig");
+const lower_rel = @import("symbolic_lower_rel.zig");
 const lower_quant = @import("symbolic_lower_quant.zig");
+const lower_sets = @import("symbolic_lower_sets.zig");
+const lower_struct = @import("symbolic_lower_struct.zig");
 const lower_enabled = @import("symbolic_lower_enabled.zig");
 const lower_decode = @import("symbolic_lower_decode.zig");
 

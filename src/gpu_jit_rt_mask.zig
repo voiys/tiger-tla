@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const GpuProgram = gpu_ir.GpuProgram;
 const WordVal = gpu_ir.WordVal;
 const rt_fields = @import("gpu_jit_rt_fields.zig");
@@ -137,7 +137,8 @@ pub fn action_can_skip_cons(
     if (!prog.trusted_domains and prog.state_domain != null) return false;
     if (!act.has_write_mask) return false;
     const lanes = gpu_ir.kind_lanes(prog.word_kind);
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     for (0..lanes) |i| {
         if ((act.write_mask[i] & cm[i]) != 0) return false;
     }

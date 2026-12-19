@@ -3,11 +3,11 @@
 const std = @import("std");
 const testing = std.testing;
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const eval = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
 const test_support = @import("test_support.zig");
-const general_ir = @import("general_ir.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
@@ -219,7 +219,9 @@ pub fn check_jit_vs_interp_state(
     next_f: *std.ArrayList(ValueId),
 ) !void {
     const n = env.var_count();
-    assert(cur.len == n and !vm_jit.disable_jit and vm_int.disable_jit);
+    assert(cur.len == n);
+    assert(!vm_jit.disable_jit);
+    assert(vm_int.disable_jit);
     const cm = &env.compiled;
     for (cm.invariants) |inv| {
         if (inv.entry == invalid_pc) continue;
@@ -281,7 +283,8 @@ pub fn check_jit_vs_interp_model(
     tla_src: []const u8,
     cfg_src: []const u8,
 ) !void {
-    assert(tla_src.len > 0 and cfg_src.len > 0);
+    assert(tla_src.len > 0);
+    assert(cfg_src.len > 0);
     var tm: TestModel = undefined;
     try tm.init_in_place(gpa, tla_src, cfg_src);
     defer tm.deinit(gpa);
@@ -321,7 +324,8 @@ pub fn check_jit_vs_interp_packed_actions(
     pctx: *PackedExecCtx,
 ) !void {
     const n = env.var_count();
-    assert(n > 0 and pctx.schema.active);
+    assert(n > 0);
+    assert(pctx.schema.active);
     var vm_jit: VmExec = .{ .disable_jit = false };
     defer vm_jit.deinit(gpa);
     var vm_int: VmExec = .{ .disable_jit = true };
@@ -376,7 +380,8 @@ pub const TestLeafCtx = struct {
         pool: *ValuePool,
         vid: ValueId,
     ) packed_row.PackError!packed_row.LeafId {
-        assert(vid != none and pool.empty_set != none);
+        assert(vid != none);
+        assert(pool.empty_set != none);
         const self: *TestLeafCtx = @ptrCast(@alignCast(raw));
         return self.leaves.intern_master(self.gpa, pool, vid);
     }
@@ -394,7 +399,8 @@ pub fn pack_test_row(
     row: []const ValueId,
     out: []packed_row.LeafId,
 ) !void {
-    assert(schema.active and row.len == schema.n_vars);
+    assert(schema.active);
+    assert(row.len == schema.n_vars);
     for (row, 0..) |v, vi| {
         const start = schema.var_slot_start[vi];
         const cnt = schema.var_slot_count[vi];
@@ -414,7 +420,8 @@ pub fn check_jit_vs_interp_packed(
     tla_src: []const u8,
     cfg_src: []const u8,
 ) !void {
-    assert(tla_src.len > 0 and cfg_src.len > 0);
+    assert(tla_src.len > 0);
+    assert(cfg_src.len > 0);
     var tm: TestModel = undefined;
     try tm.init_in_place(gpa, tla_src, cfg_src);
     defer tm.deinit(gpa);
@@ -422,7 +429,8 @@ pub fn check_jit_vs_interp_packed(
     var init_rows = try load_init_rows(gpa, env);
     defer init_rows.deinit(gpa);
     const n = env.var_count();
-    assert(n > 0 and init_rows.items.len >= n);
+    assert(n > 0);
+    assert(init_rows.items.len >= n);
     var schema = try packed_row.PackedSchema.infer_from_inits_with_univs(
         gpa,
         &env.pool,

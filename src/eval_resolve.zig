@@ -3,16 +3,16 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const stdlib = @import("stdlib.zig");
 const et = @import("eval_types.zig");
-const eval_levels = @import("eval_levels.zig");
 const ev_core = @import("eval.zig");
-const m_setup_syms = @import("eval_setup_syms.zig");
+const eval_levels = @import("eval_levels.zig");
+const intern = @import("intern.zig");
 const m_resolve_bind = @import("eval_resolve_bind.zig");
+const m_setup_syms = @import("eval_setup_syms.zig");
 const m_subexpr_a = @import("eval_subexpr_a.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Error = value.Error;
 const StrId = intern.StrId;
@@ -190,7 +190,8 @@ pub fn rm_run_stack(self: *ModelEnv, bottom: RmFrame, act0: RmAct) Error!RmVal {
     var act = act0;
     var steps: u32 = 0;
     while (steps < rm_steps_max) : (steps += 1) {
-        assert(len >= 1 and len <= rm_frames_max);
+        assert(len >= 1);
+        assert(len <= rm_frames_max);
         var ret: ?RmVal = null;
         switch (act) {
             .ret => |v| {

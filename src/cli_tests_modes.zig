@@ -1,7 +1,7 @@
 //! CLI unit tests: GPU, typecheck, visualization, perf and exclusive-mode flags.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const tiger_tla = @import("tiger_tla_internal");
 const types = tiger_tla.types;
 

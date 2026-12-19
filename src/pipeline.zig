@@ -16,18 +16,18 @@
 //! `pipeline_lowered` (`Run`, `Lowered`) < `pipeline_live_ctx` < `pipeline_live_report` <
 //! `pipeline_live_rows` < `pipeline_live_hooks`, `pipeline_finish` < `pipeline_init_prune` <
 //! `pipeline_search` < `pipeline_exec` < this file (entry points and the result cache).
-const std = @import("std");
-const builtin = @import("builtin");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const intern = @import("intern.zig");
-const parser = @import("parser.zig");
-const module_loader = @import("module_loader.zig");
-const lexer = @import("lexer.zig");
 const eval = @import("eval.zig");
-const simulate = @import("simulate.zig");
+const intern = @import("intern.zig");
+const lexer = @import("lexer.zig");
 const conform = @import("conform.zig");
+const module_loader = @import("module_loader.zig");
+const parser = @import("parser.zig");
+const simulate = @import("simulate.zig");
+const types = @import("types.zig");
 const symbolic = @import("symbolic.zig");
 const cache = @import("cache.zig");
 const trace_mod = @import("trace.zig");

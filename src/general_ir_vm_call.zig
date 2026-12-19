@@ -11,8 +11,8 @@ const ValuePool = value.ValuePool;
 const none = value.none;
 const eval = @import("eval.zig");
 const ModelEnv = eval.ModelEnv;
-const packed_row = @import("packed_row.zig");
 const ir_types = @import("general_ir_types.zig");
+const packed_row = @import("packed_row.zig");
 const invalid_pc = ir_types.invalid_pc;
 const Inst = ir_types.Inst;
 const CompiledPred = ir_types.CompiledPred;
@@ -487,7 +487,8 @@ pub noinline fn exec_ret_def(
     const fr = self.calls[st.call_depth];
     assert(st.lp == fr.lp_base);
     assert(st.ep == fr.ep_base);
-    assert(st.bp == fr.bp_base and st.cp == fr.cp_base);
+    assert(st.bp == fr.bp_base);
+    assert(st.cp == fr.cp_base);
     assert(st.tp == fr.tp_base);
     if (fr.memo_active and self.rec_memo.len == rec_memo_size and
         self.rec_memo_model == rc.model)

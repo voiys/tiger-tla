@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const GpuProgram = gpu_ir.GpuProgram;
 
 // =========================================================================
@@ -148,7 +148,8 @@ pub fn seq_elem_field(seq: ir.Sequence, idx: u32) ?ir.Field {
 }
 
 pub fn set_mask_bits(mask: *[8]u64, off: u16, width: u8) void {
-    assert(width > 0 and width <= 64);
+    assert(width > 0);
+    assert(width <= 64);
     assert(@as(u32, off) + width <= 512);
     const ln: usize = off >> 6;
     const sh: u6 = @truncate(off);

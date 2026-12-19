@@ -3,8 +3,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const value = @import("value.zig");
 
 const SchemaInfer = @import("symbolic_infer.zig").SchemaInfer;
 const NodeId = ast.NodeId;

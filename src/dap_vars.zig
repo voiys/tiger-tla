@@ -4,9 +4,9 @@ const assert = std.debug.assert;
 const value = @import("value.zig");
 
 const ValueId = value.ValueId;
-const DapSession = @import("dap.zig").DapSession;
 const dap_types = @import("dap_types.zig");
 const dap_util = @import("dap_util.zig");
+const DapSession = @import("dap.zig").DapSession;
 const DebugStep = dap_types.DebugStep;
 const VarHandle = dap_types.VarHandle;
 const max_history_steps = dap_types.max_history_steps;

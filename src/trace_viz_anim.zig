@@ -1,17 +1,17 @@
 //! `SVG.tla` element-tree and `AnimView` storyboard renderers for the trace visualizer.
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
+const builtin = @import("builtin");
 const cfg_parser = @import("cfg_parser.zig");
-const module_loader = @import("module_loader.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
+const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
+const module_loader = @import("module_loader.zig");
 const trace_viz_parse = @import("trace_viz_parse.zig");
 const trace_viz_text = @import("trace_viz_text.zig");
 const trace_viz_types = @import("trace_viz_types.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
@@ -313,7 +313,8 @@ fn embed_nested_svg(
     h: u32,
     out: *std.ArrayList(u8),
 ) !void {
-    assert(w > 0 and h > 0);
+    assert(w > 0);
+    assert(h > 0);
     assert(raw_svg.len > 0);
     if (std.mem.startsWith(u8, raw_svg, "<svg")) {
         try out.print(gpa, "<svg x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"", .{

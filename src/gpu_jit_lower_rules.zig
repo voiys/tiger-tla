@@ -3,11 +3,11 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const lower_write = @import("gpu_jit_lower_write.zig");
 
 const Error = common.Error;
@@ -16,7 +16,7 @@ const WordVal = gpu_ir.WordVal;
 /// Leaves 1 in `C.mac.R.acc` when no `pattern_masks`/`pattern_values` entry of `r` rejects the
 /// state at `base`, else 0.
 pub fn emit_fast_reject_pats(
-    comptime C: type,
+    C: type,
     self: *C,
     base: C.mac.Reg,
     r: ir.Range,
@@ -49,14 +49,16 @@ pub fn emit_fast_reject_pats(
 }
 
 fn emit_pred_test(
-    comptime C: type,
+    C: type,
     self: *C,
     base: C.mac.Reg,
     pt: gpu_ir.GpuPredTest,
     bails: *std.ArrayList(u32),
 ) Error!void {
     const M = C.mac;
-    assert(base != M.R.acc and base != M.R.t2 and base != M.R.rel_rhs);
+    assert(base != M.R.acc);
+    assert(base != M.R.t2);
+    assert(base != M.R.rel_rhs);
     switch (pt) {
         .mask => |m| {
             var fails: std.ArrayList(u32) = .empty;
@@ -100,13 +102,14 @@ fn emit_pred_test(
 }
 
 fn emit_pred_relation(
-    comptime C: type,
+    C: type,
     self: *C,
     base: C.mac.Reg,
     rel: ir.FieldRelation,
 ) Error!void {
     const M = C.mac;
-    assert(rel.lhs.width <= 64 and rel.rhs.width <= 64);
+    assert(rel.lhs.width <= 64);
+    assert(rel.rhs.width <= 64);
     try M.gf(&self.a, base, rel.lhs.offset, rel.lhs.width, M.R.acc, M.R.t2);
     if (rel.lhs.int_base) |ba| {
         const bb = rel.rhs.int_base orelse return error.Unsupported;
@@ -125,7 +128,7 @@ fn emit_pred_relation(
 }
 
 fn emit_fast_pred_inline(
-    comptime C: type,
+    C: type,
     self: *C,
     base: C.mac.Reg,
     fp: gpu_ir.GpuFastPred,
@@ -144,7 +147,7 @@ fn emit_fast_pred_inline(
 }
 
 fn emit_fast_pred_prog(
-    comptime C: type,
+    C: type,
     self: *C,
     base: C.mac.Reg,
     r: ir.Range,
@@ -213,7 +216,7 @@ fn emit_fast_pred_prog(
 }
 
 fn emit_fast_reject_tbl(
-    comptime C: type,
+    C: type,
     self: *C,
     base: C.mac.Reg,
     tbl: gpu_ir.GpuRejectTable,
@@ -262,7 +265,8 @@ fn emit_fast_reject_tbl(
 pub fn compile_fast_pred(self: anytype, fp: gpu_ir.GpuFastPred) Error!u32 {
     const C = @TypeOf(self.*);
     const M = C.mac;
-    assert(self.lanes >= 1 and self.lanes <= 8);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     const start = self.a.pos();
     var bails: std.ArrayList(u32) = .empty;
     defer bails.deinit(self.gpa);
@@ -282,7 +286,7 @@ pub fn compile_fast_pred(self: anytype, fp: gpu_ir.GpuFastPred) Error!u32 {
 }
 
 fn emit_compact_guards_fail(
-    comptime C: type,
+    C: type,
     self: *C,
     base: C.mac.Reg,
     start: u32,
@@ -328,7 +332,7 @@ fn emit_compact_guards_fail(
 }
 
 pub fn emit_action_pre_guards(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     act: gpu_ir.GpuAction,
@@ -373,9 +377,10 @@ pub fn emit_action_pre_guards(
     assert(self.a.pos() > 0);
 }
 
-fn emit_write_base_os(comptime C: type, self: *C, keep: WordVal, set: WordVal) Error!void {
+fn emit_write_base_os(C: type, self: *C, keep: WordVal, set: WordVal) Error!void {
     const M = C.mac;
-    assert(self.lanes >= 1 and self.lanes <= 8);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     for (0..self.lanes) |ln| {
         const d: i32 = @intCast(ln * 8);
         const kp = keep[ln];
@@ -392,9 +397,10 @@ fn emit_write_base_os(comptime C: type, self: *C, keep: WordVal, set: WordVal) E
     assert(self.a.pos() > 0);
 }
 
-fn emit_call_cand_rule(comptime C: type, self: *C, action_id: u32, inv_mask: u64) Error!void {
+fn emit_call_cand_rule(C: type, self: *C, action_id: u32, inv_mask: u64) Error!void {
     const M = C.mac;
-    assert(self.lanes >= 1 and self.lanes <= 8);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     try M.mov64(&self.a, M.R.arg[0], M.R.ctx);
     try M.movi32(&self.a, M.R.arg[1], action_id);
     try M.movi64(&self.a, M.R.arg[2], inv_mask);
@@ -406,7 +412,8 @@ fn emit_call_cand_rule(comptime C: type, self: *C, action_id: u32, inv_mask: u64
 pub fn compile_bit_rules(self: anytype) Error!?u32 {
     const C = @TypeOf(self.*);
     const M = C.mac;
-    assert(self.lanes >= 1 and self.lanes <= 8);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     if (self.prog.bit_rules.len == 0) return null;
     const start = self.a.pos();
     try self.emit_ctx_prologue(true);
@@ -444,7 +451,7 @@ pub fn compile_bit_rules(self: anytype) Error!?u32 {
 }
 
 fn emit_bit_rule_l1(
-    comptime C: type,
+    C: type,
     self: *C,
     br: gpu_ir.GpuBitRule,
     skips: *std.ArrayList(u32),
@@ -486,7 +493,8 @@ pub fn compile_delta_rule(self: anytype, dr: gpu_ir.GpuDeltaRule) Error!u32 {
         dr.slow_len > prog.rule_guards.len - dr.slow_start) return error.Unsupported;
     if (dr.update_start > prog.rule_updates.len or
         dr.update_len > prog.rule_updates.len - dr.update_start) return error.Unsupported;
-    assert(self.lanes >= 1 and self.lanes <= 8);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     const start = self.a.pos();
     try self.emit_ctx_prologue(false);
     var skips: std.ArrayList(u32) = .empty;
@@ -520,13 +528,14 @@ pub fn compile_delta_rule(self: anytype, dr: gpu_ir.GpuDeltaRule) Error!u32 {
 }
 
 fn emit_rule_update(
-    comptime C: type,
+    C: type,
     self: *C,
     u: gpu_ir.GpuRuleUpdate,
     bails: *std.ArrayList(u32),
 ) Error!void {
     const M = C.mac;
-    assert(self.lanes >= 1 and self.lanes <= 8);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     switch (u) {
         .field => |fu| {
             if (fu.condition) |cond| {
@@ -548,13 +557,14 @@ fn emit_rule_update(
 }
 
 fn emit_cond_write(
-    comptime C: type,
+    C: type,
     self: *C,
     cw: gpu_ir.GpuCondWrite,
     bails: *std.ArrayList(u32),
 ) Error!void {
     const M = C.mac;
-    assert(self.lanes >= 1 and self.lanes <= 8);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     try emit_fast_pred_inline(C, self, M.R.cur, cw.condition, bails);
     const j_no = try M.jz_far(&self.a, false, M.R.acc);
     try emit_masked_os_write(C, self, cw.mask, cw.yes_keep, cw.yes_set);
@@ -566,14 +576,15 @@ fn emit_cond_write(
 }
 
 fn emit_masked_os_write(
-    comptime C: type,
+    C: type,
     self: *C,
     mask: WordVal,
     keep: WordVal,
     set: WordVal,
 ) Error!void {
     const M = C.mac;
-    assert(self.lanes >= 1 and self.lanes <= 8);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
     for (0..self.lanes) |ln| {
         if (mask[ln] == 0) continue;
         const d: i32 = @intCast(ln * 8);

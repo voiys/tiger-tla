@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
-const intern = @import("intern.zig");
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
 const Error = value.Error;
@@ -28,7 +28,9 @@ pub fn chi_square(
     alpha_v: ValueId,
 ) Error!ValueId {
     const op = "ChiSquare";
-    assert(expected != none and actual != none and alpha_v != none);
+    assert(expected != none);
+    assert(actual != none);
+    assert(alpha_v != none);
     if (!p.is_fcn_like(expected)) return stdlib.arg_err(p, 0, op, "function", expected);
     if (!p.is_fcn_like(actual)) return stdlib.arg_err(p, 1, op, "function", actual);
     if (p.tag(alpha_v) != .str_v) {
@@ -123,7 +125,8 @@ const DyadicParts = struct {
 };
 
 fn dyadic_read_fast(p: *const ValuePool, r: ValueId) ?DyadicParts {
-    assert(r != none and p.consistent());
+    assert(r != none);
+    assert(p.consistent());
     const e = p.get(r);
     if (e.tag != .record or e.n != 2) return null;
     const kids = p.kids_slice(r)[0..4];
@@ -154,7 +157,8 @@ fn dyadic_read_fast(p: *const ValuePool, r: ValueId) ?DyadicParts {
 }
 
 fn dyadic_read(p: *ValuePool, r: ValueId, op: []const u8) Error!DyadicParts {
-    assert(r != none and op.len > 0);
+    assert(r != none);
+    assert(op.len > 0);
     if (dyadic_read_fast(p, r)) |dp| return dp;
     const num = try int_field(p, r, "num", op);
     const den = try int_field(p, r, "den", op);
@@ -211,7 +215,8 @@ fn dyadic_check_mul(p: *ValuePool, a: i64, b: i64) Error!i64 {
 
 /// `Add(p, q)`: exact match for `DyadicRationals!Add`.
 pub fn dyadic_add(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     if (dyadic_read_fast(p, a)) |pa| {
         if (pa.num == 0 and pa.den == 1) return b;
         const pb = try dyadic_read(p, b, "Add");

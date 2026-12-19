@@ -1,18 +1,18 @@
 //! Worker packed successor constraints, predicates and staging.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
+const dispatch_mod = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
 const packed_row = @import("packed_row.zig");
-const dispatch_mod = @import("general_bfs_dispatch.zig");
+const value = @import("value.zig");
 const Pred = eval.Pred;
 const tally_outdegree = dispatch_mod.tally_outdegree;
 const PackedFpKey = dispatch_mod.PackedFpKey;
 const LeafPredCache = dispatch_mod.LeafPredCache;
 
 const gb_checker = @import("general_bfs_checker.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_worker = @import("general_bfs_worker.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const BfsError = general_bfs.BfsError;
 const FpSet128 = general_bfs.FpSet128;

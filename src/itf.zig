@@ -8,12 +8,12 @@
 //! Pure memory-buffer API (WASM-safe, zero host I/O, zero recursion).
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
+const intern = @import("intern.zig");
+const itf_ndjson = @import("itf_ndjson.zig");
+const json_doc = @import("json_doc.zig");
 const parser = @import("parser.zig");
 const value = @import("value.zig");
-const json_doc = @import("json_doc.zig");
-const itf_ndjson = @import("itf_ndjson.zig");
 
 const Allocator = std.mem.Allocator;
 const ValuePool = value.ValuePool;
@@ -596,7 +596,8 @@ fn skip_newlines(text: []const u8, start: usize) usize {
 fn find_line_end(text: []const u8, start: usize) usize {
     assert(start <= text.len);
     const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
-    assert(end >= start and end <= text.len);
+    assert(end >= start);
+    assert(end <= text.len);
     return end;
 }
 
@@ -917,7 +918,8 @@ fn eval_const_op(
 
 fn combine_fcns(gpa: Allocator, pool: *ValuePool, a: ValueId, b: ValueId) DecodeError!ValueId {
     assert(pool.consistent());
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     if (!pool.is_fcn_like(a) or !pool.is_fcn_like(b)) return error.EvalFailed;
     const na = pool.fcn_len(a);
     const nb = pool.fcn_len(b);

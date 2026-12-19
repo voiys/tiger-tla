@@ -136,7 +136,8 @@ pub const LineIndex = struct {
         while (pos < byte_offset) {
             step_char(self.source, byte_offset, &pos, &col);
         }
-        assert(line >= 1 and col >= 1);
+        assert(line >= 1);
+        assert(col >= 1);
         return .{ .line = line, .col = col };
     }
 };

@@ -5,8 +5,8 @@ const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
-const packed_row = @import("packed_row.zig");
 const packed_dom = @import("general_ir_packed_dom.zig");
+const packed_row = @import("packed_row.zig");
 const FoldMatch = packed_dom.FoldMatch(Inst);
 const ir_types = @import("general_ir_types.zig");
 const invalid_pc = ir_types.invalid_pc;
@@ -87,7 +87,8 @@ pub fn step_imp_proj_inst(
     visited: *u64,
 ) bool {
     const schema = sw.schema;
-    assert(schema.active and sp.* <= stk.len);
+    assert(schema.active);
+    assert(sp.* <= stk.len);
     assert(sw.rec_entries.len == sw.rec_lens.len);
     switch (inst.op) {
         .load_cur_slot => {
@@ -350,7 +351,8 @@ pub fn try_fold_load_or_except(sc: *const SpecCtx, i: usize, cur_ev: u16) ?FoldM
 
 pub fn try_fold_const_load(sc: *const SpecCtx, i: usize, cur_ev: u16) ?FoldMatch {
     const body = sc.body;
-    assert(i < body.len and body[i].op == .load_const);
+    assert(i < body.len);
+    assert(body[i].op == .load_const);
     assert(sc.tgt.len == body.len + 1);
     const k1 = sc.model.consts[body[i].a];
     const has1 = i + 1 < body.len and !sc.tgt[i + 1];
@@ -380,7 +382,8 @@ pub fn try_fold_const_load(sc: *const SpecCtx, i: usize, cur_ev: u16) ?FoldMatch
 
 pub fn try_fold_except(sc: *const SpecCtx, i: usize, cur_ev: u16, k1: ValueId) ?FoldMatch {
     const body = sc.body;
-    assert(cur_ev < sc.schema.n_vars and i < body.len);
+    assert(cur_ev < sc.schema.n_vars);
+    assert(i < body.len);
     assert(body[i].op == .load_const);
     const two_lvl = i + 3 < body.len and !sc.tgt[i + 1] and
         !sc.tgt[i + 2] and !sc.tgt[i + 3] and

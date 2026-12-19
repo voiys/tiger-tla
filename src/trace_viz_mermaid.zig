@@ -485,7 +485,8 @@ fn try_push_record_message(
     participants: *std.ArrayList([]u8),
 ) !void {
     assert(rec.len >= 2);
-    assert(rec[0] == '[' and rec[rec.len - 1] == ']');
+    assert(rec[0] == '[');
+    assert(rec[rec.len - 1] == ']');
     const src_keys = [_][]const u8{ "src", "from", "sender", "source", "node", "pid", "client" };
     const dst_keys = [_][]const u8{ "dst", "to", "dest", "receiver", "target", "server" };
     const lbl_keys = [_][]const u8{ "type", "mtype", "kind", "tag", "msg", "op", "val", "bal" };

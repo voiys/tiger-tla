@@ -1,6 +1,6 @@
 //! Shared spec-loading, error-shaping and clamp helpers for the MCP tool runners.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const eng = @import("tiger_tla_internal");
 const ast = eng.ast;
@@ -301,7 +301,8 @@ pub const InlineEnv = struct {
 
 pub fn clamp_u32(val: ?i64, default_val: u32, min_val: u32, max_val: u32) u32 {
     assert(min_val <= max_val);
-    assert(default_val >= min_val and default_val <= max_val);
+    assert(default_val >= min_val);
+    assert(default_val <= max_val);
     const raw = val orelse return default_val;
     if (raw < min_val) return min_val;
     if (raw > max_val) return max_val;
@@ -310,7 +311,8 @@ pub fn clamp_u32(val: ?i64, default_val: u32, min_val: u32, max_val: u32) u32 {
 
 pub fn clamp_u64(val: ?i64, default_val: u64, min_val: u64, max_val: u64) u64 {
     assert(min_val <= max_val);
-    assert(default_val >= min_val and default_val <= max_val);
+    assert(default_val >= min_val);
+    assert(default_val <= max_val);
     const raw = val orelse return default_val;
     if (raw < 0) return min_val;
     const u: u64 = @intCast(raw);

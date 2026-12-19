@@ -1,12 +1,12 @@
 //! Flat `SYMMETRY` permutation extraction and `VIEW` mask lowering.
 
-const std = @import("std");
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
-const value = @import("value.zig");
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
+const std = @import("std");
+const value = @import("value.zig");
 
 const assert = std.debug.assert;
 const Id = value.ValueId;
@@ -64,7 +64,8 @@ fn extract_sym_perm(ctx: ExtCtx, fid: Id) Err!SymPerm {
 }
 
 fn compose_sym_perm(ctx: ExtCtx, a: SymPerm, b: SymPerm) Err!SymPerm {
-    assert(a.len <= max_items and b.len <= max_items);
+    assert(a.len <= max_items);
+    assert(b.len <= max_items);
     var out: std.ArrayList(SymPair) = .empty;
     for (b) |bp| {
         const img = (try sym_perm_lookup(ctx, a, bp.dst)) orelse bp.dst;
@@ -110,7 +111,8 @@ pub fn load_sym_perms(
     reason: []const u8,
 ) Err![]const SymPerm {
     assert(sp.node < ctx.store.nodes.items.len);
-    assert(limit > 0 and limit * 2 <= max_items);
+    assert(limit > 0);
+    assert(limit * 2 <= max_items);
     const set = ctx.env.eval_value(sp, null, null) catch |err| return map_eval_err(err);
     const gens = ctx.enumerate_set(set, limit * 2) catch |err| {
         if (err == error.Bail) diag.reason = reason;
@@ -385,7 +387,8 @@ pub fn compile_flat_sym(
     state_mask: WordVal,
     perms: []const SymPerm,
 ) Err!?gpu_ir.GpuSymmetrySpec {
-    assert(perms.len > 0 and perms.len <= lower.max_flat_sym_perms);
+    assert(perms.len > 0);
+    assert(perms.len <= lower.max_flat_sym_perms);
     assert(ctx.env.view == null);
     var fs: FlatSym = .{
         .ctx = ctx,

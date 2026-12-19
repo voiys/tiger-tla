@@ -8,13 +8,13 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const jrt = @import("gpu_jit_rt.zig");
-pub const lt = @import("gpu_jit_lower_tape.zig");
-pub const lw = @import("gpu_jit_lower_write.zig");
 pub const lr = @import("gpu_jit_lower_rules.zig");
 pub const lseq = @import("gpu_jit_lower_seq.zig");
+pub const lt = @import("gpu_jit_lower_tape.zig");
+pub const lw = @import("gpu_jit_lower_write.zig");
 
 const Allocator = std.mem.Allocator;
 const GpuProgram = gpu_ir.GpuProgram;
@@ -194,7 +194,8 @@ pub fn stack_effect(op: GpuOp) StackEff {
         .except_update, .loop_int => .{ .pop = 2, .push = 0 },
         else => .{ .pop = 0, .push = 0 },
     };
-    assert(e.pop <= 2 and e.push <= 2);
+    assert(e.pop <= 2);
+    assert(e.push <= 2);
     return e;
 }
 
@@ -243,7 +244,8 @@ pub fn scan_pred_flags(comptime loops: bool, ops: []const GpuOp) PredFlags {
 }
 
 pub fn compute_first_write_pc(comptime loops: bool, ops: []const GpuOp, entry: u32) u32 {
-    assert(ops.len > 0 and entry <= ops.len);
+    assert(ops.len > 0);
+    assert(entry <= ops.len);
     var k: u32 = entry;
     while (k < ops.len and is_pure_guard_op(ops[k])) : (k += 1) {}
     var changed = true;
@@ -269,7 +271,8 @@ pub fn compute_first_write_pc(comptime loops: bool, ops: []const GpuOp, entry: u
             }
         }
     }
-    assert(k >= entry and k <= ops.len);
+    assert(k >= entry);
+    assert(k <= ops.len);
     return k;
 }
 
@@ -334,7 +337,8 @@ pub fn scan_loops(gpa: Allocator, t: anytype) Error!void {
 /// `error.Unsupported`.
 pub fn merge_h(t: anytype, target: u32, h: i32) !void {
     assert(target <= t.ops.len);
-    assert(h >= 0 and h <= max_stack);
+    assert(h >= 0);
+    assert(h <= max_stack);
     if (t.in_h[target] < 0) {
         t.in_h[target] = h;
     } else if (t.in_h[target] != h) {
@@ -379,7 +383,8 @@ pub fn find_loop(t: anytype, pc: u32) ?usize {
 
 pub fn analyze_jump(t: anytype, pc: u32, target: u32, h: i32, falls: bool) !void {
     assert(pc < t.ops.len);
-    assert(h >= 0 and h <= max_stack);
+    assert(h >= 0);
+    assert(h <= max_stack);
     if (falls) try merge_h(t, pc + 1, h);
     const k = t.ctx[pc];
     const bad = target <= pc or target > t.ops.len or
@@ -395,7 +400,8 @@ pub fn analyze_jump(t: anytype, pc: u32, target: u32, h: i32, falls: bool) !void
 
 pub fn analyze_loop_end(t: anytype, pc: u32, h: i32) !void {
     assert(pc < t.ops.len);
-    assert(h >= 0 and h <= max_stack);
+    assert(h >= 0);
+    assert(h <= max_stack);
     const k = t.ctx[pc];
     if (k < 0 or t.loops.items[@intCast(k)].end != pc + 1) {
         t.bail_at[pc] = true;
@@ -427,13 +433,15 @@ pub fn cases_has_val(cases: []const ValCase, val: u64) bool {
 }
 
 pub fn val_case_less(_: void, a: ValCase, b: ValCase) bool {
-    assert(a.lo < a.hi and b.lo < b.hi);
+    assert(a.lo < a.hi);
+    assert(b.lo < b.hi);
     assert(a.val != b.val or a.lo == b.lo);
     return a.val < b.val;
 }
 
 pub fn single_active_lane(lanes: u8, mask: WordVal) ?usize {
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     var found: ?usize = null;
     for (0..lanes) |ln| {
         if (mask[ln] == 0) continue;
@@ -445,7 +453,8 @@ pub fn single_active_lane(lanes: u8, mask: WordVal) ?usize {
 }
 
 pub fn mask_words_eql(lanes: u8, a: WordVal, b: WordVal) bool {
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     for (0..lanes) |ln| {
         if (a[ln] != b[ln]) return false;
     }
@@ -454,8 +463,10 @@ pub fn mask_words_eql(lanes: u8, a: WordVal, b: WordVal) bool {
 }
 
 pub fn mask_val_valid(lanes: u8, val: WordVal, active_ln: usize, active_mask: u64) bool {
-    assert(lanes >= 1 and lanes <= 8);
-    assert(active_ln < lanes and active_mask != 0);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
+    assert(active_ln < lanes);
+    assert(active_mask != 0);
     for (0..lanes) |ln| {
         if (ln == active_ln) {
             if ((val[ln] & ~active_mask) != 0) return false;
@@ -528,7 +539,8 @@ pub fn collect_mask_cases(
     contig: bool,
     cases: *std.ArrayList(ValCase),
 ) Error!usize {
-    assert(start_i < act_guards.len and ln < lanes);
+    assert(start_i < act_guards.len);
+    assert(ln < lanes);
     const m = mask[ln];
     const tz: u6 = @intCast(@ctz(m));
     var i = start_i;
@@ -562,7 +574,8 @@ fn sym_leaf_jittable(
     lim: u32,
     est: *u32,
 ) bool {
-    assert(lim >= 64 and lim <= 256);
+    assert(lim >= 64);
+    assert(lim <= 256);
     assert(shift < lim);
     switch (instr) {
         .copy_field => |cf| {
@@ -600,7 +613,8 @@ fn sym_seq_jittable(
     lim: u32,
     est: *u32,
 ) bool {
-    assert(lim >= 64 and lim <= 256);
+    assert(lim >= 64);
+    assert(lim <= 256);
     assert(sym.perm_count >= 1);
     if (sq.capacity > 16 or sq.len_width > 64) return false;
     if (@as(u32, sq.src_len_off) + sq.len_width > lim) return false;
@@ -623,8 +637,10 @@ fn sym_seq_jittable(
 }
 
 pub fn sym_plan_jittable(sym: *const jrt.JitSym, active: usize) bool {
-    assert(active >= 1 and active <= 4);
-    assert(sym.perm_count >= 1 and sym.perm_count <= jrt.max_sym_perms);
+    assert(active >= 1);
+    assert(active <= 4);
+    assert(sym.perm_count >= 1);
+    assert(sym.perm_count <= jrt.max_sym_perms);
     const lim: u32 = @intCast(active * 64);
     var est: u32 = 0;
     for (0..sym.perm_count) |p| {
@@ -648,7 +664,8 @@ pub fn sym_plan_jittable(sym: *const jrt.JitSym, active: usize) bool {
 // ------------------------------------------------------------ native candidate emit helpers
 
 pub fn cand_fn_addr(prog: *const GpuProgram, lanes: u8, skip_cons: bool) usize {
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     const fast = skip_cons or (prog.constraints == null and
         prog.constraints_fast == null and prog.implied_actions.len == 0);
     const addr: usize = if (fast) switch (lanes) {
@@ -687,7 +704,9 @@ pub fn link_prog(
     sym_plan: ?jrt.JitSym,
     offs: FinalOffs,
 ) Error!jrt.JitProg {
-    assert(code.len > 0 and lanes >= 1 and lanes <= 8);
+    assert(code.len > 0);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     assert(offs.expand_off < code.len);
     const base = @intFromPtr(code.ptr);
     const inv_fns = try offs_to_preds(gpa, base, offs.inv_offs);
@@ -737,9 +756,11 @@ pub fn base_program_decline_reason(
 }
 
 pub fn slot_disp(comptime base: u32, h: u32) i32 {
-    assert(h < max_stack and h <= 63);
+    assert(h < max_stack);
+    assert(h <= 63);
     const disp: i32 = @intCast(base + h * 8);
-    assert(disp >= @as(i32, @intCast(base)) and (disp & 7) == 0);
+    assert(disp >= @as(i32, @intCast(base)));
+    assert((disp & 7) == 0);
     return disp;
 }
 
@@ -797,7 +818,8 @@ const PredOffs = struct {
 };
 
 fn compile_inv_offs(gpa: Allocator, c: anytype, invs: []const gpu_ir.GpuInvariant) Error![]u32 {
-    assert(c.lanes >= 1 and c.lanes <= 8);
+    assert(c.lanes >= 1);
+    assert(c.lanes <= 8);
     const out = try gpa.alloc(u32, invs.len);
     errdefer gpa.free(out);
     for (invs, out) |inv, *dst| {
@@ -813,7 +835,8 @@ fn compile_inv_offs(gpa: Allocator, c: anytype, invs: []const gpu_ir.GpuInvarian
 }
 
 fn compile_pred_list(gpa: Allocator, c: anytype, ranges: []const ir.Range) Error![]u32 {
-    assert(c.lanes >= 1 and c.lanes <= 8);
+    assert(c.lanes >= 1);
+    assert(c.lanes <= 8);
     const out = try gpa.alloc(u32, ranges.len);
     errdefer gpa.free(out);
     for (ranges, out) |r, *dst| dst.* = try c.compile_pred(r);
@@ -823,7 +846,8 @@ fn compile_pred_list(gpa: Allocator, c: anytype, ranges: []const ir.Range) Error
 
 fn compile_pred_tapes(gpa: Allocator, c: anytype, prog: *const GpuProgram) Error!PredOffs {
     assert(prog.vars.len > 0);
-    assert(c.lanes >= 1 and c.lanes <= 8);
+    assert(c.lanes >= 1);
+    assert(c.lanes <= 8);
     const inv = try compile_inv_offs(gpa, c, prog.invariants);
     errdefer gpa.free(inv);
     const cons: ?u32 = if (prog.constraints_fast) |fp|
@@ -847,7 +871,7 @@ fn compile_pred_tapes(gpa: Allocator, c: anytype, prog: *const GpuProgram) Error
 /// `action_declined`, and `finalize_code`; all analysis and ordering lives here so the two
 /// ISA backends cannot drift apart.
 pub fn compile_program(
-    comptime B: type,
+    B: type,
     gpa: Allocator,
     prog: *const GpuProgram,
     sym_override: ?*const jrt.JitSym,

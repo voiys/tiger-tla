@@ -1,8 +1,8 @@
 //! Unit tests for `gpu_msl.zig` (MSL 3.1 / CUDA C++ kernel emission).
 
-const std = @import("std");
 const gpu_ir = @import("gpu_ir.zig");
 const gpu_msl = @import("gpu_msl.zig");
+const std = @import("std");
 
 test "gpu_msl: emits complete MSL 3.1 and CUDA C++ kernels for example specs" {
     const testing = std.testing;

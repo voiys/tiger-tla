@@ -770,7 +770,8 @@ fn append_comp_item(
     out: *std.ArrayList(u8),
 ) !void {
     assert(label.len > 0);
-    assert(kind >= 1 and kind <= 25);
+    assert(kind >= 1);
+    assert(kind <= 25);
     if (!first.*) try out.append(gpa, ',');
     first.* = false;
     try out.appendSlice(gpa, "{\"label\":");

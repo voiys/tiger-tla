@@ -2,12 +2,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
-const jrt = @import("gpu_jit_rt.zig");
 const common = @import("gpu_jit_common.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const jit = @import("gpu_jit_a64.zig");
+const jrt = @import("gpu_jit_rt.zig");
 
 const Allocator = std.mem.Allocator;
 const GpuProgram = gpu_ir.GpuProgram;
@@ -111,7 +111,8 @@ pub fn test_bfs_levels(
     out_buf: []u64,
     lanes: usize,
 ) !JitRunStats {
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     assert(w.out_len <= w.out_cap);
     var cur_front = try gpa.alloc(u64, @max(w.out_len, 1) * lanes);
     defer gpa.free(cur_front);

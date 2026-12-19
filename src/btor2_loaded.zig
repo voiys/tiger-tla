@@ -1,15 +1,15 @@
 //! File entry points: `LoadedSpec` model loading, BTOR2 file export and IC3 file runner.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const eval = @import("eval.zig");
-const types = @import("types.zig");
-const spec_load = @import("spec_load.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_compiler = @import("btor2_compiler.zig");
 const btor2_solver = @import("btor2_solver.zig");
+const btor2_types = @import("btor2_types.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const spec_load = @import("spec_load.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const ExportOptions = btor2_types.ExportOptions;

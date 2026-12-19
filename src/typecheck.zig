@@ -16,13 +16,13 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const ast = @import("ast.zig");
+const bundled = @import("bundled.zig");
 const intern = @import("intern.zig");
 const json_doc = @import("json_doc.zig");
 const mem_util = @import("mem_util.zig");
-const ast = @import("ast.zig");
-const parser = @import("parser.zig");
 const module_loader = @import("module_loader.zig");
-const bundled = @import("bundled.zig");
+const parser = @import("parser.zig");
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
 const DefId = ast.DefId;

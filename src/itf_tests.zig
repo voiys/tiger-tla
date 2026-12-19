@@ -1,7 +1,7 @@
 //! Unit tests for `itf.zig`.
-const std = @import("std");
 const intern = @import("intern.zig");
 const itf = @import("itf.zig");
+const std = @import("std");
 const value = @import("value.zig");
 
 const testing = std.testing;

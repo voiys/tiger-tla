@@ -11,12 +11,12 @@
 //! but the search does not split across threads.
 const std = @import("std");
 const assert = std.debug.assert;
+const dispatch_mod = @import("general_bfs_dispatch.zig");
+const eval = @import("eval.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
+const packed_row = @import("packed_row.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
-const eval = @import("eval.zig");
-const packed_row = @import("packed_row.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
-const dispatch_mod = @import("general_bfs_dispatch.zig");
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
 const materialize_row_buf = dispatch_mod.materialize_row_buf;

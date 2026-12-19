@@ -1,10 +1,10 @@
 //! Emits one TLA+ action for each atomic PlusCal step.
-const std = @import("std");
 const ast = @import("ast.zig");
-const lx = @import("lexer.zig");
 const expr = @import("expr.zig");
-const syntax = @import("parser.zig");
+const lx = @import("lexer.zig");
 const Model = @import("model.zig").Model;
+const std = @import("std");
+const syntax = @import("parser.zig");
 const Text = @import("emit.zig").Text;
 const assert = std.debug.assert;
 const eq = std.mem.eql;

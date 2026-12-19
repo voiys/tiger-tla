@@ -1,9 +1,9 @@
 //! Single-cache-line 4-way 128-bit fingerprint set and 64/128-bit mixing primitives.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const fpset = @import("general_bfs_fpset.zig");
+const value = @import("value.zig");
 
 const BfsError = fpset.BfsError;
 
@@ -28,11 +28,13 @@ pub const FastFpSet128 = struct {
     const can_mmap = builtin.target.os.tag == .linux or builtin.target.os.tag == .macos;
 
     pub fn init(gpa: std.mem.Allocator, cap: u64) BfsError!FastFpSet128 {
-        assert(std.math.isPowerOfTwo(cap) and cap >= 16);
+        assert(std.math.isPowerOfTwo(cap));
+        assert(cap >= 16);
         const nb_u64 = cap / 4;
         if (nb_u64 > std.math.maxInt(usize) / @sizeOf(FastFpBucket)) return error.OutOfMemory;
         const nb: usize = @intCast(nb_u64);
-        assert(nb >= 4 and @as(u64, nb) * 4 == cap);
+        assert(nb >= 4);
+        assert(@as(u64, nb) * 4 == cap);
         const bytes = nb * @sizeOf(FastFpBucket);
         if (comptime can_mmap) {
             if (bytes >= 65536) {
@@ -93,7 +95,8 @@ pub const FastFpSet128 = struct {
     }
 
     pub inline fn max_load(self: *const FastFpSet128) u32 {
-        assert(self.buckets.len > 0 and self.buckets.len == self.mask + 1);
+        assert(self.buckets.len > 0);
+        assert(self.buckets.len == self.mask + 1);
         assert(self.size <= self.buckets.len * 4);
         return @intCast(self.buckets.len * 3);
     }
@@ -151,7 +154,8 @@ pub const FastFpSet128 = struct {
             return hit;
         }
         if (self.buckets.len == 0) try self.ensureTotalCapacity(gpa, 16);
-        assert(self.buckets.len > 0 and self.size < self.buckets.len * 4);
+        assert(self.buckets.len > 0);
+        assert(self.size < self.buckets.len * 4);
         var b: usize = @intCast(fp.lo & self.mask);
         var step: usize = 0;
         while (true) {
@@ -194,7 +198,8 @@ pub const FastFpSet128 = struct {
             self.has_zero = true;
             return;
         }
-        assert(self.buckets.len > 0 and self.size < self.buckets.len * 4);
+        assert(self.buckets.len > 0);
+        assert(self.size < self.buckets.len * 4);
         var b: usize = @intCast(fp.lo & self.mask);
         var step: usize = 0;
         while (true) {
@@ -213,7 +218,8 @@ pub const FastFpSet128 = struct {
     }
 
     fn rehash_to(self: *FastFpSet128, gpa: std.mem.Allocator, new_cap: u64) BfsError!void {
-        assert(std.math.isPowerOfTwo(new_cap) and new_cap >= 16);
+        assert(std.math.isPowerOfTwo(new_cap));
+        assert(new_cap >= 16);
         assert(self.size < new_cap);
         var next = try FastFpSet128.init(gpa, new_cap);
         errdefer next.deinit(gpa);
@@ -223,7 +229,8 @@ pub const FastFpSet128 = struct {
                 if (e.lo != 0 or e.hi != 0) next.place_empty(e);
             }
         }
-        assert(next.size == self.size and next.has_zero == self.has_zero);
+        assert(next.size == self.size);
+        assert(next.has_zero == self.has_zero);
         self.free_buckets(gpa);
         self.* = next;
     }
@@ -252,7 +259,8 @@ pub const FastFpSet128 = struct {
     }
 
     noinline fn grow(self: *FastFpSet128, gpa: std.mem.Allocator) BfsError!void {
-        assert(self.buckets.len == self.mask + 1 and self.buckets.len >= 4);
+        assert(self.buckets.len == self.mask + 1);
+        assert(self.buckets.len >= 4);
         assert(self.size <= self.buckets.len * 4);
         const cur_cap: u64 = @as(u64, self.buckets.len) * 4;
         if (cur_cap > std.math.maxInt(u64) / 2) return error.OutOfMemory;
@@ -334,7 +342,8 @@ pub fn mix128(acc: value.Fp128) value.Fp128 {
     const seed_b: u64 = 0x1319_8A2E_0370_7344;
     comptime {
         assert(seed_a != seed_b);
-        assert(seed_a != 0 and seed_b != 0);
+        assert(seed_a != 0);
+        assert(seed_b != 0);
     }
     const a = mix64(acc.lo ^ seed_a);
     const b = mix64_b(acc.hi ^ seed_b);

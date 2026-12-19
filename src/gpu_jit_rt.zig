@@ -10,8 +10,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
+const gpu_ir = @import("gpu_ir.zig");
 const rt_mask = @import("gpu_jit_rt_mask.zig");
 const rt_ops = @import("gpu_jit_rt_ops.zig");
 const rt_sym = @import("gpu_jit_rt_sym.zig");

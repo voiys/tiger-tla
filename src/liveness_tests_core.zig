@@ -1,8 +1,8 @@
 //! Core unit tests and shared synthetic fixtures for `liveness.zig`.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const liveness = @import("liveness.zig");
+const types = @import("types.zig");
 
 const testing = std.testing;
 const TempExprPool = liveness.TempExprPool;

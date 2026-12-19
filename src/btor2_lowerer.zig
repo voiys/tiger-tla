@@ -1,14 +1,14 @@
 //! `ExprLowerer` core: iterative TLA+ expression lowering state (methods in `btor2_lower_*`).
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const value = @import("value.zig");
-const eval = @import("eval.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_builder = @import("btor2_builder.zig");
 const btor2_lower_bind = @import("btor2_lower_bind.zig");
 const btor2_lower_core = @import("btor2_lower_core.zig");
+const btor2_types = @import("btor2_types.zig");
 const btor2_lower_ctl = @import("btor2_lower_ctl.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 const btor2_lower_eq = @import("btor2_lower_eq.zig");
 
 const Allocator = std.mem.Allocator;

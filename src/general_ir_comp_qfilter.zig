@@ -402,7 +402,8 @@ pub fn push_single_qf_task(
     kind: TaskKind,
     allow_pair: bool,
 ) error{OutOfMemory}!void {
-    assert(bounds.len == 1 and body != invalid);
+    assert(bounds.len == 1);
+    assert(body != invalid);
     assert(sf_name != invalid);
     try self.push_qf_task(t, .{
         .is_forall = is_forall,

@@ -1,11 +1,11 @@
 //! Unit tests for `btor2.zig` (BTOR2 export, witness simulation, constraints, IC3 guards).
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const simulate = @import("simulate.zig");
 const btor2 = @import("btor2.zig");
+const simulate = @import("simulate.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 

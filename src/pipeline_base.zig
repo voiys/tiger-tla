@@ -3,18 +3,18 @@
 //!
 //! Extracted from `pipeline.zig` as a lower-level sibling module (never imports `pipeline.zig`).
 //! No function here calls itself.
-const std = @import("std");
-const builtin = @import("builtin");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const live_lower = @import("pipeline_live_lower.zig");
 const liveness = @import("liveness.zig");
 const simulate = @import("simulate.zig");
-const live_lower = @import("pipeline_live_lower.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;

@@ -144,7 +144,8 @@ fn try_fast_contains_single(self: *ValuePool, s: ValueId, v: ValueId) Error!?boo
 }
 
 fn try_fast_contains_subset(self: *const ValuePool, base: ValueId, v: ValueId) ?bool {
-    assert(base != none and v != none);
+    assert(base != none);
+    assert(v != none);
     assert(self.empty_set != none);
     var cur_base = base;
     var cur_v = v;

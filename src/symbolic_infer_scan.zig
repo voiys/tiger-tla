@@ -2,15 +2,15 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const eval = @import("eval.zig");
-const schema_mod = @import("symbolic_schema.zig");
 const const_scan = @import("symbolic_const_scan.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const schema_mod = @import("symbolic_schema.zig");
+const value = @import("value.zig");
 
-const SchemaInfer = @import("symbolic_infer.zig").SchemaInfer;
 const active_def_override = @import("symbolic_types.zig").active_def_override;
+const SchemaInfer = @import("symbolic_infer.zig").SchemaInfer;
 const StrId = intern.StrId;
 const NodeId = ast.NodeId;
 const DefId = ast.DefId;

@@ -3,11 +3,11 @@
 //! Parameterized over `self: anytype` (`jit_x64.JitCompiler`) to avoid circular imports.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
 const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
+const packed_row = @import("packed_row.zig");
 const rt = @import("jit_rt.zig");
+const value = @import("value.zig");
 
 const PackedSchema = packed_row.PackedSchema;
 const Err = error{OutOfMemory};

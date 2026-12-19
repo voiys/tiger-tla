@@ -410,7 +410,8 @@ const PassScanner = struct {
 
     fn copy_line_comment(self: *PassScanner) !void {
         assert(self.pos + 1 < self.src.len);
-        assert(self.src[self.pos] == '\\' and self.src[self.pos + 1] == '*');
+        assert(self.src[self.pos] == '\\');
+        assert(self.src[self.pos + 1] == '*');
         const start = self.pos;
         while (self.pos < self.src.len and self.src[self.pos] != '\n') : (self.pos += 1) {}
         try self.out.appendSlice(self.gpa, self.src[start..self.pos]);
@@ -419,7 +420,8 @@ const PassScanner = struct {
 
     fn copy_block_comment(self: *PassScanner) !void {
         assert(self.pos + 1 < self.src.len);
-        assert(self.src[self.pos] == '(' and self.src[self.pos + 1] == '*');
+        assert(self.src[self.pos] == '(');
+        assert(self.src[self.pos + 1] == '*');
         const start = self.pos;
         self.pos += 2;
         self.col += 2;
@@ -693,7 +695,8 @@ const PassScanner = struct {
 
     fn handle_double_eq(self: *PassScanner) !bool {
         assert(self.pos + 1 < self.src.len);
-        assert(self.src[self.pos] == '=' and self.src[self.pos + 1] == '=');
+        assert(self.src[self.pos] == '=');
+        assert(self.src[self.pos + 1] == '=');
         // Module footer `====` (3+ `=` in a row)
         if (self.pos + 2 < self.src.len and self.src[self.pos + 2] == '=') {
             const start = self.pos;

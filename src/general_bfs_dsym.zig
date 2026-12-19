@@ -1,10 +1,10 @@
 //! Direct (model-value) symmetry reduction state shared by the BFS checker.
-const std = @import("std");
-const value = @import("value.zig");
+const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
 const intern = @import("intern.zig");
 const packed_row = @import("packed_row.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
-const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const std = @import("std");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const invalid = intern.invalid_id;
 const no_parent = fpset_mod.no_parent;
@@ -12,8 +12,8 @@ const mix64 = fast_fpset_mod.mix64;
 const mix64_b = fast_fpset_mod.mix64_b;
 const mix128 = fast_fpset_mod.mix128;
 
-const general_bfs = @import("general_bfs.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const max_sym_elems = general_bfs.max_sym_elems;
 const BuildFrame = gb_sym_util.BuildFrame;
 const FlatNode = gb_sym_util.FlatNode;
@@ -31,11 +31,11 @@ const max_small_group = gb_sym_util.max_small_group;
 const max_sym_blocks = gb_sym_util.max_sym_blocks;
 
 const gb_dsym_blocks = @import("general_bfs_dsym_blocks.zig");
-const gb_dsym_search = @import("general_bfs_dsym_search.zig");
 const gb_dsym_colors = @import("general_bfs_dsym_colors.zig");
+const gb_dsym_flat_term = @import("general_bfs_dsym_flat_term.zig");
 const gb_dsym_orbit = @import("general_bfs_dsym_orbit.zig");
 const gb_dsym_packed_eval = @import("general_bfs_dsym_packed_eval.zig");
-const gb_dsym_flat_term = @import("general_bfs_dsym_flat_term.zig");
+const gb_dsym_search = @import("general_bfs_dsym_search.zig");
 const gb_dsym_canon = @import("general_bfs_dsym_canon.zig");
 
 /// Stabilizer-chain branch-and-bound canonicalizer for direct products of full symmetric groups

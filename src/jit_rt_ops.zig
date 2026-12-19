@@ -2,11 +2,11 @@
 //! Re-exported from `jit_rt.zig` so callers keep importing `jit_rt.*`.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const stdlib = @import("stdlib.zig");
-const packed_row = @import("packed_row.zig");
 const general_ir = @import("general_ir.zig");
+const packed_row = @import("packed_row.zig");
 const rt = @import("jit_rt.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;

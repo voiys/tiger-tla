@@ -9,8 +9,8 @@ const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
-const packed_row = @import("packed_row.zig");
 const ir_types = @import("general_ir_types.zig");
+const packed_row = @import("packed_row.zig");
 const invalid_u16 = ir_types.invalid_u16;
 const Op = ir_types.Op;
 const Inst = ir_types.Inst;
@@ -456,7 +456,8 @@ pub noinline fn check_assign_nxt_packed_dup(
     cnt: u16,
     val: ValueId,
 ) error{OutOfMemory}!RunOutcome {
-    assert(val != none and cnt > 0);
+    assert(val != none);
+    assert(cnt > 0);
     assert(cnt <= packed_row.max_flat_slots);
     assert(pctx.interner != null);
     var tmp: [packed_row.max_flat_slots]packed_row.LeafId = undefined;

@@ -2,10 +2,10 @@
 //! result classifiers for JSON enrichment, and `ttla explain` text/JSON renderers.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const conform = @import("conform.zig");
 const json_doc = @import("json_doc.zig");
 const trace = @import("trace.zig");
+const types = @import("types.zig");
 
 pub const Category = enum(u8) {
     parse,
@@ -500,7 +500,8 @@ pub fn lookup(query: []const u8) ?*const ErrorInfo {
 }
 
 fn by_code_must(comptime code: []const u8) *const ErrorInfo {
-    comptime assert(code.len == 5 and code[0] == 'E');
+    comptime assert(code.len == 5);
+    comptime assert(code[0] == 'E');
     const info = lookup_code(code) orelse unreachable;
     assert(std.mem.eql(u8, info.code, code));
     return info;

@@ -1,12 +1,12 @@
 //! `ExprLowerer` driver: frame stepping, identifiers, operators and symbolic equality.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_limits = @import("btor2_limits.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
+const btor2_types = @import("btor2_types.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 
 const BtorError = btor2_types.BtorError;
 const BtorOp = btor2_types.BtorOp;

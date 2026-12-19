@@ -96,7 +96,8 @@ const TracePayloadJson = struct {
 fn fmt_u64(buf: *[24]u8, n: u64) []const u8 {
     assert(buf.len >= 20);
     const slice = std.fmt.bufPrint(buf, "{d}", .{n}) catch unreachable;
-    assert(slice.len >= 1 and slice.len <= 20);
+    assert(slice.len >= 1);
+    assert(slice.len <= 20);
     return slice;
 }
 

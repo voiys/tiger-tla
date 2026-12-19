@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const trace_types = @import("trace_types.zig");
 const trace_engine = @import("trace_engine.zig");
+const trace_types = @import("trace_types.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const Error = trace_types.Error;
@@ -423,7 +423,8 @@ pub fn push_hidden_state(
     line: u32,
 ) Error!?TraceResult {
     assert(uid < self.nodes.items.len);
-    assert(s.len == self.n and t.len == self.n);
+    assert(s.len == self.n);
+    assert(t.len == self.n);
     const allowed = self.in_model(s, t) catch |err| {
         return try self.eval_error(err, line, "Hidden constraint check failed: ");
     };

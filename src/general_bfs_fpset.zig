@@ -2,8 +2,8 @@
 //!
 //! `ctrl == 0x00`: empty, `0x01`: claiming (lock-free insert), `0x80|tag6`: committed,
 //! `0xC0|tag6`: current-level concurrent insert. `Fp128.zero` is a valid key.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
 
@@ -28,7 +28,8 @@ pub const FpGroup = struct {
 pub inline fn tag_byte(fp: value.Fp128) u8 {
     const low6: u6 = @truncate(fp.hi >> 58);
     const t: u8 = ctrl_present_bit | @as(u8, low6);
-    assert(t >= ctrl_present_bit and t < (ctrl_present_bit | ctrl_level_bit));
+    assert(t >= ctrl_present_bit);
+    assert(t < (ctrl_present_bit | ctrl_level_bit));
     assert((t & 0x3F) == low6);
     return t;
 }
@@ -48,7 +49,8 @@ pub inline fn match_byte(ctrl: *const [group_width]u8, needle: u8) u16 {
 }
 
 pub inline fn match_tag_any_level(ctrl: [group_width]u8, tag: u8) u16 {
-    assert(tag >= ctrl_present_bit and (tag & ctrl_level_bit) == 0);
+    assert(tag >= ctrl_present_bit);
+    assert((tag & ctrl_level_bit) == 0);
     assert(ctrl_committed_mask == ~ctrl_level_bit);
     const v: @Vector(group_width, u8) = ctrl;
     const mask: @Vector(group_width, u8) = @splat(ctrl_committed_mask);
@@ -175,7 +177,8 @@ pub const FpSet128 = struct {
 
     pub fn deinit(self: *FpSet128, gpa: std.mem.Allocator) void {
         if (self.groups.len == 0) {
-            assert(self.ids.len == 0 and self.owner_sids.len == 0);
+            assert(self.ids.len == 0);
+            assert(self.owner_sids.len == 0);
             return;
         }
         assert(self.groups.len == self.group_mask + 1);
@@ -417,7 +420,8 @@ pub const FpSet128 = struct {
         sid: u32,
     ) ?AtomicLookupResult {
         assert(g <= self.group_mask);
-        assert(tag >= ctrl_present_bit and (tag & ctrl_level_bit) == 0);
+        assert(tag >= ctrl_present_bit);
+        assert((tag & ctrl_level_bit) == 0);
         var hits = match_tag_any_level(ctrl, tag);
         while (hits != 0) {
             const lane: usize = @intCast(@ctz(hits));
@@ -504,7 +508,8 @@ pub const FpSet128 = struct {
         local_ins: *u32,
     ) ?AtomicInsertResult {
         assert(g <= self.group_mask);
-        assert(tag >= ctrl_present_bit and (tag & ctrl_level_bit) == 0);
+        assert(tag >= ctrl_present_bit);
+        assert((tag & ctrl_level_bit) == 0);
         while (true) {
             var ctrl = load_ctrl(grp, .acquire);
             while (match_byte(&ctrl, ctrl_claiming) != 0) {
@@ -638,7 +643,8 @@ pub const FpSet128 = struct {
 
     pub fn grow_preserving_level(self: *FpSet128, gpa: std.mem.Allocator) BfsError!void {
         assert(self.groups.len == self.group_mask + 1);
-        assert(self.ids.len == 0 and self.owner_sids.len == self.capacity());
+        assert(self.ids.len == 0);
+        assert(self.owner_sids.len == self.capacity());
         const cap: u64 = @as(u64, self.capacity()) * 2;
         var bigger = try init_mode(gpa, cap, false);
         errdefer bigger.deinit(gpa);

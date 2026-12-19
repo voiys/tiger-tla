@@ -3,9 +3,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
+const value = @import("value.zig");
 
 const Id = value.ValueId;
 const none = ast.invalid_id;
@@ -181,7 +181,8 @@ pub fn emit_pop_write_seq_slots(
     len_slot: u4,
     patch: bool,
 ) Err!void {
-    assert(dst_sq.capacity > 0 and dst_sq.capacity <= 32);
+    assert(dst_sq.capacity > 0);
+    assert(dst_sq.capacity <= 32);
     assert(dst_sq.len.width > 0);
     var i: usize = dst_sq.capacity;
     while (i > 0) {
@@ -628,7 +629,8 @@ pub fn assign_wide_subset(
     patch: bool,
 ) Err!void {
     const n = self.ctx.expr(rhs);
-    assert(elems.len > 64 and elems.len <= max_subset_elems);
+    assert(elems.len > 64);
+    assert(elems.len <= max_subset_elems);
     if (n != .op or n.op.kind != .cup) return error.Bail;
     const xs = self.ctx.args(n.op.args);
     if (xs.len != 2) return error.Bail;

@@ -18,7 +18,8 @@ fn emit_load_rollback(
     saved: u32,
     saved_c: usize,
 ) error{OutOfMemory}!void {
-    assert(saved <= self.a.pos() and saved_c <= self.colds.items.len);
+    assert(saved <= self.a.pos());
+    assert(saved_c <= self.colds.items.len);
     assert(abs_pc < self.code.len);
     self.a.buf.items.len = saved;
     self.colds.items.len = saved_c;
@@ -36,7 +37,8 @@ fn emit_apply1_tail(
     j_none: ?@TypeOf(self.*).Miss,
 ) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(saved_c <= self.colds.items.len and rel < self.unit_len);
+    assert(saved_c <= self.colds.items.len);
+    assert(rel < self.unit_len);
     assert(!with_field or inst.b < self.model.field_names.len);
     const tos_in = self.tos_depth;
     try self.tos_load_1(C.reg_w1);
@@ -61,7 +63,8 @@ fn emit_load_idx1_unpacked(
     rel: u32,
 ) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.schema == null);
     const is_nxt = inst.flags != 0;
     if (is_nxt and (with_field or inst.a >= general_ir.max_mask_vars)) {
@@ -85,7 +88,8 @@ fn emit_load_idx1_packed_leaf(
     abs_pc: u32,
     rel: u32,
 ) error{OutOfMemory}!void {
-    assert(abs_pc < self.code.len and inst.a < sc.n_vars);
+    assert(abs_pc < self.code.len);
+    assert(inst.a < sc.n_vars);
     assert(rel < self.unit_len);
     const is_nxt = inst.flags != 0;
     if (is_nxt) try self.flush_tos();
@@ -98,7 +102,8 @@ fn emit_load_idx1_packed_leaf(
 
 pub fn emit_load_idx1(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const sc = self.schema orelse return emit_load_idx1_unpacked(self, inst, false, abs_pc, rel);
     const is_nxt = inst.flags != 0;
@@ -133,7 +138,8 @@ pub fn emit_load_idx1_field(
     rel: u32,
 ) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.code.len > 0);
     const sc = self.schema orelse return emit_load_idx1_unpacked(self, inst, true, abs_pc, rel);
     const is_nxt = inst.flags != 0;
@@ -199,7 +205,8 @@ fn emit_idx2_apply_tail(
     saved_c: usize,
 ) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.code.len > 0);
     const tos_in = self.tos_depth;
     if (need_k1) {
@@ -228,7 +235,8 @@ fn emit_load_idx2_unpacked(
     abs_pc: u32,
     rel: u32,
 ) error{OutOfMemory}!void {
-    assert(abs_pc < self.code.len and self.schema == null);
+    assert(abs_pc < self.code.len);
+    assert(self.schema == null);
     assert(rel < self.unit_len);
     if ((inst.flags & ~@as(u8, 1)) != 0) return self.emit_tier_a_load_var_inline(inst, abs_pc);
     const is_nxt = (inst.flags & 1) != 0;
@@ -256,7 +264,8 @@ fn emit_load_idx2_mid_leaf(
     rel: u32,
 ) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and inst.a < sc.n_vars);
+    assert(abs_pc < self.code.len);
+    assert(inst.a < sc.n_vars);
     assert(rel < self.unit_len);
     if (is_nxt) try self.flush_tos();
     const root = sc.var_roots[inst.a];
@@ -283,7 +292,8 @@ fn emit_load_idx2_packed_2d(
     rel: u32,
 ) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and inst.a < sc.n_vars);
+    assert(abs_pc < self.code.len);
+    assert(inst.a < sc.n_vars);
     assert(rel < self.unit_len);
     const root = sc.var_roots[inst.a];
     const nd1 = sc.nodes[root];
@@ -321,7 +331,8 @@ pub fn emit_load_idx2(
     abs_pc: u32,
     rel: u32,
 ) error{OutOfMemory}!void {
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     const sc = self.schema orelse {
         return emit_load_idx2_unpacked(self, inst, with_field, abs_pc, rel);
     };
@@ -371,7 +382,8 @@ pub fn emit_load_schema_dom_idx1(
     rel: u32,
 ) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     const sc = self.schema orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);
     const pc = self.pcode orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);
     if (inst.a >= sc.n_vars or inst.b >= pc.extra_consts.len) {
@@ -395,7 +407,8 @@ pub fn emit_load_var_field(
     rel: u32,
 ) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(inst.b < self.model.field_names.len);
     const fname = self.model.field_names[inst.b];
     const is_nxt = inst.flags != 0;
@@ -450,7 +463,8 @@ pub fn emit_load_var_field(
 
 pub fn emit_load_nxt_var(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.code.len > 0);
     try self.flush_tos();
     const sc_opt = self.schema;
@@ -481,7 +495,8 @@ pub fn emit_load_nxt_var(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error
 /// Cur/nxt variable load family (one dispatch for slot, var, bit-test, idx and packed-type ops).
 pub fn emit_var_load_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     switch (inst.op) {
         .load_cur_slot => {

@@ -76,7 +76,8 @@ pub fn gpu_fallback_opts(opts: *const CliOptions, cpu_count: u32) CliOptions {
         out.workers = @min(cpu_count, workers_max);
         out.auto_workers = true;
     }
-    assert(out.workers >= 1 and out.workers <= workers_max);
+    assert(out.workers >= 1);
+    assert(out.workers <= workers_max);
     return out;
 }
 

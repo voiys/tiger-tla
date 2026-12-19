@@ -3,13 +3,13 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const stdlib = @import("stdlib.zig");
-const mem_util = @import("mem_util.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
+const intern = @import("intern.zig");
+const mem_util = @import("mem_util.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Error = value.Error;
 const SetupError = ev_core.SetupError;
@@ -292,7 +292,8 @@ pub fn sync_worker(
     curr: ?*const value.Arena,
 ) error{OutOfMemory}!void {
     assert(self.is_worker);
-    assert(master.frozen and !master.is_worker);
+    assert(master.frozen);
+    assert(!master.is_worker);
     self.def_cache = master.def_cache;
     self.scope_cache = master.scope_cache;
     self.compiled = master.compiled;
@@ -330,7 +331,7 @@ pub fn sync_worker(
 
 pub inline fn sync_frozen_slice(
     self: *ModelEnv,
-    comptime T: type,
+    T: type,
     dst: *std.ArrayList(T),
     dst_frozen: *u32,
     src: []const T,

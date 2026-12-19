@@ -39,7 +39,8 @@ pub fn materialize(self: *ValuePool, x: ValueId) Error!ValueId {
 
 fn mat_set_enum(self: *ValuePool, x: ValueId) Error!ValueId {
     const e = self.get(x);
-    assert(e.tag == .set_enum and e.b != 0);
+    assert(e.tag == .set_enum);
+    assert(e.b != 0);
     const where = self.where_of(x);
     if (e.n == 2) {
         const a = self.kid(x, 0);
@@ -185,7 +186,8 @@ fn mat_k_subset(self: *ValuePool, x: ValueId, b: ValueId) Error!ValueId {
     assert(e.tag == .k_subset);
     const where = self.where_of(x);
     if (e.b == 0) return self.mk_set_sorted(where, &.{self.empty_set});
-    assert(b != none and self.get(b).tag == .set_enum);
+    assert(b != none);
+    assert(self.get(b).tag == .set_enum);
     const n = self.get(b).n;
     if (e.b > n) return self.empty_set;
     truncate_list(&self.mat_out, 0);
@@ -434,7 +436,8 @@ pub fn sort_dedup_slice(self: *ValuePool, items: []u32) Error!usize {
         items[w] = items[r];
         w += 1;
     }
-    assert(w >= 1 and w <= items.len);
+    assert(w >= 1);
+    assert(w <= items.len);
     return w;
 }
 

@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const vm_mod = @import("gpu_sim_vm.zig");
 
 const WordKind = gpu_ir.WordKind;
@@ -211,7 +211,8 @@ pub fn check_constraints(prog: *const GpuProgram, state: WordVal) EvalErr!bool {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     if (prog.constraints_fast) |cf| return eval_fast_pred(prog, cf, state);
     if (prog.constraints) |cr| return eval_predicate(prog, state, cr);
-    assert(prog.constraints == null and prog.constraints_fast == null);
+    assert(prog.constraints == null);
+    assert(prog.constraints_fast == null);
     return true;
 }
 

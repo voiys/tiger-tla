@@ -1,13 +1,13 @@
 //! Witness decoding into model values and independent `eval.ModelEnv` trace replay.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const value = @import("value.zig");
-const eval = @import("eval.zig");
-const types = @import("types.zig");
-const spec_load = @import("spec_load.zig");
 const btor2_types = @import("btor2_types.zig");
 const btor2_witness = @import("btor2_witness.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const spec_load = @import("spec_load.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const BtorError = btor2_types.BtorError;
@@ -220,7 +220,8 @@ fn find_step_action(
     prev: []const ValueId,
     cur: []const ValueId,
 ) BtorError!?i32 {
-    assert(prev.len == env.var_count() and cur.len == prev.len);
+    assert(prev.len == env.var_count());
+    assert(cur.len == prev.len);
     var rows: std.ArrayList(ValueId) = .empty;
     defer rows.deinit(gpa);
     var acts: std.ArrayList(u32) = .empty;

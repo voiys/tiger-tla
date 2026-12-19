@@ -19,10 +19,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const eval = @import("eval.zig");
-const schema_mod = @import("symbolic_schema.zig");
 const prover_types = @import("symbolic_prover_types.zig");
+const schema_mod = @import("symbolic_schema.zig");
+const types = @import("types.zig");
 
 const Driver = @import("symbolic_driver.zig").Driver;
 const Prover = @import("symbolic_prover.zig").Prover;

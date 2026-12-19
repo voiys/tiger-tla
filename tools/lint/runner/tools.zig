@@ -24,6 +24,19 @@ fn runSh(job: *Job, args: []const []const u8, opts: proc.RunOpts) !proc.Run {
     return proc.run(job, argv.items, opts);
 }
 
+/// Run `zlinter-sweep --fix` over `files`, or the default repo paths when empty.
+pub fn zlinterFix(job: *Job, files: []const []const u8) !proc.Run {
+    assert(job.ctx.root.len > 0);
+    const a = job.alloc();
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(a, &.{ "sweep", "--fix" });
+    if (files.len > 0) {
+        try args.append(a, "--include");
+        try args.appendSlice(a, files);
+    }
+    return runSh(job, args.items, .{ .cwd = job.ctx.root, .timeout_s = proc.t_long });
+}
+
 fn emit(job: *Job, text: []const u8) !void {
     try job.out.appendSlice(job.alloc(), text);
 }

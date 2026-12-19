@@ -15,6 +15,8 @@ pub const usage =
     \\  --mode jscpd-history [--range RANGE] [--limit N]
     \\  --mode ensure-zwanzig [-- ZWANZIG_ARGS ...]      print / run the pinned zwanzig
     \\  --mode zigmax                                    whole-repo non-Zig language policy
+    \\  --mode fix [--staged | --files FILE ...]         run ast-grep -U, zlinter --fix, zig fmt
+    \\  --mode xfile-recursion                           cross-file call-cycle check (src/tools)
     \\
 ;
 
@@ -29,6 +31,8 @@ const Mode = enum {
     jscpd_history,
     ensure_zwanzig,
     zigmax,
+    fix,
+    xfile_recursion,
 };
 const JscpdAction = enum { precommit, sweep, update_baseline };
 pub const default_history_range = "origin/main..HEAD";
@@ -145,6 +149,8 @@ fn parseMode(text: []const u8) ?Mode {
         .{ .text = "jscpd-history", .mode = .jscpd_history },
         .{ .text = "ensure-zwanzig", .mode = .ensure_zwanzig },
         .{ .text = "zigmax", .mode = .zigmax },
+        .{ .text = "fix", .mode = .fix },
+        .{ .text = "xfile-recursion", .mode = .xfile_recursion },
     };
     for (names) |n| {
         if (std.mem.eql(u8, n.text, text)) return n.mode;
@@ -238,8 +244,8 @@ pub fn parse(a: Allocator, argv: []const []const u8, why: *[]const u8) ParseErro
     if (raw.baseline_from_ref != null) {
         return usageErr(why, "--baseline-from-ref only applies to --mode jscpd-ratchet");
     }
-    if (mode != .precommit and scoped) {
-        return usageErr(why, "--staged/--files only apply to --mode precommit");
+    if (mode != .precommit and mode != .fix and scoped) {
+        return usageErr(why, "--staged/--files only apply to --mode precommit or --mode fix");
     }
     if (raw.staged and raw.files != null) {
         return usageErr(why, "--staged and --files are exclusive");
@@ -324,6 +330,22 @@ test "argument errors name the offending combination" {
     try expectUsage(&.{ "--mode", "" }, "must not be empty");
     try expectUsage(&.{ "--mode", "zigmax", "--staged" }, "only apply to --mode precommit");
     try expectUsage(&.{ "--mode", "zigmax", "--files", "a.py" }, "only apply to --mode precommit");
+    try expectUsage(&.{ "--mode", "xfile-recursion", "--staged" }, "only apply to");
+}
+
+test "fix and xfile-recursion modes parse scope correctly" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var why: []const u8 = "";
+    const fix_all = try parse(arena.allocator(), &.{ "--mode", "fix" }, &why);
+    try std.testing.expect(fix_all.mode == .fix and !fix_all.staged and fix_all.files.len == 0);
+    const fix_staged = try parse(arena.allocator(), &.{ "--mode", "fix", "--staged" }, &why);
+    try std.testing.expect(fix_staged.mode == .fix and fix_staged.staged);
+    const fx = try parse(arena.allocator(), &.{ "--mode", "fix", "--files", "src/a.zig" }, &why);
+    try std.testing.expect(fx.mode == .fix and fx.files.len == 1);
+    const xr = try parse(arena.allocator(), &.{ "--mode", "xfile-recursion" }, &why);
+    try std.testing.expect(xr.mode == .xfile_recursion and !xr.staged and xr.files.len == 0);
+    try expectUsage(&.{ "--mode", "fix", "--staged", "--files", "x" }, "exclusive");
 }
 
 test "zigmax mode takes no scope and no passthrough" {

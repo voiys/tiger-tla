@@ -3,13 +3,13 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Blake3 = std.crypto.hash.Blake3;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
 const ast_kids = @import("ast_kids.zig");
-const parser = @import("parser.zig");
-const cfg_parser = @import("cfg_parser.zig");
-const cache_types = @import("cache_types.zig");
 const cache_hash = @import("cache_hash.zig");
+const cache_types = @import("cache_types.zig");
+const cfg_parser = @import("cfg_parser.zig");
+const intern = @import("intern.zig");
+const parser = @import("parser.zig");
 
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;

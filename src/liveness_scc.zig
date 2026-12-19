@@ -141,7 +141,8 @@ pub const MaskIter = struct {
         }
         const bit: usize = @ctz(self.w);
         self.w &= self.w - 1;
-        assert(self.wi > 0 and bit < 64);
+        assert(self.wi > 0);
+        assert(bit < 64);
         return ((self.wi - 1) << 6) + bit;
     }
 };

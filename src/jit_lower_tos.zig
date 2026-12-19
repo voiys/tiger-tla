@@ -4,12 +4,12 @@
 //! The backend exposes these as methods with `pub const flush_tos = lt.flush_tos;`.
 const std = @import("std");
 const assert = std.debug.assert;
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
-const rt = @import("jit_rt.zig");
 const mac_a64 = @import("jit_mac_a64.zig");
 const mac_x64 = @import("jit_mac_x64.zig");
+const rt = @import("jit_rt.zig");
 
 const Inst = general_ir.Inst;
 const Err = error{OutOfMemory};
@@ -85,7 +85,8 @@ pub fn tos_push_imm(self: anytype, imm: u32) Err!void {
 pub fn tos_push_reg(self: anytype, src: anytype) Err!void {
     const C = @TypeOf(self.*);
     assert(self.tos_depth <= 2);
-    assert(src != C.R.tos[0] and src != C.R.tos[1]);
+    assert(src != C.R.tos[0]);
+    assert(src != C.R.tos[1]);
     assert(self.code.len > 0);
     try flush_to_max(self, 1);
     try C.mac.mov32(&self.a, C.R.tos[self.tos_depth], src);
@@ -96,7 +97,8 @@ pub fn tos_push_reg(self: anytype, src: anytype) Err!void {
 pub fn tos_load_1(self: anytype, dst: anytype) Err!void {
     const C = @TypeOf(self.*);
     assert(self.tos_depth <= 2);
-    assert(dst != C.R.tos[0] and dst != C.R.tos[1]);
+    assert(dst != C.R.tos[0]);
+    assert(dst != C.R.tos[1]);
     assert(self.code.len > 0);
     switch (self.tos_depth) {
         0 => try C.mac.ld32(&self.a, dst, C.R.sp, -4),
@@ -109,7 +111,8 @@ pub fn tos_load_at(self: anytype, dst: anytype, from_top: u8) Err!void {
     const C = @TypeOf(self.*);
     assert(self.tos_depth <= 2);
     assert(from_top <= 1);
-    assert(dst != C.R.tos[0] and dst != C.R.tos[1]);
+    assert(dst != C.R.tos[0]);
+    assert(dst != C.R.tos[1]);
     if (from_top == 0) return tos_load_1(self, dst);
     switch (self.tos_depth) {
         0 => try C.mac.ld32(&self.a, dst, C.R.sp, -8),
@@ -129,7 +132,8 @@ pub fn tos_load_2(self: anytype, lo_dst: anytype, hi_dst: anytype) Err!void {
 pub fn tos_replace_1(self: anytype, src: anytype) Err!void {
     const C = @TypeOf(self.*);
     assert(self.tos_depth <= 2);
-    assert(src != C.R.tos[0] and src != C.R.tos[1]);
+    assert(src != C.R.tos[0]);
+    assert(src != C.R.tos[1]);
     assert(self.code.len > 0);
     switch (self.tos_depth) {
         0 => {
@@ -144,7 +148,8 @@ pub fn tos_replace_1(self: anytype, src: anytype) Err!void {
 
 pub fn tos_replace_1_imm(self: anytype, imm: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(self.tos_depth <= 2 and self.code.len > 0);
+    assert(self.tos_depth <= 2);
+    assert(self.code.len > 0);
     if (comptime C.mac.caps.replace_imm_via_w0) {
         try C.mac.movi32(&self.a, C.reg_w0, imm);
         return tos_replace_1(self, C.reg_w0);
@@ -158,7 +163,9 @@ pub fn tos_replace_1_imm(self: anytype, imm: u32) Err!void {
 
 pub fn tos_replace_2_with_1(self: anytype, src: anytype) Err!void {
     const C = @TypeOf(self.*);
-    assert(self.tos_depth <= 2 and src != C.R.tos[0] and src != C.R.tos[1]);
+    assert(self.tos_depth <= 2);
+    assert(src != C.R.tos[0]);
+    assert(src != C.R.tos[1]);
     assert(self.code.len > 0);
     switch (self.tos_depth) {
         0 => try C.mac.subi64(&self.a, C.R.sp, 8),
@@ -195,14 +202,16 @@ pub fn tos_pop_2_commit(self: anytype) Err!void {
 /// Pushes `w0` straight onto the in-memory stack (TOS cache must be empty).
 pub fn emit_stack_push_w0(self: anytype) Err!void {
     const C = @TypeOf(self.*);
-    assert(self.tos_depth == 0 and self.code.len > 0);
+    assert(self.tos_depth == 0);
+    assert(self.code.len > 0);
     try C.mac.st32_post(&self.a, C.reg_w0, C.R.sp, 4);
 }
 
 /// Pushes the unpacked cur slot `slot` straight into the next free cached-TOS register.
 pub fn emit_load_cur_tos_slot(self: anytype, slot: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(self.tos_depth < 2 and slot < 1 << 20);
+    assert(self.tos_depth < 2);
+    assert(slot < 1 << 20);
     try C.mac.ld32(&self.a, C.R.tos[self.tos_depth], C.R.cur, @as(i32, @intCast(slot)) * 4);
     self.tos_depth += 1;
 }
@@ -210,8 +219,10 @@ pub fn emit_load_cur_tos_slot(self: anytype, slot: u32) Err!void {
 // ---------------------------------------------------------------- cold-stub plumbing
 
 pub fn push_cold(self: anytype, stub: arch.ColdStub) Err!void {
-    assert(stub.abs_pc < self.code.len and stub.rel_pc < self.unit_len);
-    assert(stub.tos_in <= 2 and stub.tos_out <= 2);
+    assert(stub.abs_pc < self.code.len);
+    assert(stub.rel_pc < self.unit_len);
+    assert(stub.tos_in <= 2);
+    assert(stub.tos_out <= 2);
     try self.colds.append(self.gpa, stub);
 }
 
@@ -226,7 +237,8 @@ pub fn cold(
     o: arch.ColdOpts,
 ) Err!void {
     const m = arch.as_miss(patch);
-    assert(abs_pc < self.code.len and rel_pc < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel_pc < self.unit_len);
     try push_cold(self, .{
         .kind = kind,
         .patch_pos = m.pos,
@@ -251,7 +263,8 @@ pub fn push_cold_at(
     rel_pc: u32,
 ) Err!void {
     assert(self.tos_depth <= 2);
-    assert(abs_pc < self.code.len and rel_pc < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel_pc < self.unit_len);
     try cold(self, kind, patch, abs_pc, rel_pc, .{ .tos_in = self.tos_depth });
 }
 
@@ -263,8 +276,10 @@ pub fn patch_load_colds(
     tos_in: u8,
     tos_out: u8,
 ) void {
-    assert(start <= self.colds.items.len and resume_pos > 0);
-    assert(tos_in <= 2 and tos_out <= 2);
+    assert(start <= self.colds.items.len);
+    assert(resume_pos > 0);
+    assert(tos_in <= 2);
+    assert(tos_out <= 2);
     for (self.colds.items[start..]) |*cs| {
         if (cs.kind != .tier_a_load_var) continue;
         if (cs.resume_pos == 0) cs.resume_pos = resume_pos;
@@ -281,7 +296,8 @@ pub fn push_load_colds(
     rel: u32,
     res_pos: u32,
 ) Err!void {
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.code.len > 0);
     for (patches) |jp| {
         try cold(self, .tier_a_load_var, jp, abs_pc, rel, .{
@@ -294,7 +310,8 @@ pub fn push_load_colds(
 /// Resolves a leaf ValueId in `w0` to its global value (cold `leaf` stub when negative).
 pub fn emit_leaf_resolve_w0(self: anytype, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.schema != null);
     const miss = try C.mac.jneg32(&self.a, C.reg_w0);
     try C.mac.ld32_idx(&self.a, C.reg_w0, C.R.gleaf, C.reg_w0, 0);
@@ -310,42 +327,48 @@ pub fn emit_leaf_resolve_w0(self: anytype, abs_pc: u32, rel: u32) Err!void {
 /// Loads 32-bit slot `slot` of `base` into `w0`.
 pub fn emit_load_w0_slot(self: anytype, base: anytype, slot: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(slot < 1 << 20 and self.code.len > 0);
+    assert(slot < 1 << 20);
+    assert(self.code.len > 0);
     try C.mac.ld32(&self.a, C.reg_w0, base, @as(i32, @intCast(slot)) * 4);
 }
 
 /// Loads slot `w2 + first_slot` of `base` into `w0` (the a64 form clobbers `w2`).
 pub fn emit_load_w0_indexed(self: anytype, base: anytype, first_slot: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(first_slot < 1 << 20 and self.code.len > 0);
+    assert(first_slot < 1 << 20);
+    assert(self.code.len > 0);
     try C.mac.ld32_idx(&self.a, C.reg_w0, base, C.reg_w2, first_slot);
 }
 
 /// `reg *= n` (32-bit); emits nothing for `n == 1`.
 pub fn emit_scale_reg(self: anytype, reg: anytype, n: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(n >= 1 and n < 1 << 20);
+    assert(n >= 1);
+    assert(n < 1 << 20);
     if (n != 1) try C.mac.muli32(&self.a, reg, n);
 }
 
 /// `dst += src` (32-bit).
 pub fn emit_add_regs(self: anytype, dst: anytype, src: anytype) Err!void {
     const C = @TypeOf(self.*);
-    assert(dst != src and self.code.len > 0);
+    assert(dst != src);
+    assert(self.code.len > 0);
     try C.mac.add32(&self.a, dst, src);
 }
 
 /// Branches (patched later by a cold stub) when `w0` is the `none` ValueId.
 pub fn emit_jump_if_w0_none(self: anytype) Err!arch.Miss {
     const C = @TypeOf(self.*);
-    assert(self.code.len > 0 and self.a.pos() > 0);
+    assert(self.code.len > 0);
+    assert(self.a.pos() > 0);
     return C.mac.jnone32(&self.a, C.reg_w0);
 }
 
 /// `w0` = bit `inst.b` of cur slot `inst.a`, inverted when `inst.flags != 0`.
 pub fn emit_bit_test_slot(self: anytype, inst: Inst) Err!void {
     const C = @TypeOf(self.*);
-    assert(inst.b != invalid_u16 and self.schema != null);
+    assert(inst.b != invalid_u16);
+    assert(self.schema != null);
     assert(inst.b < 32);
     try emit_load_w0_slot(self, C.R.cur, inst.a);
     if (inst.b > 0) try C.mac.shri32(&self.a, C.reg_w0, @intCast(inst.b));
@@ -355,7 +378,8 @@ pub fn emit_bit_test_slot(self: anytype, inst: Inst) Err!void {
 /// Calls the shared `ensure_nxt_copied` stub unless the nxt row is already materialised.
 pub fn emit_ensure_nxt_copied(self: anytype) Err!void {
     const C = @TypeOf(self.*);
-    assert(self.shared_ensure_nxt_pos > 0 and self.code.len > 0);
+    assert(self.shared_ensure_nxt_pos > 0);
+    assert(self.code.len > 0);
     const j_ok = try C.mac.jnz_mem32(&self.a, C.R.ctx, jc.off_ncopied);
     try C.mac.call_to(&self.a, self.shared_ensure_nxt_pos);
     C.mac.bind(&self.a, j_ok);
@@ -365,7 +389,8 @@ pub fn emit_ensure_nxt_copied(self: anytype) Err!void {
 
 pub fn emit_jump_to_rel(self: anytype, rel: u32, target: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(target < self.unit_len and rel < self.unit_len);
+    assert(target < self.unit_len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     if (target <= rel) {
         try self.emit_step_budget_check();
@@ -383,7 +408,8 @@ pub fn emit_jump_to_rel(self: anytype, rel: u32, target: u32) Err!void {
 /// Conditional bytecode jump; a back edge inverts over the step-budget check plus a plain jump.
 pub fn emit_cond_jump_to_rel(self: anytype, cond: arch.Cond, rel: u32, target: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(target < self.unit_len and rel < self.unit_len);
+    assert(target < self.unit_len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     if (target <= rel) {
         const skip = try C.mac.jcc(&self.a, cond.invert());
@@ -420,7 +446,8 @@ pub inline fn is_branch_or_guard(inst: Inst, unit_len: u32) bool {
 }
 
 pub fn try_emit_fused(self: anytype, abs_pc: u32, rel: u32) Err!?u32 {
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.code.len > 0);
     const op0 = self.code[abs_pc];
     if (rel + 1 >= self.unit_len or self.is_target.items[rel + 1]) return null;
@@ -488,7 +515,7 @@ pub fn try_emit_fused(self: anytype, abs_pc: u32, rel: u32) Err!?u32 {
 
 // ---------------------------------------------------------------- ISA-agnostic codegen tests
 
-fn Harness(comptime M: type) type {
+fn Harness(M: type) type {
     return struct {
         const Self = @This();
         pub const mac = M;
@@ -521,7 +548,7 @@ fn Harness(comptime M: type) type {
     };
 }
 
-fn expect_tos(comptime M: type) !void {
+fn expect_tos(M: type) !void {
     const code = [_]Inst{.{ .op = .pop }};
     var h = Harness(M).init(&code);
     defer h.deinit();
@@ -559,7 +586,7 @@ fn expect_tos(comptime M: type) !void {
     try std.testing.expectEqualSlices(u8, raw.buf.items, h.a.buf.items);
 }
 
-fn expect_cold(comptime M: type) !void {
+fn expect_cold(M: type) !void {
     const code = [_]Inst{.{ .op = .pop }};
     var h = Harness(M).init(&code);
     defer h.deinit();

@@ -1,6 +1,6 @@
 //! Slot-bytecode `Compiler` state; methods live in `general_ir_comp_*.zig`.
-const std = @import("std");
 const ast = @import("ast.zig");
+const std = @import("std");
 const NodeId = ast.NodeId;
 const intern = @import("intern.zig");
 const StrId = intern.StrId;

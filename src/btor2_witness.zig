@@ -1,9 +1,9 @@
 //! BTOR2 witness parser and topological DAG circuit simulator.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_limits = @import("btor2_limits.zig");
+const btor2_types = @import("btor2_types.zig");
+const intern = @import("intern.zig");
 
 const Allocator = std.mem.Allocator;
 const BtorError = btor2_types.BtorError;
@@ -388,7 +388,8 @@ fn eval_comb_node(nodes: []const BtorNode, n: BtorNode, vals: []const Bv256) Bv2
 }
 
 fn eval_sext(v: Bv256, src_w: u32, dst_w: u32) Bv256 {
-    assert(src_w >= 1 and src_w <= dst_w);
+    assert(src_w >= 1);
+    assert(src_w <= dst_w);
     assert(dst_w <= max_bv_bits);
     var out = v.mask(src_w);
     if (out.get_bit(src_w - 1)) {

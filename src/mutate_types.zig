@@ -182,7 +182,8 @@ pub const MutateResult = struct {
 
     pub fn exit_code(self: *const MutateResult) u8 {
         assert(self.killed + self.survived <= self.reports.items.len);
-        assert(self.score_pct >= 0.0 and self.score_pct <= 100.0001);
+        assert(self.score_pct >= 0.0);
+        assert(self.score_pct <= 100.0001);
         return switch (self.status) {
             .ok => 0,
             .below_threshold, .inconclusive => exit_gate_failed,

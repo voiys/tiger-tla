@@ -1,9 +1,9 @@
 //! Pure value-formatting, hit-condition and path helpers for the DAP session (`dap.zig`).
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const lsp_text = @import("lsp_text.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;

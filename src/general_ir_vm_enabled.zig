@@ -7,8 +7,8 @@ const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
-const stdlib = @import("stdlib.zig");
 const ir_types = @import("general_ir_types.zig");
+const stdlib = @import("stdlib.zig");
 const invalid_pc = ir_types.invalid_pc;
 const Inst = ir_types.Inst;
 const CompiledDef = ir_types.CompiledDef;
@@ -220,7 +220,8 @@ pub noinline fn exec_sort_step(
     pool: *ValuePool,
     st: *VmState,
 ) error{OutOfMemory}!StepStatus {
-    assert(st.sp >= 1 and st.lp >= 1);
+    assert(st.sp >= 1);
+    assert(st.lp >= 1);
     assert(st.bp >= 1);
     st.sp -= 1;
     const bv = self.stack[st.sp];
@@ -288,6 +289,35 @@ pub fn materialize_enabled_cur(
     return null;
 }
 
+fn init_enabled_sub_pctx(
+    pctx: *PackedExecCtx,
+    def_id: u16,
+    sub_pctx: *PackedExecCtx,
+    sub_code: *[]const Inst,
+    sub_spans: *[]const NodeId,
+    sub_entry: *u32,
+) *PackedExecCtx {
+    assert(pctx.interner != null);
+    assert(sub_entry.* != invalid_pc);
+    sub_pctx.* = pctx.*;
+    sub_pctx.nxt_slots = null;
+    sub_pctx.out_packed_rows = null;
+    const use_pcode = pctx.code != null and pctx.spans != null and
+        def_id < pctx.rec_entries.len and pctx.rec_entries[def_id] != invalid_pc;
+    if (use_pcode) {
+        sub_code.* = pctx.code.?;
+        sub_spans.* = pctx.spans.?;
+        sub_entry.* = pctx.rec_entries[def_id];
+    } else {
+        sub_pctx.code = null;
+        sub_pctx.spans = null;
+        sub_pctx.pcode = null;
+    }
+    sub_pctx.shape_mismatch = false;
+    sub_pctx.mismatch_var_mask = 0;
+    return sub_pctx;
+}
+
 pub noinline fn exec_eval_enabled(
     self: *VmExec,
     rc: *const RunCtx,
@@ -295,12 +325,14 @@ pub noinline fn exec_eval_enabled(
     cur_pc: usize,
     st: *VmState,
 ) error{OutOfMemory}!?RunOutcome {
-    assert(inst.a < rc.model.rec_defs.len and cur_pc < rc.spans.len);
+    assert(inst.a < rc.model.rec_defs.len);
+    assert(cur_pc < rc.spans.len);
     if (rc.enabled_plain) return .fallback;
     const def = rc.model.rec_defs[inst.a];
     if (def.entry == invalid_pc or def.kind != .enabled_act) return .fallback;
     const arity: usize = inst.b;
-    assert(arity == def.arity and st.sp >= arity);
+    assert(arity == def.arity);
+    assert(st.sp >= arity);
     if (st.sp - arity >= max_vm_stack) return .fallback;
     const nvm = try self.nested_vm_acquire(rc);
     nvm.disable_jit = self.disable_jit;
@@ -313,26 +345,17 @@ pub noinline fn exec_eval_enabled(
     var sub_entry: u32 = def.entry;
     if (rc.packed_ctx) |pctx| {
         if (pctx.interner != null) {
-            const use_pcode = pctx.code != null and pctx.spans != null and
-                inst.a < pctx.rec_entries.len and pctx.rec_entries[inst.a] != invalid_pc;
-            sub_pctx = pctx.*;
-            sub_pctx.nxt_slots = null;
-            sub_pctx.out_packed_rows = null;
-            if (use_pcode) {
-                sub_code = pctx.code.?;
-                sub_spans = pctx.spans.?;
-                sub_entry = pctx.rec_entries[inst.a];
-            } else {
-                sub_pctx.code = null;
-                sub_pctx.spans = null;
-                sub_pctx.pcode = null;
-            }
-            sub_pctx.shape_mismatch = false;
-            sub_pctx.mismatch_var_mask = 0;
-            sub_pctx_ptr = &sub_pctx;
+            sub_pctx_ptr = init_enabled_sub_pctx(
+                pctx,
+                inst.a,
+                &sub_pctx,
+                &sub_code,
+                &sub_spans,
+                &sub_entry,
+            );
         } else {
-            if (try materialize_enabled_cur(nvm, pctx, rc.pool, n_vars)) |fail_st| {
-                return self.fail_outcome(fail_st, rc.spans[cur_pc]);
+            if (try materialize_enabled_cur(nvm, pctx, rc.pool, n_vars)) |fs| {
+                return self.fail_outcome(fs, rc.spans[cur_pc]);
             }
             cur_slice = nvm.mat_cur[0..n_vars];
         }
@@ -440,7 +463,8 @@ pub noinline fn exec_set_enum_subseteq(
     sp: *usize,
 ) error{OutOfMemory}!StepStatus {
     const count: usize = inst.a;
-    assert(count >= 1 and count <= 4);
+    assert(count >= 1);
+    assert(count <= 4);
     assert(sp.* >= count + 1);
     assert(pool.empty_set != none);
     const s = self.stack[sp.* - 1];

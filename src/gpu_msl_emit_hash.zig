@@ -152,7 +152,8 @@ pub fn emit_hash_dense(self: *Emitter) Allocator.Error!void {
     const fq = self.fn_qual();
     const bits = self.prog.total_bits;
     assert(gpu_ir.dense_visited_eligible(self.prog));
-    assert(bits >= 1 and bits <= gpu_ir.dense_visited_max_bits);
+    assert(bits >= 1);
+    assert(bits <= gpu_ir.dense_visited_max_bits);
     if (self.target == .msl) {
         try self.fmt(
             "{s} int visited_insert(\n" ++
@@ -227,7 +228,8 @@ pub fn emit_msl_slot_helpers(self: *Emitter) Allocator.Error!void {
 pub fn emit_msl_load_slot(self: *Emitter) Allocator.Error!void {
     const fq = self.fn_qual();
     const kind = self.prog.word_kind;
-    assert(self.target == .msl and kind != .w32);
+    assert(self.target == .msl);
+    assert(kind != .w32);
     assert(fq.len > 0);
     try self.fmt(
         "{s} StateWord load_slot_msl(const device StateWord* slots, u32 slot) {{\n" ++

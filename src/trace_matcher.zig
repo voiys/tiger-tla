@@ -2,10 +2,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const json_doc = @import("json_doc.zig");
 const json_match = @import("json_match.zig");
 const trace_types = @import("trace_types.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;

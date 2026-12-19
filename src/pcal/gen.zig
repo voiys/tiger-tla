@@ -1,12 +1,12 @@
 //! Emits the complete TLA+ translation and optional model configuration.
-const std = @import("std");
-const lx = @import("lexer.zig");
-const ast = @import("ast.zig");
-const trans = @import("trans.zig");
-const model = @import("model.zig");
 const action = @import("action.zig");
+const ast = @import("ast.zig");
 const expr = @import("expr.zig");
+const lx = @import("lexer.zig");
+const model = @import("model.zig");
+const std = @import("std");
 const Text = @import("emit.zig").Text;
+const trans = @import("trans.zig");
 const assert = std.debug.assert;
 const Error = lx.Error;
 

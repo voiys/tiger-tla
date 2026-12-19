@@ -6,12 +6,12 @@
 //! `caps.rec_bitset_ext` / `@hasDecl` hooks; a64 never instantiates them.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
+const packed_row = @import("packed_row.zig");
 const rt = @import("jit_rt.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const PackedSchema = packed_row.PackedSchema;
@@ -33,7 +33,8 @@ fn push_const_children(
     stk: *[packed_row.max_shape_depth + 2]ConstLeafFrame,
     sp: *usize,
 ) bool {
-    assert(fr.ni < sc.nodes.len and fr.val != none);
+    assert(fr.ni < sc.nodes.len);
+    assert(fr.val != none);
     assert(sp.* <= stk.len);
     const nd = sc.nodes[fr.ni];
     const e = pool.get(fr.val);
@@ -77,7 +78,8 @@ pub fn extract_const_leaves(
     root_val: ValueId,
     out: *[16]ValueId,
 ) ?usize {
-    assert(root_node < sc.nodes.len and root_val != none);
+    assert(root_node < sc.nodes.len);
+    assert(root_val != none);
     assert(sc.active);
     const total = sc.nodes[root_node].slot_count;
     if (total == 0 or total > 16) return null;
@@ -109,7 +111,8 @@ pub fn emit_mark_var_assigned(self: anytype, vi: u16) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(vi < 64 and self.code.len > 0);
+    assert(vi < 64);
+    assert(self.code.len > 0);
     assert(self.tos_depth == 0);
     try m.movi64(&self.a, w.w3, @as(u64, 1) << @intCast(vi));
     try m.or_mem64(&self.a, w.ctx, jc.off_nmask, w.w3, w.w2);
@@ -123,7 +126,8 @@ pub fn emit_mark_var_assigned(self: anytype, vi: u16) Err!void {
 /// Branch (patched later) when variable `vi` is already assigned in this step.
 fn emit_assigned_miss(self: anytype, vi: u16) Err!Miss {
     const C = @TypeOf(self.*);
-    assert(vi < 64 and self.tos_depth == 0);
+    assert(vi < 64);
+    assert(self.tos_depth == 0);
     assert(self.schema != null);
     const bit: u64 = @as(u64, 1) << @intCast(vi);
     return C.mac.jtest_mem64(&self.a, .ne, C.R.ctx, jc.off_nmask, bit, C.R.w0, C.R.w1);
@@ -147,8 +151,11 @@ pub fn emit_rec_bitset_probe(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(n >= 1 and n <= 8 and univ.rec_slots.len > 0);
-    assert(n_slow.* <= 1 and self.tos_depth == 0);
+    assert(n >= 1);
+    assert(n <= 8);
+    assert(univ.rec_slots.len > 0);
+    assert(n_slow.* <= 1);
+    assert(self.tos_depth == 0);
     const init_h: u32 = (packed_row.BitsetUniv.rec_hash_seed ^ shape_id) *%
         packed_row.BitsetUniv.rec_hash_prime;
     try m.movi32(a, w.w3, init_h);
@@ -211,7 +218,9 @@ fn emit_rec_bitset_del_probe(
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(n >= 1 and n <= 8 and univ.perm_to_bit.len > 0);
+    assert(n >= 1);
+    assert(n <= 8);
+    assert(univ.perm_to_bit.len > 0);
     assert(n_slow.* + 2 <= j_slows.len);
     const del_off: i32 = -@as(i32, @intCast((n + 1) * 4));
     try m.ld32(&self.a, w.w0, w.sp, del_off);
@@ -236,8 +245,14 @@ fn emit_nxt_word_op(
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(src != w.w0 and src != w.w1 and src != w.w3 and src != w.w4);
-    assert(nx != w.w0 and nx != w.w1 and nx != w.w3 and nx != w.w4);
+    assert(src != w.w0);
+    assert(src != w.w1);
+    assert(src != w.w3);
+    assert(src != w.w4);
+    assert(nx != w.w0);
+    assert(nx != w.w1);
+    assert(nx != w.w3);
+    assert(nx != w.w4);
     try m.shri3_32(&self.a, w.w3, src, 5);
     if (start != 0) try m.addi32(&self.a, w.w3, start);
     try m.mov32(&self.a, w.w1, src);
@@ -253,8 +268,11 @@ fn emit_nxt_word_op(
 fn emit_rec_bitset_del_add(self: anytype, sc: *const PackedSchema, n: usize, vi: u16) Err!void {
     const C = @TypeOf(self.*);
     const w = C.R;
-    assert(n >= 1 and n <= 8 and vi < sc.n_vars);
-    assert(vi < 64 and self.tos_depth == 0);
+    assert(n >= 1);
+    assert(n <= 8);
+    assert(vi < sc.n_vars);
+    assert(vi < 64);
+    assert(self.tos_depth == 0);
     const start: u32 = sc.var_slot_start[vi];
     try C.mac.mov32(&self.a, w.entry, w.w1);
     try self.emit_ensure_nxt_copied();
@@ -280,8 +298,11 @@ pub fn emit_rec_bitset_apply(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(n >= 1 and n <= 8 and vi < sc.n_vars);
-    assert(vi < 64 and self.tos_depth == 0);
+    assert(n >= 1);
+    assert(n <= 8);
+    assert(vi < sc.n_vars);
+    assert(vi < 64);
+    assert(self.tos_depth == 0);
     const ext = comptime C.mac.caps.rec_bitset_ext;
     if (ext and op1.op == .assign_nxt_set_add and op1.flags == 4) {
         return emit_rec_bitset_del_add(self, sc, n, vi);
@@ -336,8 +357,10 @@ pub fn try_emit_fused_rec_bitset(
     const C = @TypeOf(self.*);
     const m = C.mac;
     const a = &self.a;
-    assert(op0.op == .mk_record and self.schema != null);
-    assert(abs_pc + 1 < self.code.len and rel + 1 < self.unit_len);
+    assert(op0.op == .mk_record);
+    assert(self.schema != null);
+    assert(abs_pc + 1 < self.code.len);
+    assert(rel + 1 < self.unit_len);
     const sc = self.schema.?;
     const n: usize = op0.a;
     const vi = op1.a;
@@ -388,8 +411,10 @@ pub fn try_emit_fused_assign_const_packed(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and self.schema != null);
-    assert(c_vid != none and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(self.schema != null);
+    assert(c_vid != none);
+    assert(rel < self.unit_len);
     const sc = self.schema.?;
     if (vi >= sc.n_vars or vi >= 64) return false;
     var lvids: [16]ValueId = undefined;
@@ -460,8 +485,11 @@ pub fn try_emit_fused_ev_const_step(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and inst.c >= 1 and inst.c < 4);
-    assert(self.schema != null and self.cur_ev_nodes[inst.c - 1] != invalid_u16);
+    assert(abs_pc < self.code.len);
+    assert(inst.c >= 1);
+    assert(inst.c < 4);
+    assert(self.schema != null);
+    assert(self.cur_ev_nodes[inst.c - 1] != invalid_u16);
     const sc = self.schema.?;
     const c = inst.c;
     const cni = self.cur_ev_nodes[c - 1];
@@ -517,7 +545,8 @@ pub fn try_emit_fused_packed(
     rel: u32,
 ) Err!bool {
     const C = @TypeOf(self.*);
-    assert(abs_pc + 1 < self.code.len and self.schema != null);
+    assert(abs_pc + 1 < self.code.len);
+    assert(self.schema != null);
     assert(rel + 1 < self.unit_len);
     if (op0.op == .load_const) {
         const c_vid = self.model.consts[op0.a];

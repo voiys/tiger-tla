@@ -7,13 +7,13 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const eval = @import("eval.zig");
-const simulate = @import("simulate.zig");
-const module_loader = @import("module_loader.zig");
 const cfg_parser = @import("cfg_parser.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const module_loader = @import("module_loader.zig");
+const simulate = @import("simulate.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;

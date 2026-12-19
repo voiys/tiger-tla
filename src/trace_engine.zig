@@ -2,16 +2,16 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const eval = @import("eval.zig");
 const json_doc = @import("json_doc.zig");
 const mem_util = @import("mem_util.zig");
-const trace_types = @import("trace_types.zig");
-const trace_matcher = @import("trace_matcher.zig");
+const trace_diverge = @import("trace_diverge.zig");
 const trace_ingest = @import("trace_ingest.zig");
 const trace_match = @import("trace_match.zig");
+const trace_matcher = @import("trace_matcher.zig");
 const trace_step = @import("trace_step.zig");
-const trace_diverge = @import("trace_diverge.zig");
+const trace_types = @import("trace_types.zig");
+const value = @import("value.zig");
 const trace_finish = @import("trace_finish.zig");
 
 const Allocator = std.mem.Allocator;

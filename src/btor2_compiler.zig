@@ -1,14 +1,14 @@
 //! `ModelCompiler` core: Init/Next compilation state (methods in `btor2_compile_*`).
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const eval = @import("eval.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_builder = @import("btor2_builder.zig");
 const btor2_compile_branch = @import("btor2_compile_branch.zig");
 const btor2_compile_state = @import("btor2_compile_state.zig");
 const btor2_schema = @import("btor2_schema.zig");
+const btor2_types = @import("btor2_types.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
 
 const Allocator = std.mem.Allocator;
 const BtorBuilder = btor2_builder.BtorBuilder;

@@ -1,13 +1,13 @@
 //! JSON parsing, value matching/conversion, result types, and mismatch formatting for `conform`.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
-const simulate = @import("simulate.zig");
 const json_doc = @import("json_doc.zig");
-const json_parse = @import("json_parse.zig");
 const json_match = @import("json_match.zig");
+const json_parse = @import("json_parse.zig");
+const simulate = @import("simulate.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;

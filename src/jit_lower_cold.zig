@@ -5,13 +5,13 @@
 //! the backend hook `emit_one_cold_arch`.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
 const lt = @import("jit_lower_tos.zig");
+const packed_row = @import("packed_row.zig");
 const rt = @import("jit_rt.zig");
+const value = @import("value.zig");
 
 const PackedSchema = packed_row.PackedSchema;
 const Inst = general_ir.Inst;
@@ -26,7 +26,8 @@ const Err = error{OutOfMemory};
 /// Patches each cold branch to the stub emitted for it; stubs may append further stubs.
 pub fn emit_cold_stubs(self: anytype) Err!void {
     const C = @TypeOf(self.*);
-    assert(self.exit_epilogue_pos > 0 and self.shared_guard_fail_pos > 0);
+    assert(self.exit_epilogue_pos > 0);
+    assert(self.shared_guard_fail_pos > 0);
     assert(self.tos_depth == 0);
     var ci: usize = 0;
     while (ci < self.colds.items.len) : (ci += 1) {
@@ -37,7 +38,9 @@ pub fn emit_cold_stubs(self: anytype) Err!void {
 }
 
 pub fn emit_one_cold(self: anytype, cs: ColdStub) Err!void {
-    assert(cs.abs_pc < self.code.len and cs.tos_in <= 2 and cs.tos_out <= 2);
+    assert(cs.abs_pc < self.code.len);
+    assert(cs.tos_in <= 2);
+    assert(cs.tos_out <= 2);
     assert(self.tos_depth == 0);
     switch (cs.kind) {
         .tier_a_load_var, .tier_a_stack_misc => try cold_inst_stack(self, cs),
@@ -72,7 +75,8 @@ pub fn emit_one_cold(self: anytype, cs: ColdStub) Err!void {
 /// Moves `args` into the ABI argument registers in order (`R.arg[i]`).
 fn marshal(self: anytype, args: []const arch.Arg(@TypeOf(self.*).mac.Reg)) Err!void {
     const C = @TypeOf(self.*);
-    assert(args.len >= 1 and args.len <= C.R.arg.len);
+    assert(args.len >= 1);
+    assert(args.len <= C.R.arg.len);
     assert(std.meta.activeTag(args[0]) == .ctx);
     for (args, 0..) |arg, i| {
         const dst = C.R.arg[i];
@@ -107,13 +111,15 @@ fn call_checked(
 
 fn cold_leave(self: anytype, cs: ColdStub) Err!void {
     const C = @TypeOf(self.*);
-    assert(cs.resume_pos > 0 and cs.tos_out <= 2);
+    assert(cs.resume_pos > 0);
+    assert(cs.tos_out <= 2);
     try lt.emit_reload_tos_exact(self, cs.tos_out);
     try C.mac.jmp_to(&self.a, cs.resume_pos);
 }
 
 fn cold_inst_stack(self: anytype, cs: ColdStub) Err!void {
-    assert(cs.resume_pos > 0 and cs.abs_pc < self.code.len);
+    assert(cs.resume_pos > 0);
+    assert(cs.abs_pc < self.code.len);
     assert(cs.kind == .tier_a_load_var or cs.kind == .tier_a_stack_misc);
     const fn_addr = if (cs.kind == .tier_a_load_var)
         @intFromPtr(&rt.jit_op_load_var)
@@ -125,7 +131,8 @@ fn cold_inst_stack(self: anytype, cs: ColdStub) Err!void {
 }
 
 fn cold_tier_b(self: anytype, cs: ColdStub) Err!void {
-    assert(cs.abs_pc < self.code.len and cs.tos_in <= 2);
+    assert(cs.abs_pc < self.code.len);
+    assert(cs.tos_in <= 2);
     assert(self.tos_depth == 0);
     const fn_addr = switch (cs.kind) {
         .tier_b_except => @intFromPtr(&rt.jit_op_except),
@@ -143,7 +150,8 @@ fn cold_tier_a(self: anytype, cs: ColdStub) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
     const a = &self.a;
-    assert(cs.resume_pos > 0 and cs.abs_pc < self.code.len);
+    assert(cs.resume_pos > 0);
+    assert(cs.abs_pc < self.code.len);
     try lt.emit_flush_tos_exact(self, cs.tos_in);
     switch (cs.kind) {
         .tier_a_eq_push => {
@@ -189,7 +197,8 @@ fn cold_fused(self: anytype, cs: ColdStub) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
     const a = &self.a;
-    assert(cs.resume_pos > 0 and cs.abs_pc < self.code.len);
+    assert(cs.resume_pos > 0);
+    assert(cs.abs_pc < self.code.len);
     try lt.emit_flush_tos_exact(self, cs.tos_in);
     const arith = @intFromPtr(&rt.jit_op_arith_slow);
     const eq = @intFromPtr(&rt.jit_op_eq_slow);
@@ -243,10 +252,11 @@ fn cold_fused(self: anytype, cs: ColdStub) Err!void {
 
 /// Emits the shared stubs and every unit of backend `C`; the whole emit path is analysed whether
 /// or not `C` can execute on the host, so cross-ISA type errors surface everywhere.
-pub fn Emitter(comptime C: type) type {
+pub fn Emitter(C: type) type {
     return struct {
         pub fn run(comp: *C, units: []const UnitSpan) Err!void {
-            assert(units.len > 0 and comp.code.len > 0);
+            assert(units.len > 0);
+            assert(comp.code.len > 0);
             try comp.emit_shared_stubs();
             for (units) |u| try comp.compile_unit(u);
             assert(comp.a.pos() > 0);
@@ -255,7 +265,7 @@ pub fn Emitter(comptime C: type) type {
 }
 
 /// Binds `compile_units` to backend compiler `C` without repeating a wrapper per ISA file.
-pub fn CompileUnit(comptime C: type) type {
+pub fn CompileUnit(C: type) type {
     return struct {
         pub fn run(
             gpa: std.mem.Allocator,
@@ -274,7 +284,7 @@ pub fn CompileUnit(comptime C: type) type {
 /// Shared `compile_units`: builds the backend compiler, emits all units, then maps the bytes
 /// through `C.finalize_exec` (null on mmap failure, which yields an empty `CodeBuf`).
 pub fn compile_units(
-    comptime C: type,
+    C: type,
     gpa: std.mem.Allocator,
     model: *const CompiledModel,
     pool: *const value.ValuePool,
@@ -283,7 +293,8 @@ pub fn compile_units(
     code: []const Inst,
     units: []const UnitSpan,
 ) Err!rt.CodeBuf {
-    assert(code.len > 0 and units.len > 0);
+    assert(code.len > 0);
+    assert(units.len > 0);
     if (comptime !C.arch_supported) return .{};
     const pc_to_off = try gpa.alloc(u32, code.len);
     errdefer gpa.free(pc_to_off);
@@ -332,7 +343,8 @@ pub fn compile_units(
 /// here.
 pub fn emit_inst_tier_b(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     switch (inst.op) {
         .except_var_begin,
@@ -395,7 +407,8 @@ pub fn emit_inst_tier_b(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!vo
 /// Action-op dispatch (assignment, unchanged, choice and action emission).
 pub fn emit_action_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const C = @TypeOf(self.*);
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     if (inst.op != .assign_nxt or inst.flags != 0) try self.flush_tos();
     switch (inst.op) {

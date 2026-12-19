@@ -2,10 +2,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const sym = @import("symbolic.zig");
+const test_support = @import("test_support.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
-const test_support = @import("test_support.zig");
-const sym = @import("symbolic.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
@@ -30,7 +30,8 @@ pub const TestHarness = struct {
         tla_src: []const u8,
         cfg_src: []const u8,
     ) !void {
-        assert(tla_src.len > 0 and cfg_src.len > 0);
+        assert(tla_src.len > 0);
+        assert(cfg_src.len > 0);
         try self.spec.init_loaded_in_place(gpa, tla_src, cfg_src);
         errdefer self.spec.deinit(gpa);
         try ModelEnv.init_in_place_symbolic(
@@ -55,7 +56,8 @@ pub const TestHarness = struct {
 };
 
 pub fn test_prove(tla: []const u8, cfg: []const u8, opts: ProveOptions) !ProveResult {
-    assert(tla.len > 0 and cfg.len > 0);
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
     assert(opts.triage_depth <= 1024);
     var h: TestHarness = undefined;
     try h.init_in_place(testing.allocator, tla, cfg);
@@ -68,7 +70,8 @@ pub fn test_symbolic(
     cfg: []const u8,
     opts: types.CheckOptions,
 ) !types.CheckResult {
-    assert(tla.len > 0 and cfg.len > 0);
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
     assert(opts.symbolic);
     var h: TestHarness = undefined;
     try h.init_in_place(testing.allocator, tla, cfg);
@@ -146,7 +149,8 @@ const ExplicitOracle = struct {
 };
 
 fn run_explicit_oracle(gpa: Allocator, env: *ModelEnv, max_states: usize) !ExplicitOracle {
-    assert(env.frozen and env.var_count() > 0);
+    assert(env.frozen);
+    assert(env.var_count() > 0);
     assert(max_states <= 4096);
     var out: ExplicitOracle = .{ .var_count = env.var_count() };
     errdefer out.deinit(gpa);
@@ -625,7 +629,8 @@ pub fn check_fuzz_instance(
     cfg: []const u8,
     counts: *[5]u32,
 ) !void {
-    assert(tla.len > 0 and cfg.len > 0);
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
     var h: TestHarness = undefined;
     try h.init_in_place(gpa, tla, cfg);
     defer h.deinit(gpa);

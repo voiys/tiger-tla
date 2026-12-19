@@ -4,9 +4,9 @@
 //! `test` blocks only for the selected suite without duplicating `@import(...)` lines.
 //! A comptime assertion guarantees every module in `internal.zig` is assigned to a suite.
 
-const std = @import("std");
-const opts = @import("test_options");
 const internal = @import("internal.zig");
+const opts = @import("test_options");
+const std = @import("std");
 
 const Suite = enum { parser, eval, bfs, gpu, jit, core, tools, all };
 
@@ -274,6 +274,7 @@ const bfs_mods = [_][]const u8{
 const gpu_mods = [_][]const u8{
     "bitpack_ir",
     "gpu_ir",
+    "gpu_ir_tests",
     "gpu_dom_infer",
     "gpu_dom_infer_obs",
     "gpu_dom_infer_scan",
@@ -346,6 +347,7 @@ const gpu_mods = [_][]const u8{
     "gpu_metal_wave",
     "gpu_metal_words",
     "gpu_host_rt",
+    "gpu_host_rt_encode",
     "gpu_host_rt_tests",
 };
 

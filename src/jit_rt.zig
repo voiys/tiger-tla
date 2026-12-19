@@ -1,15 +1,15 @@
 //! Runtime execution context and direct specialized C-ABI helpers for the native x86_64 JIT.
 //! Uses a persistent `JitCtx` on `VmExec`, passes `*const RunCtx` by pointer, lazily initializes
 //! `VmState` / `nxt_packed`, and separates zero-sync Tier A helpers from Tier B control helpers.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const value = @import("value.zig");
-const stdlib = @import("stdlib.zig");
-const packed_row = @import("packed_row.zig");
 const general_ir = @import("general_ir.zig");
+const intern = @import("intern.zig");
+const packed_row = @import("packed_row.zig");
 const rt_ops = @import("jit_rt_ops.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
@@ -341,8 +341,10 @@ pub inline fn exec_bool_packed(
     jit: *const CodeBuf,
     target_addr: usize,
 ) error{OutOfMemory}!RunOutcome {
-    assert(entry < rc.code.len and rc.packed_ctx != null);
-    assert(target_addr != 0 and rc.acts == null);
+    assert(entry < rc.code.len);
+    assert(rc.packed_ctx != null);
+    assert(target_addr != 0);
+    assert(rc.acts == null);
     const ctx = &vm.jit_ctx;
     if (ctx.vm_ptr == 0) init_static_ctx(vm, ctx);
     vm.err_node = intern.invalid_id;
@@ -400,7 +402,8 @@ pub inline fn prepare_packed_actions(
     jit: *const CodeBuf,
     stutter_ok: bool,
 ) PackedActionBatch {
-    assert(pctx.schema.active and jit.code_ptr != null);
+    assert(pctx.schema.active);
+    assert(jit.code_ptr != null);
     assert(n_vars <= general_ir.max_mask_vars);
     const ctx = &vm.jit_ctx;
     if (ctx.vm_ptr == 0) init_static_ctx(vm, ctx);
@@ -443,7 +446,8 @@ pub inline fn exec_prepared_action(
 ) error{OutOfMemory}!RunOutcome {
     const vm = batch.vm;
     const ctx = &vm.jit_ctx;
-    assert(entry < batch.rc.code.len and target_addr != 0);
+    assert(entry < batch.rc.code.len);
+    assert(target_addr != 0);
     assert(ctx.vm_ptr == @intFromPtr(vm));
     vm.err_node = intern.invalid_id;
     batch.rc.action_id = action_id;
@@ -476,7 +480,8 @@ pub fn exec_prepared_batch_step(
 ) error{OutOfMemory}!BatchStepResult {
     const vm = batch.vm;
     const ctx = &vm.jit_ctx;
-    assert(batch.jit.batch_tramp_off != invalid_pc and batch.jit.code_ptr != null);
+    assert(batch.jit.batch_tramp_off != invalid_pc);
+    assert(batch.jit.code_ptr != null);
     assert(ctx.vm_ptr == @intFromPtr(vm));
     const btramp: BatchTrampFn = @ptrFromInt(
         @intFromPtr(batch.jit.code_ptr.?) + batch.jit.batch_tramp_off,
@@ -530,7 +535,8 @@ inline fn decode_outcome(
     rc_active: *const RunCtx,
     ctx: *const JitCtx,
 ) error{OutOfMemory}!RunOutcome {
-    assert(ctx.outcome_tag >= out_val and ctx.outcome_tag <= out_oom);
+    assert(ctx.outcome_tag >= out_val);
+    assert(ctx.outcome_tag <= out_oom);
     return switch (ctx.outcome_tag) {
         out_val => .{ .val = ctx.outcome_val },
         out_bool => .{ .bool_v = ctx.outcome_val != 0 },
@@ -561,7 +567,8 @@ pub inline fn refresh_perm(ctx: *JitCtx, pool: *const ValuePool) void {
 
 pub inline fn ensure_nxt_copied(ctx: *JitCtx) void {
     if (ctx.nxt_copied == 0) {
-        assert(ctx.stride > 0 and ctx.vm_ptr != 0);
+        assert(ctx.stride > 0);
+        assert(ctx.vm_ptr != 0);
         const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
         const cur: [*]const packed_row.LeafId = @ptrFromInt(ctx.cur_ptr);
         @memcpy(vm.nxt_packed[0..ctx.stride], cur[0..ctx.stride]);
@@ -583,7 +590,8 @@ pub inline fn ensure_st(ctx: *JitCtx) *VmState {
 
 inline fn ensure_mut_rc(ctx: *JitCtx) *RunCtx {
     if (ctx.rc_ptr == ctx.rc_orig_ptr) {
-        assert(ctx.vm_ptr != 0 and ctx.rc_orig_ptr != 0);
+        assert(ctx.vm_ptr != 0);
+        assert(ctx.rc_orig_ptr != 0);
         const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
         const orig: *const RunCtx = @ptrFromInt(ctx.rc_orig_ptr);
         vm.jit_rc = orig.*;
@@ -668,7 +676,8 @@ pub const jit_op_mk_tuple2 = rt_ops.jit_op_mk_tuple2;
 // ---------------------------------------------------------------- Tier B: control-flow helpers
 
 inline fn sync_to_vm(ctx: *JitCtx, st: *VmState) void {
-    assert(ctx.sp_ptr >= ctx.stack_base and ctx.sp_ptr <= ctx.stack_end);
+    assert(ctx.sp_ptr >= ctx.stack_base);
+    assert(ctx.sp_ptr <= ctx.stack_end);
     ctx.tier_b_used = 1;
     if (ctx.nxt_copied != 0) ctx.nxt_dirty = 1;
     ctx.ev_dirty = 1;
@@ -840,7 +849,8 @@ const TierBKind = enum { action, loop, call_ret };
 /// Shared body of the tier-B trampolines: sync JIT state into the VM, run the one instruction in
 /// the interpreter, then resume native code (or record the outcome).
 inline fn run_tier_b_op(comptime kind: TierBKind, ctx: *JitCtx, pc: u32) usize {
-    assert(ctx.vm_ptr != 0 and ctx.rc_orig_ptr != 0);
+    assert(ctx.vm_ptr != 0);
+    assert(ctx.rc_orig_ptr != 0);
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc_orig: *const RunCtx = @ptrFromInt(ctx.rc_orig_ptr);
     const rc = if (kind == .call_ret)
@@ -868,17 +878,20 @@ inline fn run_tier_b_op(comptime kind: TierBKind, ctx: *JitCtx, pc: u32) usize {
 }
 
 pub fn jit_op_action(ctx: *JitCtx, pc: u32) callconv(.c) usize {
-    assert(ctx.vm_ptr != 0 and ctx.jit_ptr != 0);
+    assert(ctx.vm_ptr != 0);
+    assert(ctx.jit_ptr != 0);
     return run_tier_b_op(.action, ctx, pc);
 }
 
 pub fn jit_op_loop(ctx: *JitCtx, pc: u32) callconv(.c) usize {
-    assert(ctx.vm_ptr != 0 and ctx.jit_ptr != 0);
+    assert(ctx.vm_ptr != 0);
+    assert(ctx.jit_ptr != 0);
     return run_tier_b_op(.loop, ctx, pc);
 }
 
 pub fn jit_op_call_ret(ctx: *JitCtx, pc: u32) callconv(.c) usize {
-    assert(ctx.vm_ptr != 0 and ctx.jit_ptr != 0);
+    assert(ctx.vm_ptr != 0);
+    assert(ctx.jit_ptr != 0);
     return run_tier_b_op(.call_ret, ctx, pc);
 }
 

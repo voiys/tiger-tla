@@ -1,10 +1,10 @@
 //! Checker parallel packed level expansion and chunk commits.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const packed_row = @import("packed_row.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
+const intern = @import("intern.zig");
+const packed_row = @import("packed_row.zig");
 const invalid = intern.invalid_id;
 const no_parent = fpset_mod.no_parent;
 const ValueArena = frontier_mod.ValueArena;
@@ -13,10 +13,10 @@ const max_general_workers = fpset_mod.max_general_workers;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_pool = @import("general_bfs_pool.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const PackedPendingSucc = gb_common.PackedPendingSucc;
 const PoolTask = gb_common.PoolTask;
@@ -376,7 +376,8 @@ pub fn scatter_packed_record_states(
     total_won: u32,
     lvl: u32,
 ) BfsError!void {
-    assert(self.packed_active and self.record);
+    assert(self.packed_active);
+    assert(self.record);
     assert(total_won > 0);
     assert(self.packed_all.count == self.count());
     if (self.packed_leaves.count() > 0) {
@@ -436,7 +437,8 @@ pub fn commit_chunks_packed_record_parallel(
     pool: *GeneralWorkerPool,
     lvl: u32,
 ) BfsError!void {
-    assert(self.packed_active and self.record);
+    assert(self.packed_active);
+    assert(self.record);
     assert(pool.atomic_fps != null);
     assert(pool.num_chunks == pool.chunks.items.len);
     const sum = try self.dispatch_and_sum_commit_chunks(pool, .commit_count_packed_record);

@@ -32,12 +32,12 @@
 //! stack with a memo; no function in this file recurses.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const eval = @import("eval.zig");
-const simulate = @import("simulate.zig");
 const cf = @import("conform_fmt.zig");
+const eval = @import("eval.zig");
 const json_match = @import("json_match.zig");
 const mem_util = @import("mem_util.zig");
+const simulate = @import("simulate.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -690,7 +690,8 @@ const Engine = struct {
         ai: u32,
         oi: u32,
     ) value.Error!?ConformResult {
-        assert(s.len == e.n and t.len == e.n);
+        assert(s.len == e.n);
+        assert(t.len == e.n);
         assert(ai < e.env.actions.items.len);
         if (!try e.obs_match(oi, t)) return null;
         const key = try e.find_key(t);

@@ -14,15 +14,15 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
-const types = @import("types.zig");
-const parser = @import("parser.zig");
 const cfg_parser = @import("cfg_parser.zig");
-const module_loader = @import("module_loader.zig");
 const eval = @import("eval.zig");
-const pipeline = @import("pipeline.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const mem_util = @import("mem_util.zig");
+const module_loader = @import("module_loader.zig");
 const lsp_text = @import("lsp_text.zig");
+const parser = @import("parser.zig");
+const pipeline = @import("pipeline.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const has_native_io = builtin.target.cpu.arch != .wasm32 and builtin.target.os.tag != .freestanding;

@@ -97,7 +97,8 @@ pub const Rat = struct {
     }
 
     pub fn add(a: Rat, b: Rat) ArithError!Rat {
-        assert(a.den > 0 and b.den > 0);
+        assert(a.den > 0);
+        assert(b.den > 0);
         if (a.num == 0) return b;
         if (b.num == 0) return a;
         if (a.den == 1 and b.den == 1) return from_int(try checked_add(a.num, b.num));
@@ -113,13 +114,15 @@ pub const Rat = struct {
     }
 
     pub fn sub(a: Rat, b: Rat) ArithError!Rat {
-        assert(a.den > 0 and b.den > 0);
+        assert(a.den > 0);
+        assert(b.den > 0);
         if (b.num == 0) return a;
         return add(a, try b.neg());
     }
 
     pub fn mul(a: Rat, b: Rat) ArithError!Rat {
-        assert(a.den > 0 and b.den > 0);
+        assert(a.den > 0);
+        assert(b.den > 0);
         if (a.num == 0 or b.num == 0) return zero;
         if (a.den == 1 and b.den == 1) return from_int(try checked_mul(a.num, b.num));
         const g1: i128 = @intCast(gcd_u128(try abs_i128(a.num), @intCast(b.den)));
@@ -131,7 +134,8 @@ pub const Rat = struct {
     }
 
     pub fn div(a: Rat, b: Rat) ArithError!Rat {
-        assert(a.den > 0 and b.den > 0);
+        assert(a.den > 0);
+        assert(b.den > 0);
         assert(b.num != 0);
         var inv_num = b.den;
         var inv_den = b.num;
@@ -143,7 +147,8 @@ pub const Rat = struct {
     }
 
     pub fn cmp(a: Rat, b: Rat) ArithError!std.math.Order {
-        assert(a.den > 0 and b.den > 0);
+        assert(a.den > 0);
+        assert(b.den > 0);
         if (a.num == b.num and a.den == b.den) return .eq;
         if (a.num <= 0 and b.num > 0) return .lt;
         if (a.num >= 0 and b.num < 0) return .gt;
@@ -183,13 +188,15 @@ pub const Rat = struct {
     pub fn frac(a: Rat) Rat {
         assert(a.den > 0);
         const rem = @mod(a.num, a.den);
-        assert(rem >= 0 and rem < a.den);
+        assert(rem >= 0);
+        assert(rem < a.den);
         return .{ .num = rem, .den = a.den };
     }
 };
 
 pub fn lcm_i128(a: i128, b: i128) ArithError!i128 {
-    assert(a > 0 and b > 0);
+    assert(a > 0);
+    assert(b > 0);
     const g: i128 = @intCast(gcd_u128(@intCast(a), @intCast(b)));
     assert(g >= 1);
     return checked_mul(@divExact(a, g), b);

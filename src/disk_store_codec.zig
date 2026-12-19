@@ -1,8 +1,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const intern = @import("intern.zig");
 const disk_store_format = @import("disk_store_format.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;

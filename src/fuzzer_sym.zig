@@ -61,7 +61,8 @@ pub const SymFuzzStats = struct {
 };
 
 pub fn generate_sym_case(bufs: *Buffers, seed: u64) Writer.Error!SymCase {
-    assert(bufs.tla.len >= 4096 and bufs.cfg.len >= 256);
+    assert(bufs.tla.len >= 4096);
+    assert(bufs.cfg.len >= 256);
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
     const n_fam = @typeInfo(SymFamily).@"enum".field_names.len;
@@ -74,7 +75,8 @@ pub fn generate_sym_case(bufs: *Buffers, seed: u64) Writer.Error!SymCase {
         .record_fcn => try emit_sym_record_fcn(rng, &tw, &cw),
         .constraint_trap => try emit_sym_constraint(rng, &tw, &cw),
     };
-    assert(tw.end > 0 and cw.end > 0);
+    assert(tw.end > 0);
+    assert(cw.end > 0);
     return .{
         .seed = seed,
         .family = fam,
@@ -101,7 +103,8 @@ fn finish_spec(tw: *Writer, cw: *Writer, cfg_head: []const u8, check_dl: bool) W
 }
 
 fn emit_sym_counters(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
-    assert(tw.end == 0 and cw.end == 0);
+    assert(tw.end == 0);
+    assert(cw.end == 0);
     const hi_x = rng.intRangeAtMost(i32, 2, 6);
     const hi_y = rng.intRangeAtMost(i32, 2, 5);
     const saturates = rng.boolean();
@@ -143,7 +146,8 @@ fn emit_sym_counters(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
 }
 
 fn emit_sym_transfer(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
-    assert(tw.end == 0 and cw.end == 0);
+    assert(tw.end == 0);
+    assert(cw.end == 0);
     const total = rng.intRangeAtMost(i32, 4, 12);
     const step_cap = rng.intRangeAtMost(i32, 1, @divTrunc(total, 2));
     const has_bug = rng.uintLessThan(u8, 3) == 0;
@@ -172,7 +176,8 @@ fn emit_sym_transfer(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
 }
 
 fn emit_sym_record_fcn(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
-    assert(tw.end == 0 and cw.end == 0);
+    assert(tw.end == 0);
+    assert(cw.end == 0);
     const cap = rng.intRangeAtMost(i32, 2, 4);
     const has_bug = rng.uintLessThan(u8, 3) == 0;
     const check_dl = rng.boolean();
@@ -204,7 +209,8 @@ fn emit_sym_record_fcn(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool 
 }
 
 fn emit_sym_constraint(rng: Random, tw: *Writer, cw: *Writer) Writer.Error!bool {
-    assert(tw.end == 0 and cw.end == 0);
+    assert(tw.end == 0);
+    assert(cw.end == 0);
     const bound = rng.intRangeAtMost(i32, 2, 5);
     const trap = rng.boolean();
     const check_dl = rng.boolean();
@@ -233,7 +239,8 @@ pub fn check_sym_case(
     case: *const SymCase,
     stats: *SymFuzzStats,
 ) ?[]const u8 {
-    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(case.tla.len > 0);
+    assert(case.cfg.len > 0);
     var ma = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
         .workers = 1,
         .tier_mode = .force_general,

@@ -8,14 +8,14 @@
 //! runtime recursion).
 const std = @import("std");
 const assert = std.debug.assert;
+const gen = @import("mutate_gen.zig");
 const json_doc = @import("json_doc.zig");
+const msrc = @import("mutate_source.zig");
+const mt = @import("mutate_types.zig");
 const pipeline = @import("pipeline.zig");
+const spec_mod = @import("mutate_spec.zig");
 const trf = @import("tool_report_fmt.zig");
 const types = @import("types.zig");
-const mt = @import("mutate_types.zig");
-const msrc = @import("mutate_source.zig");
-const spec_mod = @import("mutate_spec.zig");
-const gen = @import("mutate_gen.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -73,7 +73,7 @@ pub const SpecSource = union(enum) {
 /// Loads `source` and runs `run_loaded_fn(gpa, io, spec, opts, start)` on it. A specification that
 /// cannot be loaded becomes a `.spec_error` `Result` (every quality engine's result has one).
 pub fn run_source(
-    comptime Result: type,
+    Result: type,
     comptime run_loaded_fn: anytype,
     gpa: Allocator,
     io: std.Io,
@@ -591,7 +591,8 @@ const ParsedCli = struct {
         w: *std.Io.Writer,
     ) !bool {
         _ = gpa;
-        assert(arg.len > 0 and arg[0] == '-');
+        assert(arg.len > 0);
+        assert(arg[0] == '-');
         assert(cpu_count >= 1);
         if (trf.parse_config_flag(arg, val, &self.config)) |ok| return ok;
         if (std.mem.eql(u8, arg, "--min-score") or std.mem.eql(u8, arg, "-min-score")) {
@@ -609,7 +610,8 @@ const ParsedCli = struct {
 
     /// `--max-mutants`, `--timeout-ms` and `--depth-limit`.
     fn parse_numeric(self: *ParsedCli, arg: []const u8, val: []const u8, w: *std.Io.Writer) !bool {
-        assert(arg.len > 0 and arg[0] == '-');
+        assert(arg.len > 0);
+        assert(arg[0] == '-');
         assert(self.opts.workers >= 1);
         const name = if (std.mem.startsWith(u8, arg, "--")) arg[2..] else arg[1..];
         if (std.mem.eql(u8, name, "max-mutants")) {

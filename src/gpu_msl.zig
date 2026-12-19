@@ -15,9 +15,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const gpu_ir = @import("gpu_ir.zig");
 
-const types = @import("gpu_msl_types.zig");
-const plan_usage = @import("gpu_msl_plan_usage.zig");
 const Emitter = @import("gpu_msl_emitter.zig").Emitter;
+const plan_usage = @import("gpu_msl_plan_usage.zig");
+const types = @import("gpu_msl_types.zig");
 
 const Allocator = std.mem.Allocator;
 const GpuProgram = gpu_ir.GpuProgram;

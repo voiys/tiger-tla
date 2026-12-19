@@ -169,7 +169,8 @@ fn skipSpace(text: []const u8, start: usize) usize {
     assert(start <= text.len);
     var i = start;
     while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
-    assert(i >= start and i <= text.len);
+    assert(i >= start);
+    assert(i <= text.len);
     return i;
 }
 

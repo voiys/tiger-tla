@@ -1,13 +1,13 @@
 //! Checker serial expansion, POR ample sets, successors and results.
 const std = @import("std");
 const assert = std.debug.assert;
+const dispatch_mod = @import("general_bfs_dispatch.zig");
+const eval = @import("eval.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
+const general_ir = @import("general_ir.zig");
+const intern = @import("intern.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
-const eval = @import("eval.zig");
-const intern = @import("intern.zig");
-const general_ir = @import("general_ir.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
-const dispatch_mod = @import("general_bfs_dispatch.zig");
 const ValueId = value.ValueId;
 const Pred = eval.Pred;
 const invalid = intern.invalid_id;
@@ -15,8 +15,8 @@ const no_parent = fpset_mod.no_parent;
 const tally_outdegree = dispatch_mod.tally_outdegree;
 
 const gb_checker = @import("general_bfs_checker.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const BfsError = general_bfs.BfsError;
 const TemporalHit = general_bfs.TemporalHit;

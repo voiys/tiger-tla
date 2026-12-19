@@ -6,9 +6,9 @@ const StrId = intern.StrId;
 const invalid = intern.invalid_id;
 const eval = @import("eval.zig");
 const ModelEnv = eval.ModelEnv;
-const por = @import("por.zig");
 const ir_mask_refs = @import("general_ir_mask_refs.zig");
 const ir_mask_step = @import("general_ir_mask_step.zig");
+const por = @import("por.zig");
 
 // ==================================================================== static mask analyzer
 

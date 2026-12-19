@@ -1,12 +1,12 @@
 //! `ModelCompiler` state allocation, init emission, domain coercion and transitions.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const value = @import("value.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_builder = @import("btor2_builder.zig");
 const btor2_compiler = @import("btor2_compiler.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
+const btor2_types = @import("btor2_types.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 
 const BtorError = btor2_types.BtorError;
 const Bv256 = btor2_types.Bv256;

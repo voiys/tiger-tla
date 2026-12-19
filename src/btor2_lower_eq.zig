@@ -2,10 +2,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_limits = @import("btor2_limits.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
+const btor2_types = @import("btor2_types.zig");
+const value = @import("value.zig");
 
 const BoolCall = btor2_types.BoolCall;
 const BoolFrame = btor2_types.BoolFrame;

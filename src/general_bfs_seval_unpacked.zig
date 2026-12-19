@@ -1,13 +1,13 @@
 //! Shared unpacked evaluation: predicates, action expansion and permutation.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const intern = @import("intern.zig");
-const general_ir = @import("general_ir.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
+const general_ir = @import("general_ir.zig");
 const inc_unpacked_mod = @import("general_bfs_inc_unpacked.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Pred = eval.Pred;
 const none = value.none;
@@ -21,8 +21,8 @@ const unpacked_dirty_mask = inc_unpacked_mod.unpacked_dirty_mask;
 const eval_clauses_unpacked = inc_unpacked_mod.eval_clauses_unpacked;
 
 const gb_checker = @import("general_bfs_checker.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const sym_group_max = general_bfs.sym_group_max;
 const FlatPerm = gb_sym_util.FlatPerm;

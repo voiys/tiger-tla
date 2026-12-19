@@ -2,9 +2,9 @@
 //! `zig build dst-demo -Doptimize=safe` three times, takes the median `pushes/s`, and
 //! publishes `median=`, `trials=` and `regressed=` to `$GITHUB_OUTPUT` when it is set.
 
-const std = @import("std");
 const proc = @import("proc.zig");
 const report = @import("report.zig");
+const std = @import("std");
 const Ctx = proc.Ctx;
 
 const trials: usize = 3;

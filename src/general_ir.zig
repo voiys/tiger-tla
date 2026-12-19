@@ -9,9 +9,9 @@
 //! Zero runtime recursion: both compilation and static analysis use explicit bounded worklists.
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
-const build_options = @import("build_options");
 const ast = @import("ast.zig");
+const build_options = @import("build_options");
+const builtin = @import("builtin");
 const NodeId = ast.NodeId;
 const intern = @import("intern.zig");
 const StrId = intern.StrId;
@@ -27,8 +27,8 @@ const jit_backend = if (builtin.target.cpu.arch == .aarch64)
     @import("jit_a64.zig")
 else
     @import("jit_x64.zig");
-const ir_types = @import("general_ir_types.zig");
 const ir_common = @import("general_ir_common.zig");
+const ir_types = @import("general_ir_types.zig");
 const free_slice_fields = ir_common.free_slice_fields;
 const ir_comp = @import("general_ir_comp.zig");
 const Compiler = ir_comp.Compiler;
@@ -459,7 +459,8 @@ pub const PackedExecCtx = struct {
         val: ValueId,
         dst: []packed_row.LeafId,
     ) packed_row.PackError!void {
-        assert(self.schema.active and self.interner != null);
+        assert(self.schema.active);
+        assert(self.interner != null);
         assert(node < self.schema.nodes.len);
         return packed_row.pack_node(self.schema, self.interner.?, pool, node, val, dst);
     }

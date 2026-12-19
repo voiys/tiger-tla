@@ -5,15 +5,15 @@
 //! `pipeline.zig` or `general_ir.zig`.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
 const invalid_u16: u16 = std.math.maxInt(u16);
 
-pub fn FoldMatch(comptime Inst: type) type {
+pub fn FoldMatch(Inst: type) type {
     return struct { inst: Inst, consumed: usize };
 }
 
@@ -252,7 +252,7 @@ pub fn build_packed_type_check(
 }
 
 pub fn try_fold_schema_dom(
-    comptime Inst: type,
+    Inst: type,
     schema: *const packed_row.PackedSchema,
     pool: *ValuePool,
     cur: Inst,
@@ -335,7 +335,7 @@ pub fn try_lift_forall_type_check(
     return id;
 }
 
-pub fn is_cheap_jit_clause(comptime Inst: type, slice: []const Inst) bool {
+pub fn is_cheap_jit_clause(Inst: type, slice: []const Inst) bool {
     assert(slice.len > 0);
     assert(slice.len <= std.math.maxInt(u32));
     if (slice.len > 128) return false;
@@ -359,7 +359,7 @@ pub fn is_cheap_jit_clause(comptime Inst: type, slice: []const Inst) bool {
 }
 
 pub inline fn map_jump_target_op(
-    comptime Op: type,
+    Op: type,
     op: Op,
 ) enum { none, a, b, ab, choose, except_var } {
     comptime assert(@typeInfo(Op) == .@"enum");
@@ -378,8 +378,8 @@ pub inline fn map_jump_target_op(
 }
 
 pub fn mark_jump_targets(
-    comptime Op: type,
-    comptime Inst: type,
+    Op: type,
+    Inst: type,
     body: []const Inst,
     is_target: []bool,
 ) void {
@@ -409,8 +409,8 @@ pub fn mark_jump_targets(
 }
 
 pub fn remap_jump_targets(
-    comptime Op: type,
-    comptime Inst: type,
+    Op: type,
+    Inst: type,
     out: []Inst,
     old_to_new: []const u16,
 ) void {
@@ -435,7 +435,7 @@ pub fn remap_jump_targets(
     }
 }
 
-fn has_jump_to(comptime Inst: type, out: []const Inst, target: usize) bool {
+fn has_jump_to(Inst: type, out: []const Inst, target: usize) bool {
     assert(target < out.len);
     assert(out.len <= 4096);
     for (out) |inst| {
@@ -454,7 +454,7 @@ fn has_jump_to(comptime Inst: type, out: []const Inst, target: usize) bool {
 }
 
 fn body_safe_for_bitset_fuse(
-    comptime Inst: type,
+    Inst: type,
     out: []const Inst,
     lo: usize,
     hi: usize,
@@ -478,7 +478,7 @@ fn body_safe_for_bitset_fuse(
 }
 
 pub fn fuse_bitset_build_loops(
-    comptime Inst: type,
+    Inst: type,
     schema: *const packed_row.PackedSchema,
     out: []Inst,
 ) void {
@@ -521,7 +521,7 @@ pub fn fuse_bitset_build_loops(
 }
 
 pub fn try_fold_bitset_const(
-    comptime Inst: type,
+    Inst: type,
     sc: anytype,
     i: usize,
 ) ?FoldMatch(Inst) {
@@ -569,8 +569,8 @@ pub fn try_fold_bitset_const(
 }
 
 pub fn try_fold_bitset(
-    comptime Op: type,
-    comptime Inst: type,
+    Op: type,
+    Inst: type,
     comptime domain_loop_flag: u8,
     sc: anytype,
     i: usize,
@@ -618,7 +618,7 @@ pub fn try_fold_bitset(
 }
 
 pub fn try_fold_ctor_write(
-    comptime Inst: type,
+    Inst: type,
     sc: anytype,
     i: usize,
 ) ?FoldMatch(Inst) {
@@ -668,7 +668,7 @@ pub fn try_fold_ctor_write(
 }
 
 pub fn try_fold_set_elem(
-    comptime Inst: type,
+    Inst: type,
     body: []const Inst,
     is_target: []const bool,
     i: usize,

@@ -2,20 +2,20 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const smt = @import("smt.zig");
+const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
-const schema_mod = @import("symbolic_schema.zig");
-const replay_mod = @import("symbolic_replay.zig");
 const prover_types = @import("symbolic_prover_types.zig");
+const replay_mod = @import("symbolic_replay.zig");
+const schema_mod = @import("symbolic_schema.zig");
+const smt = @import("smt.zig");
+const value = @import("value.zig");
 
+const collect_lowerer_witnesses = @import("symbolic_driver.zig").collect_lowerer_witnesses;
 const Driver = @import("symbolic_driver.zig").Driver;
+const infer_var_schemas = @import("symbolic_infer.zig").infer_var_schemas;
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
 const SymValId = @import("symbolic_types.zig").SymValId;
-const collect_lowerer_witnesses = @import("symbolic_driver.zig").collect_lowerer_witnesses;
-const infer_var_schemas = @import("symbolic_infer.zig").infer_var_schemas;
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
 const ValueId = value.ValueId;

@@ -1,10 +1,10 @@
 //! Unit tests for `eval.zig` (part B: overrides, scratch persistence, assumptions, cursors).
-const std = @import("std");
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
+const intern = @import("intern.zig");
+const std = @import("std");
 const test_support = @import("test_support.zig");
 const tests_a = @import("eval_tests_a.zig");
+const value = @import("value.zig");
 
 const testing = std.testing;
 const ValueId = value.ValueId;

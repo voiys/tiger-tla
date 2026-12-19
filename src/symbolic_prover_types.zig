@@ -3,12 +3,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const eval = @import("eval.zig");
-const smt = @import("smt.zig");
-const simulate = @import("simulate.zig");
 const json_doc = @import("json_doc.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const simulate = @import("simulate.zig");
+const smt = @import("smt.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const ModelEnv = eval.ModelEnv;
@@ -81,7 +81,8 @@ pub const VarDiff = struct {
 
     pub fn deinit(self: *VarDiff, gpa: Allocator) void {
         assert(self.name.len > 0);
-        assert(self.before.len > 0 and self.after.len > 0);
+        assert(self.before.len > 0);
+        assert(self.after.len > 0);
         gpa.free(self.name);
         gpa.free(self.before);
         gpa.free(self.after);
@@ -117,7 +118,7 @@ pub const CtiResult = struct {
     }
 };
 
-pub fn free_owned_slice(comptime T: type, gpa: Allocator, list: []T) void {
+pub fn free_owned_slice(T: type, gpa: Allocator, list: []T) void {
     assert(list.len < invalid);
     for (list) |*item| item.deinit(gpa);
     if (list.len > 0) gpa.free(list);
@@ -394,7 +395,8 @@ pub fn check_assumptions_sym(
     gpa: Allocator,
     env: *ModelEnv,
 ) error{OutOfMemory}!?types.CheckResult {
-    assert(env.frozen and env.frames.items.len == 0);
+    assert(env.frozen);
+    assert(env.frames.items.len == 0);
     var res = (try simulate.check_assumptions_failure(gpa, env)) orelse return null;
     res.symbolic_active = true;
     return res;

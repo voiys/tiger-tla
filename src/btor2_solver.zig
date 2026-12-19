@@ -1,15 +1,15 @@
 //! External IC3/PDR solver detection, invocation and verdict interpretation.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const eval = @import("eval.zig");
-const types = @import("types.zig");
-const simulate = @import("simulate.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_compiler = @import("btor2_compiler.zig");
 const btor2_decode = @import("btor2_decode.zig");
+const btor2_types = @import("btor2_types.zig");
+const eval = @import("eval.zig");
 const btor2_limits = @import("btor2_limits.zig");
+const intern = @import("intern.zig");
+const simulate = @import("simulate.zig");
+const types = @import("types.zig");
 const btor2_loaded = @import("btor2_loaded.zig");
 const btor2_witness = @import("btor2_witness.zig");
 

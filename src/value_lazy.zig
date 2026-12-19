@@ -244,7 +244,8 @@ pub fn mk_k_subset(self: *ValuePool, k: u32, base: ValueId) Error!ValueId {
 }
 
 pub fn mk_binary_set(self: *ValuePool, t: Tag, x: ValueId, y: ValueId) Error!ValueId {
-    assert(x != none and y != none);
+    assert(x != none);
+    assert(y != none);
     assert(t == .cup or t == .cap or t == .diff);
     const fx = self.get(x).fin;
     const fy = self.get(y).fin;

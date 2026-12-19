@@ -149,7 +149,8 @@ fn lex_type_tokens(gpa: Allocator, text: []const u8) !std.ArrayList(TypeTok) {
         try out.append(gpa, tok);
         if (tok.kind == .eof) break;
     }
-    assert(out.items.len > 0 and out.items[out.items.len - 1].kind == .eof);
+    assert(out.items.len > 0);
+    assert(out.items[out.items.len - 1].kind == .eof);
     return out;
 }
 
@@ -163,7 +164,8 @@ pub fn parse_type_expr(
     line: u32,
     col: u32,
 ) !TypeId {
-    assert(line >= 1 and col >= 1);
+    assert(line >= 1);
+    assert(col >= 1);
     var toks = try lex_type_tokens(gpa, text);
     defer toks.deinit(gpa);
     var tp: TypeParser = .{

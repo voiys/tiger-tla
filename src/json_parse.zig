@@ -2,8 +2,8 @@
 //! no messages: on failure it fills a `Failure` and each caller maps that to its own diagnostic;
 //! per-caller policy lives in `ParseOpts`. Duplicate keys are kept (`JsonDoc.get` finds the
 //! first), string bytes are copied without UTF-8 validation, leading zeros are rejected.
-const std = @import("std");
 const json_doc = @import("json_doc.zig");
+const std = @import("std");
 const assert = std.debug.assert;
 
 const JsonDoc = json_doc.JsonDoc;
@@ -108,7 +108,8 @@ pub const Parser = struct {
         p.pending.clearRetainingCapacity();
         if (end >= std.math.maxInt(u32)) return p.fail(.too_large);
         const root = try p.run();
-        assert(p.frames.items.len == 0 and p.pending.items.len == 0);
+        assert(p.frames.items.len == 0);
+        assert(p.pending.items.len == 0);
         p.skip_ws();
         if (p.pos < p.end) return p.fail(.trailing);
         return root;
@@ -295,7 +296,8 @@ pub const Parser = struct {
         assert(p.pos <= p.end);
         const start = p.pos;
         while (p.pos < p.end and std.ascii.isDigit(p.src[p.pos])) p.pos += 1;
-        assert(p.pos >= start and p.pos <= p.end);
+        assert(p.pos >= start);
+        assert(p.pos <= p.end);
         return p.pos - start;
     }
 
@@ -346,7 +348,8 @@ pub const Parser = struct {
         } else {
             n.kind = .num;
         }
-        assert(p.pos > start and p.pos <= p.end);
+        assert(p.pos > start);
+        assert(p.pos <= p.end);
         return id;
     }
 };

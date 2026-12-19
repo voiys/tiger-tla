@@ -2,11 +2,11 @@
 //! Free functions over `self: anytype` (a backend `JitCompiler`) using only `C.mac` / `C.R`.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
 const lm = @import("jit_lower_member.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const Inst = general_ir.Inst;
@@ -22,8 +22,11 @@ fn emit_cp_addr(
 ) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
-    assert(dst != tmp and idx != tmp and self.code.len > 0);
-    assert(dst != C.R.ctx and tmp != C.R.ctx);
+    assert(dst != tmp);
+    assert(idx != tmp);
+    assert(self.code.len > 0);
+    assert(dst != C.R.ctx);
+    assert(tmp != C.R.ctx);
     try m.mul_idx64(&self.a, dst, idx, jc.cp_size);
     try m.ld64(&self.a, tmp, C.R.ctx, jc.off_vm);
     try m.addi64(&self.a, tmp, jc.vm_off_cps);
@@ -39,7 +42,9 @@ fn emit_cp_alloc(
 ) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
-    assert(cp_idx != cp_reg and cp_idx != tmp and cp_reg != tmp);
+    assert(cp_idx != cp_reg);
+    assert(cp_idx != tmp);
+    assert(cp_reg != tmp);
     assert(self.exit_fallback_pos > 0);
     try m.ld32(&self.a, cp_idx, C.R.ctx, jc.off_cp);
     try m.cmpi32(&self.a, cp_idx, 64);
@@ -60,8 +65,11 @@ fn emit_fill_cp_header(
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(cp_reg != tmp and cp_reg != tmp2 and tmp != tmp2);
-    assert(self.code.len > 0 and self.tos_depth == 0);
+    assert(cp_reg != tmp);
+    assert(cp_reg != tmp2);
+    assert(tmp != tmp2);
+    assert(self.code.len > 0);
+    assert(self.tos_depth == 0);
     try m.st8_imm(a, cp_reg, jc.cp_off_kind, kind, tmp);
     try m.st32_imm(a, cp_reg, jc.cp_off_alt, alt_pc, tmp);
     try m.ld32(a, tmp, w.ctx, jc.off_nasg);
@@ -86,7 +94,8 @@ pub fn emit_choice_disj(self: anytype, target_rel: u16, abs_pc: u32) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
     const w = C.R;
-    assert(abs_pc < self.code.len and target_rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(target_rel < self.unit_len);
     assert(self.tos_depth == 0);
     try emit_cp_alloc(self, w.w0, w.w1, w.w2);
     try emit_fill_cp_header(self, w.w1, 0, self.unit_base + target_rel, w.w2, w.w3);
@@ -99,7 +108,8 @@ fn emit_choice_iter_intv(self: anytype, inst: Inst, abs_pc: u32, j_intv: Miss) E
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and j_intv.pos < a.pos());
+    assert(abs_pc < self.code.len);
+    assert(j_intv.pos < a.pos());
     assert(self.tos_depth == 0);
     m.bind(a, j_intv);
     try m.ld64(a, w.w0, w.entry, jc.entry_off_i);
@@ -133,7 +143,8 @@ pub fn emit_choice_iter_init(self: anytype, inst: Inst, abs_pc: u32, rel: u32) E
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     if (inst.flags != 0 or rel + 1 >= self.unit_len) {
         return self.emit_tier_b_direct(@intFromPtr(&@import("jit_rt.zig").jit_op_action), abs_pc);
@@ -184,7 +195,8 @@ fn emit_choice_iter_bitset_push_cp(self: anytype, inst: Inst, abs_pc: u32) Err!v
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc + 1 < self.code.len and self.exit_fallback_pos > 0);
+    assert(abs_pc + 1 < self.code.len);
+    assert(self.exit_fallback_pos > 0);
     assert(self.tos_depth == 0);
     try emit_cp_alloc(self, w.w3, w.w1, w.w4);
     try emit_fill_cp_header(self, w.w1, 3, abs_pc + 1, w.w4, w.entry);
@@ -202,7 +214,8 @@ pub fn emit_choice_iter_bitset(self: anytype, inst: Inst, abs_pc: u32, rel: u32)
     const w = C.R;
     const a = &self.a;
     const rt = @import("jit_rt.zig");
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.tos_depth == 0);
     const sc = self.schema orelse {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);

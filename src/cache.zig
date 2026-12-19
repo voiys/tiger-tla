@@ -17,14 +17,14 @@
 //!     re-evaluates the new invariants directly over cached state rows without
 //!     re-running BFS.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
 const Blake3 = std.crypto.hash.Blake3;
-const cache_types = @import("cache_types.zig");
-const cache_hash = @import("cache_hash.zig");
 const cache_bundle = @import("cache_bundle.zig");
 const cache_codec = @import("cache_codec.zig");
+const cache_hash = @import("cache_hash.zig");
+const cache_types = @import("cache_types.zig");
 
 const Allocator = std.mem.Allocator;
 const max_cache_path_bytes = cache_types.max_cache_path_bytes;
@@ -411,8 +411,8 @@ fn read_raw_entry(
 /// The `put`/`get` pair of one cache stage: `Entry` encoded with `encode`, read back with `decode`.
 fn StageIo(
     comptime kind: EntryKind,
-    comptime Entry: type,
-    comptime Lookup: type,
+    Entry: type,
+    Lookup: type,
     comptime encode: anytype,
     comptime decode: anytype,
 ) type {

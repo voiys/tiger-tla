@@ -1,6 +1,6 @@
 //! End-to-end pipeline tests for Wave 12 disk frontier/checkpointing and issues #1/#3/#4.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const testing = std.testing;
 const core_tests = @import("pipeline_core_tests.zig");
 const test_support = @import("test_support.zig");

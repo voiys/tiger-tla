@@ -288,7 +288,8 @@ pub inline fn fcn_dom_contains_fast(
     assert(arg != none);
     const ro = self.read_arena(obj);
     const ef = ro.ar.entries.items[ro.idx];
-    assert(ef.tag == .fcn and ef.deep);
+    assert(ef.tag == .fcn);
+    assert(ef.deep);
     if (ef.n == 0) return if (self.get(arg).deep) false else null;
     const dom = ro.ar.ids.items[ef.a .. ef.a + ef.n];
     return switch (probe_scalar_keys(self, dom, arg)) {
@@ -385,7 +386,8 @@ pub inline fn fcn_apply_pair_fast(
     k2: ValueId,
 ) ?ValueId {
     assert(f != none);
-    assert(k1 != none and k2 != none);
+    assert(k1 != none);
+    assert(k2 != none);
     const rf = self.read_arena(f);
     const ef = rf.ar.entries.items[rf.idx];
     if (ef.tag != .fcn or ef.n == 0) return null;
@@ -479,8 +481,10 @@ fn fcn_lower_bound(self: *ValuePool, base: ValueId, n: u32, key: ValueId) Error!
     pos: u32,
     found: bool,
 } {
-    assert(base != none and key != none);
-    assert(self.get(base).tag == .fcn and self.get(base).n == n);
+    assert(base != none);
+    assert(key != none);
+    assert(self.get(base).tag == .fcn);
+    assert(self.get(base).n == n);
     var lo: u32 = 0;
     var hi: u32 = n;
     while (lo < hi) {
@@ -506,7 +510,9 @@ pub fn fcn_at_at_singleton(
     val: ValueId,
     override: bool,
 ) Error!ValueId {
-    assert(base != none and key != none and val != none);
+    assert(base != none);
+    assert(key != none);
+    assert(val != none);
     assert(self.get(base).tag == .fcn);
     if (!self.get(base).deep) try self.ensure(.deep, base);
     if (!self.get(key).deep) try self.ensure(.deep, key);

@@ -1,9 +1,9 @@
 //! Optional Linux `perf stat` hardware counters (`--perf-stat`): at most four `:u` events,
 //! so the kernel never multiplexes them.
 
-const std = @import("std");
 const builtin = @import("builtin");
 const proc = @import("proc.zig");
+const std = @import("std");
 const Ctx = proc.Ctx;
 const Pmu = proc.Pmu;
 

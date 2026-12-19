@@ -3,15 +3,15 @@
 //! lock, then writes the baseline / JSON report and returns the gate exit code. The `scale`
 //! tier lives here too; `dst-sentinel` is dispatched to `sentinel.zig`.
 
-const std = @import("std");
-const proc = @import("proc.zig");
 const cli = @import("cli.zig");
-const models = @import("models.zig");
 const compare = @import("compare.zig");
-const report = @import("report.zig");
+const models = @import("models.zig");
 const pmu = @import("pmu.zig");
-const sentinel = @import("sentinel.zig");
+const proc = @import("proc.zig");
+const report = @import("report.zig");
 const scale = @import("scale.zig");
+const sentinel = @import("sentinel.zig");
+const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ctx = proc.Ctx;
 const Json = proc.Json;

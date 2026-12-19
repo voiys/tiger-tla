@@ -142,7 +142,8 @@ pub const BitsetUniv = struct {
     pub const rec_hash_prime: u32 = 0x01000193;
 
     pub inline fn hash_rec_vals(shape_id: u16, vals: []const ValueId) u32 {
-        assert(vals.len >= 1 and vals.len <= 8);
+        assert(vals.len >= 1);
+        assert(vals.len <= 8);
         assert(rec_hash_prime == 0x01000193);
         var h: u32 = (rec_hash_seed ^ shape_id) *% rec_hash_prime;
         for (vals) |v| h = (h ^ v) *% rec_hash_prime;
@@ -150,7 +151,8 @@ pub const BitsetUniv = struct {
     }
 
     pub fn find_rec_shape(self: *const BitsetUniv, sorted_names: []const StrId) ?u16 {
-        assert(sorted_names.len >= 1 and sorted_names.len <= 8);
+        assert(sorted_names.len >= 1);
+        assert(sorted_names.len <= 8);
         assert(self.rec_shapes.len <= max_bitset_elems);
         for (self.rec_shapes, 0..) |sh, idx| {
             if (sh.n_fields != sorted_names.len) continue;
@@ -166,10 +168,12 @@ pub const BitsetUniv = struct {
         pool: *ValuePool,
         univ_set: ValueId,
     ) value.Error!BitsetUniv {
-        assert(univ_set != none and !ValuePool.is_scratch(univ_set));
+        assert(univ_set != none);
+        assert(!ValuePool.is_scratch(univ_set));
         assert(pool.is_sorted_set(univ_set));
         const ks = pool.set_kids_slice(univ_set);
-        assert(ks.len >= 1 and ks.len <= max_bitset_elems);
+        assert(ks.len >= 1);
+        assert(ks.len <= max_bitset_elems);
         const elems = try gpa.dupe(ValueId, ks);
         errdefer gpa.free(elems);
         const fps = try gpa.alloc(Fp128, elems.len);
@@ -215,7 +219,8 @@ pub const BitsetUniv = struct {
         gpa: std.mem.Allocator,
         pool: *const ValuePool,
     ) error{OutOfMemory}!void {
-        assert(self.elems.len >= 1 and self.elems.len <= max_bitset_elems);
+        assert(self.elems.len >= 1);
+        assert(self.elems.len <= max_bitset_elems);
         assert(self.rec_slots.len == 0);
         var shapes: std.ArrayList(RecShape) = .empty;
         defer shapes.deinit(gpa);
@@ -264,7 +269,8 @@ pub const BitsetUniv = struct {
         shapes: *std.ArrayList(RecShape),
         fnames: []const StrId,
     ) error{OutOfMemory}!u16 {
-        assert(fnames.len >= 1 and fnames.len <= 8);
+        assert(fnames.len >= 1);
+        assert(fnames.len <= 8);
         assert(shapes.items.len <= max_bitset_elems);
         for (shapes.items, 0..) |sh, idx| {
             if (sh.n_fields == fnames.len and
@@ -345,7 +351,8 @@ pub const BitsetUniv = struct {
         mask: []const LeafId,
         start_bit: u16,
     ) ?u16 {
-        assert(slots.len == mask.len and slots.len <= max_bitset_words);
+        assert(slots.len == mask.len);
+        assert(slots.len <= max_bitset_words);
         const total: u16 = @intCast(slots.len * 32);
         assert(start_bit <= total);
         if (start_bit >= total) return null;

@@ -3,13 +3,13 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 const ast = @import("ast.zig");
-const intern = @import("intern.zig");
-const types = @import("types.zig");
-const eval = @import("eval.zig");
-const parser = @import("parser.zig");
 const cfg_parser = @import("cfg_parser.zig");
-const general_bfs = @import("general_bfs.zig");
+const eval = @import("eval.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
+const general_bfs = @import("general_bfs.zig");
+const intern = @import("intern.zig");
+const parser = @import("parser.zig");
+const types = @import("types.zig");
 
 const ModelEnv = eval.ModelEnv;
 const TestBuilder = eval.TestBuilder;
@@ -319,7 +319,8 @@ pub fn run_packed_check(
 
 /// Packed w=1 and w=4 runs must match the unpacked exact-key reference; returns the w=4 result.
 pub fn expect_packed_parity(m: *Model, expect_masks: bool) !types.CheckResult {
-    assert(m.started and m.env.frozen);
+    assert(m.started);
+    assert(m.env.frozen);
     assert(m.env.compiled.actions.len == m.env.actions.items.len);
     var ref = try run_packed_check(m, 1, true, false, false);
     defer ref.deinit(testing.allocator);

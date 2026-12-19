@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const mem_util = @import("mem_util.zig");
+const types = @import("types.zig");
 
 pub const TempId = u32;
 

@@ -3,11 +3,11 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
-const gpu_ir = @import("gpu_ir.zig");
-const jrt = @import("gpu_jit_rt.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
+const jrt = @import("gpu_jit_rt.zig");
 const lower_read = @import("gpu_jit_lower_read.zig");
 const lower_seq = @import("gpu_jit_lower_seq.zig");
 const lower_write = @import("gpu_jit_lower_write.zig");
@@ -16,8 +16,9 @@ const Error = common.Error;
 const GpuOp = gpu_ir.GpuOp;
 const max_stack = common.max_stack;
 
-pub fn emit_op(comptime C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: u32) Error!void {
-    assert(h <= max_stack and pc < t.ops.len);
+pub fn emit_op(C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: u32) Error!void {
+    assert(h <= max_stack);
+    assert(pc < t.ops.len);
     const at = self.a.pos();
     switch (op) {
         .push, .drop, .dup, .load_local, .store_local, .at, .save_at => {
@@ -80,9 +81,10 @@ pub fn emit_op(comptime C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: u3
     assert(self.a.pos() > at or op == .drop or op == .unchanged or op == .write_zero_mask);
 }
 
-fn emit_stack_op(comptime C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: u32) Error!void {
+fn emit_stack_op(C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
-    assert(t.ops.len > 0 and pc < t.ops.len);
+    assert(t.ops.len > 0);
+    assert(pc < t.ops.len);
     switch (op) {
         .push => |v| try self.store_imm_slot(t, h, v),
         .drop => common.discard_above(t, h - 1),
@@ -126,7 +128,7 @@ fn emit_stack_op(comptime C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: 
     assert(self.a.pos() > 0);
 }
 
-fn emit_logic_op(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
+fn emit_logic_op(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
     assert(h >= 1);
     switch (op) {
@@ -169,14 +171,15 @@ fn emit_logic_op(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) Erro
 }
 
 fn emit_int_in_range(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     r: ir.IntRange,
     h: u32,
 ) Error!void {
     const M = C.mac;
-    assert(h >= 1 and h <= max_stack);
+    assert(h >= 1);
+    assert(h <= max_stack);
     const at = self.a.pos();
     try self.load_slot(t, M.R.acc, h - 1);
     try M.as_int_jcc(&self.a, M.R.acc, M.R.t2);
@@ -203,7 +206,7 @@ fn emit_int_in_range(
 }
 
 fn emit_int_in_bit_mask(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     m: ir.IntMask,
@@ -241,7 +244,7 @@ fn emit_int_in_bit_mask(
 }
 
 fn emit_int_in_slice(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     r: ir.Range,
@@ -290,7 +293,7 @@ fn emit_int_in_slice(
     assert(self.a.pos() > 0);
 }
 
-fn emit_arith_op(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
+fn emit_arith_op(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
     assert(h >= 1);
     switch (op) {
@@ -375,7 +378,7 @@ fn emit_arith_a64(self: anytype, t: anytype, op: GpuOp) Error!void {
     assert(self.a.pos() > 0);
 }
 
-fn emit_set_op(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
+fn emit_set_op(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
     assert(h >= 1);
     switch (op) {
@@ -421,7 +424,7 @@ fn emit_set_op(comptime C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!
 }
 
 fn emit_set_elem_op(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     op: GpuOp,
@@ -474,7 +477,7 @@ fn emit_set_elem_op(
 }
 
 fn emit_set_elem_x64(
-    comptime C: type,
+    C: type,
     self: *C,
     t: anytype,
     op: GpuOp,
@@ -482,7 +485,8 @@ fn emit_set_elem_x64(
     h: u32,
 ) Error!void {
     const M = C.mac;
-    assert(h >= 2 and !M.caps.set_rem_oob_nop);
+    assert(h >= 2);
+    assert(!M.caps.set_rem_oob_nop);
     try self.load_slot(t, M.R.acc, h - 1);
     try M.as_int_jcc(&self.a, M.R.acc, M.R.t2);
     try self.emit_bail_cond(t, .ne);

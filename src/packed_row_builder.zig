@@ -3,9 +3,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
-const value = @import("value.zig");
 const mem_util = @import("mem_util.zig");
 const pr_types = @import("packed_row_types.zig");
+const value = @import("value.zig");
 
 const StrId = intern.StrId;
 const ValueId = value.ValueId;
@@ -53,7 +53,8 @@ pub const SchemaBuilder = struct {
         slot_cap: u16,
         univ_set: ValueId,
     ) value.Error!?u16 {
-        assert(n_inits > 0 and v < n_vars);
+        assert(n_inits > 0);
+        assert(v < n_vars);
         assert(slot_start < slot_cap);
         if (univ_set == none or ValuePool.is_scratch(univ_set)) return null;
         if (self.bitset_univs.items.len >= max_bitset_univs) return null;
@@ -92,8 +93,10 @@ pub const SchemaBuilder = struct {
     }
 
     fn rollback(self: *SchemaBuilder, nn: usize, nk: usize, nf: usize, ns: usize) void {
-        assert(nn <= self.nodes.items.len and nk <= self.dom_keys.items.len);
-        assert(nf <= self.dom_fps.items.len and ns <= self.field_names.items.len);
+        assert(nn <= self.nodes.items.len);
+        assert(nk <= self.dom_keys.items.len);
+        assert(nf <= self.dom_fps.items.len);
+        assert(ns <= self.field_names.items.len);
         self.nodes.shrinkRetainingCapacity(nn);
         self.dom_keys.shrinkRetainingCapacity(nk);
         self.dom_fps.shrinkRetainingCapacity(nf);
@@ -108,7 +111,8 @@ pub const SchemaBuilder = struct {
         v: u16,
         slot_start: u16,
     ) value.Error!u16 {
-        assert(n_inits > 0 and v < n_vars);
+        assert(n_inits > 0);
+        assert(v < n_vars);
         assert(slot_start < max_flat_slots);
         const sn = self.nodes.items.len;
         const sk = self.dom_keys.items.len;
@@ -155,7 +159,8 @@ pub const SchemaBuilder = struct {
 
     fn all_scalar_dom(self: *const SchemaBuilder, f: ValueId, n: u32) bool {
         assert(f != none);
-        assert(n > 0 and n <= max_dom_len);
+        assert(n > 0);
+        assert(n <= max_dom_len);
         const dom = self.pool.kids_slice(f)[0..n];
         for (dom) |k| {
             const ek = self.pool.get(k);
@@ -244,7 +249,8 @@ pub const SchemaBuilder = struct {
         assert(sp.* > 0);
         const fr = &stack[sp.* - 1];
         const nd = self.nodes.items[fr.node_idx];
-        assert(nd.uniform and nd.len > 0);
+        assert(nd.uniform);
+        assert(nd.len > 0);
         if (fr.next_child == 0) {
             fr.next_child = 1;
             const c_val = self.pool.fcn_val_at(fr.val, 0);
@@ -286,7 +292,8 @@ pub const SchemaBuilder = struct {
         assert(sp.* > 0);
         const fr = &stack[sp.* - 1];
         const nd = self.nodes.items[fr.node_idx];
-        assert(nd.kind == .fixed_record and !nd.uniform);
+        assert(nd.kind == .fixed_record);
+        assert(!nd.uniform);
         if (fr.next_child == 0) {
             if (self.nodes.items.len + nd.len >= max_shape_nodes) return false;
             const c_base: u16 = @intCast(self.nodes.items.len);
@@ -404,7 +411,8 @@ pub const SchemaBuilder = struct {
         slot_off: u16,
     ) value.Error!void {
         assert(idx < self.nodes.items.len);
-        assert(n > 0 and n <= max_dom_len);
+        assert(n > 0);
+        assert(n <= max_dom_len);
         const ks: u16 = @intCast(self.dom_keys.items.len);
         const fs: u16 = @intCast(self.dom_fps.items.len);
         var is_range = true;

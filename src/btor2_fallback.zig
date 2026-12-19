@@ -1,15 +1,15 @@
 //! Iterative AST domain-inference fallback used when `gpu_lower` cannot lay out a model.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const eval = @import("eval.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_builder = @import("btor2_builder.zig");
 const btor2_limits = @import("btor2_limits.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
+const btor2_types = @import("btor2_types.zig");
+const eval = @import("eval.zig");
 const btor2_schema = @import("btor2_schema.zig");
+const intern = @import("intern.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const BtorError = btor2_types.BtorError;
@@ -451,7 +451,8 @@ fn finalize_fallback_hints(
     hints: []const FallbackHint,
 ) BtorError!ModelSchema {
     const n = hints.len;
-    assert(n == env.var_count() and n > 0);
+    assert(n == env.var_count());
+    assert(n > 0);
     const vars = try arena.alloc(VarMeta, n);
     var exact_all = true;
     var max_mag: u64 = 16;

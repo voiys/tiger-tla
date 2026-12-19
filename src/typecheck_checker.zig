@@ -4,9 +4,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const ast = @import("ast.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
-const ast = @import("ast.zig");
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
 const NodeId = ast.NodeId;
@@ -486,7 +486,8 @@ pub const Checker = struct {
     }
 
     pub fn unify(self: *Checker, a: TypeId, b: TypeId, loc: SrcLoc, ctx: []const u8) !void {
-        assert(a < self.ts.nodes.items.len and b < self.ts.nodes.items.len);
+        assert(a < self.ts.nodes.items.len);
+        assert(b < self.ts.nodes.items.len);
         assert(ctx.len > 0);
         return unify_types(self.gpa, self.ts, self.strings, self.diags, a, b, loc, ctx);
     }

@@ -4,8 +4,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const lower = @import("gpu_lower.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const Id = value.ValueId;

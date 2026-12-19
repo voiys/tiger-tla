@@ -6,10 +6,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const module_loader = @import("module_loader.zig");
 const pipeline = @import("pipeline.zig");
 const trace_mod = @import("trace.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 

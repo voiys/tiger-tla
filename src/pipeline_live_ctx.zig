@@ -5,15 +5,15 @@
 //! No function here calls itself.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const intern = @import("intern.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const general_ir = @import("general_ir.zig");
 const general_bfs = @import("general_bfs.zig");
-const packed_row = @import("packed_row.zig");
-const liveness = @import("liveness.zig");
+const general_ir = @import("general_ir.zig");
+const intern = @import("intern.zig");
 const live_lower = @import("pipeline_live_lower.zig");
+const liveness = @import("liveness.zig");
+const packed_row = @import("packed_row.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 const pipe_base = @import("pipeline_base.zig");
 
 const Allocator = std.mem.Allocator;

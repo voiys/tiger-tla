@@ -3,12 +3,12 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
-const stdlib = @import("stdlib.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
+const intern = @import("intern.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Error = value.Error;
 const NodeId = ast.NodeId;
@@ -181,7 +181,8 @@ pub fn push_mem_resumed(
     dom: ValueId,
 ) Error!void {
     assert(base <= self.pool.mem_stack.items.len);
-    assert(handle < self.lazy_fns.items.len and val != none);
+    assert(handle < self.lazy_fns.items.len);
+    assert(val != none);
     try self.push(.{
         .op = .mem,
         .step = 1,
@@ -395,7 +396,8 @@ pub fn truncate_cdot_bufs(self: *ModelEnv, to: u32) void {
 /// Evaluates `(A \cdot B)(s, t)` as a boolean: TRUE iff some complete state `u` satisfies
 /// `A(s, u)` and `B(u, t)`.
 pub fn ev_cdot(self: *ModelEnv, f: Frame, lhs: NodeId, rhs: NodeId) Error!void {
-    assert(lhs != invalid and rhs != invalid);
+    assert(lhs != invalid);
+    assert(rhs != invalid);
     assert(f.vbase <= self.vstack.items.len);
     const buf_idx = try self.alloc_cdot_buf();
     self.top().* = .{

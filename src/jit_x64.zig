@@ -3,18 +3,18 @@
 //! const-arith fusion, inline `except_var_*`, inline `choice_disj` + fast `.disj` backtrack,
 //! inline `set_enum`/`interval`/`bitset` quantifiers, inline `field_access`/`fcn_apply`/`in_set`,
 //! and direct Tier A / Tier B specialized helpers (zero `step_op_dyn`, zero `zig_probe_stack`).
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
-const general_ir = @import("general_ir.zig");
-const x64 = @import("x64_asm.zig");
-const jc = @import("jit_common.zig");
-const rt = @import("jit_rt.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
+const jc = @import("jit_common.zig");
 const mac_x64 = @import("jit_mac_x64.zig");
+const packed_row = @import("packed_row.zig");
+const rt = @import("jit_rt.zig");
+const value = @import("value.zig");
 const lt = @import("jit_lower_tos.zig");
+const x64 = @import("x64_asm.zig");
 const lc = @import("jit_lower_cold.zig");
 const lo = @import("jit_lower_ops.zig");
 const lcl = @import("jit_lower_call.zig");
@@ -207,7 +207,8 @@ pub const JitCompiler = struct {
         comptime which: arch.Pin,
         tmp: x64.Reg,
     ) error{OutOfMemory}!x64.Reg {
-        assert(tmp != .rbx and tmp != .rsp);
+        assert(tmp != .rbx);
+        assert(tmp != .rsp);
         const off: i32 = switch (which) {
             .pids => jc.off_pids,
             .nxtp => jc.off_nxtp,
@@ -226,7 +227,8 @@ pub const JitCompiler = struct {
 
     /// After a Tier-A helper returned `eax` (0 = ok): reloads `sp`/`pent`, error exit otherwise.
     pub fn emit_check_u32_err(self: *JitCompiler, abs_pc: u32) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and self.shared_err_exit_pos > 0);
+        assert(abs_pc < self.code.len);
+        assert(self.shared_err_exit_pos > 0);
         try self.a.mov_rm64(.r13, .rbx, jc.off_sp);
         try self.a.mov_rm64(.rbp, .rbx, jc.off_pent);
         try self.a.test_rr32(.rax, .rax);
@@ -236,7 +238,8 @@ pub const JitCompiler = struct {
 
     /// Back-edge step budget: falls back to the interpreter once `steps_rem` runs out.
     pub fn emit_step_budget_check(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.exit_fallback_pos > 0 and self.code.len > 0);
+        assert(self.exit_fallback_pos > 0);
+        assert(self.code.len > 0);
         try self.a.alu_mi64(.sub, .rbx, jc.off_steps, 1);
         const jf = try self.a.jcc_rel32(.le);
         self.a.patch_rel32(jf, self.exit_fallback_pos);
@@ -327,7 +330,8 @@ pub const JitCompiler = struct {
     }
 
     pub fn emit_load_pinned(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(jc.off_cur == 0 and jc.off_sp == 8);
+        assert(jc.off_cur == 0);
+        assert(jc.off_sp == 8);
         try self.a.mov_rm64(.r12, .rbx, jc.off_cur);
         try self.a.mov_rm64(.r13, .rbx, jc.off_sp);
         try self.a.mov_rm64(.r14, .rbx, jc.off_loc);
@@ -339,7 +343,8 @@ pub const JitCompiler = struct {
     // ---------------------------------------------------------------- peephole fusion
 
     fn nodes_structurally_equal(sc: *const PackedSchema, a0: u16, b0: u16) bool {
-        assert(a0 < sc.nodes.len and b0 < sc.nodes.len);
+        assert(a0 < sc.nodes.len);
+        assert(b0 < sc.nodes.len);
         assert(sc.active);
         var stk: [32]struct { a: u16, b: u16 } = undefined;
         var sp: usize = 1;
@@ -389,7 +394,8 @@ pub const JitCompiler = struct {
     }
 
     fn emit_ev_mat_and_slot(self: *JitCompiler, depth: u16) error{OutOfMemory}!void {
-        assert(depth >= 1 and depth <= 4);
+        assert(depth >= 1);
+        assert(depth <= 4);
         assert(self.shared_ev_mat_pos > 0);
         try self.a.alu_mi32(.cmp, .rbx, jc.off_ev_dirty, 0);
         const j_mat = try self.a.jcc_rel32(.ne);
@@ -407,8 +413,10 @@ pub const JitCompiler = struct {
         abs_pc: u32,
         rel: u32,
     ) error{OutOfMemory}!bool {
-        assert(op0.op == .load_cur_var and op1.op == .except_var_write);
-        assert(abs_pc + 1 < self.code.len and self.schema != null);
+        assert(op0.op == .load_cur_var);
+        assert(op1.op == .except_var_write);
+        assert(abs_pc + 1 < self.code.len);
+        assert(self.schema != null);
         const sc = self.schema.?;
         const depth = op1.a;
         if (op0.a >= sc.n_vars or depth < 1 or depth > 4) return false;
@@ -449,8 +457,11 @@ pub const JitCompiler = struct {
         abs_pc: u32,
         rel: u32,
     ) error{OutOfMemory}!bool {
-        assert(abs_pc < self.code.len and self.schema != null);
-        assert(c_vid != none and op1.a >= 1 and op1.a <= 4);
+        assert(abs_pc < self.code.len);
+        assert(self.schema != null);
+        assert(c_vid != none);
+        assert(op1.a >= 1);
+        assert(op1.a <= 4);
         const sc = self.schema.?;
         const depth = op1.a;
         const tnode = self.cur_ev_nodes[depth - 1];
@@ -508,7 +519,8 @@ pub const JitCompiler = struct {
     // ---------------------------------------------------------------- Tier A / B callers
 
     pub fn emit_check_u64_err(self: *JitCompiler, abs_pc: u32) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and self.shared_err_exit_pos > 0);
+        assert(abs_pc < self.code.len);
+        assert(self.shared_err_exit_pos > 0);
         assert(self.code.len > 0);
         try self.a.mov_rm64(.rbp, .rbx, jc.off_pent);
         try self.a.mov_rr64(.rdx, .rax);
@@ -537,7 +549,8 @@ pub const JitCompiler = struct {
     /// Resolves any `eax` ValueId (perm, shared_curr, or scratch) to `r8 = &entry`, `r9 = ids`.
     /// Clobbers rax (on scratch), rdx, r8, r9, flags; preserves rcx, rsi, rdi, r10..r15.
     fn emit_resolve_entry_r8_ids_r9(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.code.len > 0 and self.shared_resolve_scratch_pos > 0);
+        assert(self.code.len > 0);
+        assert(self.shared_resolve_scratch_pos > 0);
         assert(self.a.pos() > 0);
         try self.a.test_rr32(.rax, .rax);
         const j_perm = try self.a.jcc_rel32(.ns);
@@ -557,8 +570,10 @@ pub const JitCompiler = struct {
         abs_pc: u32,
         rel: u32,
     ) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and rel < self.unit_len);
-        assert(inst.flags != 0 and self.tos_depth == 0);
+        assert(abs_pc < self.code.len);
+        assert(rel < self.unit_len);
+        assert(inst.flags != 0);
+        assert(self.tos_depth == 0);
         const vi = inst.a;
         const ok = inst.flags == 1 and vi < sc.n_vars and vi < 64 and blk: {
             const nd = sc.nodes[sc.var_roots[vi]];
@@ -610,7 +625,8 @@ pub const JitCompiler = struct {
         start_b: i32,
         is_del: bool,
     ) error{OutOfMemory}!void {
-        assert(start_b >= 0 and self.code.len > 0);
+        assert(start_b >= 0);
+        assert(self.code.len > 0);
         try self.a.mov_rr32(.r8, .rcx);
         try self.a.shift_ri32(.shr, .r8, 5);
         try self.a.alu_ri32(.and_op, .rcx, 31);
@@ -633,7 +649,8 @@ pub const JitCompiler = struct {
         inst: Inst,
         abs_pc: u32,
     ) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and (inst.op == .set_cup or inst.op == .set_diff));
+        assert(abs_pc < self.code.len);
+        assert((inst.op == .set_cup or inst.op == .set_diff));
         assert(inst.flags <= 1);
         try self.flush_tos();
         const cop: u8 = if (inst.flags == 1)
@@ -687,12 +704,31 @@ pub const JitCompiler = struct {
         self.a.patch_rel32(j_ok, self.a.pos());
     }
 
+    fn emit_bitset_nxt_upd_clear(self: *JitCompiler, vi: u32) error{OutOfMemory}!void {
+        assert(vi < 64);
+        assert(self.code.len > 0);
+        const bit: u64 = @as(u64, 1) << @intCast(vi);
+        try self.a.mov_ri64(.r10, bit);
+        try self.a.test_mr64(.rbx, jc.off_nmask, .r10);
+        const j_dup = try self.a.jcc_rel32(.ne);
+        self.a.patch_rel32(j_dup, self.exit_fallback_pos);
+        try self.emit_ensure_nxt_copied();
+        try self.a.mov_ri64(.r10, bit);
+        try self.a.alu_mr64(.or_op, .rbx, jc.off_nmask, .r10);
+        try self.a.mov_rm32(.rdx, .rbx, jc.off_nasg);
+        try self.a.mov_rm64(.r8, .rbx, jc.off_trail);
+        try self.a.mov_mi8_sib(.r8, .rdx, 0, 0, @intCast(vi));
+        try self.a.alu_ri32(.add, .rdx, 1);
+        try self.a.mov_mr32(.rbx, jc.off_nasg, .rdx);
+    }
+
     pub fn emit_bitset_nxt_upd(
         self: *JitCompiler,
         inst: Inst,
         abs_pc: u32,
     ) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and self.code.len > 0);
+        assert(abs_pc < self.code.len);
+        assert(self.code.len > 0);
         if (inst.flags == 3) return;
         const sc = self.schema orelse {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
@@ -702,20 +738,7 @@ pub const JitCompiler = struct {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
         }
         if (inst.flags == 1) {
-            const bit: u64 = @as(u64, 1) << @intCast(vi);
-            try self.a.mov_ri64(.r10, bit);
-            try self.a.test_mr64(.rbx, jc.off_nmask, .r10);
-            const j_dup = try self.a.jcc_rel32(.ne);
-            self.a.patch_rel32(j_dup, self.exit_fallback_pos);
-            try self.emit_ensure_nxt_copied();
-            try self.a.mov_ri64(.r10, bit);
-            try self.a.alu_mr64(.or_op, .rbx, jc.off_nmask, .r10);
-            try self.a.mov_rm32(.rdx, .rbx, jc.off_nasg);
-            try self.a.mov_rm64(.r8, .rbx, jc.off_trail);
-            try self.a.mov_mi8_sib(.r8, .rdx, 0, 0, @intCast(vi));
-            try self.a.alu_ri32(.add, .rdx, 1);
-            try self.a.mov_mr32(.rbx, jc.off_nasg, .rdx);
-            return;
+            return self.emit_bitset_nxt_upd_clear(vi);
         }
         const univ = sc.bitset_univ_of_var(vi) orelse {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
@@ -764,7 +787,8 @@ pub const JitCompiler = struct {
         abs_pc: u32,
         rel: u32,
     ) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len and rel < self.unit_len);
+        assert(abs_pc < self.code.len);
+        assert(rel < self.unit_len);
         assert(inst.op == .pair_quant_init or inst.op == .pair_iter_push);
         if (inst.b >= self.unit_len) {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_loop), abs_pc);
@@ -797,7 +821,8 @@ pub const JitCompiler = struct {
 
     /// Cold kinds whose entry/exit sequence is x64-specific; the rest live in `jit_lower_cold`.
     pub fn emit_one_cold_arch(self: *JitCompiler, cs: ColdStub) error{OutOfMemory}!void {
-        assert(cs.abs_pc < self.code.len and self.tos_depth == 0);
+        assert(cs.abs_pc < self.code.len);
+        assert(self.tos_depth == 0);
         assert(cs.tos_in <= 2);
         switch (cs.kind) {
             .leaf => {
@@ -834,7 +859,8 @@ pub const JitCompiler = struct {
     }
 
     fn emit_one_cold_intern(self: *JitCompiler, cs: ColdStub) error{OutOfMemory}!void {
-        assert(cs.abs_pc < self.code.len and cs.resume_pos > 0);
+        assert(cs.abs_pc < self.code.len);
+        assert(cs.resume_pos > 0);
         assert(self.code.len > 0);
         try self.a.mov_rr64(.rdi, .rbx);
         const is_rec = cs.kind == .tier_a_intern_ev_rec or cs.kind == .tier_a_intern_assign_rec;

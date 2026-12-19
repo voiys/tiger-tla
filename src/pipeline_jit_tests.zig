@@ -4,13 +4,13 @@
 //! modules to keep `aot.zig` and `gpu_jit_x64.zig` free of `pipeline` imports.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const pipeline = @import("pipeline.zig");
-const gpu_ir = @import("gpu_ir.zig");
 const aot = @import("aot.zig");
+const gpu_ir = @import("gpu_ir.zig");
 const gpu_jit_a64 = @import("gpu_jit_a64.zig");
 const gpu_jit_x64 = @import("gpu_jit_x64.zig");
+const pipeline = @import("pipeline.zig");
 const test_support = @import("test_support.zig");
+const types = @import("types.zig");
 
 const testing = std.testing;
 
@@ -67,8 +67,10 @@ test "jit and bitpack: 65+ invariants with EXCEPT still catch violation at index
 }
 
 fn expect_jit_parity_buf(io: std.Io, tla: []const u8, cfg_text: []const u8, workers: u32) !void {
-    assert(tla.len > 0 and cfg_text.len > 0);
-    assert(workers >= 1 and workers <= 8);
+    assert(tla.len > 0);
+    assert(cfg_text.len > 0);
+    assert(workers >= 1);
+    assert(workers <= 8);
     const gpa = testing.allocator;
     var tio = test_support.TmpIo.init(testing.allocator);
     defer tio.deinit();

@@ -776,40 +776,61 @@ fn add_host_tool_step(
     b.step(step_name, desc).dependOn(&run.step);
 }
 
+fn add_lint_mode_step(
+    b: *std.Build,
+    name: []const u8,
+    desc: []const u8,
+    mode: []const u8,
+    extra: []const []const u8,
+) void {
+    std.debug.assert(name.len > 0);
+    std.debug.assert(mode.len > 0);
+    var argv: [7][]const u8 = undefined;
+    argv[0] = "sh";
+    argv[1] = "tools/lint/run.sh";
+    argv[2] = "lint";
+    argv[3] = "--mode";
+    argv[4] = mode;
+    var n: usize = 5;
+    for (extra) |arg| {
+        argv[n] = arg;
+        n += 1;
+    }
+    const cmd = b.addSystemCommand(argv[0..n]);
+    cmd.addPassthruArgs();
+    b.step(name, desc).dependOn(&cmd.step);
+}
+
 fn add_lint_steps(b: *std.Build) void {
     std.debug.assert(b.graph.host.result.os.tag != .freestanding);
-    const run_pre = b.addSystemCommand(&.{
-        "sh",
-        "tools/lint/run.sh",
+    add_lint_mode_step(
+        b,
         "lint",
-        "--mode",
+        "Run fast pre-commit guardrails (zigmax, ast-grep, zlinter, zwanzig, jscpd)",
         "precommit",
-        "--staged",
-    });
-    run_pre.addPassthruArgs();
-    b.step("lint", "Run fast pre-commit guardrails (zigmax, ast-grep, zlinter, zwanzig, jscpd)")
-        .dependOn(&run_pre.step);
-
-    const run_sweep = b.addSystemCommand(&.{
-        "sh",
-        "tools/lint/run.sh",
-        "lint",
-        "--mode",
+        &.{"--staged"},
+    );
+    add_lint_mode_step(
+        b,
+        "lint-sweep",
+        "Run full-repo wide lint & consolidation sweep",
         "sweep",
-    });
-    run_sweep.addPassthruArgs();
-    b.step("lint-sweep", "Run full-repo wide lint & consolidation sweep")
-        .dependOn(&run_sweep.step);
-
-    const run_self = b.addSystemCommand(&.{
-        "sh",
-        "tools/lint/run.sh",
-        "lint",
-        "--mode",
+        &.{},
+    );
+    add_lint_mode_step(
+        b,
+        "lint-test",
+        "Run negative/positive canary tests for all lint rules",
         "self-test",
-    });
-    b.step("lint-test", "Run negative/positive canary tests for all lint rules")
-        .dependOn(&run_self.step);
+        &.{},
+    );
+    add_lint_mode_step(
+        b,
+        "lint-fix",
+        "Auto-fix mechanical lint warnings (ast-grep -U, zlinter --fix, zig fmt)",
+        "fix",
+        &.{},
+    );
 
     add_host_tool_step(
         b,

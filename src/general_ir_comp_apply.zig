@@ -338,7 +338,8 @@ pub fn resolve_tuple_proj(
     env0: u32,
     bl0: u16,
 ) ?struct { node: NodeId, env: u32, bl: u16 } {
-    assert(fcn0 != invalid and arg0 != invalid);
+    assert(fcn0 != invalid);
+    assert(arg0 != invalid);
     assert(env0 < self.env.cells.items.len);
     const ae = self.env.node(arg0);
     if (ae != .int_lit or ae.int_lit < 1 or ae.int_lit > 16) return null;

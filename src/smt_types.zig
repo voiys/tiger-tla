@@ -50,7 +50,8 @@ pub const Budget = struct {
 };
 
 comptime {
-    assert(lit_true == 0 and lit_false == 1);
+    assert(lit_true == 0);
+    assert(lit_false == 1);
     assert(binary_reason_bit == 0x8000_0000);
     assert(no_clause == 0xFFFF_FFFF);
 }

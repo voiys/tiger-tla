@@ -2,11 +2,11 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const stdlib = @import("stdlib.zig");
-const value = @import("value.zig");
 const cbor = @import("cbor.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
 const Error = value.Error;
@@ -42,7 +42,9 @@ const vos_encode = community_vos.vos_encode;
 
 pub fn io_serialize(ctx: *Ctx, val: ValueId, path_v: ValueId, compress_v: ValueId) Error!ValueId {
     const p = ctx.pool;
-    assert(val != none and path_v != none and compress_v != none);
+    assert(val != none);
+    assert(path_v != none);
+    assert(compress_v != none);
     const io = try io_of(ctx, "IOSerialize");
     if (p.tag(path_v) != .str_v) {
         return p.fail_value("IOSerialize path must be a string, got ", path_v, "");
@@ -64,7 +66,8 @@ pub fn io_serialize(ctx: *Ctx, val: ValueId, path_v: ValueId, compress_v: ValueI
 
 pub fn io_deserialize(ctx: *Ctx, path_v: ValueId, compress_v: ValueId) Error!ValueId {
     const p = ctx.pool;
-    assert(path_v != none and compress_v != none);
+    assert(path_v != none);
+    assert(compress_v != none);
     const io = try io_of(ctx, "IODeserialize");
     if (p.tag(path_v) != .str_v) {
         return p.fail_value("IODeserialize path must be a string, got ", path_v, "");
@@ -85,7 +88,8 @@ pub fn io_deserialize(ctx: *Ctx, path_v: ValueId, compress_v: ValueId) Error!Val
 /// `Deserialize(path, [format |-> "TXT", charset |-> c])`.
 pub fn deserialize_txt(ctx: *Ctx, path: ValueId, opts: ValueId) Error!ValueId {
     const p = ctx.pool;
-    assert(path != none and opts != none);
+    assert(path != none);
+    assert(opts != none);
     const io = try io_of(ctx, "Deserialize");
     const bad = "Deserialize error invalid parameters: ";
     const format = try field(p, opts, "format") orelse return exec_record(p, 1, "", bad);
@@ -126,7 +130,9 @@ pub fn deserialize_txt(ctx: *Ctx, path: ValueId, opts: ValueId) Error!ValueId {
 /// (each parameter in its TLA+ form, strings quoted).
 pub fn csv_write(ctx: *Ctx, template: ValueId, params: ValueId, path: ValueId) Error!ValueId {
     const p = ctx.pool;
-    assert(template != none and params != none and path != none);
+    assert(template != none);
+    assert(params != none);
+    assert(path != none);
     const io = try io_of(ctx, "CSVWrite");
     const tmpl = try str_arg(p, template, "CSVWrite", 0);
     const file = try str_arg(p, path, "CSVWrite", 2);
@@ -208,7 +214,9 @@ pub fn csv_write_record(ctx: *Ctx, args: []const ValueId) Error!ValueId {
 /// the file does not exist.
 pub fn csv_read(ctx: *Ctx, columns: ValueId, delim_v: ValueId, path_v: ValueId) Error!ValueId {
     const p = ctx.pool;
-    assert(columns != none and delim_v != none and path_v != none);
+    assert(columns != none);
+    assert(delim_v != none);
+    assert(path_v != none);
     const io = try io_of(ctx, "CSVRead");
     var arena = std.heap.ArenaAllocator.init(p.gpa);
     defer arena.deinit();
@@ -272,7 +280,8 @@ pub fn csv_records(ctx: *Ctx, path_v: ValueId) Error!ValueId {
 pub fn json_serialize(ctx: *Ctx, id: Fn, path_v: ValueId, v: ValueId) Error!ValueId {
     const p = ctx.pool;
     assert(id == .json_serialize or id == .nd_json_serialize);
-    assert(path_v != none and v != none);
+    assert(path_v != none);
+    assert(v != none);
     const op: []const u8 = if (id == .json_serialize) "JsonSerialize" else "ndJsonSerialize";
     const io = try io_of(ctx, op);
     // A copy: `to_json` interns its result, which may move the string pool's text.
@@ -390,7 +399,8 @@ pub fn from_cbor(p: *ValuePool, v: ValueId) Error!ValueId {
 
 pub fn cbor_serialize(ctx: *Ctx, path_v: ValueId, v: ValueId) Error!ValueId {
     const p = ctx.pool;
-    assert(path_v != none and v != none);
+    assert(path_v != none);
+    assert(v != none);
     const io = try io_of(ctx, "CBORSerialize");
     if (p.tag(path_v) != .str_v) {
         return stdlib.arg_err(p, 0, "CBORSerialize", "string", path_v);

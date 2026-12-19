@@ -6,15 +6,15 @@
 //! No function here calls itself: formula scans use explicit work stacks.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
+const cache = @import("cache.zig");
 const eval = @import("eval.zig");
 const general_ir = @import("general_ir.zig");
-const liveness = @import("liveness.zig");
-const cache = @import("cache.zig");
+const intern = @import("intern.zig");
 const live_lower = @import("pipeline_live_lower.zig");
+const liveness = @import("liveness.zig");
+const types = @import("types.zig");
+const value = @import("value.zig");
 const pipe_base = @import("pipeline_base.zig");
 
 const Allocator = std.mem.Allocator;

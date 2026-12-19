@@ -3,9 +3,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const json_parse = @import("json_parse.zig");
-const trace_types = @import("trace_types.zig");
 const trace_engine = @import("trace_engine.zig");
 const trace_parse = @import("trace_parse.zig");
+const trace_types = @import("trace_types.zig");
 
 const Error = trace_types.Error;
 const exit_parse_error = trace_types.exit_parse_error;

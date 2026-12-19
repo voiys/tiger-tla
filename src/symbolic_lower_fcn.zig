@@ -2,12 +2,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const smt = @import("smt.zig");
+const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const smt = @import("smt.zig");
+const value = @import("value.zig");
 
 const Frame = @import("symbolic_types.zig").Frame;
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
@@ -234,7 +234,8 @@ pub fn step_except_keys(
     path: []const ast.ExceptPathElem,
     val_node: NodeId,
 ) SymError!void {
-    assert(f.step == 0 and path.len >= 1);
+    assert(f.step == 0);
+    assert(path.len >= 1);
     assert(path.len <= max_except_path);
     assert(f.kind == .except_step);
     if (f.c == 0) {

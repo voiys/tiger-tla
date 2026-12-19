@@ -2,12 +2,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const spec_load = @import("spec_load.zig");
+const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const spec_load = @import("spec_load.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
@@ -37,7 +37,8 @@ pub fn eval_pred_bounded(
     cur: []const ValueId,
     nxt: ?[]const ValueId,
 ) value.Error!bool {
-    assert(node != invalid and cur.len == env.var_count());
+    assert(node != invalid);
+    assert(cur.len == env.var_count());
     const prev = env.step_budget;
     env.step_budget = const_eval_budget;
     defer env.step_budget = prev;
@@ -53,7 +54,8 @@ pub fn first_holding_action(
     nxt: []const ValueId,
     witnesses: []const ConcreteWitness,
 ) SymError!i32 {
-    assert(cur.len == env.var_count() and nxt.len == cur.len);
+    assert(cur.len == env.var_count());
+    assert(nxt.len == cur.len);
     assert(env.frozen);
     for (env.actions.items, 0..) |a, ai| {
         const ok = verify_pred_concrete(gpa, env, a.node, a.env, cur, nxt, witnesses) catch |err| {
@@ -74,7 +76,8 @@ pub fn verify_pred_concrete(
     nxt: ?[]const ValueId,
     witnesses: []const ConcreteWitness,
 ) SymError!bool {
-    assert(node != invalid and cur.len == env.var_count());
+    assert(node != invalid);
+    assert(cur.len == env.var_count());
     defer env.reset_scratch();
     if (witnesses.len > 0) {
         return verify_with_witnesses(gpa, env, node, env_id, cur, nxt, witnesses);
@@ -140,7 +143,8 @@ fn verify_with_witnesses(
     nxt: ?[]const ValueId,
     witnesses: []const ConcreteWitness,
 ) SymError!bool {
-    assert(root != invalid and witnesses.len > 0);
+    assert(root != invalid);
+    assert(witnesses.len > 0);
     var goals: std.ArrayList(VerifyGoal) = .empty;
     defer goals.deinit(gpa);
     var choices: std.ArrayList(VerifyChoice) = .empty;
@@ -173,7 +177,8 @@ fn step_verify_goal(
     choices: *std.ArrayList(VerifyChoice),
     snaps: *std.ArrayList(VerifyGoal),
 ) SymError!VerifyStepOutcome {
-    assert(g.node != invalid and cur.len == env.var_count());
+    assert(g.node != invalid);
+    assert(cur.len == env.var_count());
     switch (env.node(g.node)) {
         .label => |lb| {
             try goals.append(gpa, .{ .node = lb.body, .env = g.env, .depth = g.depth });
@@ -229,7 +234,8 @@ fn try_verify_quant(
     witnesses: []const ConcreteWitness,
     goals: *std.ArrayList(VerifyGoal),
 ) SymError!?VerifyStepOutcome {
-    assert(g.node != invalid and !q.is_forall);
+    assert(g.node != invalid);
+    assert(!q.is_forall);
     const bs = ast.AstStore.get_slice(ast.Bound, &env.store.bounds, q.bounds);
     var benv = g.env;
     for (bs) |b| {
@@ -307,7 +313,8 @@ fn eval_pred_clean(
     cur: []const ValueId,
     nxt: ?[]const ValueId,
 ) value.Error!bool {
-    assert(node != invalid and cur.len == env.var_count());
+    assert(node != invalid);
+    assert(cur.len == env.var_count());
     const tried = eval_pred_bounded(env, node, env_id, cur, nxt);
     if (tried) |ok| {
         env.reset_scratch();
@@ -328,7 +335,8 @@ fn verify_witness_domain(
     nxt: ?[]const ValueId,
     wval: ValueId,
 ) SymError!bool {
-    assert(set_node != invalid and wval != none_val);
+    assert(set_node != invalid);
+    assert(wval != none_val);
     const sv = env.eval_value(
         .{ .name = env.vars.items[0], .node = set_node, .env = env_id },
         cur,
@@ -350,7 +358,8 @@ fn verify_witness_domain(
 }
 
 fn find_witness(ws: []const ConcreteWitness, qnode: NodeId, vname: StrId) ?ValueId {
-    assert(qnode != invalid and vname != invalid);
+    assert(qnode != invalid);
+    assert(vname != invalid);
     for (ws) |w| {
         if (w.quant_node == qnode and w.var_name == vname) return w.val;
     }
@@ -365,7 +374,8 @@ pub fn format_trace(
     diff_trace: bool,
 ) SymError![]u8 {
     const n = env.var_count();
-    assert(n > 0 and states.len == acts.len * n);
+    assert(n > 0);
+    assert(states.len == acts.len * n);
     if (acts.len == 0) return gpa.alloc(u8, 0);
     defer env.reset_scratch();
     return spec_load.format_trace_text(gpa, env, states, acts, diff_trace);

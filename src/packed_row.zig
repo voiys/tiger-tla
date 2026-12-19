@@ -5,12 +5,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const mem_util = @import("mem_util.zig");
-const pr_types = @import("packed_row_types.zig");
-const pr_schema = @import("packed_row_schema.zig");
 const pr_leaf = @import("packed_row_leaf.zig");
 const pr_pack = @import("packed_row_pack.zig");
+const pr_schema = @import("packed_row_schema.zig");
+const pr_types = @import("packed_row_types.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
@@ -117,7 +117,8 @@ pub const WorkerOpCache = struct {
     pub const op_diff_elem: u8 = 6;
 
     pub inline fn get(self: *const WorkerOpCache, op: u8, a: ValueId, b: ValueId) ?ValueId {
-        assert(op >= 1 and op <= 6);
+        assert(op >= 1);
+        assert(op <= 6);
         assert(!ValuePool.is_scratch(a));
         const idx = hash_key(op, a, b);
         const e = self.entries[idx];
@@ -126,8 +127,10 @@ pub const WorkerOpCache = struct {
     }
 
     pub inline fn put(self: *WorkerOpCache, op: u8, a: ValueId, b: ValueId, res: ValueId) void {
-        assert(op >= 1 and op <= 6);
-        assert(!ValuePool.is_scratch(a) and !ValuePool.is_scratch(res));
+        assert(op >= 1);
+        assert(op <= 6);
+        assert(!ValuePool.is_scratch(a));
+        assert(!ValuePool.is_scratch(res));
         const idx = hash_key(op, a, b);
         self.entries[idx] = .{ .op = op, .a = a, .b = b, .res = res };
     }
@@ -139,7 +142,8 @@ pub const WorkerOpCache = struct {
     }
 
     inline fn hash_key(op: u8, a: ValueId, b: ValueId) usize {
-        assert(op >= 1 and op <= 6);
+        assert(op >= 1);
+        assert(op <= 6);
         assert(size == mask + 1);
         const h: u32 = (a *% hash_mul_a) ^ (b *% hash_mul_b) ^ (@as(u32, op) *% hash_mul_op);
         return @intCast((h ^ (h >> 16)) & mask);
@@ -148,7 +152,8 @@ pub const WorkerOpCache = struct {
 
 /// Pure membership test `val in set`; returns `null` when a `filter_set` requires fallback.
 pub fn fast_set_mem(pool: *ValuePool, val: ValueId, set: ValueId) value.Error!?bool {
-    assert(val != none and set != none);
+    assert(val != none);
+    assert(set != none);
     assert(pool.empty_set != none);
     if (try pool.try_fast_contains(set, val)) |yes| return yes;
     const base = try pool.mem_begin(set, val);
@@ -310,7 +315,8 @@ pub const PackedRowStore = struct {
         const total = @as(usize, self.count) * self.stride;
         switch (target) {
             .w16 => {
-                assert(self.width == .w8 and self.b8.items.len == total);
+                assert(self.width == .w8);
+                assert(self.b8.items.len == total);
                 var dst: std.ArrayList(u16) = .empty;
                 errdefer dst.deinit(gpa);
                 try dst.ensureTotalCapacityPrecise(gpa, total);
@@ -327,7 +333,8 @@ pub const PackedRowStore = struct {
                     for (self.b8.items) |v| dst.appendAssumeCapacity(v);
                     self.b8.clearAndFree(gpa);
                 } else {
-                    assert(self.width == .w16 and self.b16.items.len == total);
+                    assert(self.width == .w16);
+                    assert(self.b16.items.len == total);
                     for (self.b16.items) |v| dst.appendAssumeCapacity(v);
                     self.b16.clearAndFree(gpa);
                 }
@@ -343,7 +350,8 @@ pub const PackedRowStore = struct {
         gpa: std.mem.Allocator,
         slots: []const LeafId,
     ) error{OutOfMemory}!void {
-        assert(slots.len == self.stride and self.stride > 0);
+        assert(slots.len == self.stride);
+        assert(self.stride > 0);
         if (self.width != .w32) {
             var hi: LeafId = 0;
             for (slots) |v| hi |= v;
@@ -370,7 +378,8 @@ pub const PackedRowStore = struct {
         gpa: std.mem.Allocator,
         extra: u32,
     ) error{OutOfMemory}!void {
-        assert(self.stride > 0 and self.stride <= max_flat_slots);
+        assert(self.stride > 0);
+        assert(self.stride <= max_flat_slots);
         if (extra == 0) return;
         const next_count = self.count + extra;
         const total = @as(usize, next_count) * self.stride;
@@ -385,8 +394,10 @@ pub const PackedRowStore = struct {
 
     /// Writes `slots` into reserved row `sid`. Safe for concurrent writes to distinct `sid`s.
     pub inline fn write_row(self: *PackedRowStore, sid: u32, slots: []const LeafId) void {
-        assert(sid < self.count and slots.len == self.stride);
-        assert(self.stride > 0 and self.stride <= max_flat_slots);
+        assert(sid < self.count);
+        assert(slots.len == self.stride);
+        assert(self.stride > 0);
+        assert(self.stride <= max_flat_slots);
         const off = @as(usize, sid) * self.stride;
         switch (self.width) {
             .w8 => {

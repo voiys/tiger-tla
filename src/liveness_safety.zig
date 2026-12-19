@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const mem_util = @import("mem_util.zig");
+const types = @import("types.zig");
 
 const liveness_checker = @import("liveness_checker.zig");
 const liveness_dnf = @import("liveness_dnf.zig");

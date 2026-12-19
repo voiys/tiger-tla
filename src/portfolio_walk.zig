@@ -1,14 +1,14 @@
 //! Hunter 1: novelty-scored random walks with a frontier-seed ring.
 const std = @import("std");
 const assert = std.debug.assert;
-const mem_util = @import("mem_util.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const simulate = @import("simulate.zig");
-const pt = @import("portfolio_types.zig");
+const mem_util = @import("mem_util.zig");
 const pc = @import("portfolio_coord.zig");
-const pn = @import("portfolio_novelty.zig");
 const pk = @import("portfolio_check.zig");
+const pn = @import("portfolio_novelty.zig");
+const pt = @import("portfolio_types.zig");
+const simulate = @import("simulate.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
@@ -127,7 +127,8 @@ pub const WalkHunter = struct {
 
     fn run_one_walk(self: *WalkHunter, start_cnt: usize) error{OutOfMemory}!bool {
         const n = self.env.var_count();
-        assert(start_cnt >= 1 and n > 0);
+        assert(start_cnt >= 1);
+        assert(n > 0);
         self.trace.clearRetainingCapacity();
         self.trace_act.clearRetainingCapacity();
         if (self.seed_count > 0 and self.rng.below(100) < 35) {
@@ -163,7 +164,8 @@ pub const WalkHunter = struct {
     fn step_once(self: *WalkHunter) error{OutOfMemory}!WalkStep {
         const n = self.env.var_count();
         const tlen = self.trace_act.items.len;
-        assert(tlen >= 1 and self.trace.items.len == tlen * n);
+        assert(tlen >= 1);
+        assert(self.trace.items.len == tlen * n);
         const cur = self.trace.items[(tlen - 1) * n .. tlen * n];
         const prev_act = self.trace_act.items[tlen - 1];
         self.rows.clearRetainingCapacity();

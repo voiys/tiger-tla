@@ -5,13 +5,13 @@
 //! No function here calls itself.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
 const cfg_parser = @import("cfg_parser.zig");
-const module_loader = @import("module_loader.zig");
 const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const module_loader = @import("module_loader.zig");
 const pipe_base = @import("pipeline_base.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const NodeId = ast.NodeId;

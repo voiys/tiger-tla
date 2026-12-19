@@ -9,8 +9,8 @@ const intern = @import("intern.zig");
 const lexer = @import("lexer.zig");
 const mem_util = @import("mem_util.zig");
 const module_loader = @import("module_loader.zig");
-const parser = @import("parser.zig");
 const mt = @import("mutate_types.zig");
+const parser = @import("parser.zig");
 const source = @import("mutate_source.zig");
 
 const Allocator = std.mem.Allocator;

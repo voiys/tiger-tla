@@ -156,7 +156,8 @@ pub inline fn value_kid_range(e: Entry) [2]u32 {
         .fcn, .lazy_fcn => .{ 0, e.n * 2 },
         else => .{ 0, e.n },
     };
-    assert(r[0] <= r[1] and r[1] == kid_slots(e));
+    assert(r[0] <= r[1]);
+    assert(r[1] == kid_slots(e));
     return r;
 }
 
@@ -244,7 +245,8 @@ pub fn assert_perm_kids(self: *const ValuePool, id: ValueId) void {
 
 pub inline fn is_bool(id: ValueId) bool {
     assert(id != none);
-    comptime assert(false_id == 0 and true_id == 1);
+    comptime assert(false_id == 0);
+    comptime assert(true_id == 1);
     return id <= true_id;
 }
 
@@ -255,13 +257,15 @@ pub inline fn is_small_int(id: ValueId) bool {
 }
 
 pub inline fn small_int_of(id: ValueId) i64 {
-    assert(id >= small_int_base and id < small_int_end);
+    assert(id >= small_int_base);
+    assert(id < small_int_end);
     comptime assert(small_int_min < 0);
     return small_int_min + @as(i64, id - small_int_base);
 }
 
 pub inline fn mk_small_int(v: i64) ValueId {
-    assert(v >= small_int_min and v <= small_int_max);
+    assert(v >= small_int_min);
+    assert(v <= small_int_max);
     comptime assert(small_int_base < small_int_end);
     return small_int_base + @as(u32, @intCast(v - small_int_min));
 }
@@ -473,7 +477,9 @@ pub fn mk_tuple_tail(self: *ValuePool, s: ValueId) Error!ValueId {
 
 pub fn mk_sub_tuple(self: *ValuePool, s: ValueId, lo: usize, hi: usize) Error!ValueId {
     const es = self.get(s);
-    assert(es.tag == .tuple and lo <= hi and hi <= es.n);
+    assert(es.tag == .tuple);
+    assert(lo <= hi);
+    assert(hi <= es.n);
     if (lo == hi) return self.empty_tuple;
     if (lo == 0 and hi == es.n) return s;
     const rem: usize = hi - lo;

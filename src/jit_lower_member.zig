@@ -3,8 +3,8 @@
 //! using only `C.mac` / `C.R`; every probe miss falls back to the Tier A cold path.
 const std = @import("std");
 const assert = std.debug.assert;
-const general_ir = @import("general_ir.zig");
 const arch = @import("jit_arch.zig");
+const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
 
 const Inst = general_ir.Inst;
@@ -19,7 +19,9 @@ pub fn emit_load_intv_hi(
 ) Err!void {
     const C = @TypeOf(self.*);
     const m = C.mac;
-    assert(dst != tmp and dst != C.R.entry and tmp != C.R.entry);
+    assert(dst != tmp);
+    assert(dst != C.R.entry);
+    assert(tmp != C.R.entry);
     assert(self.code.len > 0);
     try m.ld32(&self.a, dst, C.R.entry, jc.entry_off_a);
     try m.ld32(&self.a, tmp, C.R.entry, jc.entry_off_b);
@@ -34,7 +36,8 @@ fn emit_intv_probe(self: anytype, j_intv: Miss) Err![2]Miss {
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(j_intv.is_cond and j_intv.pos < a.pos());
+    assert(j_intv.is_cond);
+    assert(j_intv.pos < a.pos());
     assert(self.code.len > 0);
     m.bind(a, j_intv);
     try m.lea32(a, w.w2, w.w1, -@as(i32, jc.small_int_base));
@@ -63,8 +66,10 @@ fn emit_membership_def_miss(self: anytype) Err!MemDefMiss {
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(self.code.len > 0 and a.pos() > 0);
-    assert(jc.small_int_base > 1 and jc.small_int_count > 0);
+    assert(self.code.len > 0);
+    assert(a.pos() > 0);
+    assert(jc.small_int_base > 1);
+    assert(jc.small_int_count > 0);
     const j_nd = try m.jz_mem8(a, w.entry, jc.entry_off_deep);
     try m.cmpi32(a, w.w1, 1);
     const j_not_bool = try m.jcc(a, .hi);
@@ -96,7 +101,8 @@ pub fn emit_membership(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!voi
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const tos_in = self.tos_depth;
     const want_in: u32 = @intFromBool(inst.op == .in_set);
@@ -152,7 +158,8 @@ pub fn emit_check_in_set(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!v
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and rel < self.unit_len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
     const tos_in = self.tos_depth;
     try self.tos_load_2(w.w1, w.w0); // w1 = elem, w0 = set
@@ -204,7 +211,8 @@ pub fn emit_check_set(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void
     const m = C.mac;
     const w = C.R;
     const a = &self.a;
-    assert(abs_pc < self.code.len and inst.flags <= 2);
+    assert(abs_pc < self.code.len);
+    assert(inst.flags <= 2);
     assert(self.unit_base + rel == abs_pc);
     const tos_in = self.tos_depth;
     try self.tos_load_1(w.w0);

@@ -353,7 +353,8 @@ const ValueParser = struct {
     }
 
     fn read_record_field(self: *ValueParser) OomError!?bool {
-        assert(self.fsp > 0 and self.frames[self.fsp - 1].kind == .record);
+        assert(self.fsp > 0);
+        assert(self.frames[self.fsp - 1].kind == .record);
         self.skip_ws();
         if (self.pos >= self.src.len) return null;
         const sid: StrId = if (self.src[self.pos] == '"') blk: {
@@ -418,7 +419,8 @@ const ValueParser = struct {
     }
 
     fn advance_record(self: *ValueParser) OomError!?bool {
-        assert(self.fsp > 0 and self.frames[self.fsp - 1].kind == .record);
+        assert(self.fsp > 0);
+        assert(self.frames[self.fsp - 1].kind == .record);
         const top = self.frames[self.fsp - 1];
         if (self.pos < self.src.len and self.src[self.pos] == ',') {
             self.pos += 1;
@@ -438,7 +440,8 @@ const ValueParser = struct {
     }
 
     fn advance_fcn(self: *ValueParser) OomError!?bool {
-        assert(self.fsp > 0 and self.frames[self.fsp - 1].kind == .fcn);
+        assert(self.fsp > 0);
+        assert(self.frames[self.fsp - 1].kind == .fcn);
         const top = &self.frames[self.fsp - 1];
         if (!top.expect_val) {
             if (!self.starts_with(":>")) return null;
@@ -467,7 +470,8 @@ const ValueParser = struct {
     }
 
     fn read_escaped_string(self: *ValueParser) OomError!bool {
-        assert(self.pos < self.src.len and self.src[self.pos] == '"');
+        assert(self.pos < self.src.len);
+        assert(self.src[self.pos] == '"');
         self.pos += 1;
         self.str_buf.clearRetainingCapacity();
         while (self.pos < self.src.len) {
@@ -552,7 +556,7 @@ const ValueParser = struct {
     }
 };
 
-fn oom_or_null(comptime T: type, err: value.Error) OomError!?T {
+fn oom_or_null(T: type, err: value.Error) OomError!?T {
     assert(err == error.OutOfMemory or err == error.EvalFailed);
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,

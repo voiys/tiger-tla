@@ -96,7 +96,7 @@ fn Ext(comptime w: u1, comptime opc: u16, comptime ext: u4) type {
 }
 
 /// `shl`/`shr`/`sar` by an immediate count; a zero count emits nothing.
-fn ShiftImm(comptime w: u1, comptime Count: type) type {
+fn ShiftImm(comptime w: u1, Count: type) type {
     return struct {
         pub fn emit(self: *Asm, op: ShiftOp, dst: Reg, count: Count) error{OutOfMemory}!void {
             if (count == 0) return;
@@ -162,7 +162,7 @@ fn MemImm(
     comptime pre: u8,
     comptime opc: u16,
     comptime ext: u4,
-    comptime Imm: type,
+    Imm: type,
 ) type {
     return struct {
         pub fn emit(self: *Asm, base: Reg, disp: i32, imm: Imm) error{OutOfMemory}!void {
@@ -288,7 +288,7 @@ pub const Asm = struct {
     }
 
     /// Appends `imm` as little-endian bytes (`u8`/`i8`, `u16`, `u32`/`i32`, `u64`).
-    fn emit_imm(self: *Asm, comptime T: type, imm: T) error{OutOfMemory}!void {
+    fn emit_imm(self: *Asm, T: type, imm: T) error{OutOfMemory}!void {
         comptime assert(@sizeOf(T) == 1 or @sizeOf(T) == 2 or @sizeOf(T) == 4 or @sizeOf(T) == 8);
         assert(self.buf.items.len <= self.buf.capacity);
         const le = std.mem.nativeToLittle(T, imm);
@@ -328,13 +328,15 @@ pub const Asm = struct {
 
     inline fn modrm(mod: u2, reg_f: u3, rm: u3) u8 {
         comptime assert(@bitSizeOf(u2) + @bitSizeOf(u3) + @bitSizeOf(u3) == 8);
-        assert(mod <= 3 and reg_f <= 7);
+        assert(mod <= 3);
+        assert(reg_f <= 7);
         return (@as(u8, mod) << 6) | (@as(u8, reg_f) << 3) | @as(u8, rm);
     }
 
     inline fn sib(scale: u2, index: u3, base: u3) u8 {
         comptime assert(@bitSizeOf(u2) + @bitSizeOf(u3) + @bitSizeOf(u3) == 8);
-        assert(scale <= 3 and index <= 7);
+        assert(scale <= 3);
+        assert(index <= 7);
         return (@as(u8, scale) << 6) | (@as(u8, index) << 3) | @as(u8, base);
     }
 
@@ -420,7 +422,8 @@ pub const Asm = struct {
     // ---------------------------------------------------------------- moves & loads
 
     pub fn mov_rr64(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
-        assert(@backingInt(dst) <= 15 and @backingInt(src) <= 15);
+        assert(@backingInt(dst) <= 15);
+        assert(@backingInt(src) <= 15);
         if (dst == src) return;
         try self.emit_rr(1, 0x89, @backingInt(src), dst);
         assert(self.buf.items.len >= 3);
@@ -507,7 +510,8 @@ pub const Asm = struct {
     pub const imul_rr64 = Rr(1, 0x0FAF, true).emit;
 
     pub fn imul_rri32(self: *Asm, dst: Reg, src: Reg, imm: i32) error{OutOfMemory}!void {
-        assert(@backingInt(dst) <= 15 and @backingInt(src) <= 15);
+        assert(@backingInt(dst) <= 15);
+        assert(@backingInt(src) <= 15);
         try self.emit_rr(0, @as(u16, if (fits_i8(imm)) 0x6B else 0x69), @backingInt(dst), src);
         try self.emit_simm(imm, fits_i8(imm));
         assert(self.buf.items.len >= 3);
@@ -534,7 +538,8 @@ pub const Asm = struct {
     }
 
     pub fn movzx_r32_r8(self: *Asm, dst: Reg, src: Reg) error{OutOfMemory}!void {
-        assert(@backingInt(dst) <= 15 and @backingInt(src) <= 15);
+        assert(@backingInt(dst) <= 15);
+        assert(@backingInt(src) <= 15);
         try self.emit_rex(0, dst.hi(), 0, src.hi(), @backingInt(src) >= 4);
         try self.emit2(0x0F, 0xB6);
         try self.emit1(modrm(3, dst.lo(), src.lo()));
@@ -542,13 +547,15 @@ pub const Asm = struct {
     }
 
     pub fn cmovcc32(self: *Asm, cc: Cc, dst: Reg, src: Reg) error{OutOfMemory}!void {
-        assert(@backingInt(dst) <= 15 and @backingInt(src) <= 15);
+        assert(@backingInt(dst) <= 15);
+        assert(@backingInt(src) <= 15);
         try self.emit_rr(0, 0x0F40 | @as(u16, @backingInt(cc)), @backingInt(dst), src);
         assert(self.buf.items.len >= 3);
     }
 
     pub fn cmovcc64(self: *Asm, cc: Cc, dst: Reg, src: Reg) error{OutOfMemory}!void {
-        assert(@backingInt(dst) <= 15 and @backingInt(src) <= 15);
+        assert(@backingInt(dst) <= 15);
+        assert(@backingInt(src) <= 15);
         try self.emit_rr(1, 0x0F40 | @as(u16, @backingInt(cc)), @backingInt(dst), src);
         assert(self.buf.items.len >= 4);
     }
@@ -577,7 +584,8 @@ pub const Asm = struct {
         assert(@as(usize, patch_pos) + 4 <= self.buf.items.len);
         assert(target_pos <= self.buf.items.len);
         const rel: i64 = @as(i64, target_pos) - @as(i64, patch_pos + 4);
-        assert(rel >= std.math.minInt(i32) and rel <= std.math.maxInt(i32));
+        assert(rel >= std.math.minInt(i32));
+        assert(rel <= std.math.maxInt(i32));
         const bytes: [4]u8 = @bitCast(std.mem.nativeToLittle(i32, @intCast(rel)));
         @memcpy(self.buf.items[patch_pos..][0..4], &bytes);
     }

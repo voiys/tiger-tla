@@ -1,13 +1,13 @@
 //! Serial BFS checker state; methods live in the `general_bfs_ck_*` siblings.
-const std = @import("std");
 const ast = @import("ast.zig");
-const types = @import("types.zig");
-const value = @import("value.zig");
+const disk_store = @import("disk_store.zig");
 const eval = @import("eval.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
 const por = @import("por.zig");
-const disk_store = @import("disk_store.zig");
+const std = @import("std");
+const types = @import("types.zig");
+const value = @import("value.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");

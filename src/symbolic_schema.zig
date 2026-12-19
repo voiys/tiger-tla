@@ -3,10 +3,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
+const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
@@ -55,7 +55,7 @@ pub const Polarity = enum(u8) {
 };
 
 /// Fixed-capacity LIFO of `T` for bounded iterative node scans.
-pub fn BoundedStack(comptime T: type, comptime cap: usize) type {
+pub fn BoundedStack(T: type, comptime cap: usize) type {
     return struct {
         const Self = @This();
 
@@ -80,7 +80,7 @@ pub fn BoundedStack(comptime T: type, comptime cap: usize) type {
 }
 
 /// Explicit task stack plus result stack for an iterative tree walk.
-pub fn Walk(comptime Task: type, comptime cap: usize, comptime Res: type) type {
+pub fn Walk(Task: type, comptime cap: usize, Res: type) type {
     return struct {
         const Self = @This();
 
@@ -104,7 +104,8 @@ pub fn Walk(comptime Task: type, comptime cap: usize, comptime Res: type) type {
         /// Moves `top` to its combine stage over the children pushed after the results so far.
         pub fn open_stage(w: *const Self, top: *Task) void {
             assert(top.stage == 0);
-            assert(w.sp > 0 and w.sp <= w.stack.len);
+            assert(w.sp > 0);
+            assert(w.sp <= w.stack.len);
             top.stage = 1;
             top.base = @intCast(w.res.items.len);
         }
@@ -122,7 +123,8 @@ pub fn Walk(comptime Task: type, comptime cap: usize, comptime Res: type) type {
 
 /// Iterative safe upper-bound check for lazy sets whose `known_size` is -1 (never enumerates!).
 pub fn is_bounded_small_set(pool: *const value.ValuePool, root: ValueId, limit: u32) bool {
-    assert(root != none_val and limit <= 256);
+    assert(root != none_val);
+    assert(limit <= 256);
     assert(pool.is_set(root));
     var st: BoundedStack(ValueId, 32) = .{};
     _ = st.push(root);
@@ -161,7 +163,8 @@ pub fn collect_small_set(
     limit: u32,
     out: *std.ArrayList(ValueId),
 ) SymError!bool {
-    assert(sv != none_val and limit <= 256);
+    assert(sv != none_val);
+    assert(limit <= 256);
     if (!env.pool.is_set(sv)) return false;
     const sz = env.pool.known_size(sv);
     if (sz > limit) return false;
@@ -272,7 +275,8 @@ pub const SchemaPool = struct {
     }
 
     pub fn add_record(self: *SchemaPool, gpa: Allocator, flds: []const SchemaField) SymError!u32 {
-        assert(flds.len > 0 and flds.len <= max_fcn_dom);
+        assert(flds.len > 0);
+        assert(flds.len <= max_fcn_dom);
         var sorted: std.ArrayList(SchemaField) = .empty;
         defer sorted.deinit(gpa);
         try sorted.appendSlice(gpa, flds);
@@ -341,10 +345,12 @@ pub const SchemaPool = struct {
         a: u32,
         b: u32,
     ) SymError!u32 {
-        assert(a < self.nodes.items.len and b < self.nodes.items.len);
+        assert(a < self.nodes.items.len);
+        assert(b < self.nodes.items.len);
         const na = self.nodes.items[a];
         const nb = self.nodes.items[b];
-        assert(na.kind == .fin_set and nb.kind == .fin_set);
+        assert(na.kind == .fin_set);
+        assert(nb.kind == .fin_set);
         if (na.len == 0) return b;
         if (nb.len == 0) return a;
         var raw: std.ArrayList(ValueId) = .empty;
@@ -369,7 +375,8 @@ pub const SchemaPool = struct {
         a0: u32,
         b0: u32,
     ) SymError!?u32 {
-        assert(a0 < self.nodes.items.len and b0 < self.nodes.items.len);
+        assert(a0 < self.nodes.items.len);
+        assert(b0 < self.nodes.items.len);
         assert(env.frozen);
         var w: MergeWalk = .{ .gpa = gpa };
         defer w.deinit();
@@ -417,8 +424,10 @@ pub const SchemaPool = struct {
         top: *MergeTask,
         w: *MergeWalk,
     ) SymError!?bool {
-        assert(w.sp > 0 and w.sp <= w.stack.len);
-        assert(top.a < self.nodes.items.len and top.b < self.nodes.items.len);
+        assert(w.sp > 0);
+        assert(w.sp <= w.stack.len);
+        assert(top.a < self.nodes.items.len);
+        assert(top.b < self.nodes.items.len);
         if (top.a == top.b or try self.eql(env, top.a, top.b)) {
             try w.res.append(w.gpa, top.a);
             return true;
@@ -444,7 +453,8 @@ pub const SchemaPool = struct {
         w: *MergeWalk,
         env: *ModelEnv,
     ) error{OutOfMemory}!?bool {
-        assert(na.kind == nb.kind and w.sp <= w.stack.len);
+        assert(na.kind == nb.kind);
+        assert(w.sp <= w.stack.len);
         assert(na.kind == .tuple or na.kind == .record or na.kind == .fcn);
         if (na.len != nb.len) return null;
         if (na.kind == .fcn) {
@@ -477,13 +487,15 @@ pub const SchemaPool = struct {
         top: MergeTask,
         kids: []const u32,
     ) SymError!u32 {
-        assert(top.stage == 1 and top.a < self.nodes.items.len);
+        assert(top.stage == 1);
+        assert(top.a < self.nodes.items.len);
         const na = self.nodes.items[top.a];
         assert(na.kind == .tuple or na.kind == .record or na.kind == .fcn);
         return switch (na.kind) {
             .tuple => self.add_tuple(gpa, kids),
             .record => blk: {
-                assert(kids.len == na.len and na.len <= max_fcn_dom);
+                assert(kids.len == na.len);
+                assert(na.len <= max_fcn_dom);
                 var flds: [max_fcn_dom]SchemaField = undefined;
                 for (0..na.len) |i| {
                     flds[i] = .{
@@ -512,7 +524,8 @@ pub const SchemaPool = struct {
         b0: u32,
         mode: PairMode,
     ) error{OutOfMemory}!bool {
-        assert(a0 < self.nodes.items.len and b0 < self.nodes.items.len);
+        assert(a0 < self.nodes.items.len);
+        assert(b0 < self.nodes.items.len);
         if (mode == .contained) assert(env.frozen);
         var stack: [128][2]u32 = undefined;
         var sp: usize = 1;

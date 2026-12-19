@@ -10,8 +10,8 @@ const ValuePool = value.ValuePool;
 const none = value.none;
 const eval = @import("eval.zig");
 const ModelEnv = eval.ModelEnv;
-const packed_row = @import("packed_row.zig");
 const jit_rt = @import("jit_rt.zig");
+const packed_row = @import("packed_row.zig");
 const jit_backend = if (builtin.target.cpu.arch == .aarch64)
     @import("jit_a64.zig")
 else
@@ -150,7 +150,8 @@ pub fn exec_action(
     acts: *std.ArrayList(u32),
     action_id: u32,
 ) error{OutOfMemory}!ActionResult {
-    assert(entry < model.code.len and n_vars <= max_mask_vars);
+    assert(entry < model.code.len);
+    assert(n_vars <= max_mask_vars);
     assert(cur.len == n_vars);
     assert(n_vars == 0 or self.nxt_buf[0] == none);
     const rows_base = rows.items.len;
@@ -175,7 +176,8 @@ pub fn exec_enabled(
     changed_vars: []const u8,
     enabled_plain: bool,
 ) error{OutOfMemory}!EvalBoolResult {
-    assert(entry < model.code.len and n_vars <= max_mask_vars);
+    assert(entry < model.code.len);
+    assert(n_vars <= max_mask_vars);
     assert(cur.len == n_vars);
     assert(n_vars == 0 or self.nxt_buf[0] == none);
     var rc = RunCtx.for_model(model, model.code, model.spans, env, cur);
@@ -195,7 +197,8 @@ pub fn exec_enabled_packed(
     changed_vars: []const u8,
     enabled_plain: bool,
 ) error{OutOfMemory}!EvalBoolResult {
-    assert(entry < model.code.len and n_vars <= max_mask_vars);
+    assert(entry < model.code.len);
+    assert(n_vars <= max_mask_vars);
     assert(pctx.schema.active);
     var rc = RunCtx.for_model(model, model.code, model.spans, env, &.{});
     rc.n_vars = n_vars;
@@ -364,7 +367,8 @@ pub fn exec_action_packed(
 ) error{OutOfMemory}!ActionResult {
     const use_code = pctx.code orelse model.code;
     const use_spans = pctx.spans orelse model.spans;
-    assert(entry < use_code.len and n_vars <= max_mask_vars);
+    assert(entry < use_code.len);
+    assert(n_vars <= max_mask_vars);
     assert(pctx.schema.active);
     const out_rows = pctx.out_packed_rows.?;
     const rows_base = out_rows.items.len;
@@ -570,7 +574,8 @@ pub noinline fn exec_unary_val_jit(
     pool: *ValuePool,
     sp: *usize,
 ) error{OutOfMemory}!StepStatus {
-    assert(sp.* >= 1 and pool.empty_set != none);
+    assert(sp.* >= 1);
+    assert(pool.empty_set != none);
     assert(sp.* <= max_vm_stack);
     inline for ([_]Op{ .powerset, .big_union, .domain }) |t| {
         if (op == t) return self.exec_unary_val(t, pool, sp);

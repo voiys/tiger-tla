@@ -2,12 +2,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const tiger_tla = @import("tiger_tla_internal");
 const cli_env = @import("cli_env.zig");
 const cli_json = @import("cli_json.zig");
 const cli_opts = @import("cli_opts.zig");
 const cli_parse = @import("cli_parse.zig");
 const cli_trace = @import("cli_trace.zig");
+const tiger_tla = @import("tiger_tla_internal");
 
 const RunEnv = cli_env.RunEnv;
 const write_json_string = cli_json.write_json_string;
@@ -33,7 +33,8 @@ fn parse_conform_opt(
 ) !?u8 {
     assert(i.* < argv.len);
     const arg = argv[i.*];
-    assert(arg.len > 0 and arg[0] == '-');
+    assert(arg.len > 0);
+    assert(arg[0] == '-');
     if (std.mem.eql(u8, arg, "-config")) {
         i.* += 1;
         if (i.* == argv.len or argv[i.*].len == 0) {
@@ -189,7 +190,8 @@ pub fn run_conform_cli(
         try w.writeAll("Error: conform requires SPEC and TRACE arguments.\n");
         return exit_usage;
     }
-    assert(spec_arg != null and trace_arg != null);
+    assert(spec_arg != null);
+    assert(trace_arg != null);
     return execute_conform(gpa, io, spec_arg.?, trace_arg.?, st, w);
 }
 

@@ -22,7 +22,8 @@ const Fn = stdlib_table.Fn;
 
 pub fn arith(p: *ValuePool, id: Fn, a: ValueId, b: ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     const name = arith_name(id);
     const x = try int_arg(p, a, name, 0);
     const y = try int_arg(p, b, name, 1);
@@ -172,7 +173,8 @@ inline fn cmp_deep_fast(p: *ValuePool, va: ValueId, vb: ValueId) Error!std.math.
 }
 
 fn set_concat_sorted(p: *ValuePool, first: []const ValueId, second: []const ValueId) Error!ValueId {
-    assert(first.len > 0 and second.len > 0);
+    assert(first.len > 0);
+    assert(second.len > 0);
     assert(p.consistent());
     value.truncate_list(&p.set_scratch, 0);
     try p.set_scratch.ensureTotalCapacity(p.gpa, first.len + second.len);
@@ -250,7 +252,8 @@ fn set_union_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
 /// S \cup {elem}: avoids allocating a throwaway singleton set when `a` is sorted and `elem` deep.
 pub fn set_union_elem(p: *ValuePool, a: ValueId, elem: ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(a != none and elem != none);
+    assert(a != none);
+    assert(elem != none);
     _ = try set_arg(p, a, "\\cup", 0);
     if (p.is_sorted_set(a) and p.is_deep(elem)) return set_union_singleton(p, a, elem);
     const rhs = try p.mk_set(&.{elem});
@@ -405,7 +408,8 @@ fn set_diff_sorted(p: *ValuePool, a: ValueId, b: ValueId) Error!ValueId {
 /// S \ {elem}: avoids allocating a throwaway singleton set when `a` is sorted and `elem` deep.
 pub fn set_diff_elem(p: *ValuePool, a: ValueId, elem: ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(a != none and elem != none);
+    assert(a != none);
+    assert(elem != none);
     _ = try set_arg(p, a, "\\", 0);
     if (p.known_size(a) == 0) return p.empty_set;
     if (p.is_sorted_set(a) and p.is_deep(elem)) return set_diff_singleton(p, a, elem);

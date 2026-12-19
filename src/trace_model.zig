@@ -2,12 +2,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const parser = @import("parser.zig");
 const cfg_parser = @import("cfg_parser.zig");
-const module_loader = @import("module_loader.zig");
 const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const module_loader = @import("module_loader.zig");
+const parser = @import("parser.zig");
 const trace_types = @import("trace_types.zig");
 
 const Allocator = std.mem.Allocator;

@@ -1,8 +1,8 @@
 //! The `scale` tier: multicore scaling check (1/4/8 workers) with distinct-state invariance.
 
-const std = @import("std");
-const proc = @import("proc.zig");
 const models = @import("models.zig");
+const proc = @import("proc.zig");
+const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ctx = proc.Ctx;
 

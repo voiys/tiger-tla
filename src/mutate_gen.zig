@@ -383,7 +383,8 @@ fn emit_binary_op_swap(
     pair: [2][]const u8,
 ) !void {
     assert(mod_idx < ctx.spec.sources.items.len);
-    assert(pair[0].len > 0 and pair[1].len > 0);
+    assert(pair[0].len > 0);
+    assert(pair[1].len > 0);
     const idx = &ctx.spec.indices.items[mod_idx];
     const toks = ctx.spec.token_lists.items[mod_idx];
     const op_span = find_op_token_between(

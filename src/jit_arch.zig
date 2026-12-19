@@ -24,7 +24,8 @@ pub const Cond = enum(u8) {
         const raw: u8 = @backingInt(self);
         assert(raw <= @backingInt(Cond.le));
         const inv: u8 = raw ^ 1;
-        assert(inv <= @backingInt(Cond.le) and inv != raw);
+        assert(inv <= @backingInt(Cond.le));
+        assert(inv != raw);
         return @fromBackingInt(inv);
     }
 };
@@ -99,7 +100,7 @@ pub const JumpPatch = struct {
 };
 
 /// One runtime-helper argument of a cold call plan; `Reg` is the backend register type.
-pub fn Arg(comptime Reg: type) type {
+pub fn Arg(Reg: type) type {
     return union(enum) {
         ctx,
         reg: Reg,
@@ -157,7 +158,7 @@ const required_mac = [_][]const u8{
 };
 
 /// Comptime proof that backend `C` provides every hook the shared `jit_lower_*` modules call.
-pub fn conform(comptime C: type) void {
+pub fn conform(C: type) void {
     comptime assert(@typeInfo(C) == .@"struct");
     inline for (required_decls) |name| {
         if (!@hasDecl(C, name)) {
@@ -167,13 +168,21 @@ pub fn conform(comptime C: type) void {
     inline for (required_mac) |name| {
         if (!@hasDecl(C.mac, name)) @compileError(@typeName(C) ++ ".mac lacks `" ++ name ++ "`");
     }
-    comptime assert(C.R.tos.len == 2 and C.R.arg.len >= 6);
+    comptime assert(C.R.tos.len == 2);
+    comptime assert(C.R.arg.len >= 6);
     inline for (.{ C.R.w0, C.R.w1, C.R.w2, C.R.w3, C.R.w4 }) |w| {
-        comptime assert(w != C.R.tos[0] and w != C.R.tos[1] and w != C.R.sp and w != C.R.ctx);
+        comptime assert(w != C.R.tos[0]);
+        comptime assert(w != C.R.tos[1]);
+        comptime assert(w != C.R.sp);
+        comptime assert(w != C.R.ctx);
     }
-    comptime assert(C.R.w0 == C.R.ret and C.R.entry != C.R.ids);
+    comptime assert(C.R.w0 == C.R.ret);
+    comptime assert(C.R.entry != C.R.ids);
     inline for (.{ C.R.entry, C.R.ids }) |e| {
-        comptime assert(e != C.R.tos[0] and e != C.R.tos[1] and e != C.R.sp and e != C.R.pent);
+        comptime assert(e != C.R.tos[0]);
+        comptime assert(e != C.R.tos[1]);
+        comptime assert(e != C.R.sp);
+        comptime assert(e != C.R.pent);
     }
 }
 

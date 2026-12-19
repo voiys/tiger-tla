@@ -1,15 +1,15 @@
 //! Hunter 2: bounded diversity beam search guided by the novelty scorer.
 const std = @import("std");
 const assert = std.debug.assert;
+const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
-const value = @import("value.zig");
-const eval = @import("eval.zig");
-const simulate = @import("simulate.zig");
-const pt = @import("portfolio_types.zig");
 const pc = @import("portfolio_coord.zig");
-const pn = @import("portfolio_novelty.zig");
 const pk = @import("portfolio_check.zig");
+const pn = @import("portfolio_novelty.zig");
+const pt = @import("portfolio_types.zig");
+const simulate = @import("simulate.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
@@ -28,7 +28,8 @@ const beam_width: usize = 16;
 const beam_slab_cap: usize = 4096;
 
 comptime {
-    assert(beam_width >= 4 and beam_width <= 64);
+    assert(beam_width >= 4);
+    assert(beam_width <= 64);
 }
 
 const BeamNode = struct {
@@ -139,7 +140,8 @@ pub const BeamHunter = struct {
 
     fn run_one_beam(self: *BeamHunter, start_cnt: usize) error{OutOfMemory}!bool {
         const n = self.env.var_count();
-        assert(start_cnt >= 1 and n > 0);
+        assert(start_cnt >= 1);
+        assert(n > 0);
         self.slab_rows.clearRetainingCapacity();
         self.slab_nodes.clearRetainingCapacity();
         self.frontier.clearRetainingCapacity();
@@ -170,7 +172,8 @@ pub const BeamHunter = struct {
 
     fn expand_beam_level(self: *BeamHunter, depth: u32) error{OutOfMemory}!bool {
         const n = self.env.var_count();
-        assert(self.frontier.items.len > 0 and n > 0);
+        assert(self.frontier.items.len > 0);
+        assert(n > 0);
         self.cand_rows.clearRetainingCapacity();
         self.cands.clearRetainingCapacity();
         const dead = self.opts.check_opts.check_deadlock and self.env.check_deadlock;

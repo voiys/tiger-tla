@@ -14,8 +14,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const mem_util = @import("mem_util.zig");
+const types = @import("types.zig");
 
 const liveness_checker = @import("liveness_checker.zig");
 const liveness_normalize = @import("liveness_normalize.zig");
@@ -410,7 +410,8 @@ pub const Product = struct {
     }
 
     pub inline fn is_loop_init(self: *const Product, n: u32) bool {
-        assert(self.live_view and n < self.node_count());
+        assert(self.live_view);
+        assert(n < self.node_count());
         assert(self.active_2bit.len > 0);
         return Checker.get_2bit(self.active_2bit, n) == 3;
     }
@@ -529,7 +530,8 @@ fn seed_live_view(
 fn build_live_view_product(chk: *Checker, tab: *const Tableau, parts: LiveViewParts) Error!Product {
     const n = chk.live.state_count;
     assert(n < invalid_id);
-    assert(parts.init_part < tab.particle_count() and parts.loop_part < tab.particle_count());
+    assert(parts.init_part < tab.particle_count());
+    assert(parts.loop_part < tab.particle_count());
     const mark = try chk.gpa.alloc(u8, Checker.packed_bytes(n));
     errdefer chk.gpa.free(mark);
     @memset(mark, 0);
@@ -611,7 +613,8 @@ const ProductIndex = struct {
     }
 
     fn key(s: u32, p: u32) u64 {
-        assert(s < invalid_id and p < invalid_id);
+        assert(s < invalid_id);
+        assert(p < invalid_id);
         assert(p <= particles_max);
         return (@as(u64, s) << 32) | p;
     }

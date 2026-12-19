@@ -104,8 +104,10 @@ fn plan_por_model(rng: Random) PorModelPlan {
     }
     p.n_invs = rng.intRangeAtMost(u8, 1, por_invs_max);
     for (0..p.n_invs) |k| p.inv_kinds[k] = rng.uintLessThan(u8, 6);
-    assert(p.n_actors >= 1 and p.n_actors <= por_actors_max);
-    assert(p.n_invs >= 1 and p.n_invs <= por_invs_max);
+    assert(p.n_actors >= 1);
+    assert(p.n_actors <= por_actors_max);
+    assert(p.n_invs >= 1);
+    assert(p.n_invs <= por_invs_max);
     return p;
 }
 
@@ -232,7 +234,8 @@ fn write_por_actions(w: *Writer, p: *const PorModelPlan) Writer.Error!u32 {
 
 fn write_por_pc_actions(w: *Writer, p: *const PorModelPlan, base: u32) Writer.Error!u32 {
     assert(p.has_pc);
-    assert(p.pc_slots >= 2 and p.pc_slots <= 3);
+    assert(p.pc_slots >= 2);
+    assert(p.pc_slots <= 3);
     var added: u32 = 0;
     var s: u8 = 1;
     while (s <= p.pc_slots) : (s += 1) {
@@ -284,7 +287,8 @@ fn write_por_pc_actions(w: *Writer, p: *const PorModelPlan, base: u32) Writer.Er
 }
 
 fn write_por_invariants(w: *Writer, rng: Random, p: *const PorModelPlan) Writer.Error!void {
-    assert(p.n_invs >= 1 and p.n_invs <= por_invs_max);
+    assert(p.n_invs >= 1);
+    assert(p.n_invs <= por_invs_max);
     assert(p.n_actors >= 1);
     for (0..p.n_invs) |k| {
         const idx = rng.uintLessThan(u8, p.n_actors);
@@ -403,7 +407,8 @@ fn compare_por_cfg(
     stats: *PorFuzzStats,
     stats_gpa: Allocator,
 ) !?[]const u8 {
-    assert(tla.len > 0 and cfg.len > 0);
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
     assert(stats.active_checks <= stats.checks);
     var a = pipeline.check_buffers(gpa, io, tla, cfg, .{
         .workers = 1,
@@ -451,7 +456,8 @@ pub fn check_por_case(
     stats_gpa: Allocator,
 ) !?[]const u8 {
     assert(case.tla.len > 0);
-    assert(case.n_invs >= 1 and case.n_invs <= por_invs_max);
+    assert(case.n_invs >= 1);
+    assert(case.n_invs <= por_invs_max);
     const dl_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK TRUE\n";
     if (try compare_por_cfg(gpa, io, case.tla, dl_cfg, check_parallel, stats, stats_gpa)) |why| {
         return why;
@@ -547,7 +553,8 @@ pub fn check_disk_case(
     case: *const Case,
     work_dir: []const u8,
 ) !?[]const u8 {
-    assert(case.tla.len > 0 and work_dir.len > 0);
+    assert(case.tla.len > 0);
+    assert(work_dir.len > 0);
     var ref = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
         .workers = 1,
         .tier_mode = .force_general,

@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const smt = @import("smt.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const smt = @import("smt.zig");
+const value = @import("value.zig");
 
 const EnumVal = @import("symbolic_types.zig").EnumVal;
 const LinExpr = @import("symbolic_types.zig").LinExpr;
@@ -28,7 +28,7 @@ const is_set_sym = Lowerer.is_set_sym;
 
 pub fn run_sym_walk(
     self: *Lowerer,
-    comptime Item: type,
+    Item: type,
     init_item: Item,
     comptime open_fn: fn (*Lowerer, *Item, *Walk(Item, 128, SymValId)) SymError!bool,
     comptime close_fn: fn (*Lowerer, Item, []const SymValId) SymError!SymValId,

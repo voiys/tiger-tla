@@ -336,7 +336,7 @@ pub const AstStore = struct {
     }
 
     pub fn add_slice(
-        comptime T: type,
+        T: type,
         list: *std.ArrayList(T),
         gpa: std.mem.Allocator,
         items: []const T,
@@ -348,7 +348,7 @@ pub const AstStore = struct {
         return .{ .start = start, .len = @intCast(items.len) };
     }
 
-    pub fn get_slice(comptime T: type, list: *const std.ArrayList(T), r: RangeSlice) []const T {
+    pub fn get_slice(T: type, list: *const std.ArrayList(T), r: RangeSlice) []const T {
         const end: usize = @as(usize, r.start) + @as(usize, r.len);
         assert(r.start <= list.items.len);
         assert(end <= list.items.len);
@@ -448,7 +448,8 @@ pub const CfgSpec = struct {
             .possible = .empty,
         };
         assert(target.constants.items.len == 0);
-        assert(target.spec_name == invalid_id and target.init_name == invalid_id);
+        assert(target.spec_name == invalid_id);
+        assert(target.init_name == invalid_id);
     }
 
     pub fn deinit(self: *CfgSpec, gpa: std.mem.Allocator) void {

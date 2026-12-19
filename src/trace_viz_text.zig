@@ -1,8 +1,8 @@
 //! Text and escaping helpers shared by the trace visualizer exporters.
 const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
 const trace_viz_types = @import("trace_viz_types.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const max_line_scan = trace_viz_types.max_line_scan;

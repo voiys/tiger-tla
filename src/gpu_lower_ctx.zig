@@ -42,7 +42,7 @@ pub const ExtCtx = struct {
         return self.store.node(t.node);
     }
 
-    fn slice_checked(comptime T: type, list: *const std.ArrayList(T), r: ast.RangeSlice) []const T {
+    fn slice_checked(T: type, list: *const std.ArrayList(T), r: ast.RangeSlice) []const T {
         assert(r.start <= list.items.len);
         assert(r.len <= list.items.len - r.start);
         return ast.AstStore.get_slice(T, list, r);

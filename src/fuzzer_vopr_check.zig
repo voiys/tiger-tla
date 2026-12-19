@@ -35,7 +35,8 @@ fn vp_check_tiers(
     ref: *const types.CheckResult,
     used_bp: *bool,
 ) ?[]const u8 {
-    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(case.tla.len > 0);
+    assert(case.cfg.len > 0);
     assert(ref.status == .ok or ref.status == .invariant or
         ref.status == .deadlock or ref.status == .property);
     var cmp = pipeline.check_buffers_outcome(gpa, io, case.tla, case.cfg, .{
@@ -62,7 +63,8 @@ fn vp_check_parallel(
     ref: *const types.CheckResult,
     used_bp: bool,
 ) ?[]const u8 {
-    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(case.tla.len > 0);
+    assert(case.cfg.len > 0);
     assert(ref.distinct <= ref.generated or ref.generated == 0);
     var w4 = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
         .workers = 4,
@@ -94,7 +96,8 @@ fn vp_check_auto_sym(
     ref: *const types.CheckResult,
     sym_on: *bool,
 ) ?[]const u8 {
-    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(case.tla.len > 0);
+    assert(case.cfg.len > 0);
     assert(ref.distinct <= ref.generated or ref.generated == 0);
     var asym = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
         .workers = 1,
@@ -121,7 +124,8 @@ fn vp_check_disk(
     work_dir: []const u8,
     ref: *const types.CheckResult,
 ) !?[]const u8 {
-    assert(case.tla.len > 0 and work_dir.len > 0);
+    assert(case.tla.len > 0);
+    assert(work_dir.len > 0);
     assert(ref.distinct <= ref.generated or ref.generated == 0);
     var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const sdir = try std.fmt.bufPrint(&pbuf, "{s}/vp-disk-{d}", .{ work_dir, case.seed });
@@ -146,7 +150,8 @@ fn vp_check_tlc(
     ref: *const types.CheckResult,
 ) !?[]const u8 {
     assert(std.fs.path.isAbsolute(tlc.path));
-    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(case.tla.len > 0);
+    assert(case.cfg.len > 0);
     const t = try run_tlc_raw(gpa, io, tlc, case.seed, case.tla, case.cfg);
     var why: ?[]const u8 = null;
     if (t.exit_code != ref.exit_code()) {
@@ -178,7 +183,8 @@ pub fn check_vopr_plus_case(
     tlc_opt: ?*const Tlc,
     stats: *VoprPlusStats,
 ) !?[]const u8 {
-    assert(case.tla.len > 0 and case.cfg.len > 0);
+    assert(case.tla.len > 0);
+    assert(case.cfg.len > 0);
     assert(work_dir.len > 0);
     var ref = pipeline.check_buffers(gpa, io, case.tla, case.cfg, .{
         .workers = 1,
@@ -213,7 +219,8 @@ fn tlc_sampled_for(total: u32, tlc_max: u32, has_tlc: bool, index: u32, done: u3
 
 fn print_vopr_plus_summary(w: *Writer, config: *const Config, s: *const VoprPlusStats) !void {
     assert(s.cases == config.vopr_plus_iters);
-    assert(s.disk_checks == s.cases and s.w4_checks == s.cases);
+    assert(s.disk_checks == s.cases);
+    assert(s.w4_checks == s.cases);
     try w.print(
         "vopr-plus: {d} cases from seed {d}: 0 mismatches, 0 leaks " ++
             "(distinct total {d}, bitpack {d}, auto-sym active {d}, disk {d}, w=4 {d}, tlc {d})\n",

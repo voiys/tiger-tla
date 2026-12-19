@@ -28,7 +28,7 @@ const int_fp = ValuePool.int_fp;
 const is_scratch = ValuePool.is_scratch;
 
 /// Flat open-addressed hash map with O(1) epoch-stamped reset (zero `@memset` on clear).
-pub noinline fn EpochMap(comptime K: type, comptime V: type) type {
+pub noinline fn EpochMap(K: type, V: type) type {
     return struct {
         const Self = @This();
         const Slot = struct {
@@ -282,8 +282,10 @@ fn init_constants(self: *ValuePool) Error!void {
     self.arenas[0].fps.items[self.bool_ids[1]] = .{ .lo = 3, .hi = 0xB7E1_5162_8AED_2A6B };
     self.arenas[0].fps.items[self.empty_tuple] = try self.fp_compute(self.empty_tuple);
     self.arenas[0].fps.items[self.empty_set] = try self.fp_compute(self.empty_set);
-    assert(self.bool_ids[0] == false_id and self.bool_ids[1] == true_id);
-    assert(self.empty_tuple == empty_tuple_id and self.empty_set == empty_set_id);
+    assert(self.bool_ids[0] == false_id);
+    assert(self.bool_ids[1] == true_id);
+    assert(self.empty_tuple == empty_tuple_id);
+    assert(self.empty_set == empty_set_id);
     assert(self.small_ints.items.len == small_int_count);
     assert(self.small_ints.items[0] == small_int_base);
     assert(self.small_ints.items[small_int_count - 1] + 1 == small_int_end);

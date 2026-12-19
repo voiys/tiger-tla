@@ -3,19 +3,19 @@
 //!
 //! Extracted from `pipeline.zig` as a lower-level sibling module (never imports `pipeline.zig`).
 //! No function here calls itself.
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const types = @import("types.zig");
-const intern = @import("intern.zig");
-const value = @import("value.zig");
 const eval = @import("eval.zig");
-const general_ir = @import("general_ir.zig");
 const general_bfs = @import("general_bfs.zig");
-const packed_row = @import("packed_row.zig");
+const general_ir = @import("general_ir.zig");
+const intern = @import("intern.zig");
 const liveness = @import("liveness.zig");
+const packed_row = @import("packed_row.zig");
 const pipe_base = @import("pipeline_base.zig");
+const types = @import("types.zig");
 const pipe_lowered = @import("pipeline_lowered.zig");
+const value = @import("value.zig");
 const pipe_live_ctx = @import("pipeline_live_ctx.zig");
 const pipe_live_report = @import("pipeline_live_report.zig");
 

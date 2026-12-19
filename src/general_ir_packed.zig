@@ -1,8 +1,8 @@
 //! Packed-row slot bytecode: `PackedCode` layout and nested build types.
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
 const ast = @import("ast.zig");
+const builtin = @import("builtin");
 const NodeId = ast.NodeId;
 const value = @import("value.zig");
 const ValueId = value.ValueId;
@@ -13,8 +13,8 @@ const jit_backend = if (builtin.target.cpu.arch == .aarch64)
     @import("jit_a64.zig")
 else
     @import("jit_x64.zig");
-const mem_util = @import("mem_util.zig");
 const ir_types = @import("general_ir_types.zig");
+const mem_util = @import("mem_util.zig");
 const invalid_u16 = ir_types.invalid_u16;
 const Inst = ir_types.Inst;
 const general_ir = @import("general_ir.zig");

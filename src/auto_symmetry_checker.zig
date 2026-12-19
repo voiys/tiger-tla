@@ -17,8 +17,8 @@ const AstStore = ast.AstStore;
 const invalid = intern.invalid_id;
 const none = value.none;
 
-const cand_mod = @import("auto_symmetry_cand.zig");
 const builtins = @import("auto_symmetry_builtins.zig");
+const cand_mod = @import("auto_symmetry_cand.zig");
 const OomError = cand_mod.OomError;
 const CandidateSet = cand_mod.CandidateSet;
 const max_blocks = cand_mod.max_blocks;

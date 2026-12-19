@@ -4,11 +4,11 @@ const ast = @import("ast.zig");
 const intern = @import("intern.zig");
 const lexer = @import("lexer.zig");
 const mem_util = @import("mem_util.zig");
-const parser_types = @import("parser_types.zig");
-const parser_expr = @import("parser_expr.zig");
 const parser_bounds = @import("parser_bounds.zig");
 const parser_defs = @import("parser_defs.zig");
+const parser_expr = @import("parser_expr.zig");
 const parser_module = @import("parser_module.zig");
+const parser_types = @import("parser_types.zig");
 
 const none = ast.invalid_id;
 const NodeId = ast.NodeId;
@@ -331,7 +331,7 @@ pub const Parser = struct {
 
     pub fn slice(
         self: *Parser,
-        comptime T: type,
+        T: type,
         list: *std.ArrayList(T),
         items: []const T,
     ) !Range {

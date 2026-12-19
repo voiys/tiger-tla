@@ -60,7 +60,8 @@ pub fn resolve_small_const_set(
     bind: u16,
     max_elems: u16,
 ) error{OutOfMemory}!?ValueId {
-    assert(set_node != invalid and max_elems > 0);
+    assert(set_node != invalid);
+    assert(max_elems > 0);
     assert(max_elems <= 32);
     switch (self.env.node(set_node)) {
         .ident => |id| {
@@ -213,8 +214,10 @@ pub fn init_unroll_ctx(
     total: u16,
     body: NodeId,
 ) UnrollQuantCtx {
-    assert(n_vars >= 1 and n_vars <= 2);
-    assert(body != invalid and total > 0);
+    assert(n_vars >= 1);
+    assert(n_vars <= 2);
+    assert(body != invalid);
+    assert(total > 0);
     return .{
         .is_forall = is_forall,
         .is_action = is_action,

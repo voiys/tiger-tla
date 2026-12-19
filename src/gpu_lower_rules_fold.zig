@@ -1,10 +1,10 @@
 //! Post-pass folding of straight-line `GpuAction`s into `GpuBitRule`/`GpuDeltaRule`s.
 
-const std = @import("std");
 const ast = @import("ast.zig");
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
+const std = @import("std");
 
 const assert = std.debug.assert;
 const none = ast.invalid_id;
@@ -16,7 +16,8 @@ const ExtCompiler = lower.ExtCompiler;
 const VarLayoutInfo = lower.VarLayoutInfo;
 
 pub fn vars_trusted(vars: []const VarLayoutInfo) bool {
-    assert(vars.len > 0 and vars.len <= 64);
+    assert(vars.len > 0);
+    assert(vars.len <= 64);
     for (vars) |v| if (v.speculative) return false;
     assert(vars[0].dom != none);
     return true;

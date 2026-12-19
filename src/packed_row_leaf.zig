@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const mem_util = @import("mem_util.zig");
 const pr_types = @import("packed_row_types.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
@@ -22,7 +22,7 @@ const PackError = pr_types.PackError;
 
 // ==================================================================== leaf interning
 
-fn FpBucketTable(comptime Id: type, comptime init_cap: usize, comptime max_id: u32) type {
+fn FpBucketTable(Id: type, comptime init_cap: usize, comptime max_id: u32) type {
     return struct {
         const Self = @This();
         buckets: []Id = &.{},
@@ -88,7 +88,8 @@ pub const PackedLeafPool = struct {
 
     pub inline fn mark_var(self: *PackedLeafPool, lid: LeafId, vi: u16) void {
         assert((lid & local_leaf_bit) == 0);
-        assert(lid < self.var_masks.items.len and vi < max_vars);
+        assert(lid < self.var_masks.items.len);
+        assert(vi < max_vars);
         self.var_masks.items[lid] |= (@as(u64, 1) << @intCast(vi));
     }
 
@@ -202,7 +203,8 @@ pub const PackedLeafPool = struct {
         pool: *ValuePool,
         pvid: ValueId,
     ) PackError!LeafId {
-        assert(pvid != none and !ValuePool.is_scratch(pvid));
+        assert(pvid != none);
+        assert(!ValuePool.is_scratch(pvid));
         assert(pool.shared_perm == null);
         if (pvid < self.perm_to_leaf.items.len) {
             const existing = self.perm_to_leaf.items[pvid];

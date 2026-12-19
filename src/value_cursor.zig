@@ -203,7 +203,8 @@ pub const ProductCursor = struct {
         comps: u32,
         prune: IntPrune,
     ) Error!bool {
-        assert(comps >= 1 and comps <= 64);
+        assert(comps >= 1);
+        assert(comps <= 64);
         assert(prune.active);
         const first = p.kid(s, 0);
         if (p.get(first).tag != .interval) return false;
@@ -283,7 +284,8 @@ pub const ProductCursor = struct {
         hi: i64,
         prune: IntPrune,
     ) Error!void {
-        assert(n >= 1 and n <= 64);
+        assert(n >= 1);
+        assert(n <= 64);
         assert(lo <= hi);
         try self.iv.resize(gpa, n);
         try self.ihi.resize(gpa, n);

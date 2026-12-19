@@ -2,10 +2,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
-const rules = @import("gpu_lower_rules.zig");
+const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
+const rules = @import("gpu_lower_rules.zig");
 
 const WordKind = gpu_ir.WordKind;
 const WordVal = gpu_ir.WordVal;
@@ -91,7 +91,8 @@ pub fn fold_int_in_op(self: *const ExtCompiler, op: GpuOp, x: FoldVal) ?FoldVal 
     if (x == .constant) return fold_int_in_const(self, op, x.constant);
     if (x != .field) return null;
     const f = x.field;
-    assert(f.width > 0 and f.width <= 64);
+    assert(f.width > 0);
+    assert(f.width <= 64);
     switch (op) {
         .int_in_slice => |r| {
             if (f.width > 6 or f.max_code >= 64) return null;
@@ -514,7 +515,8 @@ pub fn try_fold_fast_pred(self: *ExtCompiler, tape: []const GpuOp) Err!?gpu_ir.G
         }
     }
     if (!verify_pred_ops_stack(out.items)) return null;
-    assert(out.items.len >= 1 and out.items.len <= 64);
+    assert(out.items.len >= 1);
+    assert(out.items.len <= 64);
     if (out.items.len == 1) {
         return switch (out.items[0]) {
             .constant => |c| .{ .constant = c },
@@ -534,7 +536,8 @@ pub fn match_pred_junc_tail(
     end: u32,
     work: *std.ArrayList(PredTask),
 ) Err!bool {
-    assert(start < end and end <= tape.len);
+    assert(start < end);
+    assert(end <= tape.len);
     assert(self.total_bits < gpu_ir.kind_bits(self.word_kind));
     if (end - start < 4 or tape[end - 1] != .push or tape[end - 2] != .jump or
         tape[end - 2].jump != end or tape[end - 3] != .push) return false;
@@ -578,7 +581,8 @@ pub fn match_pred_imp_tail(
     end: u32,
     work: *std.ArrayList(PredTask),
 ) Err!bool {
-    assert(start < end and end <= tape.len);
+    assert(start < end);
+    assert(end <= tape.len);
     assert(self.total_bits < gpu_ir.kind_bits(self.word_kind));
     if (end - start < 3 or tape[end - 1] != .push or tape[end - 1].push != 1 or
         tape[end - 2] != .jump or tape[end - 2].jump != end) return false;
@@ -606,7 +610,8 @@ pub fn step_fold_pred_slice(
     work: *std.ArrayList(PredTask),
     out: *std.ArrayList(gpu_ir.GpuPredOp),
 ) Err!bool {
-    assert(start <= end0 and end0 <= tape.len);
+    assert(start <= end0);
+    assert(end0 <= tape.len);
     var end = end0;
     while (end > start and tape[end - 1] == .bool_not) {
         try work.append(self.ctx.gpa, .{ .emit_op = .not });

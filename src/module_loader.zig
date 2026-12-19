@@ -1,12 +1,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const bundled = @import("bundled.zig");
 const intern = @import("intern.zig");
 const lexer = @import("lexer.zig");
-const parser = @import("parser.zig");
-const bundled = @import("bundled.zig");
-const stdlib = @import("stdlib.zig");
 const mem_util = @import("mem_util.zig");
+const parser = @import("parser.zig");
+const stdlib = @import("stdlib.zig");
 const test_support = @import("test_support.zig");
 
 const none = ast.invalid_id;

@@ -3,12 +3,12 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
+const intern = @import("intern.zig");
 const m_resolve_bind = @import("eval_resolve_bind.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Error = value.Error;
 const StrId = intern.StrId;
@@ -323,7 +323,8 @@ pub fn mk_int_lit(self: *ModelEnv, x: i64) Error!ValueId {
     if (x < value.tlc_int_min or x > value.tlc_int_max) {
         return self.pool.fail("TLC can't handle a number this big.", .{});
     }
-    assert(x >= value.tlc_int_min and x <= value.tlc_int_max);
+    assert(x >= value.tlc_int_min);
+    assert(x <= value.tlc_int_max);
     return self.pool.mk_int(x);
 }
 

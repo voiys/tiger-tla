@@ -2,14 +2,14 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
-const stdlib = @import("stdlib.zig");
+const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const stdlib = @import("stdlib.zig");
 
-const SchemaInfer = @import("symbolic_infer.zig").SchemaInfer;
 const active_def_override = @import("symbolic_types.zig").active_def_override;
+const SchemaInfer = @import("symbolic_infer.zig").SchemaInfer;
 const StrId = intern.StrId;
 const NodeId = ast.NodeId;
 const DefId = ast.DefId;
@@ -70,7 +70,7 @@ pub fn unwind_cap_fail(self: *SchemaInfer, w: *InferWalk) bool {
 
 pub fn finish_walk_step(
     self: *SchemaInfer,
-    comptime Task: type,
+    Task: type,
     w: *TaskWalk(Task),
     top: Task,
     built: u32,
@@ -541,7 +541,8 @@ pub fn open_infer_single(
     top: *InferTask,
     w: *InferWalk,
 ) InferStepRes {
-    assert(w.sp > 0 and w.sp <= w.stack.len);
+    assert(w.sp > 0);
+    assert(w.sp <= w.stack.len);
     assert(top.stage == 0);
     if (w.sp + 1 > w.stack.len) return .fail;
     w.open_phase(top, mode);
@@ -590,7 +591,8 @@ pub fn open_infer_op_compound(
     top: *InferTask,
     w: *InferWalk,
 ) SymError!InferStepRes {
-    assert(w.sp > 0 and w.sp <= w.stack.len);
+    assert(w.sp > 0);
+    assert(w.sp <= w.stack.len);
     assert(top.stage == 0);
     if (kind == .tuple and args.len > 0 and args.len <= max_fcn_dom) {
         return open_infer_set_list(args, .expr, .none, top, w);

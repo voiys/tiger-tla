@@ -1,19 +1,19 @@
 //! Direct symmetry flat term cache and incremental orbit deltas.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const packed_row = @import("packed_row.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
+const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const no_parent = fpset_mod.no_parent;
 const var_term128 = fast_fpset_mod.var_term128;
 const fp128_add = fast_fpset_mod.fp128_add;
 const fp128_delta = fast_fpset_mod.fp128_delta;
 
 const gb_dsym = @import("general_bfs_dsym.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_psym = @import("general_bfs_psym.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const DirectSym = gb_dsym.DirectSym;
 const BfsError = general_bfs.BfsError;
 const PackedSymPlan = gb_psym.PackedSymPlan;
@@ -51,7 +51,8 @@ pub fn compute_flat_const_term(
     out_hi: [*]u64,
 ) void {
     const m_pad: usize = plan.m_pad;
-    assert(plan.flat_active and m_pad >= 4);
+    assert(plan.flat_active);
+    assert(m_pad >= 4);
     assert(m_pad <= max_small_group);
     assert(si < packed_row.max_flat_slots);
     const pm = flat_premix(const_fp);
@@ -101,7 +102,8 @@ pub fn compute_flat_leaf_term(
 ) void {
     const m: usize = self.small_m;
     const m_pad: usize = plan.m_pad;
-    assert(plan.flat_active and m >= 2);
+    assert(plan.flat_active);
+    assert(m >= 2);
     assert(m_pad == pad_group_m(m));
     assert(si < packed_row.max_flat_slots);
     if (orb.src == .const_fp) {
@@ -235,7 +237,8 @@ pub inline fn flat_add_leaf_one(
     acc: *FlatAcc,
 ) void {
     const m_pad: usize = plan.m_pad;
-    assert(plan.flat_active and m_pad >= 4);
+    assert(plan.flat_active);
+    assert(m_pad >= 4);
     assert(m_pad <= max_small_group);
     assert(si < packed_row.max_flat_slots);
     const orb = packed_leaf_orb(plan, lsym, lid);
@@ -261,7 +264,8 @@ pub fn flat_delta_leaf_uncached(
     dst: *FlatAcc,
 ) void {
     const m_pad: usize = plan.m_pad;
-    assert(plan.flat_active and m_pad >= 4);
+    assert(plan.flat_active);
+    assert(m_pad >= 4);
     assert(m_pad <= max_small_group);
     assert(si < packed_row.max_flat_slots);
     var olo: [max_small_group]u64 = undefined;
@@ -298,7 +302,8 @@ pub inline fn flat_delta_leaf_cached(
     dst: *FlatAcc,
 ) void {
     const m_pad: usize = plan.m_pad;
-    assert(plan.flat_active and m_pad >= 4);
+    assert(plan.flat_active);
+    assert(m_pad >= 4);
     assert(m_pad <= max_small_group);
     assert(self.term_cache_keys.len == term_cache_size);
     if (((old_lid | new_lid) & packed_row.ephem_leaf_bit) != 0) {
@@ -350,7 +355,8 @@ pub fn flat_full_acc(
     acc: *FlatAcc,
 ) void {
     const m_pad: usize = plan.m_pad;
-    assert(plan.flat_active and m_pad >= 4);
+    assert(plan.flat_active);
+    assert(m_pad >= 4);
     assert(slots.len == schema.total_slots);
     assert(slots.len <= packed_row.max_flat_slots);
     var fixed: value.Fp128 = .{ .lo = direct_fp_salt_lo, .hi = direct_fp_salt_hi };
@@ -384,7 +390,8 @@ pub inline fn flat_apply_slot_delta_core(
     dst: *FlatAcc,
     fixed_delta: *value.Fp128,
 ) bool {
-    assert(plan.flat_active and si < schema.total_slots);
+    assert(plan.flat_active);
+    assert(si < schema.total_slots);
     assert(old_lid != new_lid);
     if (schema.slot_is_raw[si]) {
         const added = new_lid & ~old_lid;
@@ -452,7 +459,8 @@ pub fn flat_step_parent_acc(
 ) BfsError!void {
     const m_pad: usize = plan.m_pad;
     const n = s_slots.len;
-    assert(plan.flat_active and m_pad >= 4);
+    assert(plan.flat_active);
+    assert(m_pad >= 4);
     assert(n == schema.total_slots);
     assert(n <= packed_row.max_flat_slots);
     try self.ensure_term_cache(gpa, m_pad);

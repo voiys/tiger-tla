@@ -3,12 +3,12 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
 const et = @import("eval_types.zig");
 const ev_core = @import("eval.zig");
+const intern = @import("intern.zig");
 const m_setup_spec = @import("eval_setup_spec.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const Error = value.Error;
 const StrId = intern.StrId;
@@ -230,7 +230,8 @@ pub fn drv_cdot_start_rhs(self: *ModelEnv, di: u32, d: Driver) Error!void {
     assert(di < self.drivers.items.len);
     const buf_idx = d.pg_a;
     const rhs = d.pg_b;
-    assert(buf_idx < self.cdot_bufs.items.len and rhs != invalid);
+    assert(buf_idx < self.cdot_bufs.items.len);
+    assert(rhs != invalid);
     const n = self.var_count();
     const step_w = @max(n, 1);
     const count: u32 = @intCast(self.cdot_bufs.items[buf_idx].items.len / step_w);

@@ -4,11 +4,11 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
-const stdlib = @import("stdlib.zig");
 const schema_mod = @import("symbolic_schema.zig");
+const stdlib = @import("stdlib.zig");
 
-const SchemaInfer = @import("symbolic_infer.zig").SchemaInfer;
 const active_def_override = @import("symbolic_types.zig").active_def_override;
+const SchemaInfer = @import("symbolic_infer.zig").SchemaInfer;
 const NodeId = ast.NodeId;
 const invalid = schema_mod.invalid;
 const none_val = schema_mod.none_val;

@@ -3,8 +3,8 @@
 //! framing detection, mirrors `vscode-tlaplus` tool names (`sany_parse`, `sany_symbol`,
 //! `tlc_smoke`, `tlc_explore`, `tlc_check`) plus `ttla_conform`, `ttla_explain`, and exposes
 //! the built-in `ttla://skill` resource.
-const std = @import("std");
 const build_options = @import("build_options");
+const std = @import("std");
 const assert = std.debug.assert;
 const eng = @import("tiger_tla_internal");
 const conform = eng.conform;

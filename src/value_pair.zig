@@ -27,10 +27,12 @@ inline fn try_cmp_shallow_rhs(
     eb: Entry,
     bk: []const u32,
 ) ?std.math.Order {
-    assert(a != none and b != none);
+    assert(a != none);
+    assert(b != none);
     if (a == b) return .eq;
     const ea = self.get(a);
-    assert(ea.tag != .undef and eb.tag != .undef);
+    assert(ea.tag != .undef);
+    assert(eb.tag != .undef);
     if (ea.tag != eb.tag) return null;
     if (is_scalar_tag(ea.tag)) return cmp_scalar_entries(ea, eb);
     if (!is_shallow_compound(ea.tag)) return null;
@@ -87,7 +89,8 @@ inline fn cmp_perm_tuple2_key(
     pk: PairScalarKey,
 ) ?std.math.Order {
     assert((a & scratch_bit) == 0);
-    assert(pk.k0 != none and pk.k1 != none);
+    assert(pk.k0 != none);
+    assert(pk.k1 != none);
     if (a == key) return .eq;
     const ea = pe[a];
     if (ea.tag != .tuple) return null;
@@ -136,7 +139,8 @@ fn bsearch_perm_tuple2_pos(
     pk: PairScalarKey,
 ) Error!BsearchPos {
     assert(v != none);
-    assert(pk.k0 != none and pk.k1 != none);
+    assert(pk.k0 != none);
+    assert(pk.k1 != none);
     const perm_ar = self.shared_perm orelse &self.arenas[0];
     const pe = perm_ar.entries.items;
     const pi = perm_ar.ids.items;
@@ -234,8 +238,11 @@ pub fn bsearch_set_enum_deep(
     count: u32,
     v: ValueId,
 ) Error!bool {
-    assert(s != none and v != none);
-    assert(self.get(s).tag == .set_enum and self.get(s).b == 0 and self.get(s).deep);
+    assert(s != none);
+    assert(v != none);
+    assert(self.get(s).tag == .set_enum);
+    assert(self.get(s).b == 0);
+    assert(self.get(s).deep);
     if (count == 0) return false;
     const kids = self.kids_slice(s)[0..count];
     const is_perm = (s & scratch_bit) == 0;
@@ -272,12 +279,14 @@ pub fn pair_prefix_range(
     set_v: ValueId,
     key: ValueId,
 ) Error!?PairRange {
-    assert(set_v != none and key != none);
+    assert(set_v != none);
+    assert(key != none);
     assert(self.consistent());
     if (!self.is_set(set_v)) return null;
     const c = try pair_set_enum(self, set_v) orelse return null;
     const ec = self.get(c);
-    assert(ec.tag == .set_enum and ec.b == 0);
+    assert(ec.tag == .set_enum);
+    assert(ec.b == 0);
     if (ec.n == 0) return .{ .set = c, .lo = 0, .hi = 0 };
     {
         const chk = self.kids_slice(c)[0..ec.n];
@@ -334,12 +343,15 @@ pub fn pair_contains_fast(
     a: ValueId,
     b: ValueId,
 ) Error!?bool {
-    assert(set_v != none and a != none and b != none);
+    assert(set_v != none);
+    assert(a != none);
+    assert(b != none);
     assert(self.consistent());
     if (!self.is_set(set_v)) return null;
     const c = (try pair_set_enum(self, set_v)) orelse return null;
     const ec = self.get(c);
-    assert(ec.tag == .set_enum and ec.b == 0);
+    assert(ec.tag == .set_enum);
+    assert(ec.b == 0);
     if (ec.n == 0) return false;
     if (!self.get(a).deep) try self.ensure(.deep, a);
     if (!self.get(b).deep) try self.ensure(.deep, b);
@@ -407,7 +419,8 @@ inline fn cmp_pair_key(
     kk: []const u32,
     err_len: usize,
 ) Error!std.math.Order {
-    assert(lhs != none and key != none);
+    assert(lhs != none);
+    assert(key != none);
     if (try_cmp_shallow_rhs(self, lhs, key, ek, kk)) |o| return o;
     return self.core_cmp(lhs, key) catch |err| {
         if (err == error.EvalFailed) self.restore_err_len(err_len);
@@ -424,7 +437,8 @@ fn pair_lower_bound(
     kk: []const u32,
     err_len: usize,
 ) Error!u32 {
-    assert(kids.len > 0 and key != none);
+    assert(kids.len > 0);
+    assert(key != none);
     const perm_ar = self.shared_perm orelse &self.arenas[0];
     const pe = perm_ar.entries.items;
     const pi = perm_ar.ids.items;
@@ -464,7 +478,8 @@ fn pair_upper_bound(
     kk: []const u32,
     err_len: usize,
 ) Error!u32 {
-    assert(start <= kids.len and key != none);
+    assert(start <= kids.len);
+    assert(key != none);
     const perm_ar = self.shared_perm orelse &self.arenas[0];
     const pe = perm_ar.entries.items;
     const pi = perm_ar.ids.items;
@@ -502,7 +517,8 @@ fn pair_upper_bound(
         const o = try cmp_pair_key(self, k0, key, ek, kk, err_len);
         if (o == .eq) lo = mid + 1 else hi = mid;
     }
-    assert(lo >= start and lo <= n);
+    assert(lo >= start);
+    assert(lo <= n);
     return lo;
 }
 
@@ -519,7 +535,8 @@ fn pair_upper_bound_perm_tuple2(
     err_len: usize,
 ) Error!u32 {
     assert(start <= kids.len);
-    assert(pk.k0 != none and pk.k1 != none);
+    assert(pk.k0 != none);
+    assert(pk.k1 != none);
     const n: u32 = @intCast(kids.len);
     const scan_end = @min(n, start + 4);
     var cur = start;
@@ -538,6 +555,7 @@ fn pair_upper_bound_perm_tuple2(
             try cmp_pair_key(self, k0, key, ek, kk, err_len);
         if (o == .eq) lo = mid + 1 else hi = mid;
     }
-    assert(lo >= start and lo <= n);
+    assert(lo >= start);
+    assert(lo <= n);
     return lo;
 }

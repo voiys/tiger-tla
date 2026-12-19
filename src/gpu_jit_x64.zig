@@ -5,19 +5,19 @@
 //! `x64_asm.Asm` and `mmap`/`mprotect`. Tape/rule/write/seq/sym lowering lives in
 //! `gpu_jit_lower_*` via `gpu_jit_mac_x64`.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const assert = std.debug.assert;
-const gpu_ir = @import("gpu_ir.zig");
-const x64 = @import("x64_asm.zig");
-const jrt = @import("gpu_jit_rt.zig");
 const arch = @import("gpu_jit_arch.zig");
-const M = @import("gpu_jit_mac_x64.zig");
 const common = @import("gpu_jit_common.zig");
-const lower_tape = @import("gpu_jit_lower_tape.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const jrt = @import("gpu_jit_rt.zig");
 const lower_read = @import("gpu_jit_lower_read.zig");
 const lower_rules = @import("gpu_jit_lower_rules.zig");
+const lower_tape = @import("gpu_jit_lower_tape.zig");
 const lower_sym = @import("gpu_jit_lower_sym.zig");
+const M = @import("gpu_jit_mac_x64.zig");
+const x64 = @import("x64_asm.zig");
 const exec_mem = @import("jit_exec_mem.zig");
 
 const Allocator = std.mem.Allocator;
@@ -74,7 +74,8 @@ pub fn finalize_code(
     offs: FinalOffs,
 ) Error!jrt.JitProg {
     assert(bytes.len > 0);
-    assert(lanes >= 1 and lanes <= 8);
+    assert(lanes >= 1);
+    assert(lanes <= 8);
     const mem = exec_mem.map_linux_exec(bytes) orelse return error.Unsupported;
     errdefer exec_mem.free_linux_exec_mem(mem.ptr, mem.len);
     return common.link_prog(gpa, prog, lanes, mem.ptr[0..mem.len], sym_plan, offs);
@@ -106,7 +107,8 @@ pub const TapeCtx = struct {
     jmp_patches: std.ArrayList(JumpPatch) = .empty,
 
     pub fn reject(self: *const TapeCtx, reason: []const u8) error{Unsupported} {
-        assert(reason.len > 0 and self.ops.len > 0);
+        assert(reason.len > 0);
+        assert(self.ops.len > 0);
         assert(self.entry <= self.ops.len);
         return error.Unsupported;
     }
@@ -122,7 +124,8 @@ pub const SymRegs = struct {
     saved_len: usize,
 
     pub fn for_active(active: usize) SymRegs {
-        assert(active >= 1 and active <= 4);
+        assert(active >= 1);
+        assert(active <= 4);
         const out: SymRegs = switch (active) {
             1 => .{
                 .active = 1,
@@ -177,7 +180,9 @@ pub const Compiler = struct {
     a: Asm,
 
     pub fn init(gpa: Allocator, prog: *const GpuProgram, lanes: u8) Compiler {
-        assert(lanes >= 1 and lanes <= 8 and prog.vars.len > 0);
+        assert(lanes >= 1);
+        assert(lanes <= 8);
+        assert(prog.vars.len > 0);
         assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
         return .{
             .gpa = gpa,
@@ -190,7 +195,9 @@ pub const Compiler = struct {
     }
 
     pub fn deinit(self: *Compiler) void {
-        assert(self.lanes >= 1 and self.lanes <= 8 and self.prog.vars.len > 0);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
+        assert(self.prog.vars.len > 0);
         self.a.deinit();
     }
 
@@ -199,7 +206,8 @@ pub const Compiler = struct {
     }
 
     pub fn tape_frame_size(_: *const Compiler, t: *const TapeCtx) i32 {
-        assert(t.max_h >= 0 and t.max_h <= max_stack);
+        assert(t.max_h >= 0);
+        assert(t.max_h <= max_stack);
         const raw: usize = 16 + @as(usize, @intCast(t.max_h)) * 8;
         const aligned = std.mem.alignForward(usize, raw, 16) + 8;
         assert(aligned % 16 == 8);
@@ -224,7 +232,8 @@ pub const Compiler = struct {
     pub const emit_done_jmp = arch.emit_done_jmp;
 
     pub fn emit_popcnt_acc(self: *Compiler) Error!void {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         const at = self.a.pos();
         if (self.has_popcnt) {
             try M.popcnt64_hw(&self.a, .rax, .rax);
@@ -241,7 +250,8 @@ pub const Compiler = struct {
         slot: u4,
         val: Reg,
     ) Error!void {
-        assert(pc < t.ops.len and val != .rcx);
+        assert(pc < t.ops.len);
+        assert(val != .rcx);
         const at = self.a.pos();
         try self.a.mov_mr64(.rbx, arch.off_locals + @as(i32, slot) * 8, val);
         try M.or_mem64_imm(&self.a, .rbx, arch.off_lm, .rcx, @as(u64, 1) << slot);
@@ -251,7 +261,8 @@ pub const Compiler = struct {
     pub const emit_read_field = lower_read.emit_read_field;
 
     pub fn emit_ctx_prologue(self: *Compiler, save_r13: bool) Error!void {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         const at = self.a.pos();
         try self.a.push_r(.rbx);
         try self.a.push_r(.r12);
@@ -262,7 +273,8 @@ pub const Compiler = struct {
     }
 
     pub fn emit_ctx_epilogue(self: *Compiler, save_r13: bool) Error!void {
-        assert(self.lanes >= 1 and self.lanes <= 8);
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
         const at = self.a.pos();
         if (save_r13) try self.a.pop_r(.r13) else try self.a.alu_ri64(.add, .rsp, 8);
         try self.a.pop_r(.r12);
@@ -272,7 +284,8 @@ pub const Compiler = struct {
     }
 
     pub fn emit_prologue(self: *Compiler, t: *const TapeCtx, fsz: i32) Error!void {
-        assert(fsz >= 24 and @mod(fsz, 16) == 8);
+        assert(fsz >= 24);
+        assert(@mod(fsz, 16) == 8);
         const at = self.a.pos();
         try self.a.push_r(.rbx);
         try self.a.push_r(.r12);
@@ -298,7 +311,8 @@ pub const Compiler = struct {
     }
 
     pub fn emit_epilogue(self: *Compiler, t: *TapeCtx, fsz: i32, bail_code: u32) Error!void {
-        assert(fsz >= 24 and @mod(fsz, 16) == 8);
+        assert(fsz >= 24);
+        assert(@mod(fsz, 16) == 8);
         const bail_pos = self.a.pos();
         for (t.bail_patches.items) |p| self.a.patch_rel32(p, bail_pos);
         try self.a.mov_ri32(.rax, bail_code);
@@ -317,7 +331,9 @@ pub const Compiler = struct {
     }
 
     pub fn emit_sym_prologue(self: *Compiler, regs: SymRegs, active: usize) Error!void {
-        assert(active >= 1 and active <= 4 and regs.saved_len <= regs.saved.len);
+        assert(active >= 1);
+        assert(active <= 4);
+        assert(regs.saved_len <= regs.saved.len);
         const at = self.a.pos();
         for (regs.saved[0..regs.saved_len]) |r| try self.a.push_r(r);
         for (0..active) |i| {
@@ -332,7 +348,8 @@ pub const Compiler = struct {
     }
 
     pub fn emit_sym_epilogue_ok(self: *Compiler, regs: SymRegs, active: usize) Error!void {
-        assert(active >= 1 and active <= 4);
+        assert(active >= 1);
+        assert(active <= 4);
         const at = self.a.pos();
         for (0..active) |i| try self.a.mov_mr64(.rsi, @intCast(i * 8), regs.best[i]);
         if (active < self.lanes) {

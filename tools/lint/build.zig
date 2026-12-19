@@ -170,6 +170,9 @@ fn addPrecommitRules(builder: anytype) void {
     builder.addRule(.{ .builtin = .no_hidden_allocations }, .{
         .severity = .@"error",
     });
+    builder.addRule(.{ .builtin = .no_redundant_comptime }, .{
+        .severity = .@"error",
+    });
 }
 
 /// The seven custom TigerStyle AST rules (all of them gate pre-commit).
@@ -201,7 +204,6 @@ fn addSweepRules(builder: anytype) void {
         .no_global_vars,
         .no_orelse_unreachable,
         .no_panic,
-        .no_redundant_comptime,
         .no_inferred_error_unions,
         .require_exhaustive_enum_switch,
         .no_deprecated,

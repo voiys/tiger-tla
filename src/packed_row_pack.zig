@@ -2,10 +2,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const pr_types = @import("packed_row_types.zig");
 const pr_leaf = @import("packed_row_leaf.zig");
 const pr_schema = @import("packed_row_schema.zig");
+const pr_types = @import("packed_row_types.zig");
+const value = @import("value.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
@@ -243,10 +243,12 @@ pub inline fn slot_term_hi(slot: usize, fp_hi: u64) u64 {
 
 inline fn raw_word_fp(w: LeafId) Fp128 {
     const x: u64 = @as(u64, w) +% 1;
-    assert(x >= 1 and x <= (@as(u64, std.math.maxInt(LeafId)) + 1));
+    assert(x >= 1);
+    assert(x <= (@as(u64, std.math.maxInt(LeafId)) + 1));
     const lo = (x *% 0x9E37_79B9_7F4A_7C15) | 1;
     const hi = (x *% 0xBF58_476D_1CE4_E5B9) | 1;
-    assert(lo != 0 and hi != 0);
+    assert(lo != 0);
+    assert(hi != 0);
     return .{ .lo = lo, .hi = hi };
 }
 
@@ -312,7 +314,8 @@ pub inline fn slot_fp_delta(
     cur_acc: Fp128,
 ) SlotStepFp {
     assert(schema.active);
-    assert(cur_slots.len == schema.total_slots and nxt_slots.len == schema.total_slots);
+    assert(cur_slots.len == schema.total_slots);
+    assert(nxt_slots.len == schema.total_slots);
     switch (schema.has_raw_slots) {
         inline else => |raw| {
             if (cur_slots.len <= 64) {
@@ -341,7 +344,8 @@ noinline fn slot_fp_delta_wide(
     nxt_slots: []const LeafId,
     cur_acc: Fp128,
 ) SlotStepFp {
-    assert(schema.active and cur_slots.len > 64);
+    assert(schema.active);
+    assert(cur_slots.len > 64);
     assert(schema.has_raw_slots == raw);
     return slot_fp_delta_body(raw, false, schema, leaves, wbuf, cur_slots, nxt_slots, cur_acc);
 }
@@ -373,7 +377,8 @@ inline fn apply_slot_delta(
     old_lid: LeafId,
     new_lid: LeafId,
 ) void {
-    assert(old_lid != new_lid and s < (if (narrow) 64 else max_flat_slots));
+    assert(old_lid != new_lid);
+    assert(s < (if (narrow) 64 else max_flat_slots));
     const vi = ctx.schema.slot_var_idx[s];
     assert(vi < 64);
     const vbit: u64 = @as(u64, 1) << @intCast(vi);
@@ -403,8 +408,10 @@ inline fn slot_fp_delta_body(
     nxt_slots: []const LeafId,
     cur_acc: Fp128,
 ) SlotStepFp {
-    assert(schema.active and schema.has_raw_slots == raw);
-    assert(cur_slots.len == schema.total_slots and nxt_slots.len == schema.total_slots);
+    assert(schema.active);
+    assert(schema.has_raw_slots == raw);
+    assert(cur_slots.len == schema.total_slots);
+    assert(nxt_slots.len == schema.total_slots);
     assert((cur_slots.len <= 64) == narrow);
     const ctx: DeltaCtx = .{
         .schema = schema,

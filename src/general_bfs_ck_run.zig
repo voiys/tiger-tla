@@ -1,11 +1,11 @@
 //! Checker main loop, disk frontier batching and checkpoint encoding.
-const std = @import("std");
 const build_options = @import("build_options");
+const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
 const disk_store = @import("disk_store.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
+const value = @import("value.zig");
 const ValueId = value.ValueId;
 const no_parent = fpset_mod.no_parent;
 const ValueArena = frontier_mod.ValueArena;
@@ -13,9 +13,9 @@ const Frontier = frontier_mod.Frontier;
 const max_general_workers = fpset_mod.max_general_workers;
 
 const gb_checker = @import("general_bfs_checker.zig");
-const general_bfs = @import("general_bfs.zig");
 const gb_pool = @import("general_bfs_pool.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const BfsError = general_bfs.BfsError;
 const GeneralWorkerPool = gb_pool.GeneralWorkerPool;

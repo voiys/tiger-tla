@@ -11,9 +11,9 @@
 //! evaluator's explicit stack, matching `stdlib.zig`.
 const std = @import("std");
 const assert = std.debug.assert;
-const value = @import("value.zig");
-const stdlib = @import("stdlib.zig");
 const intern = @import("intern.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
@@ -31,7 +31,8 @@ pub const seq_len_max: i64 = 1 << 20;
 pub const unit_value_text: []const u8 = "U_OF_UNIT";
 
 comptime {
-    assert(seq_len_max > 0 and seq_len_max <= std.math.maxInt(u32));
+    assert(seq_len_max > 0);
+    assert(seq_len_max <= std.math.maxInt(u32));
     assert(unit_value_text.len > 0);
 }
 
@@ -191,14 +192,17 @@ pub fn set_as_fun(p: *ValuePool, set_v: ValueId) Error!ValueId {
         keys.appendAssumeCapacity(p.fcn_val_at(pair, 0));
         vals.appendAssumeCapacity(p.fcn_val_at(pair, 1));
     }
-    assert(keys.items.len == n and vals.items.len == n);
+    assert(keys.items.len == n);
+    assert(vals.items.len == n);
     return p.mk_fcn_pairs(keys.items, vals.items);
 }
 
 /// `Apalache!FunAsSeq(fn, len, capacity)`: projects `fn` over `1..min(len, capacity)` to a tuple.
 pub fn fun_as_seq(p: *ValuePool, fn_v: ValueId, len_v: ValueId, cap_v: ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(fn_v != none and len_v != none and cap_v != none);
+    assert(fn_v != none);
+    assert(len_v != none);
+    assert(cap_v != none);
     if (!p.is_fcn_like(fn_v)) {
         return p.fail("Apalache!FunAsSeq first argument must be a function.", .{});
     }
@@ -230,7 +234,8 @@ pub fn fun_as_seq(p: *ValuePool, fn_v: ValueId, len_v: ValueId, cap_v: ValueId) 
 /// `Variants!Variant(tagName, val)`: constructs `[ tagName |-> val ]`.
 pub fn variant(p: *ValuePool, tag_v: ValueId, val_v: ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(tag_v != none and val_v != none);
+    assert(tag_v != none);
+    assert(val_v != none);
     if (p.tag(tag_v) != .str_v) {
         return p.fail("Variants!Variant tag name must be a string.", .{});
     }
@@ -254,7 +259,8 @@ pub fn variant_tag(p: *ValuePool, var_v: ValueId) Error!ValueId {
 /// `Variants!VariantGetUnsafe(tagName, v)`: extracts payload when tagged `tagName`, else fails.
 pub fn variant_get_unsafe(p: *ValuePool, tag_v: ValueId, var_v: ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(tag_v != none and var_v != none);
+    assert(tag_v != none);
+    assert(var_v != none);
     if (p.tag(tag_v) != .str_v) {
         return p.fail("Variants!VariantGetUnsafe tag name must be a string.", .{});
     }
@@ -272,7 +278,9 @@ pub fn variant_get_or_else(
     default_v: ValueId,
 ) Error!ValueId {
     assert(p.consistent());
-    assert(tag_v != none and var_v != none and default_v != none);
+    assert(tag_v != none);
+    assert(var_v != none);
+    assert(default_v != none);
     if (p.tag(tag_v) != .str_v) {
         return p.fail("Variants!VariantGetOrElse tag name must be a string.", .{});
     }
@@ -288,7 +296,8 @@ pub fn variant_get_or_else(
 /// `Variants!VariantFilter(tagName, S)`: returns payloads of variants in `S` tagged `tagName`.
 pub fn variant_filter(p: *ValuePool, tag_v: ValueId, set_v: ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(tag_v != none and set_v != none);
+    assert(tag_v != none);
+    assert(set_v != none);
     if (p.tag(tag_v) != .str_v) {
         return p.fail("Variants!VariantFilter tag name must be a string.", .{});
     }
@@ -352,7 +361,8 @@ pub fn is_none(p: *ValuePool, opt_v: ValueId) Error!ValueId {
 /// `Option!OptionGetOrElse(o, default)`: returns unwrapped `Some` value or `default`.
 pub fn option_get_or_else(p: *ValuePool, opt_v: ValueId, default_v: ValueId) Error!ValueId {
     assert(p.consistent());
-    assert(opt_v != none and default_v != none);
+    assert(opt_v != none);
+    assert(default_v != none);
     const some_tag = try p.mk_str_text("Some");
     return variant_get_or_else(p, some_tag, opt_v, default_v);
 }

@@ -4,10 +4,10 @@
 //! itself, directly or through another.
 const std = @import("std");
 const assert = std.debug.assert;
-const intern = @import("intern.zig");
 const ast = @import("ast.zig");
-const value = @import("value.zig");
+const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 
 const StrId = intern.StrId;
 const NodeId = ast.NodeId;
@@ -42,7 +42,8 @@ pub fn match_per_cell_filter(
     conj: NodeId,
     env: u32,
 ) Error!ValueId {
-    assert(dom != none and rng != none);
+    assert(dom != none);
+    assert(rng != none);
     assert(conj != invalid);
     const q = switch (self.node(conj)) {
         .quant => |qu| qu,
@@ -329,7 +330,8 @@ fn is_interval_1_to_len_or(
     f_name: StrId,
     env: u32,
 ) error{OutOfMemory}!bool {
-    assert(n != invalid and target >= 1);
+    assert(n != invalid);
+    assert(target >= 1);
     assert(f_name != invalid);
     if (is_interval_1_to(self, n, target, env)) return true;
     const o = switch (self.node(n)) {
@@ -361,7 +363,8 @@ fn match_mono_pair_quant(
     body: NodeId,
     env: u32,
 ) error{OutOfMemory}!value.MonoKind {
-    assert(p_len >= 2 and b1.names.len == 2);
+    assert(p_len >= 2);
+    assert(b1.names.len == 2);
     assert(body != invalid);
     const nms = self.str_ids(b1.names);
     const i_name = nms[0];
@@ -455,7 +458,8 @@ pub fn match_sum_conjunct(
     conj: NodeId,
     env: u32,
 ) error{OutOfMemory}!?struct { lo: i64, hi: i64 } {
-    assert(p_len >= 2 and p_len <= 64);
+    assert(p_len >= 2);
+    assert(p_len <= 64);
     assert(f_name != invalid);
     assert(conj != invalid);
     const o = switch (self.node(conj)) {
@@ -495,7 +499,8 @@ fn is_certified_sum_expr(
     f_name: StrId,
     env: u32,
 ) error{OutOfMemory}!bool {
-    assert(p_len >= 2 and p_len <= 64);
+    assert(p_len >= 2);
+    assert(p_len <= 64);
     assert(n != invalid);
     if (is_explicit_sum(self, n, p_len, f_name, env)) return true;
     const ap = switch (self.node(n)) {
@@ -519,7 +524,8 @@ fn is_explicit_sum(
     f_name: StrId,
     env: u32,
 ) bool {
-    assert(p_len >= 2 and p_len <= 64);
+    assert(p_len >= 2);
+    assert(p_len <= 64);
     assert(root != invalid);
     var stack: [64]NodeId = undefined;
     var sp: usize = 1;
