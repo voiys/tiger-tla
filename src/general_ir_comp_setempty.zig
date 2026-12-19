@@ -200,7 +200,9 @@ pub fn is_safe_small_set_elem(
                         return false;
                     }
                 }
-                if (self.resolve_var_id(id.name, id.module_alias, env_id) != null) return true;
+                if ((try self.resolve_var_id(id.name, id.module_alias, env_id)) != null) {
+                    return true;
+                }
                 const r = self.env.resolve_ref(
                     id.name,
                     id.module_alias,
@@ -353,7 +355,7 @@ pub fn try_compile_in_bin_set(self: *Compiler, ti: usize, set_node: NodeId, is_n
         self.env.cells.items.len == self.env.cells_frozen and
         self.env.scopes.items.len == self.env.scopes_frozen)
     {
-        const mi = MaskAnalyzer.analyze(self.env, u.node, u.env, false);
+        const mi = self.note_mask(MaskAnalyzer.analyze(self.env, u.node, u.env, false));
         if (mi.parallel_safe and mi.closed and mi.read_cur == 0 and mi.read_nxt == 0) {
             const mark = self.env.mark_scratch();
             defer self.env.restore_scratch_env(mark);

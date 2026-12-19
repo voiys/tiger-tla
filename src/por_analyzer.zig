@@ -53,6 +53,9 @@ pub const Analyzer = struct {
     closed: bool = true,
     has_enabled: bool = false,
     has_fallible_op: bool = false,
+    /// Set when a step that cannot return an error (shared `ScopeOps`) hit
+    /// `error.OutOfMemory`; `run` turns it into the error on the next step boundary.
+    oom_pending: bool = false,
 
     pub const bound_thunk = ScopeOps.bound_thunk;
     pub const is_bound = ScopeOps.is_bound;
@@ -110,10 +113,11 @@ pub const Analyzer = struct {
                 .pop_depth => a.depth -= 1,
                 .branch_next => a.step_branch_next(),
                 .branch_end => a.step_branch_end(),
-                .unchanged => a.step_unchanged(w.node, w.env),
-                .action => a.step_action(w.node, w.env),
+                .unchanged => try a.step_unchanged(w.node, w.env),
+                .action => try a.step_action(w.node, w.env),
                 .expr => try a.step_expr(w.node, w.env, w.primed),
             }
+            if (a.oom_pending) return error.OutOfMemory;
         }
         if (a.wsp > 0 or a.brsp > 0) a.closed = false;
         const all_vars: u64 = if (slots.n_vars == max_por_vars)

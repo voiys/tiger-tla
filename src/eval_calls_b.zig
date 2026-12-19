@@ -373,7 +373,11 @@ pub fn cache_usable(self: *const ModelEnv, c: Cell, lazy: bool) bool {
     return lazy or (tag != .lazy_fcn and tag != .filter_set);
 }
 
-pub fn is_small_const_interval_fcn(self: *ModelEnv, body: NodeId, env: u32) bool {
+pub fn is_small_const_interval_fcn(
+    self: *ModelEnv,
+    body: NodeId,
+    env: u32,
+) error{OutOfMemory}!bool {
     assert(body != invalid);
     assert(env < self.cells.items.len);
     const e = self.node(body);
@@ -381,7 +385,7 @@ pub fn is_small_const_interval_fcn(self: *ModelEnv, body: NodeId, env: u32) bool
     if (e.fcn_def.rec_name != invalid or e.fcn_def.bounds.len != 1) return false;
     const b = self.bound_at(e.fcn_def.bounds.start);
     if (b.is_tuple or b.names.len != 1 or b.set_node == invalid) return false;
-    const sv = self.eval_const_simple(b.set_node, env) orelse return false;
+    const sv = (try self.eval_const_simple(b.set_node, env)) orelse return false;
     if (self.pool.tag(sv) != .interval) return false;
     const sz = self.pool.known_size(sv);
     return sz >= 0 and sz <= 4096;
@@ -465,8 +469,8 @@ pub fn ev_def_call_no_over(
         if (try self.ev_def_call_const_ir(key, def.body, denv)) return;
     }
     var call_f = f;
-    if (!self.is_worker and f.lazy and self.is_small_const_interval_fcn(def.body, denv)) {
-        call_f.lazy = false;
+    if (!self.is_worker and f.lazy) {
+        if (try self.is_small_const_interval_fcn(def.body, denv)) call_f.lazy = false;
     }
     return self.push_body(call_f, def.body, denv, 102, d, scope);
 }

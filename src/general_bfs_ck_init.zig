@@ -4,6 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const eval = @import("eval.zig");
 const disk_store = @import("disk_store.zig");
+const eval_cold = @import("eval_cold.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
 const por = @import("por.zig");
@@ -524,11 +525,12 @@ pub fn extract_direct_perm_sets(
             continue;
         }
         if (e == .if_expr) {
-            const cond = env.eval_value(
+            const cond_r = env.eval_value(
                 .{ .name = root.name, .node = e.if_expr.cond, .env = cur.env },
                 null,
                 null,
-            ) catch return null;
+            );
+            const cond = (try eval_cold.or_oom(cond_r)) orelse return null;
             if (env.pool.tag(cond) != .bool_v) return null;
             const br = if (env.pool.bool_of(cond)) e.if_expr.then_br else e.if_expr.else_br;
             if (!push_sym_nodes_rev(&stack, &sp, &.{br}, cur.env)) return null;
@@ -549,12 +551,8 @@ pub fn extract_direct_perm_sets(
         }
         if (e == .apply) {
             const args = env.node_ids(e.apply.args);
-            const res = env.resolve_ref(
-                e.apply.op_name,
-                e.apply.module_alias,
-                cur.env,
-                args,
-            ) catch return null;
+            const res_r = env.resolve_ref(e.apply.op_name, e.apply.module_alias, cur.env, args);
+            const res = (try eval_cold.or_oom(res_r)) orelse return null;
             if (res.kind == .builtin and stdlib.table[res.builtin].info.id == .permutations) {
                 if (args.len != 1 or count_sets >= out.len) return null;
                 out[count_sets] = .{ .node = args[0], .env = cur.env };
@@ -563,7 +561,10 @@ pub fn extract_direct_perm_sets(
             }
         }
         if (e == .ident or e == .apply) {
-            const maybe = env.expand_goal(cur.node, cur.env) catch return null;
+            const maybe = env.expand_goal(cur.node, cur.env) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
             const exp = maybe orelse return null;
             if (!push_sym_nodes_rev(&stack, &sp, &.{exp.node}, exp.env)) return null;
             continue;

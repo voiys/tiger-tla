@@ -26,6 +26,6 @@ rule:
               kind: boolean
               regex: "^false$"
           - kind: block
-            regex: "^\\{\\s*(//[^\\n]*\\s*)*(_\\s*=\\s*[A-Za-z0-9_]+\\s*;\\s*)?(//[^\\n]*\\s*)*return\\s+false\\s*;\\s*(//[^\\n]*\\s*)*\\}$"
+            regex: "^\\{\\s*(//[^\\n]*\\s*)*(_\\s*=\\s*&?\\s*[A-Za-z0-9_]+\\s*;\\s*)?(//[^\\n]*\\s*)*return\\s+false\\s*;\\s*(//[^\\n]*\\s*)*\\}$"
     - not:
         matches: in-zig-test

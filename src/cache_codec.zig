@@ -103,6 +103,24 @@ fn put_opt_str(gpa: Allocator, out: *std.ArrayList(u8), s_opt: ?[]const u8) Erro
     assert(out.items.len >= 1);
 }
 
+/// Maps a `Cursor` read result to `null` for corrupt input and forwards `OutOfMemory`.
+fn soft(result: anytype) Error!?@typeInfo(@TypeOf(result)).error_union.payload {
+    assert(@typeInfo(@TypeOf(result)) == .error_union);
+    const payload = result catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.CorruptChunk,
+        error.BadMagic,
+        error.TruncatedStream,
+        error.CorruptData,
+        error.SignatureMismatch,
+        error.Unsupported,
+        error.IoError,
+        => return null,
+    };
+    assert(@typeInfo(@TypeOf(payload)) != .error_union);
+    return payload;
+}
+
 fn decode_opt_str(gpa: Allocator, cur: *disk_store.Cursor, out: *?[]const u8) Error!bool {
     assert(cur.pos <= cur.data.len);
     assert(out.* == null);
@@ -169,13 +187,13 @@ fn encode_stage1_meta(gpa: Allocator, out: *std.ArrayList(u8), e: *const Stage1E
     try disk_store.put_u32(gpa, out, e.auto_sym_elems);
 }
 
-fn decode_outdegree(cur: *disk_store.Cursor) ?types.OutdegreeStats {
+fn decode_outdegree(cur: *disk_store.Cursor) Error!?types.OutdegreeStats {
     assert(cur.pos <= cur.data.len);
     const od: types.OutdegreeStats = .{
-        .min = cur.read_u32() catch return null,
-        .avg = cur.read_u32() catch return null,
-        .p95 = cur.read_u32() catch return null,
-        .max = cur.read_u32() catch return null,
+        .min = (try soft(cur.read_u32())) orelse return null,
+        .avg = (try soft(cur.read_u32())) orelse return null,
+        .p95 = (try soft(cur.read_u32())) orelse return null,
+        .max = (try soft(cur.read_u32())) orelse return null,
     };
     if (od.min > od.max or od.avg > od.max or od.p95 > od.max) return null;
     assert(od.min <= od.max);
@@ -185,36 +203,36 @@ fn decode_outdegree(cur: *disk_store.Cursor) ?types.OutdegreeStats {
 fn decode_stage1_meta(cur: *disk_store.Cursor) Error!?Stage1Entry {
     assert(cur.pos == 0);
     assert(cur.data.len <= max_cache_file_bytes);
-    const st_raw = cur.read_u8() catch return null;
+    const st_raw = (try soft(cur.read_u8())) orelse return null;
     const status = std.enums.fromInt(types.CheckStatus, st_raw) orelse return null;
-    const flags = cur.read_u8() catch return null;
-    const eval_code_u32 = cur.read_u32() catch return null;
+    const flags = (try soft(cur.read_u8())) orelse return null;
+    const eval_code_u32 = (try soft(cur.read_u32())) orelse return null;
     if (eval_code_u32 > std.math.maxInt(u16)) return null;
     if (eval_code_u32 != 0 and status != .runtime_error) return null;
     const eval_nested = (flags & 1) != 0;
     if (eval_nested and eval_code_u32 == 0) return null;
-    const generated = cur.read_u64() catch return null;
-    const distinct = cur.read_u64() catch return null;
-    const queue = cur.read_u64() catch return null;
+    const generated = (try soft(cur.read_u64())) orelse return null;
+    const distinct = (try soft(cur.read_u64())) orelse return null;
+    const queue = (try soft(cur.read_u64())) orelse return null;
     if (generated > 0 and distinct > generated) return null;
-    const depth = cur.read_u32() catch return null;
-    const init_generated = cur.read_u64() catch return null;
-    const init_distinct = cur.read_u64() catch return null;
+    const depth = (try soft(cur.read_u32())) orelse return null;
+    const init_generated = (try soft(cur.read_u64())) orelse return null;
+    const init_distinct = (try soft(cur.read_u64())) orelse return null;
     if (init_generated > 0 and init_distinct > init_generated) return null;
-    const has_loop = cur.read_u8() catch return null;
+    const has_loop = (try soft(cur.read_u8())) orelse return null;
     if (has_loop > 1) return null;
     const loop_to: ?i64 = if (has_loop == 1) blk: {
-        const lt = cur.read_i64() catch return null;
+        const lt = (try soft(cur.read_i64())) orelse return null;
         if (lt < -1) return null;
         break :blk lt;
     } else null;
-    const outdegree = decode_outdegree(cur) orelse return null;
-    const por_comp = cur.read_u32() catch return null;
-    const por_inv = cur.read_u32() catch return null;
-    const por_commits = cur.read_u64() catch return null;
-    const sym_k = cur.read_u32() catch return null;
-    const sym_blocks = cur.read_u32() catch return null;
-    const sym_elems = cur.read_u32() catch return null;
+    const outdegree = (try decode_outdegree(cur)) orelse return null;
+    const por_comp = (try soft(cur.read_u32())) orelse return null;
+    const por_inv = (try soft(cur.read_u32())) orelse return null;
+    const por_commits = (try soft(cur.read_u64())) orelse return null;
+    const sym_k = (try soft(cur.read_u32())) orelse return null;
+    const sym_blocks = (try soft(cur.read_u32())) orelse return null;
+    const sym_elems = (try soft(cur.read_u32())) orelse return null;
     if (@max(por_comp, por_inv) > std.math.maxInt(u16)) return null;
     if (@max(sym_blocks, sym_elems) > std.math.maxInt(u16)) return null;
     return .{
@@ -250,7 +268,7 @@ pub fn decode_stage1_payload(gpa: Allocator, payload: []const u8) Error!?Stage1E
     var cur: disk_store.Cursor = .{ .data = payload };
     var entry = (try decode_stage1_meta(&cur)) orelse return null;
     assert(cur.pos <= cur.data.len);
-    const inv_slice = cur.take(32) catch return null;
+    const inv_slice = (try soft(cur.take(32))) orelse return null;
     @memcpy(&entry.invariants_hash, inv_slice);
     errdefer entry.deinit(gpa);
     if (!try decode_opt_str(gpa, &cur, &entry.violated_name) or
@@ -293,25 +311,25 @@ pub fn decode_stage2_payload(gpa: Allocator, payload: []const u8) Error!?Stage2E
     assert(payload.len <= max_cache_file_bytes);
     var cur: disk_store.Cursor = .{ .data = payload };
     const meta: Stage2Meta = .{
-        .generated = cur.read_u64() catch return null,
-        .distinct = cur.read_u64() catch return null,
-        .depth = cur.read_u32() catch return null,
-        .init_generated = cur.read_u64() catch return null,
-        .init_distinct = cur.read_u64() catch return null,
+        .generated = (try soft(cur.read_u64())) orelse return null,
+        .distinct = (try soft(cur.read_u64())) orelse return null,
+        .depth = (try soft(cur.read_u32())) orelse return null,
+        .init_generated = (try soft(cur.read_u64())) orelse return null,
+        .init_distinct = (try soft(cur.read_u64())) orelse return null,
         .outdegree = .{
-            .min = cur.read_u32() catch return null,
-            .avg = cur.read_u32() catch return null,
-            .p95 = cur.read_u32() catch return null,
-            .max = cur.read_u32() catch return null,
+            .min = (try soft(cur.read_u32())) orelse return null,
+            .avg = (try soft(cur.read_u32())) orelse return null,
+            .p95 = (try soft(cur.read_u32())) orelse return null,
+            .max = (try soft(cur.read_u32())) orelse return null,
         },
     };
-    const packed_kind = cur.read_u8() catch return null;
+    const packed_kind = (try soft(cur.read_u8())) orelse return null;
     if (cur.data.len - cur.pos < 32) return null;
     var layout_digest: Digest = undefined;
     @memcpy(&layout_digest, cur.data[cur.pos..][0..32]);
     cur.pos += 32;
-    const var_count = cur.read_u32() catch return null;
-    const state_count = cur.read_u32() catch return null;
+    const var_count = (try soft(cur.read_u32())) orelse return null;
+    const state_count = (try soft(cur.read_u32())) orelse return null;
     if (var_count > max_var_count or state_count > max_state_count) return null;
     const names = try gpa.alloc([]const u8, var_count);
     var filled: usize = 0;
@@ -321,7 +339,7 @@ pub fn decode_stage2_payload(gpa: Allocator, payload: []const u8) Error!?Stage2E
     }
     var i: usize = 0;
     while (i < var_count) : (i += 1) {
-        const sl = cur.read_bytes() catch {
+        const sl = (try soft(cur.read_bytes())) orelse {
             for (names[0..filled]) |s| gpa.free(s);
             gpa.free(names);
             return null;
@@ -351,7 +369,7 @@ fn decode_stage2_tail(
 ) Error!?Stage2Entry {
     assert(names.len == var_count);
     assert(cur.pos <= cur.data.len);
-    const has_depths = cur.read_u8() catch {
+    const has_depths = (try soft(cur.read_u8())) orelse {
         free_var_names(gpa, names);
         return null;
     };
@@ -365,13 +383,13 @@ fn decode_stage2_tail(
         try gpa.alloc(u32, 0);
     errdefer if (depths.len > 0) gpa.free(depths);
     for (depths) |*d| {
-        d.* = cur.read_u32() catch {
+        d.* = (try soft(cur.read_u32())) orelse {
             if (depths.len > 0) gpa.free(depths);
             free_var_names(gpa, names);
             return null;
         };
     }
-    const rlen = cur.read_u64() catch {
+    const rlen = (try soft(cur.read_u64())) orelse {
         if (depths.len > 0) gpa.free(depths);
         free_var_names(gpa, names);
         return null;

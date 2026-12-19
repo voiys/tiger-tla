@@ -520,10 +520,22 @@ pub fn prune_cache(
     }
     var total_bytes: u64 = 0;
     var iter = dir.iterate();
-    while (iter.next(io) catch null) |ent| {
+    while (iter.next(io) catch |err| switch (err) {
+        // `Reader.Error` has no OutOfMemory: an unreadable dir ends best-effort pruning.
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.SystemResources,
+        error.Unexpected,
+        error.Canceled,
+        => null,
+    }) |ent| {
         if (ent.kind != .file) continue;
         if (!std.mem.endsWith(u8, ent.name, ".tgrc")) continue;
-        const st = dir.statFile(io, ent.name, .{}) catch continue;
+        const st = dir.statFile(io, ent.name, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue, // raced with a concurrent delete
+            // `StatFileError` has no OutOfMemory: an unstat-able entry is never evicted.
+            else => continue,
+        };
         const gen = read_header_generation(io, dir, ent.name);
         try items.append(gpa, .{
             .name = try gpa.dupe(u8, ent.name),

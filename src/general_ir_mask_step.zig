@@ -120,6 +120,13 @@ pub fn mark_opaque(self: *MaskAnalyzer) void {
     self.info.has_partial = true;
 }
 
+/// Records `error.OutOfMemory` from an evaluator call in `info.oom`; other errors are ignored.
+pub fn note_oom(self: *MaskAnalyzer, err: eval.Error) void {
+    assert(self.wsp <= self.work.len);
+    assert(self.bsp <= self.bound.len);
+    if (err == error.OutOfMemory) self.info.oom = true;
+}
+
 pub fn step_unchanged(self: *MaskAnalyzer, n: NodeId, env: u32) void {
     assert(n != invalid);
     assert(env < self.env.cells.items.len);
@@ -131,13 +138,19 @@ pub fn step_unchanged(self: *MaskAnalyzer, n: NodeId, env: u32) void {
         return;
     }
     if (e == .ident) {
-        if (self.resolve_var(e.ident.name, e.ident.module_alias, env)) |vi| {
+        const vi_opt = self.resolve_var(e.ident.name, e.ident.module_alias, env) catch |err| {
+            self.note_oom(err);
+            self.mark_opaque();
+            return;
+        };
+        if (vi_opt) |vi| {
             self.record_read(vi, false);
             return;
         }
     }
     if ((e == .ident or e == .apply) and self.depth < max_inline_depth and self.bsp == 0) {
-        const exp = self.env.expand_goal(n, env) catch {
+        const exp = self.env.expand_goal(n, env) catch |err| {
+            self.note_oom(err);
             self.mark_opaque();
             return;
         };
@@ -242,7 +255,12 @@ pub fn step_action_op(
         },
         .cdot => self.mark_opaque(),
         .eq, .in_set, .subseteq => {
-            if (self.as_primed_var(args[0], env)) |vi| {
+            const vi_opt = self.as_primed_var(args[0], env) catch |err| {
+                self.note_oom(err);
+                self.mark_opaque();
+                return;
+            };
+            if (vi_opt) |vi| {
                 self.record_write(vi);
                 self.push_expr(args[1], env, false);
                 return;
@@ -267,7 +285,8 @@ pub fn try_expand_action_call(self: *MaskAnalyzer, n: NodeId, env: u32) bool {
     };
     if (alias == invalid and self.is_bound(name)) return false;
     const args = self.env.node_ids(args_r);
-    const res = self.env.resolve_ref(name, alias, env, args) catch {
+    const res = self.env.resolve_ref(name, alias, env, args) catch |err| {
+        self.note_oom(err);
         self.mark_opaque();
         return true;
     };
@@ -284,7 +303,8 @@ pub fn try_expand_action_call(self: *MaskAnalyzer, n: NodeId, env: u32) bool {
             return true;
         }
     }
-    const exp = self.env.expand_goal(n, env) catch {
+    const exp = self.env.expand_goal(n, env) catch |err| {
+        self.note_oom(err);
         self.mark_opaque();
         return true;
     };
@@ -464,5 +484,8 @@ pub fn bind_mask_let_insts(
         if (self.mod_binds_const_or_var(m, self.bound[0..self.bsp]) or
             self.mod_binds_const_or_var(m, names)) return null;
     }
-    return self.env.bind_let_insts(defs_r, insts_r, env) catch null;
+    return self.env.bind_let_insts(defs_r, insts_r, env) catch |err| {
+        self.note_oom(err);
+        return null;
+    };
 }

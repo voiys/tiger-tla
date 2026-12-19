@@ -336,7 +336,11 @@ fn step_union_if(
     ie: @FieldType(ast.Expr, "if_expr"),
 ) Err!void {
     assert(ie.cond < col.ctx.store.nodes.items.len);
-    if (col.ctx.eval_const(t.with(ie.cond)) catch null) |cv| {
+    const cond_v = col.ctx.eval_const(t.with(ie.cond)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => null,
+    };
+    if (cond_v) |cv| {
         if (col.ctx.env.pool.tag(cv) == .bool_v) {
             const br = if (col.ctx.env.pool.get(cv).i != 0) ie.then_br else ie.else_br;
             try work.append(col.ctx.gpa, .{ .term = t.with(br), .supers = task.supers });

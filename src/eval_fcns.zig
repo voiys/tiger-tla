@@ -256,7 +256,7 @@ pub const PrunePlan = struct {
     prune: value.IntPrune = .{},
 };
 
-pub fn eval_const_simple(self: *ModelEnv, root: NodeId, env: u32) ?ValueId {
+pub fn eval_const_simple(self: *ModelEnv, root: NodeId, env: u32) error{OutOfMemory}!?ValueId {
     assert(root != invalid);
     assert(env < self.cells.items.len);
     const err_len = self.pool.err_msg.items.len;
@@ -280,17 +280,17 @@ pub fn eval_const_simple(self: *ModelEnv, root: NodeId, env: u32) ?ValueId {
             .int_lit => |x| {
                 if (x < value.tlc_int_min or x > value.tlc_int_max) return null;
                 wsp -= 1;
-                vals[vsp] = self.pool.mk_int(x) catch return null;
+                vals[vsp] = (try eval_cold.or_oom(self.pool.mk_int(x))) orelse return null;
                 vsp += 1;
             },
             .str_lit => |s| {
                 wsp -= 1;
-                vals[vsp] = self.pool.mk_str(s) catch return null;
+                vals[vsp] = (try eval_cold.or_oom(self.pool.mk_str(s))) orelse return null;
                 vsp += 1;
             },
             .ident => |id| {
                 if (id.module_alias != invalid) return null;
-                const v = self.const_ident_val(id.name, env) orelse return null;
+                const v = (try self.const_ident_val(id.name, env)) orelse return null;
                 wsp -= 1;
                 vals[vsp] = v;
                 vsp += 1;
@@ -298,7 +298,7 @@ pub fn eval_const_simple(self: *ModelEnv, root: NodeId, env: u32) ?ValueId {
             .op => |o| {
                 const args = self.node_ids(o.args);
                 const stepped = self.step_const_op(o.kind, args, &work, &wsp, &vals, &vsp);
-                if (!(stepped catch return null)) return null;
+                if (!((try eval_cold.or_oom(stepped)) orelse return null)) return null;
             },
             else => return null,
         }
@@ -307,14 +307,15 @@ pub fn eval_const_simple(self: *ModelEnv, root: NodeId, env: u32) ?ValueId {
     return vals[0];
 }
 
-pub fn const_ident_val(self: *ModelEnv, name: StrId, env: u32) ?ValueId {
+pub fn const_ident_val(self: *ModelEnv, name: StrId, env: u32) error{OutOfMemory}!?ValueId {
     assert(name != invalid);
     assert(env < self.cells.items.len);
     if (self.lookup_local(env, name)) |ci| {
         const cell = self.cells.items[ci];
         return if (cell.kind == .val) cell.a else null;
     }
-    const res = self.resolve_ref(name, invalid, env, &.{}) catch return null;
+    const res_r = eval_cold.or_oom(self.resolve_ref(name, invalid, env, &.{}));
+    const res = (try res_r) orelse return null;
     return switch (res.kind) {
         .value => res.node,
         .sym => switch (res.sym.kind) {

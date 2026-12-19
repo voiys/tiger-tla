@@ -121,6 +121,8 @@ pub const Compiler = struct {
     max_unit_local: u16 = 0,
     inline_depth: u8 = 0,
     aborted: bool = false,
+    /// Sticky: an analysis helper that cannot widen hit `error.OutOfMemory`; `emit` raises it.
+    oom: bool = false,
     assigned_mask: u64 = 0,
     all_assigned: bool = true,
     allow_nxt_reads: bool = false,
@@ -181,6 +183,8 @@ pub const Compiler = struct {
     pub const try_refine_head_field = ir_comp_emit.try_refine_head_field;
     pub const match_head_field_eq = ir_comp_emit.match_head_field_eq;
     pub const resolve_var_id = ir_comp_emit.resolve_var_id;
+    pub const resolve_ref_or_flag = ir_comp_emit.resolve_ref_or_flag;
+    pub const note_mask = ir_comp_emit.note_mask;
     pub const expand_frozen_goal = ir_comp_emit.expand_frozen_goal;
     pub const compile_guard_prefix = ir_comp_emit.compile_guard_prefix;
     pub const clear_unit_scratch = ir_comp_emit.clear_unit_scratch;

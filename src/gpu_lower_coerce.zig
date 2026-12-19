@@ -555,7 +555,7 @@ pub fn project_comp_at(
     for (0..16) |_| {
         cur = try self.ctx.expand(cur);
         if (try self.resolve_place_at(cur, primed)) |pl| {
-            const sub = self.sub_place_for_key(pl, key, is_rec) orelse return null;
+            const sub = (try self.sub_place_for_key(pl, key, is_rec)) orelse return null;
             return .{ .term = cur, .primed = primed, .place = sub };
         }
         const n = self.ctx.expr(cur);
@@ -613,7 +613,7 @@ pub fn match_except_key(
         if (hit) {
             const base_pl = try self.resolve_place_at(cur.with(ex.base), primed);
             const at_pl: ?Place = if (base_pl) |bp|
-                self.sub_place_for_key(bp, key, is_rec)
+                try self.sub_place_for_key(bp, key, is_rec)
             else
                 null;
             return .{ .term = cur.with(upds[ui].value), .primed = primed, .at_pl = at_pl };
@@ -622,13 +622,17 @@ pub fn match_except_key(
     return null;
 }
 
-pub fn sub_place_for_key(self: *const ExtCompiler, base: Place, key: Id, is_rec: bool) ?Place {
+pub fn sub_place_for_key(self: *const ExtCompiler, base: Place, key: Id, is_rec: bool) Err!?Place {
     assert(base.dom < self.pool.nodes.items.len);
     assert(key != none);
     const node = self.pool.nodes.items[base.dom];
     if (!is_rec and node.kind == .function) {
         const f = node.kind.function;
-        const ki = (self.ctx.find_val(f.keys, key) catch return null) orelse return null;
+        const found = self.ctx.find_val(f.keys, key) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return null,
+        };
+        const ki = found orelse return null;
         return .{
             .dom = f.elem,
             .off = base.off + @as(u16, @intCast(ki)) * f.elem_bits,

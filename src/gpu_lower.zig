@@ -324,6 +324,7 @@ pub const ExtCompiler = struct {
     pub const finalize_inferred_hint = setmap_mod.finalize_inferred_hint;
     pub const infer_if_hint = setmap_mod.infer_if_hint;
     pub const peek_expr_kind = setmap_mod.peek_expr_kind;
+    pub const peek_kind_or_null = setmap_mod.peek_kind_or_null;
 
     // gpu_lower_dyn.zig
     pub const make_dyn_rec_state = dyn_mod.make_dyn_rec_state;

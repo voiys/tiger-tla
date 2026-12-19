@@ -121,7 +121,10 @@ pub const DomPool = struct {
             if (de.i > hi) return 0;
             return null;
         }
-        const es = ctx.enumerate_set(dom_v, 65) catch return null;
+        const es = ctx.enumerate_set(dom_v, 65) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return null,
+        };
         if (es.len == 0) return 0;
         const r = range_of_ints(p, es) orelse return null;
         assert(r.lo <= r.hi);

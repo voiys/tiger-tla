@@ -1,0 +1,122 @@
+id: zig-no-oom-swallow-catch-return-null
+valid:
+  - |
+    fn f() ?u32 {
+        return std.fmt.parseInt(u32, s, 10) catch return null;
+    }
+  - |
+    fn f() ?u32 {
+        return std.fmt.parseUnsigned(u32, s, 10) catch { return null; };
+    }
+  - |
+    fn f() ?u8 {
+        const d = std.fmt.charToDigit(c, 10) catch return none;
+        _ = d;
+    }
+  - |
+    fn f() ?[]u8 {
+        const w = std.fmt.bufPrint(&buf, "{d}", .{x}) catch |_| return null;
+        _ = w;
+    }
+  - |
+    fn f() ?u32 {
+        return std.math.add(u32, a, b) catch return null;
+    }
+  - |
+    fn f() ?u32 {
+        return std.math.sub(u32, a, b) catch |e| { _ = e; return null; };
+    }
+  - |
+    fn f() !?u32 {
+        const v = list.append(a, x) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = std.math.add(u32, a, b) catch |err| switch (err) {
+            error.Overflow => return null,
+        };
+        _ = v;
+    }
+  - |
+    fn f() !?u32 {
+        const v = try work();
+        _ = v;
+    }
+  - |
+    test "tests may use catch return null" {
+        const v = work() catch return null;
+        _ = v;
+    }
+invalid:
+  - |
+    fn f() ?u32 {
+        const v = work() catch return null;
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = work() catch return none;
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = work() catch { return null; };
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = work() catch { return none; };
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = work() catch |e| { _ = e; return null; };
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = work() catch |e| { _ = &e; return null; };
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = work() catch |e| { _ = e; return none; };
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = work() catch |e| { _ = &e; return none; };
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = work() catch {
+            // comment
+            return null;
+        };
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = work() catch |e| {
+            // why
+            _ = &e;
+            // still why
+            return none; // trailing
+        };
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = pool.alloc(a) catch return null;
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        const v = other.parseInt(s) catch return null;
+        _ = v;
+    }

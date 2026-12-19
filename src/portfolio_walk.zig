@@ -22,6 +22,7 @@ const check_step_preds = pk.check_step_preds;
 const state_admissible = pk.state_admissible;
 const verify_and_build_result = pk.verify_and_build_result;
 const promote_row = pk.promote_row;
+const promote_row_soft = pk.promote_row_soft;
 const frontier_ring_cap: usize = 32;
 
 const FrontierSeed = struct {
@@ -120,7 +121,7 @@ pub const WalkHunter = struct {
                 return try self.publish_hit(r, -1, hit);
             }
             if (!try state_admissible(self.env, null, r)) continue;
-            promote_row(self.gpa, self.env, &self.starts, r) catch continue;
+            try promote_row_soft(self.gpa, self.env, &self.starts, r);
         }
         return false;
     }

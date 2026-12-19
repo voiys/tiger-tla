@@ -93,7 +93,7 @@ const Oom = error{OutOfMemory};
 pub fn is_key_in_var_domain(self: anytype, arg: NodeId, env: u32, key_set: ValueId) Oom!bool {
     assert(arg != invalid);
     assert(key_set != none);
-    if (self.eval_const_key(arg, env)) |kv| {
+    if (try self.eval_const_key(arg, env)) |kv| {
         return set_contains_val(&self.env.pool, key_set, kv);
     }
     const bdom = self.bound_arg_domain(arg, env);
@@ -112,7 +112,7 @@ pub fn is_fcn_apply_total(
     if (args.len != 1) return false;
     const fn_expr = self.env.node(fcn);
     if (fn_expr == .ident) {
-        if (self.resolve_var(fn_expr.ident.name, fn_expr.ident.module_alias, env)) |vi| {
+        if (try self.resolve_var(fn_expr.ident.name, fn_expr.ident.module_alias, env)) |vi| {
             const vd = self.var_domains[vi];
             if (vd.kind != .fcn_set or vd.keys == none) return false;
             return self.is_key_in_var_domain(args[0], env, vd.keys);
@@ -123,7 +123,7 @@ pub fn is_fcn_apply_total(
     } else if (self.expr_uses_bound(fcn)) {
         return false;
     }
-    const cdom = eval_fcn_const_domain(self.env, fcn, env) orelse return false;
+    const cdom = (try eval_fcn_const_domain(self.env, fcn, env)) orelse return false;
     if (cdom.kind != .fcn_set or cdom.keys == none) return false;
     return self.is_key_in_var_domain(args[0], env, cdom.keys);
 }
@@ -140,7 +140,7 @@ pub fn is_field_access_total(
         return if (e == error.OutOfMemory) error.OutOfMemory else false;
     const rec_expr = self.env.node(rec);
     if (rec_expr == .ident) {
-        if (self.resolve_var(rec_expr.ident.name, rec_expr.ident.module_alias, env)) |vi| {
+        if (try self.resolve_var(rec_expr.ident.name, rec_expr.ident.module_alias, env)) |vi| {
             const vd = self.var_domains[vi];
             if (vd.kind != .rec_fields or vd.keys == none) return false;
             return set_contains_val(&self.env.pool, vd.keys, kv);
@@ -151,7 +151,7 @@ pub fn is_field_access_total(
     } else if (self.expr_uses_bound(rec)) {
         return false;
     }
-    const cdom = eval_fcn_const_domain(self.env, rec, env) orelse return false;
+    const cdom = (try eval_fcn_const_domain(self.env, rec, env)) orelse return false;
     if (cdom.kind != .rec_fields or cdom.keys == none) return false;
     return set_contains_val(&self.env.pool, cdom.keys, kv);
 }
@@ -166,7 +166,7 @@ pub fn step_fcn_apply(
     assert(fcn != invalid);
     assert(env < self.env.cells.items.len);
     if (!try self.is_fcn_apply_total(fcn, args, env)) self.has_fallible_op = true;
-    if (args.len == 1 and self.step_var_key_read(fcn, args[0], env, primed)) return;
+    if (args.len == 1 and try self.step_var_key_read(fcn, args[0], env, primed)) return;
     self.push(.{ .kind = .expr, .node = fcn, .env = env, .primed = primed });
     for (args) |arg| self.push(.{ .kind = .expr, .node = arg, .env = env, .primed = primed });
 }
@@ -179,15 +179,14 @@ pub fn step_var_key_read(
     arg: NodeId,
     env: u32,
     primed: bool,
-) bool {
+) Oom!bool {
     assert(fcn != invalid);
     assert(env < self.env.cells.items.len);
     const fn_expr = self.env.node(fcn);
     if (fn_expr != .ident) return false;
-    const vi = self.resolve_var(fn_expr.ident.name, fn_expr.ident.module_alias, env) orelse {
-        return false;
-    };
-    if (self.eval_const_key(arg, env)) |kv| {
+    const rv = try self.resolve_var(fn_expr.ident.name, fn_expr.ident.module_alias, env);
+    const vi = rv orelse return false;
+    if (try self.eval_const_key(arg, env)) |kv| {
         self.read_key_slot(vi, kv, primed);
         return true;
     }
@@ -208,10 +207,13 @@ pub fn step_field_access(
     if (!try self.is_field_access_total(rec, field, env)) self.has_fallible_op = true;
     const rec_expr = self.env.node(rec);
     if (rec_expr == .ident) {
-        if (self.resolve_var(rec_expr.ident.name, rec_expr.ident.module_alias, env)) |vi| {
-            const kv = self.env.pool.mk_str(field) catch {
-                self.mark_var_read(vi, primed);
-                return;
+        if (try self.resolve_var(rec_expr.ident.name, rec_expr.ident.module_alias, env)) |vi| {
+            const kv = self.env.pool.mk_str(field) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => {
+                    self.mark_var_read(vi, primed);
+                    return;
+                },
             };
             self.read_key_slot(vi, kv, primed);
             return;
@@ -302,7 +304,11 @@ pub fn bound_dom_for_node(
     assert(self.bsp <= self.bound.len);
     if (b.is_tuple or b.set_node == invalid or self.expr_uses_bound(b.set_node)) return none;
     if (node_mentions_any_name(self.env, b.set_node, prior_names)) return none;
-    return eval_const_set(self.env, b.set_node, env) orelse none;
+    const set_v = eval_const_set(self.env, b.set_node, env) catch {
+        self.oom_pending = true;
+        return none;
+    };
+    return set_v orelse none;
 }
 
 pub fn step_ref(
@@ -322,7 +328,8 @@ pub fn step_ref(
             return;
         }
     }
-    const res = self.env.resolve_ref(name, alias, env, args) catch {
+    const res = self.env.resolve_ref(name, alias, env, args) catch |err| {
+        if (err == error.OutOfMemory) self.oom_pending = true;
         self.closed = false;
         return;
     };
@@ -454,7 +461,7 @@ pub fn step_def_sym(self: anytype, d: DefId, scope: u32, primed: bool) void {
     self.push(.{ .kind = .expr, .node = def.body, .env = denv, .primed = primed });
 }
 
-pub fn eval_const_key(self: anytype, root: NodeId, root_env: u32) ?ValueId {
+pub fn eval_const_key(self: anytype, root: NodeId, root_env: u32) Oom!?ValueId {
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
     var node = root;
@@ -464,8 +471,10 @@ pub fn eval_const_key(self: anytype, root: NodeId, root_env: u32) ?ValueId {
         const e = self.env.node(node);
         if (e != .ident or e.ident.module_alias != invalid) break;
         if (self.is_bound(e.ident.name)) return null;
-        const res = self.env.resolve_ref(e.ident.name, invalid, cur_env, &.{}) catch {
-            return null;
+        const rr = self.env.resolve_ref(e.ident.name, invalid, cur_env, &.{});
+        const res = rr catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
         };
         if (res.kind == .local) {
             const cell = self.env.cells.items[res.cell];
@@ -480,7 +489,7 @@ pub fn eval_const_key(self: anytype, root: NodeId, root_env: u32) ?ValueId {
         break;
     }
     if (self.expr_uses_bound(node)) return null;
-    return self.env.eval_const_simple(node, cur_env);
+    return try self.env.eval_const_simple(node, cur_env);
 }
 
 pub fn expr_uses_bound(self: anytype, root: NodeId) bool {

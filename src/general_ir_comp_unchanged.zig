@@ -61,7 +61,7 @@ pub fn compile_expr_enabled(
         self.aborted = true;
         return;
     }
-    const mi = MaskAnalyzer.analyze(self.env, args[0], t.env, true);
+    const mi = self.note_mask(MaskAnalyzer.analyze(self.env, args[0], t.env, true));
     if (!mi.parallel_safe) {
         self.aborted = true;
         return;
@@ -139,7 +139,7 @@ pub fn try_compile_set_enum_subseteq(
 
 const UnchSub = struct { node: NodeId, env: u32, bl: u16 };
 
-pub fn unwrap_unch_sub(self: *const Compiler, n0: NodeId, env0: u32, bl0: u16) UnchSub {
+pub fn unwrap_unch_sub(self: *Compiler, n0: NodeId, env0: u32, bl0: u16) UnchSub {
     assert(n0 != invalid);
     assert(env0 < self.env.cells.items.len);
     var cur: UnchSub = .{ .node = n0, .env = env0, .bl = bl0 };
@@ -155,7 +155,7 @@ pub fn unwrap_unch_sub(self: *const Compiler, n0: NodeId, env0: u32, bl0: u16) U
                         continue;
                     }
                 }
-                const res = self.env.resolve_ref(id.name, id.module_alias, cur.env, &.{}) catch
+                const res = self.resolve_ref_or_flag(id.name, id.module_alias, cur.env, &.{}) orelse
                     break;
                 if (res.kind == .expr) {
                     cur = .{ .node = res.node, .env = res.env, .bl = 0 };
@@ -475,7 +475,7 @@ const DefBody = struct { body: NodeId, scope: u32 };
 
 /// Resolves identifier node `u` to the body of the pure, non-recursive, uncached nullary
 /// definition it names (following operator overrides), else null.
-pub fn resolve_nullary_def_body(self: *const Compiler, u: SetFilterRef) ?DefBody {
+pub fn resolve_nullary_def_body(self: *Compiler, u: SetFilterRef) ?DefBody {
     assert(u.node != invalid);
     assert(u.env < self.env.cells.items.len);
     assert(u.bl <= self.binds.items.len);
@@ -483,7 +483,8 @@ pub fn resolve_nullary_def_body(self: *const Compiler, u: SetFilterRef) ?DefBody
         .ident => |i| i,
         else => return null,
     };
-    const res = self.env.resolve_ref(id.name, id.module_alias, u.env, &.{}) catch return null;
+    const res = self.resolve_ref_or_flag(id.name, id.module_alias, u.env, &.{}) orelse
+        return null;
     if (res.kind != .sym or res.sym.kind != .def) return null;
     const ov_res = self.resolve_pure_def_override(res.sym.id, res.scope) orelse return null;
     const d = ov_res.d;
@@ -558,7 +559,7 @@ const ExceptEqMatch = struct {
 };
 
 pub fn match_except1_rhs(
-    self: *const Compiler,
+    self: *Compiler,
     val: NodeId,
     env: u32,
     bl: u16,
@@ -597,7 +598,7 @@ pub fn match_except1_rhs(
 }
 
 pub fn match_single_except1(
-    self: *const Compiler,
+    self: *Compiler,
     ex: anytype,
     env: u32,
     bl: u16,

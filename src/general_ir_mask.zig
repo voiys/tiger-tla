@@ -21,6 +21,8 @@ pub const MaskInfo = struct {
     parallel_safe: bool = true,
     has_partial: bool = false,
     has_arith: bool = false,
+    /// An evaluator call hit `error.OutOfMemory`; the other fields are only conservative.
+    oom: bool = false,
 };
 
 const MaskWorkKind = enum(u8) {
@@ -70,6 +72,7 @@ pub const MaskAnalyzer = struct {
     pub const step_single_bound = por.ScopeOps.step_single_bound;
     pub const push = ir_mask_step.push;
     pub const mark_opaque = ir_mask_step.mark_opaque;
+    pub const note_oom = ir_mask_step.note_oom;
     pub const step_unchanged = ir_mask_step.step_unchanged;
     pub const step_action = ir_mask_step.step_action;
     pub const push_expr = ir_mask_step.push_expr;

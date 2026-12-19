@@ -56,7 +56,32 @@ fn interval_bounds(e: value.Entry) struct { lo: i64, hi: i64 } {
     return .{ .lo = e.i, .hi = @bitCast(hb) };
 }
 
-pub fn eval_const_set(env: *ModelEnv, root: NodeId, root_env: u32) ?ValueId {
+/// Maps an evaluator result to `null` on `EvalFailed`; `OutOfMemory` always propagates.
+pub fn soft_val(pool: *const value.ValuePool, r: value.Error!ValueId) error{OutOfMemory}!?ValueId {
+    assert(pool.consistent());
+    const v = r catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
+    assert(v != none);
+    return v;
+}
+
+/// `expand_goal` that maps `EvalFailed` to `null`; `OutOfMemory` always propagates.
+pub fn expand_goal_soft(
+    env: *ModelEnv,
+    n: NodeId,
+    env_id: u32,
+) error{OutOfMemory}!?ModelEnv.Expansion {
+    assert(n != invalid);
+    assert(env_id < env.cells.items.len);
+    return env.expand_goal(n, env_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
+}
+
+pub fn eval_const_set(env: *ModelEnv, root: NodeId, root_env: u32) error{OutOfMemory}!?ValueId {
     assert(root != invalid);
     assert(root_env < env.cells.items.len);
     const err_len = env.pool.err_msg.items.len;
@@ -65,7 +90,7 @@ pub fn eval_const_set(env: *ModelEnv, root: NodeId, root_env: u32) ?ValueId {
     var ce = root_env;
     var hop: u8 = 0;
     while (hop < max_inline_depth) : (hop += 1) {
-        if (env.eval_const_simple(cur, ce)) |v| {
+        if (try env.eval_const_simple(cur, ce)) |v| {
             return if (env.pool.is_set(v) and env.pool.get(v).fin) v else null;
         }
         const e = env.node(cur);
@@ -74,31 +99,38 @@ pub fn eval_const_set(env: *ModelEnv, root: NodeId, root_env: u32) ?ValueId {
             if (args.len > 64) return null;
             var vals: [64]ValueId = undefined;
             for (args, 0..) |arg, idx| {
-                vals[idx] = env.eval_const_simple(arg, ce) orelse return null;
+                vals[idx] = (try env.eval_const_simple(arg, ce)) orelse return null;
             }
-            return env.pool.mk_set(vals[0..args.len]) catch null;
+            return try soft_val(&env.pool, env.pool.mk_set(vals[0..args.len]));
         }
-        const ex = (env.expand_goal(cur, ce) catch return null) orelse return null;
+        const ex = (try expand_goal_soft(env, cur, ce)) orelse return null;
         cur = ex.node;
         ce = ex.env;
     }
     return null;
 }
 
-fn record_fields_domain(env: *ModelEnv, fields_r: ast.RangeSlice) ?VarDomain {
+fn record_fields_domain(
+    env: *ModelEnv,
+    fields_r: ast.RangeSlice,
+) error{OutOfMemory}!?VarDomain {
     assert(env.frozen);
     assert(env.pool.consistent());
     const fds = AstStore.get_slice(ast.FieldNode, &env.store.field_nodes, fields_r);
     if (fds.len == 0 or fds.len > 64) return null;
     var strs: [64]ValueId = undefined;
     for (fds, 0..) |fd, i| {
-        strs[i] = env.pool.mk_str(fd.name) catch return null;
+        strs[i] = (try soft_val(&env.pool, env.pool.mk_str(fd.name))) orelse return null;
     }
-    const set_v = env.pool.mk_set(strs[0..fds.len]) catch return null;
+    const set_v = (try soft_val(&env.pool, env.pool.mk_set(strs[0..fds.len]))) orelse return null;
     return .{ .kind = .rec_fields, .keys = set_v };
 }
 
-pub fn eval_fcn_const_domain(env: *ModelEnv, root: NodeId, root_env: u32) ?VarDomain {
+pub fn eval_fcn_const_domain(
+    env: *ModelEnv,
+    root: NodeId,
+    root_env: u32,
+) error{OutOfMemory}!?VarDomain {
     assert(root != invalid);
     assert(root_env < env.cells.items.len);
     const err_len = env.pool.err_msg.items.len;
@@ -111,21 +143,23 @@ pub fn eval_fcn_const_domain(env: *ModelEnv, root: NodeId, root_env: u32) ?VarDo
             .op => |o| if (o.kind == .tuple) {
                 const args = env.node_ids(o.args);
                 if (args.len == 0) return .{ .kind = .fcn_set, .keys = env.pool.empty_set };
-                const iv = env.pool.mk_interval(1, @intCast(args.len)) catch return null;
+                const ivr = env.pool.mk_interval(1, @intCast(args.len));
+                const iv = (try soft_val(&env.pool, ivr)) orelse return null;
                 return .{ .kind = .fcn_set, .keys = iv };
             },
             .fcn_def => |fd| {
                 const bs = AstStore.get_slice(ast.Bound, &env.store.bounds, fd.bounds);
                 if (bs.len != 1 or bs[0].is_tuple or bs[0].set_node == invalid) return null;
-                const d = eval_const_set(env, bs[0].set_node, ce) orelse return null;
+                const d = (try eval_const_set(env, bs[0].set_node, ce)) orelse return null;
                 return .{ .kind = .fcn_set, .keys = d };
             },
-            .record => |r| return record_fields_domain(env, r),
+            .record => |r| return try record_fields_domain(env, r),
             .ident, .apply => {
-                if (env.eval_const_simple(cur, ce)) |v| {
+                if (try env.eval_const_simple(cur, ce)) |v| {
                     const tag = env.pool.tag(v);
                     if (tag == .tuple or tag == .fcn or tag == .record) {
-                        const dv = env.pool.domain(v) catch return null;
+                        const dv = (try soft_val(&env.pool, env.pool.domain(v))) orelse
+                            return null;
                         return .{
                             .kind = if (tag == .record) .rec_fields else .fcn_set,
                             .keys = dv,
@@ -133,7 +167,7 @@ pub fn eval_fcn_const_domain(env: *ModelEnv, root: NodeId, root_env: u32) ?VarDo
                     }
                     return null;
                 }
-                const ex = (env.expand_goal(cur, ce) catch return null) orelse return null;
+                const ex = (try expand_goal_soft(env, cur, ce)) orelse return null;
                 cur = ex.node;
                 ce = ex.env;
                 continue;
@@ -201,7 +235,11 @@ pub fn domains_equal(pool: *value.ValuePool, a: VarDomain, b: VarDomain) error{O
         if (e == error.OutOfMemory) return error.OutOfMemory else false;
 }
 
-pub fn resolve_var_no_bound(env: *ModelEnv, node: NodeId, cur_env: u32) ?u32 {
+pub fn resolve_var_no_bound(
+    env: *ModelEnv,
+    node: NodeId,
+    cur_env: u32,
+) error{OutOfMemory}!?u32 {
     assert(node != invalid);
     assert(cur_env < env.cells.items.len);
     var cur_node = node;
@@ -210,8 +248,11 @@ pub fn resolve_var_no_bound(env: *ModelEnv, node: NodeId, cur_env: u32) ?u32 {
     while (hop < max_inline_depth) : (hop += 1) {
         const e = env.node(cur_node);
         if (e != .ident) return null;
-        const res = env.resolve_ref(e.ident.name, e.ident.module_alias, ce, &.{}) catch
-            return null;
+        const res = env.resolve_ref(e.ident.name, e.ident.module_alias, ce, &.{}) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
         if (res.kind == .sym and res.sym.kind == .variable) {
             return env.var_index.get(res.name);
         }
@@ -225,15 +266,23 @@ pub fn resolve_var_no_bound(env: *ModelEnv, node: NodeId, cur_env: u32) ?u32 {
     return null;
 }
 
-pub fn as_primed_var_no_bound(env: *ModelEnv, node: NodeId, cur_env: u32) ?u32 {
+pub fn as_primed_var_no_bound(
+    env: *ModelEnv,
+    node: NodeId,
+    cur_env: u32,
+) error{OutOfMemory}!?u32 {
     assert(node != invalid);
     assert(cur_env < env.cells.items.len);
     const e = env.node(node);
     if (e != .op or e.op.kind != .prime) return null;
-    return resolve_var_no_bound(env, env.node_ids(e.op.args)[0], cur_env);
+    return try resolve_var_no_bound(env, env.node_ids(e.op.args)[0], cur_env);
 }
 
-pub fn set_expr_member_domain(env: *ModelEnv, node: NodeId, cur_env: u32) ?VarDomain {
+pub fn set_expr_member_domain(
+    env: *ModelEnv,
+    node: NodeId,
+    cur_env: u32,
+) error{OutOfMemory}!?VarDomain {
     assert(node != invalid);
     assert(cur_env < env.cells.items.len);
     var cur = node;
@@ -243,12 +292,12 @@ pub fn set_expr_member_domain(env: *ModelEnv, node: NodeId, cur_env: u32) ?VarDo
         switch (env.node(cur)) {
             .op => |o| if (o.kind == .fcn_set) {
                 const args = env.node_ids(o.args);
-                const d = eval_const_set(env, args[0], ce) orelse return null;
+                const d = (try eval_const_set(env, args[0], ce)) orelse return null;
                 return .{ .kind = .fcn_set, .keys = d };
             },
-            .record_set => |r| return record_fields_domain(env, r),
+            .record_set => |r| return try record_fields_domain(env, r),
             .ident, .apply => {
-                const ex = (env.expand_goal(cur, ce) catch return null) orelse return null;
+                const ex = (try expand_goal_soft(env, cur, ce)) orelse return null;
                 cur = ex.node;
                 ce = ex.env;
                 continue;
@@ -290,18 +339,18 @@ fn infer_init_constraint(
     assert(cur_env < env.cells.items.len);
     assert(args.len == 2);
     if (kind == .eq) {
-        if (resolve_var_no_bound(env, args[0], cur_env)) |vi| {
-            if (eval_fcn_const_domain(env, args[1], cur_env)) |d| {
+        if (try resolve_var_no_bound(env, args[0], cur_env)) |vi| {
+            if (try eval_fcn_const_domain(env, args[1], cur_env)) |d| {
                 try merge_init_domain(doms, conflicted, &env.pool, vi, d);
             }
-        } else if (resolve_var_no_bound(env, args[1], cur_env)) |vi| {
-            if (eval_fcn_const_domain(env, args[0], cur_env)) |d| {
+        } else if (try resolve_var_no_bound(env, args[1], cur_env)) |vi| {
+            if (try eval_fcn_const_domain(env, args[0], cur_env)) |d| {
                 try merge_init_domain(doms, conflicted, &env.pool, vi, d);
             }
         }
     } else if (kind == .in_set) {
-        if (resolve_var_no_bound(env, args[0], cur_env)) |vi| {
-            if (set_expr_member_domain(env, args[1], cur_env)) |d| {
+        if (try resolve_var_no_bound(env, args[0], cur_env)) |vi| {
+            if (try set_expr_member_domain(env, args[1], cur_env)) |d| {
                 try merge_init_domain(doms, conflicted, &env.pool, vi, d);
             }
         }
@@ -330,7 +379,7 @@ pub fn infer_init_domains(env: *ModelEnv) error{OutOfMemory}![max_por_vars]VarDo
                 wsp += 1;
             },
             .ident, .apply => if (item.depth < max_inline_depth and wsp < work.len) {
-                if (env.expand_goal(item.node, item.env) catch null) |ex| {
+                if (try expand_goal_soft(env, item.node, item.env)) |ex| {
                     work[wsp] = .{ .node = ex.node, .env = ex.env, .depth = item.depth + 1 };
                     wsp += 1;
                 }

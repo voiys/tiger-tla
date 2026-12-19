@@ -622,7 +622,10 @@ test "gpu_sim: PaxosCommit and MCLamportMutex full state-space parity" {
         },
     };
     for (targets) |tgt| {
-        std.Io.Dir.cwd().access(io, tgt.path, .{}) catch continue;
+        std.Io.Dir.cwd().access(io, tgt.path, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
         var loaded: gpu_ir.LoadedEnv = undefined;
         try loaded.load_file(gpa, io, tgt.path, null, &.{});
         defer loaded.deinit(gpa);

@@ -453,7 +453,13 @@ pub fn trim_enabled_dead_tail(self: *Compiler, eff: []const NodeId, t: Task) []c
     var is_tail: [16]bool = @splat(false);
     var all_read_nxt: u64 = 0;
     for (eff, 0..) |a, i| {
-        const mi = MaskAnalyzer.analyze_with_bounds(self.env, a, t.env, true, bnames[0..nb]);
+        const mi = self.note_mask(MaskAnalyzer.analyze_with_bounds(
+            self.env,
+            a,
+            t.env,
+            true,
+            bnames[0..nb],
+        ));
         if (!mi.closed or !mi.pure_total) return eff;
         all_read_nxt |= mi.read_nxt;
         writes[i] = mi.write;
@@ -556,7 +562,13 @@ pub fn order_action_conj_args(
     var keys: [16]u8 = undefined;
     for (args, 0..) |a, i| {
         out[i] = a;
-        const mi = MaskAnalyzer.analyze_with_bounds(self.env, a, t.env, true, bnames[0..nb]);
+        const mi = self.note_mask(MaskAnalyzer.analyze_with_bounds(
+            self.env,
+            a,
+            t.env,
+            true,
+            bnames[0..nb],
+        ));
         if (!mi.closed or !mi.pure_total or mi.has_partial or mi.has_arith) {
             keys[i] = 255;
         } else if (mi.write == 0 and mi.read_nxt == 0 and

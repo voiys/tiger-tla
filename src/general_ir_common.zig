@@ -47,6 +47,29 @@ pub fn false_unless_oom(err: value.Error) error{OutOfMemory}!bool {
     };
 }
 
+/// `null` for an evaluation failure; `error.OutOfMemory` is forwarded, never swallowed.
+pub fn null_unless_oom(T: type, err: value.Error) error{OutOfMemory}!?T {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.EvalFailed => null,
+    };
+}
+
+/// `resolve_ref` where an evaluation failure is `null`; `error.OutOfMemory` is forwarded.
+pub fn resolve_ref_soft(
+    env: *ModelEnv,
+    name: StrId,
+    alias: StrId,
+    scope_env: u32,
+    args: []const NodeId,
+) error{OutOfMemory}!?ModelEnv.Res {
+    assert(name != intern.invalid_id);
+    assert(scope_env < env.cells.items.len);
+    return env.resolve_ref(name, alias, scope_env, args) catch |err| {
+        return null_unless_oom(ModelEnv.Res, err);
+    };
+}
+
 /// Frees every non-empty slice field of `*self`; the struct owns all of its slices.
 pub fn free_slice_fields(self: anytype, gpa: std.mem.Allocator) void {
     comptime assert(@typeInfo(@TypeOf(self)) == .pointer);

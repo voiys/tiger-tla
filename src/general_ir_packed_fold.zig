@@ -288,7 +288,10 @@ pub fn try_fold_bitset_eq_const(sc: *const SpecCtx, i: usize) error{OutOfMemory}
     const cnt: usize = sc.schema.var_slot_count[vi];
     var want: [packed_row.max_bitset_words]packed_row.LeafId = @splat(0);
     for (sc.pool.kids_slice(en)) |el| {
-        const bit = (univ.lookup(sc.pool, el) catch return null) orelse return no_match;
+        const looked = univ.lookup(sc.pool, el) catch |err| {
+            return ir_common.null_unless_oom(FoldMatch, err);
+        };
+        const bit = looked orelse return no_match;
         want[bit >> 5] |= @as(packed_row.LeafId, 1) << @intCast(bit & 31);
     }
     if (sc.out.masks.items.len + cnt >= invalid_u16) return null;
@@ -300,7 +303,7 @@ pub fn try_fold_bitset_eq_const(sc: *const SpecCtx, i: usize) error{OutOfMemory}
     };
 }
 
-pub fn try_fold_bitset(sc: *const SpecCtx, i: usize) ?FoldMatch {
+pub fn try_fold_bitset(sc: *const SpecCtx, i: usize) error{OutOfMemory}!?FoldMatch {
     return packed_dom.try_fold_bitset(Op, Inst, domain_loop_flag, sc, i);
 }
 
@@ -312,12 +315,16 @@ pub fn try_fold_set_elem(body: []const Inst, is_target: []const bool, i: usize) 
     return packed_dom.try_fold_set_elem(Inst, body, is_target, i);
 }
 
-pub fn try_fold_load_or_except(sc: *const SpecCtx, i: usize, cur_ev: u16) ?FoldMatch {
+pub fn try_fold_load_or_except(
+    sc: *const SpecCtx,
+    i: usize,
+    cur_ev: u16,
+) error{OutOfMemory}!?FoldMatch {
     const body = sc.body;
     assert(i < body.len);
     assert(sc.tgt.len == body.len + 1);
     if (try_fold_ctor_write(sc, i)) |m| return m;
-    if (sc.schema.has_raw_slots) if (try_fold_bitset(sc, i)) |m| return m;
+    if (sc.schema.has_raw_slots) if (try try_fold_bitset(sc, i)) |m| return m;
     if (try_fold_set_elem(body, sc.tgt, i)) |m| return m;
     const cur = body[i];
     const has1 = i + 1 < body.len and !sc.tgt[i + 1];

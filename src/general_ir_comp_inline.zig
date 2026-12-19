@@ -88,7 +88,7 @@ pub fn try_const_fold(self: *Compiler, t: Task) error{OutOfMemory}!bool {
         }
     else
         t.env;
-    const mi = MaskAnalyzer.analyze(self.env, t.node, eff_env, false);
+    const mi = self.note_mask(MaskAnalyzer.analyze(self.env, t.node, eff_env, false));
     if (!mi.parallel_safe or !mi.closed or mi.read_cur != 0 or mi.read_nxt != 0) {
         self.env.restore_scratch_env(mark);
         return false;
@@ -423,7 +423,7 @@ const ResolvedOpArg = struct {
 };
 
 pub fn resolve_op_arg(
-    self: *const Compiler,
+    self: *Compiler,
     arg: NodeId,
     env: u32,
     bl: u16,
@@ -450,7 +450,7 @@ pub fn resolve_op_arg(
                     return self.resolve_op_bind(lb, arity);
                 }
             }
-            const res = self.env.resolve_ref(id.name, id.module_alias, env, &.{}) catch {
+            const res = self.resolve_ref_or_flag(id.name, id.module_alias, env, &.{}) orelse {
                 if (arity == 2 and id.module_alias == invalid) {
                     if (fold_bin_op_name(self.env, id.name)) |op| {
                         return .{ .kind = .bin_op, .bin_op = op };

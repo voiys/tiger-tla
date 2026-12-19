@@ -335,7 +335,10 @@ fn collect_static_except_literals(
                 if (ce.other != none) try work.append(ctx.gpa, t.with(ce.other));
             },
             .let_in => |li| {
-                const le = ctx.let_scope(t.env, li) catch continue;
+                const le = ctx.let_scope(t.env, li) catch |err| {
+                    try oom_only(err);
+                    continue;
+                };
                 try work.append(ctx.gpa, .{ .node = li.body, .env = le });
             },
             .quant => |q| if (!q.is_forall) try work.append(ctx.gpa, t.with(q.body)),

@@ -497,7 +497,7 @@ pub fn try_consume_primed_assign(
         return self.try_consume_primed_eq(args, env_id, bind_id, cur, assigned, dvar_opt);
     }
     if (e.op.kind == .in_set and args.len == 2) {
-        if (self.primed_var_index(args[0], env_id)) |vi| {
+        if (try self.primed_var_index(args[0], env_id)) |vi| {
             if (self.node_has_prime(args[1], env_id, bind_id)) return error.Unsupported;
             if (assigned[vi]) return error.Unsupported;
             assigned[vi] = true;
@@ -528,9 +528,9 @@ pub fn try_consume_primed_eq(
     assert(args.len == 2);
     assert(assigned.len == self.env.var_count());
     const side: ?struct { vi: u32, rhs: NodeId } =
-        if (self.primed_var_index(args[0], env_id)) |vi|
+        if (try self.primed_var_index(args[0], env_id)) |vi|
             .{ .vi = vi, .rhs = args[1] }
-        else if (self.primed_var_index(args[1], env_id)) |vi|
+        else if (try self.primed_var_index(args[1], env_id)) |vi|
             .{ .vi = vi, .rhs = args[0] }
         else
             null;

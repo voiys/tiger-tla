@@ -101,7 +101,7 @@ pub fn scan_one(self: *SchemaInfer, n: NodeId, at: ScanAt) SymError!void {
             at,
         ),
         .if_expr => |ie| {
-            if (self.state_var_of(ie.cond, at.env, at.bind)) |sv_ref| {
+            if (try self.state_var_of(ie.cond, at.env, at.bind)) |sv_ref| {
                 const bs = try self.schemas.add_prim(self.gpa, .bool_t);
                 try self.record_var_schema(sv_ref.vi, bs, true);
             }
@@ -368,24 +368,24 @@ pub fn scan_op(
     for (args) |a| try self.push_here(at, a);
     if ((kind == .eq or kind == .ne) and args.len == 2) {
         const allow_conf = kind == .eq;
-        if (self.state_var_of(args[0], at.env, at.bind)) |sr| {
+        if (try self.state_var_of(args[0], at.env, at.bind)) |sr| {
             if (try self.infer_expr_schema_bound(args[1], at.env, at.bind)) |sid| {
                 try self.record_var_schema(sr.vi, sid, allow_conf);
             }
         }
-        if (self.state_var_of(args[1], at.env, at.bind)) |sr| {
+        if (try self.state_var_of(args[1], at.env, at.bind)) |sr| {
             if (try self.infer_expr_schema_bound(args[0], at.env, at.bind)) |sid| {
                 try self.record_var_schema(sr.vi, sid, allow_conf);
             }
         }
     } else if ((kind == .in_set or kind == .not_in_set) and args.len == 2) {
-        if (self.state_var_of(args[0], at.env, at.bind)) |sr| {
+        if (try self.state_var_of(args[0], at.env, at.bind)) |sr| {
             if (try self.infer_set_elem_schema_bound(args[1], at.env, at.bind)) |sid| {
                 try self.record_var_schema(sr.vi, sid, kind == .in_set);
             }
         }
     } else if (kind == .subseteq and args.len == 2) {
-        if (self.state_var_of(args[0], at.env, at.bind)) |sr| {
+        if (try self.state_var_of(args[0], at.env, at.bind)) |sr| {
             if (try self.infer_expr_schema_bound(args[1], at.env, at.bind)) |sid| {
                 if (self.schemas.nodes.items[sid].kind == .fin_set) {
                     try self.record_var_schema(sr.vi, sid, true);
@@ -404,7 +404,7 @@ pub fn scan_op(
         else
             .int;
         for (args) |a| {
-            if (self.state_var_of(a, at.env, at.bind)) |sr| {
+            if (try self.state_var_of(a, at.env, at.bind)) |sr| {
                 const ps = try self.schemas.add_prim(self.gpa, pkind);
                 try self.record_var_schema(sr.vi, ps, true);
             }
@@ -417,11 +417,14 @@ pub fn unwrap_zero_arg_def(
     name: StrId,
     alias: StrId,
     env_id: u32,
-) ?struct { node: NodeId, env: u32 } {
+) SymError!?struct { node: NodeId, env: u32 } {
     assert(name != invalid);
     assert(env_id < self.env.cells.items.len);
     assert(self.env.frozen);
-    const res = self.env.resolve_ref(name, alias, env_id, &.{}) catch return null;
+    const res = self.env.resolve_ref(name, alias, env_id, &.{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
     if (res.kind == .expr) return .{ .node = res.node, .env = res.env };
     if (res.kind == .local) {
         const c = self.env.cells.items[res.cell];

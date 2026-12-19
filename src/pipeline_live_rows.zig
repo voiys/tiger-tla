@@ -115,6 +115,16 @@ const LiveAtomJob = struct {
     slices: [][]u64,
     atom_failed: []std.atomic.Value(bool),
     aborted: std.atomic.Value(bool) = .init(false),
+    oom: std.atomic.Value(bool) = .init(false),
+
+    /// A worker ran out of memory: stop every worker and make the job report it.
+    fn record_oom(self: *LiveAtomJob) void {
+        assert(self.n_threads >= 1);
+        assert(self.words > 0);
+        self.oom.store(true, .release);
+        self.aborted.store(true, .release);
+        assert(self.aborted.load(.acquire));
+    }
 };
 
 const LiveInternCtx = struct {
@@ -150,7 +160,7 @@ fn eval_live_atom_packed(
     wbuf: *packed_row.WorkerLeafBuf,
     plan: general_ir.LiveAtomPlan,
     s: u32,
-) ?bool {
+) OomError!?bool {
     assert(s < job.state_count);
     assert(plan.entry != general_ir.invalid_pc);
     if (!plan.is_enabled) {
@@ -163,7 +173,7 @@ fn eval_live_atom_packed(
             s,
             null,
             false,
-        ) catch null;
+        );
     }
     var s_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
     const ljit = if (job.live_ir.packed_jit.buf.code_ptr != null) &job.live_ir.packed_jit else null;
@@ -182,7 +192,7 @@ fn eval_live_atom_packed(
         .cur_slots = pg.read_row(s, &s_buf),
         .live_jit = ljit,
     };
-    const res = vm.exec_enabled_packed(
+    const res = try vm.exec_enabled_packed(
         &job.live_ir.model,
         plan.entry,
         w_env,
@@ -190,7 +200,7 @@ fn eval_live_atom_packed(
         job.n_vars,
         plan.changed_vars[0..plan.changed_len],
         plan.enabled_plain,
-    ) catch return null;
+    );
     if (res == .ok and !pctx.shape_mismatch) return res.ok;
     w_env.pool.err_msg.clearRetainingCapacity();
     return null;
@@ -203,15 +213,18 @@ fn eval_live_atom_one(
     wbuf: *packed_row.WorkerLeafBuf,
     plan: general_ir.LiveAtomPlan,
     s: u32,
-) ?bool {
+) OomError!?bool {
     assert(s < job.state_count);
     assert(plan.entry != general_ir.invalid_pc);
     var mat_buf: [packed_row.max_vars]ValueId = undefined;
     const row = if (job.packed_graph) |pg| blk: {
-        if (eval_live_atom_packed(job, pg, w_env, vm, wbuf, plan, s)) |ok| return ok;
-        break :blk pg.materialize_state(&w_env.pool, s, &mat_buf) catch return null;
+        if (try eval_live_atom_packed(job, pg, w_env, vm, wbuf, plan, s)) |ok| return ok;
+        break :blk pg.materialize_state(&w_env.pool, s, &mat_buf) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
     } else job.rows[@as(usize, s) * job.n_vars ..][0..job.n_vars];
-    return exec_live_plan_row(vm, job.live_ir, plan, w_env, row, job.n_vars, null) catch null;
+    return exec_live_plan_row(vm, job.live_ir, plan, w_env, row, job.n_vars, null);
 }
 
 fn eval_live_atom_range(
@@ -221,7 +234,7 @@ fn eval_live_atom_range(
     wbuf: *packed_row.WorkerLeafBuf,
     w_start: u32,
     w_end: u32,
-) void {
+) OomError!void {
     assert(w_start <= w_end);
     assert(w_end <= job.words);
     assert(job.n_vars <= general_ir.max_mask_vars);
@@ -237,7 +250,7 @@ fn eval_live_atom_range(
             var bit: u32 = 0;
             var ok_all = true;
             while (bit < rem) : (bit += 1) {
-                const ok = eval_live_atom_one(job, w_env, vm, wbuf, plan, s_base + bit) orelse {
+                const ok = try eval_live_atom_one(job, w_env, vm, wbuf, plan, s_base + bit) orelse {
                     job.atom_failed[id].store(true, .release);
                     ok_all = false;
                     break;
@@ -258,19 +271,22 @@ fn live_atom_worker(job: *LiveAtomJob, tid: u32) void {
     const w_end: u32 = @intCast((total_w * (tid + 1)) / job.n_threads);
     if (w_start >= w_end or job.aborted.load(.acquire)) return;
     var w_env: eval.ModelEnv = undefined;
-    eval.ModelEnv.init_worker(&w_env, job.gpa, job.master_env) catch {
-        job.aborted.store(true, .release);
-        return;
+    eval.ModelEnv.init_worker(&w_env, job.gpa, job.master_env) catch |err| switch (err) {
+        error.OutOfMemory => return job.record_oom(),
     };
     defer w_env.deinit_worker();
     var vm: general_ir.VmExec = .{};
     defer vm.deinit(job.gpa);
     var wbuf: packed_row.WorkerLeafBuf = .{};
     defer wbuf.deinit(job.gpa);
-    eval_live_atom_range(job, &w_env, &vm, &wbuf, w_start, w_end);
+    eval_live_atom_range(job, &w_env, &vm, &wbuf, w_start, w_end) catch |err| switch (err) {
+        error.OutOfMemory => job.record_oom(),
+    };
 }
 
-fn run_live_atom_job(job: *LiveAtomJob) bool {
+/// Runs the atom job on all threads; `false` when it was abandoned for a non-memory reason
+/// (thread limits), in which case atoms are evaluated lazily instead.
+fn run_live_atom_job(job: *LiveAtomJob) OomError!bool {
     assert(job.n_threads >= 1);
     assert(job.n_threads <= 16);
     assert(job.words > 0);
@@ -282,14 +298,25 @@ fn run_live_atom_job(job: *LiveAtomJob) bool {
             .{},
             live_atom_worker,
             .{ job, @as(u32, @intCast(spawned + 1)) },
-        ) catch {
+        ) catch |err| {
             job.aborted.store(true, .release);
             for (threads[0..spawned]) |t| t.join();
-            return false;
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ThreadQuotaExceeded,
+                error.SystemResources,
+                error.LockedMemoryLimitExceeded,
+                error.Unexpected,
+                => {
+                    if (job.oom.load(.acquire)) return error.OutOfMemory;
+                    return false;
+                },
+            }
         };
     }
     live_atom_worker(job, 0);
     for (threads[0..spawned]) |t| t.join();
+    if (job.oom.load(.acquire)) return error.OutOfMemory;
     return !job.aborted.load(.acquire);
 }
 
@@ -348,7 +375,7 @@ fn build_live_atom_bits(
         .slices = bits.slices,
         .atom_failed = atom_failed,
     };
-    if (!run_live_atom_job(&job)) {
+    if (!try run_live_atom_job(&job)) {
         bits.deinit(run.gpa);
         return .{};
     }
@@ -496,6 +523,25 @@ fn live_group_worker(job: *LiveGroupJob) void {
     }
 }
 
+/// Spawns one group worker. Out-of-memory stops and joins the `running` workers (they hold
+/// `job`) and propagates; thread-limit refusals yield null (fewer workers, same result).
+fn spawn_group_worker(job: *LiveGroupJob, running: []std.Thread) OomError!?std.Thread {
+    assert(running.len < 15);
+    assert(job.n_vars == job.master_env.var_count());
+    return std.Thread.spawn(.{}, live_group_worker, .{job}) catch |err| switch (err) {
+        error.OutOfMemory => {
+            job.best_group.store(0, .release);
+            for (running) |t| t.join();
+            return error.OutOfMemory;
+        },
+        error.ThreadQuotaExceeded,
+        error.SystemResources,
+        error.LockedMemoryLimitExceeded,
+        error.Unexpected,
+        => null,
+    };
+}
+
 fn check_rows_parallel(
     run: Run,
     low: *const Lowered,
@@ -547,7 +593,7 @@ fn check_rows_parallel(
     var threads: [15]std.Thread = undefined;
     var spawned: usize = 0;
     while (spawned + 1 < n_threads) : (spawned += 1) {
-        threads[spawned] = std.Thread.spawn(.{}, live_group_worker, .{&job}) catch break;
+        threads[spawned] = try spawn_group_worker(&job, threads[0..spawned]) orelse break;
     }
     live_group_worker(&job);
     for (threads[0..spawned]) |t| t.join();

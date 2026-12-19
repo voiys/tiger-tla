@@ -318,6 +318,20 @@ pub const LeafPredCache = struct {
         assert(self.entries.len == 0);
     }
 
+    /// The first slot key of node `ni`, or null when it cannot be read (not out of memory).
+    fn slot_key_first(
+        schema: *const packed_row.PackedSchema,
+        pool: *value.ValuePool,
+        ni: u16,
+    ) error{OutOfMemory}!?ValueId {
+        assert(schema.active);
+        assert(ni < schema.nodes.len);
+        return schema.slot_key_val(pool, ni, 0) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
+    }
+
     fn schema_dom_subset(
         schema: *const packed_row.PackedSchema,
         pool: *value.ValuePool,
@@ -369,7 +383,7 @@ pub const LeafPredCache = struct {
             if (cl.kind == .forall_fcn1) {
                 if (!node_all_direct_leaves(schema, root_ni)) continue;
                 if (!try schema_dom_subset(schema, pool, root_ni, cl.dom1)) continue;
-                const k1 = schema.slot_key_val(pool, root_ni, 0) catch continue;
+                const k1 = (try slot_key_first(schema, pool, root_ni)) orelse continue;
                 map[ci] = @intCast(list.items.len);
                 try list.append(gpa, .{
                     .clause_idx = @intCast(ci),
@@ -384,8 +398,8 @@ pub const LeafPredCache = struct {
                 if (!node_all_direct_leaves(schema, nd.child_node)) continue;
                 if (!try schema_dom_subset(schema, pool, root_ni, cl.dom1)) continue;
                 if (!try schema_dom_subset(schema, pool, nd.child_node, cl.dom2)) continue;
-                const k1 = schema.slot_key_val(pool, root_ni, 0) catch continue;
-                const k2 = schema.slot_key_val(pool, nd.child_node, 0) catch continue;
+                const k1 = (try slot_key_first(schema, pool, root_ni)) orelse continue;
+                const k2 = (try slot_key_first(schema, pool, nd.child_node)) orelse continue;
                 map[ci] = @intCast(list.items.len);
                 try list.append(gpa, .{
                     .clause_idx = @intCast(ci),

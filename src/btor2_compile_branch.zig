@@ -176,7 +176,12 @@ pub fn step_branch_ident(
     assert(id.name != invalid);
     assert(head.env < self.env.cells.items.len);
     if (bw.call_depth < max_call_depth) {
-        if (self.env.resolve_def_in_env(head.env, id.module_alias, id.name) catch null) |rd| {
+        const found = self.env.resolve_def_in_env(head.env, id.module_alias, id.name) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => null,
+            };
+        if (found) |rd| {
             const def = self.env.def_of(rd.def);
             if (def.params.len == 0 and def.body != invalid) {
                 var next_bw = bw;
@@ -201,12 +206,15 @@ pub fn step_branch_apply(
     assert(ap.op_name != invalid);
     assert(head.env < self.env.cells.items.len);
     if (bw.call_depth >= max_call_depth) return self.step_branch_guard(work, bw, head, rest);
-    const rd = (self.env.resolve_def_in_env(
+    const found = self.env.resolve_def_in_env(
         head.env,
         ap.module_alias,
         ap.op_name,
-    ) catch null) orelse
-        return self.step_branch_guard(work, bw, head, rest);
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => null,
+    };
+    const rd = found orelse return self.step_branch_guard(work, bw, head, rest);
     const def = self.env.def_of(rd.def);
     const params = self.env.def_params(rd.def);
     const args = self.env.node_ids(ap.args);
@@ -494,7 +502,7 @@ pub fn coerce_scalar(
             {
                 break :blk .{ .val = sv, .guard = self.b.one1 };
             }
-            if (lowerer.const_of_sym(sv)) |cv| {
+            if (try lowerer.const_of_sym(sv)) |cv| {
                 const idx = (try find_val_index(&self.env.pool, dom.vals, cv)) orelse
                     return .{ .val = .{ .bv_enum = .{
                         .nid = try self.b.zero(dom.width),

@@ -76,8 +76,7 @@ pub fn extract_const_leaf(
             if (cnt > max_fcn_dom) return false;
             var cur = lo.int_v.offset;
             while (cur <= hi.int_v.offset) : (cur += 1) {
-                const iv_id = self.env.pool.mk_int_in(.perm, @intCast(cur)) catch
-                    return error.EvalFailed;
+                const iv_id = try self.env.pool.mk_int_in(.perm, @intCast(cur));
                 try out.append(self.gpa, iv_id);
             }
             return true;
@@ -86,17 +85,17 @@ pub fn extract_const_leaf(
             if (r.len > max_fcn_dom) return false;
             var raw: [max_fcn_dom]ValueId = undefined;
             for (0..r.len) |i| {
-                raw[i] = self.try_const_value_of(self.val_ids.items[r.start + i]) orelse
-                    return false;
+                const cv = try self.try_const_value_of(self.val_ids.items[r.start + i]);
+                raw[i] = cv orelse return false;
             }
-            const sv = self.env.pool.mk_set(raw[0..r.len]) catch return error.EvalFailed;
+            const sv = try self.env.pool.mk_set(raw[0..r.len]);
             return collect_small_set(self.gpa, self.env, sv, max_fcn_dom, out);
         },
         else => return false,
     }
 }
 
-pub fn try_const_value_of(self: *Lowerer, id: SymValId) ?ValueId {
+pub fn try_const_value_of(self: *Lowerer, id: SymValId) error{OutOfMemory}!?ValueId {
     assert(id < self.vals.items.len);
     assert(self.env.frozen);
     return switch (self.vals.items[id]) {
@@ -108,7 +107,10 @@ pub fn try_const_value_of(self: *Lowerer, id: SymValId) ?ValueId {
             null,
         .int_v => |le| if (le.len == 0 and le.offset >= std.math.minInt(i64) and
             le.offset <= std.math.maxInt(i64))
-            self.env.pool.mk_int_in(.perm, @intCast(le.offset)) catch null
+            self.env.pool.mk_int_in(.perm, @intCast(le.offset)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => null,
+            }
         else
             null,
         .enum_v => |ev| switch (ev) {
@@ -300,7 +302,7 @@ pub fn eval_node(self: *Lowerer, f: Frame) SymError!void {
         ),
         .int_lit => |x| try self.vstack.append(self.gpa, try self.mk_int_const(x)),
         .str_lit => |sid| {
-            const sv = self.env.pool.mk_str(sid) catch return error.EvalFailed;
+            const sv = try self.env.pool.mk_str(sid);
             const code = try self.enums.intern_val(self.gpa, self.env, sv);
             const ev = try self.add_val(.{ .enum_v = .{ .constant = code } });
             try self.vstack.append(self.gpa, ev);

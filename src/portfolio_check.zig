@@ -85,12 +85,14 @@ pub fn state_admissible(
     assert(t.len == env.var_count());
     assert(env.frozen);
     for (env.constraints.items) |c| {
-        const ok = env.eval_pred(c, t, null) catch |err| return oom_or_false(err);
+        const ok = env.eval_pred(c, t, null) catch |err|
+            return oom_or_false(err);
         if (!ok) return false;
     }
     if (s) |prev| {
         for (env.action_constraints.items) |ac| {
-            const ok = env.eval_pred(ac, prev, t) catch |err| return oom_or_false(err);
+            const ok = env.eval_pred(ac, prev, t) catch |err|
+                return oom_or_false(err);
             if (!ok) return false;
         }
     }
@@ -204,14 +206,14 @@ fn verify_terminal_hit(
             if (hit.pred_idx >= env.invariants.items.len) break :blk false;
             const preds = env.invariants.items;
             const ok = env.eval_pred(preds[hit.pred_idx], last, null) catch |err|
-                break :blk try oom_or_false(err);
+                return oom_or_false(err);
             break :blk !ok;
         },
         .property => blk: {
             if (hit.pred_idx >= env.implied_inits.items.len) break :blk false;
             const preds = env.implied_inits.items;
             const ok = env.eval_pred(preds[hit.pred_idx], last, null) catch |err|
-                break :blk try oom_or_false(err);
+                return oom_or_false(err);
             break :blk !ok;
         },
         .action_property => blk: {
@@ -219,7 +221,7 @@ fn verify_terminal_hit(
             const prev = trace_rows[(len - 2) * n .. (len - 1) * n];
             const preds = env.implied_actions.items;
             const ok = env.eval_pred(preds[hit.pred_idx], prev, last) catch |err|
-                break :blk try oom_or_false(err);
+                return oom_or_false(err);
             break :blk !ok;
         },
         .deadlock => blk: {
@@ -227,7 +229,7 @@ fn verify_terminal_hit(
             defer rows.deinit(gpa);
             var acts: std.ArrayList(u32) = .empty;
             defer acts.deinit(gpa);
-            env.eval_next(last, &rows, &acts) catch |err| break :blk try oom_or_false(err);
+            env.eval_next(last, &rows, &acts) catch |err| return oom_or_false(err);
             break :blk acts.items.len == 0;
         },
         else => false,
@@ -250,16 +252,30 @@ pub fn promote_row(
     env: *ModelEnv,
     dst: *std.ArrayList(ValueId),
     row: []const ValueId,
-) !void {
+) eval.Error!void {
     assert(row.len == env.var_count());
     const before = dst.items.len;
     errdefer dst.shrinkRetainingCapacity(before);
     try dst.ensureUnusedCapacity(gpa, row.len);
     for (row) |v| {
-        const p = env.pool.promote(v) catch return error.EvalFailed;
+        const p = try env.pool.promote(v);
         dst.appendAssumeCapacity(p);
     }
     assert(dst.items.len == before + row.len);
+}
+
+pub fn promote_row_soft(
+    gpa: Allocator,
+    env: *ModelEnv,
+    dst: *std.ArrayList(ValueId),
+    row: []const ValueId,
+) error{OutOfMemory}!void {
+    assert(row.len == env.var_count());
+    assert(env.frozen);
+    promote_row(gpa, env, dst, row) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => {},
+    };
 }
 
 /// An evaluation failure other than `OutOfMemory` means "does not hold"; OOM is forwarded.

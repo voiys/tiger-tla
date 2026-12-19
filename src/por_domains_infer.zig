@@ -19,6 +19,7 @@ const por_types = @import("por_types.zig");
 const VarDomain = por_types.VarDomain;
 const as_primed_var_no_bound = por_domains.as_primed_var_no_bound;
 const domains_equal = por_domains.domains_equal;
+const expand_goal_soft = por_domains.expand_goal_soft;
 const eval_fcn_const_domain = por_domains.eval_fcn_const_domain;
 const infer_init_domains = por_domains.infer_init_domains;
 const max_inline_depth = por_types.max_inline_depth;
@@ -26,7 +27,12 @@ const max_por_vars = por_types.max_por_vars;
 const resolve_var_no_bound = por_domains.resolve_var_no_bound;
 const set_expr_member_domain = por_domains.set_expr_member_domain;
 
-fn unchanged_mentions_var(env: *ModelEnv, root: NodeId, cur_env: u32, vi: u32) bool {
+fn unchanged_mentions_var(
+    env: *ModelEnv,
+    root: NodeId,
+    cur_env: u32,
+    vi: u32,
+) error{OutOfMemory}!bool {
     assert(root != invalid);
     assert(vi < env.var_count());
     var work: [64]struct { node: NodeId, env: u32, depth: u8 } = undefined;
@@ -45,17 +51,17 @@ fn unchanged_mentions_var(env: *ModelEnv, root: NodeId, cur_env: u32, vi: u32) b
                 }
             },
             .ident => {
-                if (resolve_var_no_bound(env, it.node, it.env)) |v| {
+                if (try resolve_var_no_bound(env, it.node, it.env)) |v| {
                     if (v == vi) return true;
                 } else if (it.depth < max_inline_depth and wsp < work.len) {
-                    if (env.expand_goal(it.node, it.env) catch null) |ex| {
+                    if (try expand_goal_soft(env, it.node, it.env)) |ex| {
                         work[wsp] = .{ .node = ex.node, .env = ex.env, .depth = it.depth + 1 };
                         wsp += 1;
                     }
                 }
             },
             .apply => if (it.depth < max_inline_depth and wsp < work.len) {
-                if (env.expand_goal(it.node, it.env) catch null) |ex| {
+                if (try expand_goal_soft(env, it.node, it.env)) |ex| {
                     work[wsp] = .{ .node = ex.node, .env = ex.env, .depth = it.depth + 1 };
                     wsp += 1;
                 }
@@ -80,7 +86,7 @@ fn rhs_preserves_domain(
     const ce = cur_env;
     var hop: u8 = 0;
     while (hop < max_inline_depth) : (hop += 1) {
-        if (resolve_var_no_bound(env, cur, ce)) |v| return v == vi;
+        if (try resolve_var_no_bound(env, cur, ce)) |v| return v == vi;
         switch (env.node(cur)) {
             .label => |lb| {
                 cur = lb.body;
@@ -91,7 +97,7 @@ fn rhs_preserves_domain(
                 continue;
             },
             else => {
-                if (eval_fcn_const_domain(env, cur, ce)) |d| {
+                if (try eval_fcn_const_domain(env, cur, ce)) |d| {
                     return domains_equal(&env.pool, dom, d);
                 }
                 return false;
@@ -113,20 +119,20 @@ fn leaf_preserves_domain(
     assert(dom.kind != .none);
     assert(dom.keys != none);
     switch (kind) {
-        .unchanged => return unchanged_mentions_var(env, args[0], cur_env, vi),
+        .unchanged => return try unchanged_mentions_var(env, args[0], cur_env, vi),
         .eq => {
-            if (as_primed_var_no_bound(env, args[0], cur_env)) |v| {
+            if (try as_primed_var_no_bound(env, args[0], cur_env)) |v| {
                 return v == vi and try rhs_preserves_domain(env, vi, dom, args[1], cur_env);
             }
-            if (as_primed_var_no_bound(env, args[1], cur_env)) |v| {
+            if (try as_primed_var_no_bound(env, args[1], cur_env)) |v| {
                 return v == vi and try rhs_preserves_domain(env, vi, dom, args[0], cur_env);
             }
             return false;
         },
         .in_set => {
-            if (as_primed_var_no_bound(env, args[0], cur_env)) |v| {
+            if (try as_primed_var_no_bound(env, args[0], cur_env)) |v| {
                 if (v != vi) return false;
-                const d = set_expr_member_domain(env, args[1], cur_env) orelse return false;
+                const d = (try set_expr_member_domain(env, args[1], cur_env)) orelse return false;
                 return domains_equal(&env.pool, dom, d);
             }
             return false;
@@ -261,7 +267,7 @@ fn step_dom_open(
         },
         .ident, .apply => {
             const ex = if (f.depth < max_inline_depth)
-                (env.expand_goal(f.node, f.env) catch null)
+                try expand_goal_soft(env, f.node, f.env)
             else
                 null;
             if (ex) |e| {

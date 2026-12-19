@@ -109,7 +109,11 @@ fn capture_load_diag(
     diag.column = loader.diagnostic.column;
     // Resolve the name only now: the pool's bytes move as parsing interns more strings.
     if (loader.failed_name != none) {
-        diag.module_name = gpa.dupe(u8, pool.get(loader.failed_name)) catch null;
+        // Runs in an errdefer on a load that is already failing; it cannot propagate, so
+        // running out of memory only loses the optional module name.
+        diag.module_name = gpa.dupe(u8, pool.get(loader.failed_name)) catch |err| switch (err) {
+            error.OutOfMemory => null,
+        };
     }
 }
 
@@ -285,7 +289,10 @@ fn open_search_dirs(
     try list.append(scratch, try open_search_dir(io, root_dir_path));
     for (library_dirs) |lib_path| {
         if (lib_path.len == 0 or lib_path.len > std.fs.max_path_bytes) continue;
-        const opened = open_search_dir(io, lib_path) catch continue;
+        const opened = open_search_dir(io, lib_path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.AccessDenied => continue,
+            else => return err,
+        };
         try list.append(scratch, opened);
     }
     return list.items;

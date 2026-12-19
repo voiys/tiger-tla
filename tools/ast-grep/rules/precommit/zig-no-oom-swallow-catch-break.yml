@@ -1,0 +1,51 @@
+id: zig-no-oom-swallow-catch-break
+language: zig
+severity: error
+message: "Do not use `catch break` (direct or block form, labeled or not, with or without value), which silently swallows error.OutOfMemory."
+note: "Forward `error.OutOfMemory` with `try` or `catch |e| switch (e) { error.OutOfMemory => return error.OutOfMemory, else => break }`. Only pure non-OOM stdlib calls (`std.fmt.parseInt`, `std.math.add`, ...) are exempt."
+files:
+  - "**/*.zig"
+ignores:
+  - "**/.zig-cache/**"
+  - "tools/lint/zig-pkg/**"
+  - "**/zig-out/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "site/.astro/**"
+  - "tools/ast-grep/**"
+rule:
+  kind: catch_expression
+  all:
+    - has:
+        follows:
+          regex: "^catch$"
+          stopBy: end
+        any:
+          - all:
+              - kind: break_expression
+              - not:
+                  has:
+                    stopBy: end
+                    kind: try_expression
+          - all:
+              - kind: block
+              - regex: "^\\{\\s*(//[^\\n]*\\s*)*(_\\s*=\\s*&?\\s*[A-Za-z0-9_]+\\s*;\\s*)?(//[^\\n]*\\s*)*break\\b[^;]*;\\s*(//[^\\n]*\\s*)*\\}$"
+              - not:
+                  has:
+                    stopBy: end
+                    kind: try_expression
+    - not:
+        has:
+          precedes:
+            regex: "^catch$"
+            stopBy: end
+          kind: call_expression
+          has:
+            field: function
+            any:
+              - kind: field_expression
+                regex: "^std\\.(fmt\\.(parseInt|parseUnsigned|charToDigit|bufPrint)|math\\.(add|sub))$"
+              - kind: identifier
+                regex: "^(parseInt|parseUnsigned|charToDigit|bufPrint)$"
+    - not:
+        matches: in-zig-test

@@ -24,6 +24,7 @@ const check_step_preds = pk.check_step_preds;
 const state_admissible = pk.state_admissible;
 const verify_and_build_result = pk.verify_and_build_result;
 const promote_row = pk.promote_row;
+const promote_row_soft = pk.promote_row_soft;
 const beam_width: usize = 16;
 const beam_slab_cap: usize = 4096;
 
@@ -133,7 +134,7 @@ pub const BeamHunter = struct {
                 return try self.publish_init_hit(r, hit);
             }
             if (!try state_admissible(self.env, null, r)) continue;
-            promote_row(self.gpa, self.env, &self.starts, r) catch continue;
+            try promote_row_soft(self.gpa, self.env, &self.starts, r);
         }
         return false;
     }
@@ -184,9 +185,12 @@ pub const BeamHunter = struct {
             const cur = self.slab_rows.items[node.row_off .. node.row_off + n];
             self.rows.clearRetainingCapacity();
             self.acts.clearRetainingCapacity();
-            self.env.eval_next(cur, &self.rows, &self.acts) catch {
+            self.env.eval_next(cur, &self.rows, &self.acts) catch |err| {
                 self.env.reset_scratch();
-                continue;
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => continue,
+                }
             };
             if (self.acts.items.len == 0 and dead) {
                 const msg = try self.gpa.dupe(u8, "Deadlock reached.");
@@ -211,7 +215,9 @@ pub const BeamHunter = struct {
                 if (has_cand_fp(self.cands.items, fp)) continue;
                 const sc = self.scorer.score(self.env, nxt, depth, node.act, ai, &self.rng);
                 const rstart: u32 = @intCast(self.cand_rows.items.len);
-                promote_row(self.gpa, self.env, &self.cand_rows, nxt) catch continue;
+                const before = self.cand_rows.items.len;
+                try promote_row_soft(self.gpa, self.env, &self.cand_rows, nxt);
+                if (self.cand_rows.items.len == before and nxt.len > 0) continue;
                 try self.cands.append(self.gpa, .{
                     .parent_node = fnid,
                     .row_start = rstart,

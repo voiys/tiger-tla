@@ -209,7 +209,11 @@ fn step_verify_goal(
             }
         },
         .ident, .apply => {
-            if (env.expand_goal(g.node, g.env) catch null) |exp| {
+            const expanded = env.expand_goal(g.node, g.env) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => null,
+            };
+            if (expanded) |exp| {
                 try env.end_persistent();
                 try goals.append(gpa, .{ .node = exp.node, .env = exp.env, .depth = g.depth + 1 });
                 return .progress;

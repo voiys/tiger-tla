@@ -113,7 +113,7 @@ pub const Lowered = struct {
             };
             self.tautology_hit = self.safety_mon == null and
                 self.norm.is_tautology(&self.pool) and
-                is_direct_prop_tautology(run.env);
+                try is_direct_prop_tautology(run.env);
         }
         try self.build_live_ir(gpa, run.env);
         ready = true;
@@ -271,11 +271,11 @@ pub const Lowered = struct {
         env.reset_scratch();
     }
 
-    fn is_direct_prop_tautology(env: *eval.ModelEnv) bool {
+    fn is_direct_prop_tautology(env: *eval.ModelEnv) OomError!bool {
         assert(env.frozen);
         if (env.live_props.items.len == 0) return false;
         for (env.live_props.items) |p| {
-            if (prop_bool_val(env, p.node, p.env) != .t) return false;
+            if (try prop_bool_val(env, p.node, p.env) != .t) return false;
         }
         assert(env.live_props.items.len > 0);
         return true;
@@ -287,7 +287,7 @@ pub const Lowered = struct {
     /// Purely propositional evaluation of a temporal formula without folding `[]`/`<>` over bools.
     /// Matches Java TLC's empty-`OrderOfSolution` tautology check (`EmptyOrderOfSolutions` = 77,
     /// while `<>TRUE => <>[]TRUE` in `Github790` keeps 1 branch and exits 0).
-    fn prop_bool_val(env: *eval.ModelEnv, root: NodeId, env0: u32) Tri {
+    fn prop_bool_val(env: *eval.ModelEnv, root: NodeId, env0: u32) OomError!Tri {
         assert(root != invalid);
         assert(env.frozen);
         var stk: [64]PropFrame = undefined;
@@ -298,7 +298,7 @@ pub const Lowered = struct {
         while (sp > 0 and steps < 512) : (steps += 1) {
             const top = &stk[sp - 1];
             if (top.st == 0) {
-                prop_bool_enter(env, &stk, &sp, &res);
+                try prop_bool_enter(env, &stk, &sp, &res);
             } else {
                 prop_bool_finish(env, &stk, &sp, &res);
             }
@@ -306,17 +306,23 @@ pub const Lowered = struct {
         return if (sp == 0) res else .u;
     }
 
-    fn prop_const_tri(env: *eval.ModelEnv, n: NodeId, e: u32) Tri {
+    fn prop_const_tri(env: *eval.ModelEnv, n: NodeId, e: u32) OomError!Tri {
         assert(n != invalid);
         assert(env.frozen);
-        const lvl = env.node_level_in_env(n, e) catch return .u;
+        const lvl = env.node_level_in_env(n, e) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return .u,
+        };
         if (lvl != liveness.level_constant) return .u;
         const saved = env.pool.err_msg.items.len;
-        const v = env.eval(n, e) catch {
+        const v = env.eval(n, e) catch |err| {
             env.abort();
             env.pool.restore_err_len(saved);
             env.reset_scratch();
-            return .u;
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return .u,
+            }
         };
         const out: Tri = if (v == value.true_id) .t else if (v == value.false_id) .f else .u;
         env.reset_scratch();
@@ -327,19 +333,25 @@ pub const Lowered = struct {
         env: *eval.ModelEnv,
         q: @FieldType(ast.Expr, "quant"),
         e: u32,
-    ) Tri {
+    ) OomError!Tri {
         assert(q.body != invalid);
         assert(env.frozen);
         for (ast.AstStore.get_slice(ast.Bound, &env.store.bounds, q.bounds)) |b| {
             if (b.set_node == invalid) return .u;
-            const lvl = env.node_level_in_env(b.set_node, e) catch return .u;
+            const lvl = env.node_level_in_env(b.set_node, e) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return .u,
+            };
             if (lvl != liveness.level_constant) return .u;
             const saved = env.pool.err_msg.items.len;
-            const sv = env.eval(b.set_node, e) catch {
+            const sv = env.eval(b.set_node, e) catch |err| {
                 env.abort();
                 env.pool.restore_err_len(saved);
                 env.reset_scratch();
-                return .u;
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => return .u,
+                }
             };
             if (!env.pool.is_set(sv)) {
                 env.reset_scratch();
@@ -347,10 +359,13 @@ pub const Lowered = struct {
             }
             const ks = env.pool.known_size(sv);
             const elem_empty = if (ks >= 0) ks == 0 else blk: {
-                const es = env.pool.elems(sv) catch {
+                const es = env.pool.elems(sv) catch |err| {
                     env.pool.restore_err_len(saved);
                     env.reset_scratch();
-                    return .u;
+                    switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.EvalFailed => return .u,
+                    }
                 };
                 break :blk env.pool.get(es).n == 0;
             };
@@ -360,7 +375,12 @@ pub const Lowered = struct {
         return .u;
     }
 
-    fn prop_bool_enter(env: *eval.ModelEnv, stk: *[64]PropFrame, sp: *usize, res: *Tri) void {
+    fn prop_bool_enter(
+        env: *eval.ModelEnv,
+        stk: *[64]PropFrame,
+        sp: *usize,
+        res: *Tri,
+    ) OomError!void {
         assert(sp.* > 0);
         const top = &stk[sp.* - 1];
         assert(top.st == 0);
@@ -373,16 +393,20 @@ pub const Lowered = struct {
                 top.n = lb.body;
             },
             .ident => {
-                if (env.expand_goal(top.n, top.e) catch null) |exp| {
+                const expanded = env.expand_goal(top.n, top.e) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => null,
+                };
+                if (expanded) |exp| {
                     top.n = exp.node;
                     top.e = exp.env;
                 } else {
-                    res.* = prop_const_tri(env, top.n, top.e);
+                    res.* = try prop_const_tri(env, top.n, top.e);
                     sp.* -= 1;
                 }
             },
             .quant => |q| {
-                res.* = prop_quant_empty_tri(env, q, top.e);
+                res.* = try prop_quant_empty_tri(env, q, top.e);
                 sp.* -= 1;
             },
             .op => |o| {
@@ -396,12 +420,12 @@ pub const Lowered = struct {
                     stk[sp.*] = .{ .n = args[0], .e = top.e, .st = 0, .acc = .u };
                     sp.* += 1;
                 } else {
-                    res.* = prop_const_tri(env, top.n, top.e);
+                    res.* = try prop_const_tri(env, top.n, top.e);
                     sp.* -= 1;
                 }
             },
             else => {
-                res.* = prop_const_tri(env, top.n, top.e);
+                res.* = try prop_const_tri(env, top.n, top.e);
                 sp.* -= 1;
             },
         }

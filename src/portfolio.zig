@@ -177,6 +177,7 @@ fn run_portfolio_single_threaded(
         .stop_bfs = &bfs_model.env.ctx.stop_requested,
         .manifest = ObligationManifest.from_env(&bfs_model.env, opts.check_opts),
     };
+    errdefer discard_winner(gpa, &coord);
     var probe_opts = opts;
     probe_opts.hunter_max_traces = @min(opts.hunter_max_traces, wasm_hunter_traces);
     probe_opts.hunter_max_states = @min(opts.hunter_max_states, wasm_hunter_states);
@@ -224,7 +225,12 @@ fn run_portfolio_threaded(
             .coord = &coord,
             .hunter_id = @intCast(i),
         };
-        threads[i] = std.Thread.spawn(.{}, hunter_thread_main, .{&ctxs[i]}) catch null;
+        threads[i] = spawn_best_effort(hunter_thread_main, &ctxs[i]) catch |err| switch (err) {
+            error.OutOfMemory => {
+                stop_and_join(gpa, &coord, &threads, null);
+                return error.OutOfMemory;
+            },
+        };
         if (threads[i] != null) spawned += 1;
     }
 
@@ -237,24 +243,70 @@ fn run_portfolio_threaded(
         .hunter_id = 0,
     };
     const ic3_thread: ?std.Thread = if (opts.enable_ic3)
-        (std.Thread.spawn(.{}, ic3_thread_main, .{&ic3_ctx}) catch null)
+        spawn_best_effort(ic3_thread_main, &ic3_ctx) catch |err| switch (err) {
+            error.OutOfMemory => {
+                stop_and_join(gpa, &coord, &threads, null);
+                return error.OutOfMemory;
+            },
+        }
     else
         null;
 
     // Exhaustive BFS runs on the calling thread; hunters set `bfs_model.env.ctx.stop_requested`
     // via atomic store when they find and replay-verify a bug, cancelling BFS immediately.
     run_exhaustive_bfs(gpa, io, bfs_model, src, opts, &coord) catch |err| {
-        _ = coord.done.cmpxchgStrong(
-            @backingInt(RaceState.running),
-            @backingInt(RaceState.bfs_done),
-            .acq_rel,
-            .acquire,
-        );
-        join_threads(&threads, ic3_thread);
+        stop_and_join(gpa, &coord, &threads, ic3_thread);
         return err;
     };
     join_threads(&threads, ic3_thread);
     return finish_outcome(&coord, spawned);
+}
+
+/// Frees a recorded-but-unclaimed winning result (error paths that skip `finish_outcome`).
+fn discard_winner(gpa: Allocator, coord: *RaceCoord) void {
+    assert(coord.stop_bfs != null);
+    if (coord.winner_result) |*r| {
+        r.deinit(gpa);
+        coord.winner_result = null;
+    }
+    assert(coord.winner_result == null);
+}
+
+/// Ends the race (so racers stop), joins every spawned thread, and frees any winner result.
+fn stop_and_join(
+    gpa: Allocator,
+    coord: *RaceCoord,
+    threads: *[max_hunters]?std.Thread,
+    ic3_thread: ?std.Thread,
+) void {
+    assert(threads.len == max_hunters);
+    assert(coord.stop_bfs != null);
+    _ = coord.done.cmpxchgStrong(
+        @backingInt(RaceState.running),
+        @backingInt(RaceState.bfs_done),
+        .acq_rel,
+        .acquire,
+    );
+    join_threads(threads, ic3_thread);
+    discard_winner(gpa, coord);
+}
+
+/// Spawns a racer thread. Out-of-memory propagates; OS thread-limit refusals only mean fewer
+/// racers (the exhaustive BFS on the calling thread still decides), so they yield null.
+fn spawn_best_effort(
+    comptime main: fn (*WorkerCtx) void,
+    ctx: *WorkerCtx,
+) error{OutOfMemory}!?std.Thread {
+    assert(ctx.hunter_id < max_hunters);
+    assert(ctx.opts.hunter_max_depth >= 1);
+    return std.Thread.spawn(.{}, main, .{ctx}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.ThreadQuotaExceeded,
+        error.SystemResources,
+        error.LockedMemoryLimitExceeded,
+        error.Unexpected,
+        => null,
+    };
 }
 
 fn join_threads(threads: *[max_hunters]?std.Thread, ic3_thread: ?std.Thread) void {

@@ -34,7 +34,12 @@ pub const ScopeOps = struct {
         return self.bound_thunk(name) != null;
     }
 
-    pub fn resolve_var(self: anytype, name: StrId, alias: StrId, env: u32) ?u32 {
+    pub fn resolve_var(
+        self: anytype,
+        name: StrId,
+        alias: StrId,
+        env: u32,
+    ) error{OutOfMemory}!?u32 {
         assert(name != invalid);
         assert(env < self.env.cells.items.len);
         var cur_name = name;
@@ -43,9 +48,11 @@ pub const ScopeOps = struct {
         var hop: u32 = 0;
         while (hop < 16) : (hop += 1) {
             if (cur_alias == invalid and self.is_bound(cur_name)) return null;
-            const res = self.env.resolve_ref(cur_name, cur_alias, cur_env, &.{}) catch {
-                return null;
-            };
+            const res = self.env.resolve_ref(cur_name, cur_alias, cur_env, &.{}) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => return null,
+                };
             if (res.kind == .sym and res.sym.kind == .variable) {
                 return self.env.var_index.get(res.name);
             }
@@ -63,7 +70,7 @@ pub const ScopeOps = struct {
         return null;
     }
 
-    pub fn as_primed_var(self: anytype, n: NodeId, env: u32) ?u32 {
+    pub fn as_primed_var(self: anytype, n: NodeId, env: u32) error{OutOfMemory}!?u32 {
         assert(n != invalid);
         assert(env < self.env.cells.items.len);
         const e = self.env.node(n);
@@ -71,7 +78,7 @@ pub const ScopeOps = struct {
         const inner = self.env.node_ids(e.op.args)[0];
         const ie = self.env.node(inner);
         if (ie != .ident) return null;
-        return self.resolve_var(ie.ident.name, ie.ident.module_alias, env);
+        return try self.resolve_var(ie.ident.name, ie.ident.module_alias, env);
     }
 
     pub fn step_except(

@@ -142,7 +142,10 @@ pub fn free_str_slice(gpa: Allocator, list: [][]const u8) void {
 
 pub fn oom_result(gpa: Allocator) TraceResult {
     comptime assert(exit_runtime_error == 255);
-    const msg = gpa.dupe(u8, "Out of memory.") catch null;
+    const msg = gpa.dupe(u8, "Out of memory.") catch |err| switch (err) {
+        // Already reporting OOM: a missing message is the boundary's explicit fallback.
+        error.OutOfMemory => null,
+    };
     assert(msg == null or msg.?.len > 0);
     return .{
         .status = .runtime_error,

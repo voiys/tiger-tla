@@ -305,7 +305,10 @@ const ValueParser = struct {
         self.skip_ws();
         if (self.starts_with(">>")) {
             self.pos += 2;
-            const empty_t = self.env.pool.mk_tuple(&.{}) catch return null;
+            const empty_t = self.env.pool.mk_tuple(&.{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
             try self.vals.append(self.gpa, empty_t);
             return false;
         }
@@ -318,7 +321,10 @@ const ValueParser = struct {
         self.skip_ws();
         if (self.pos < self.src.len and self.src[self.pos] == '}') {
             self.pos += 1;
-            const empty_s = self.env.pool.mk_set_raw(&.{}) catch return null;
+            const empty_s = self.env.pool.mk_set_raw(&.{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
             try self.vals.append(self.gpa, empty_s);
             return false;
         }
@@ -381,6 +387,15 @@ const ValueParser = struct {
         return try self.env.strings.intern(self.gpa, text);
     }
 
+    fn finish_frame(self: *ValueParser, val_base: usize, val: ValueId) OomError!bool {
+        assert(self.fsp > 0);
+        assert(val_base <= self.vals.items.len);
+        self.vals.shrinkRetainingCapacity(val_base);
+        self.fsp -= 1;
+        try self.vals.append(self.gpa, val);
+        return false;
+    }
+
     fn advance_container(self: *ValueParser) OomError!?bool {
         assert(self.fsp > 0);
         const top = &self.frames[self.fsp - 1];
@@ -394,10 +409,7 @@ const ValueParser = struct {
                 self.pos += 2;
                 const items = self.vals.items[top.val_base..];
                 const tv = self.env.pool.mk_tuple(items) catch |e| return oom_or_null(bool, e);
-                self.vals.shrinkRetainingCapacity(top.val_base);
-                self.fsp -= 1;
-                try self.vals.append(self.gpa, tv);
-                return false;
+                return try self.finish_frame(top.val_base, tv);
             },
             .set_enum => {
                 if (self.pos < self.src.len and self.src[self.pos] == ',') {
@@ -408,10 +420,7 @@ const ValueParser = struct {
                 self.pos += 1;
                 const items = self.vals.items[top.val_base..];
                 const sv = self.env.pool.mk_set_raw(items) catch |e| return oom_or_null(bool, e);
-                self.vals.shrinkRetainingCapacity(top.val_base);
-                self.fsp -= 1;
-                try self.vals.append(self.gpa, sv);
-                return false;
+                return try self.finish_frame(top.val_base, sv);
             },
             .record => return self.advance_record(),
             .fcn => return self.advance_fcn(),
@@ -433,10 +442,7 @@ const ValueParser = struct {
         if (names.len != vals.len) return null;
         const rv = self.env.pool.mk_record(names, vals) catch |e| return oom_or_null(bool, e);
         self.fields.shrinkRetainingCapacity(top.field_base);
-        self.vals.shrinkRetainingCapacity(top.val_base);
-        self.fsp -= 1;
-        try self.vals.append(self.gpa, rv);
-        return false;
+        return try self.finish_frame(top.val_base, rv);
     }
 
     fn advance_fcn(self: *ValueParser) OomError!?bool {
@@ -463,10 +469,7 @@ const ValueParser = struct {
         if (ks.len != vs.len) return null;
         const fv = self.env.pool.mk_fcn_pairs(ks, vs) catch |e| return oom_or_null(bool, e);
         self.keys.shrinkRetainingCapacity(top.key_base);
-        self.vals.shrinkRetainingCapacity(top.val_base);
-        self.fsp -= 1;
-        try self.vals.append(self.gpa, fv);
-        return false;
+        return try self.finish_frame(top.val_base, fv);
     }
 
     fn read_escaped_string(self: *ValueParser) OomError!bool {

@@ -364,20 +364,43 @@ pub fn try_render_spec_anim_svg(
     defer load_diag.deinit(gpa);
     module_loader.load_diag_opts(gpa, io, &strings, &store, spec_path, &loaded, &load_diag, .{
         .library_dirs = library_dirs,
-    }) catch return null;
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     defer loaded.deinit(gpa);
 
     if (cfg_path) |cp| {
-        const cfg_src = mem_util.read_file_capped(gpa, io, cp, 4 * 1024 * 1024) catch null;
+        const cfg_max = 4 * 1024 * 1024;
+        const cfg_src = mem_util.read_file_capped(gpa, io, cp, cfg_max) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
         if (cfg_src) |cs| {
             defer gpa.free(cs);
             var cfg_diag: cfg_parser.Diagnostic = .{};
-            cfg_parser.parse_diagnostic(gpa, &strings, cs, &cfg, &cfg_diag) catch return null;
+            const pr = cfg_parser.parse_diagnostic(gpa, &strings, cs, &cfg, &cfg_diag);
+            pr catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
         }
     }
     var env: eval.ModelEnv = undefined;
-    eval.ModelEnv.init_in_place_io(&env, gpa, &strings, &store, loaded.root, &cfg, null, io) catch
-        return null;
+    const init_res = eval.ModelEnv.init_in_place_io(
+        &env,
+        gpa,
+        &strings,
+        &store,
+        loaded.root,
+        &cfg,
+        null,
+        io,
+    );
+    init_res catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ConfigFailed, error.EvalFailed, error.ParseFailed => return null,
+    };
     defer env.deinit();
     if (find_anim_view_def(&env) == null) return null;
 
@@ -409,7 +432,10 @@ fn render_hydrated_anim_svg(
     if (states.items.len == 0) {
         var init_rows: std.ArrayList(ValueId) = .empty;
         defer init_rows.deinit(gpa);
-        env.eval_init(&init_rows) catch return null;
+        env.eval_init(&init_rows) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
         const n = env.var_count();
         if (n == 0 or init_rows.items.len < n) return null;
         const row = try promote_row(gpa, env, init_rows.items[0..n]);
@@ -448,8 +474,11 @@ fn hydrate_trace_states(
 
     var init_rows: std.ArrayList(ValueId) = .empty;
     defer init_rows.deinit(gpa);
-    env.eval_init(&init_rows) catch return;
-    const first_idx = find_matching_row(
+    env.eval_init(&init_rows) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return,
+    };
+    const first_idx = try find_matching_row(
         gpa,
         env,
         init_rows.items,
@@ -474,8 +503,11 @@ fn hydrate_trace_states(
     while (i < parsed.steps.items.len) : (i += 1) {
         succ_rows.clearRetainingCapacity();
         succ_acts.clearRetainingCapacity();
-        env.eval_next(states.items[i - 1], &succ_rows, &succ_acts) catch break;
-        const m = find_matching_row(
+        env.eval_next(states.items[i - 1], &succ_rows, &succ_acts) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => break,
+        };
+        const m = try find_matching_row(
             gpa,
             env,
             succ_rows.items,
@@ -516,7 +548,7 @@ pub fn find_matching_row(
     step: *const TraceStep,
     acts_opt: ?[]const u32,
     want_action: ?[]const u8,
-) ?usize {
+) error{OutOfMemory}!?usize {
     const n = env.var_count();
     assert(env.frozen);
     assert(n > 0);
@@ -532,9 +564,12 @@ pub fn find_matching_row(
         for (env.vars.items, 0..) |vname, k| {
             const want = step.find_var(env.name_text(vname)) orelse continue;
             buf.clearRetainingCapacity();
-            env.pool.format_value(rows[r * n + k], &buf) catch {
-                all_ok = false;
-                break;
+            env.pool.format_value(rows[r * n + k], &buf) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => {
+                    all_ok = false;
+                    break;
+                },
             };
             if (!std.mem.eql(u8, buf.items, want.value)) {
                 all_ok = false;

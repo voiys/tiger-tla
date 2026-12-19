@@ -141,7 +141,7 @@ fn collect_raw_and_pinned(
     while (cit.next()) |entry| {
         const ov = entry.value_ptr.*;
         if (ov.val == none) continue;
-        if (extract_model_block(env, ov.val)) |blk| {
+        if (try extract_model_block(env, ov.val)) |blk| {
             try raw.append(gpa, .{ .const_name = entry.key_ptr.*, .block = blk });
         } else {
             if ((try collect_model_vals_in(gpa, &env.pool, ov.val, pinned)) != .complete) {
@@ -161,12 +161,15 @@ fn collect_raw_and_pinned(
     return .complete;
 }
 
-pub fn extract_model_block(env: *ModelEnv, val: ValueId) ?Block {
+pub fn extract_model_block(env: *ModelEnv, val: ValueId) OomError!?Block {
     assert(val != none);
     assert(env.frozen);
     const pool = &env.pool;
     if (!pool.is_set(val) or !pool.get(val).fin) return null;
-    const c = pool.elems(val) catch return null;
+    const c = pool.elems(val) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
     const cnt = pool.elem_count(c);
     if (cnt < 2 or cnt > max_elems) return null;
     var blk: Block = .{ .len = @intCast(cnt), .set_val = val };
@@ -175,7 +178,12 @@ pub fn extract_model_block(env: *ModelEnv, val: ValueId) ?Block {
     while (k < cnt) : (k += 1) {
         const el = pool.elem_at(c, k);
         if (pool.tag(el) != .model_v) return null;
-        if (k > 0) _ = pool.value_cmp(first_v, el) catch return null;
+        if (k > 0) {
+            _ = pool.value_cmp(first_v, el) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
+        }
         blk.elems[k] = pool.str_of(el);
     }
     std.mem.sort(StrId, blk.elems[0..cnt], {}, std.sort.asc(StrId));

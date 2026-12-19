@@ -247,7 +247,7 @@ pub fn open_infer_set_ident(
             return .pushed;
         }
     }
-    if (self.state_var_of(top.node, top.env, top.bind)) |sr| {
+    if (try self.state_var_of(top.node, top.env, top.bind)) |sr| {
         const existing = self.var_schemas[sr.vi];
         if (existing != invalid) {
             if (try self.elem_schema_of_fin_set(existing)) |es| {
@@ -255,7 +255,7 @@ pub fn open_infer_set_ident(
             }
         }
     }
-    const nxt_opt = self.unwrap_zero_arg_def(id.name, id.module_alias, top.env);
+    const nxt_opt = try self.unwrap_zero_arg_def(id.name, id.module_alias, top.env);
     const next = nxt_opt orelse return .fail;
     if (top.depth >= max_call_depth) return .fail;
     top.depth += 1;

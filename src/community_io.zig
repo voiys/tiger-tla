@@ -47,11 +47,14 @@ pub fn io_of(ctx: *Ctx, op: []const u8) Error!std.Io {
 }
 
 /// The process environment that Zig's start code recorded (main's own Io may not carry it).
-fn environ_map(gpa: std.mem.Allocator) ?std.process.Environ.Map {
+fn environ_map(gpa: std.mem.Allocator) error{OutOfMemory}!?std.process.Environ.Map {
     comptime assert(hosted);
     const t = std.Options.debug_threaded_io orelse return null;
     const env = t.environ.process_environ;
-    const map = std.process.Environ.createMap(env, gpa) catch return null;
+    const map = std.process.Environ.createMap(env, gpa) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     assert(map.count() <= std.math.maxInt(u32));
     return map;
 }
@@ -60,7 +63,7 @@ fn environ_map(gpa: std.mem.Allocator) ?std.process.Environ.Map {
 pub fn io_env(ctx: *Ctx) Error!ValueId {
     const p = ctx.pool;
     assert(p.consistent());
-    var map = environ_map(p.gpa) orelse return p.fail("IOEnv: the process environment " ++
+    var map = try environ_map(p.gpa) orelse return p.fail("IOEnv: the process environment " ++
         "is not available on this platform.", .{});
     defer map.deinit();
     var keys: std.ArrayList(ValueId) = .empty;
@@ -168,7 +171,7 @@ pub fn io_exec(
     defer arena.deinit();
     const a = arena.allocator();
     const argv = try exec_argv(p, a, cmd, params, op);
-    var map = environ_map(a) orelse std.process.Environ.Map.init(a);
+    var map = try environ_map(a) orelse std.process.Environ.Map.init(a);
     if (env != none) try add_env(p, env, op, &map);
     // The host's Io may not be able to spawn processes (main's single-threaded one has no
     // allocator), so a process gets an Io of its own, with the environment to search PATH.

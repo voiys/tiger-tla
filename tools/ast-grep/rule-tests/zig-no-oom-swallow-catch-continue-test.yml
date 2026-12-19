@@ -1,0 +1,146 @@
+id: zig-no-oom-swallow-catch-continue
+valid:
+  - |
+    fn f() void {
+        while (it.next()) |s| {
+            const n = std.fmt.parseInt(u32, s, 10) catch continue;
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |s| {
+            const n = std.fmt.parseUnsigned(u32, s, 10) catch { continue; };
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |c| {
+            const n = std.fmt.charToDigit(c, 10) catch |e| { _ = e; continue; };
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        outer: while (it.next()) |c| {
+            const n = std.fmt.bufPrint(&buf, "{d}", .{c}) catch continue :outer;
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            const n = std.math.add(u32, a, 1) catch continue;
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            const n = std.math.sub(u32, a, 1) catch |e| { _ = &e; continue; };
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |p| {
+            std.Io.Dir.cwd().deleteFile(io, p) catch continue;
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |p| {
+            std.Io.Dir.cwd().deleteFile(io, p) catch { continue; };
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |p| {
+            deleteFile(p) catch |e| { _ = e; continue; };
+        }
+    }
+  - |
+    fn f() !void {
+        while (it.next()) |a| {
+            _ = pool.alloc(a) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+        }
+    }
+  - |
+    test "tests may use catch continue" {
+        while (it.next()) |a| {
+            _ = work(a) catch continue;
+        }
+    }
+invalid:
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch continue;
+        }
+    }
+  - |
+    fn f() void {
+        outer: while (it.next()) |a| {
+            _ = work(a) catch continue :outer;
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch { continue; };
+        }
+    }
+  - |
+    fn f() void {
+        outer: while (it.next()) |a| {
+            _ = work(a) catch { continue :outer; };
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch |e| { _ = e; continue; };
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch |e| { _ = &e; continue; };
+        }
+    }
+  - |
+    fn f() void {
+        outer: while (it.next()) |a| {
+            _ = work(a) catch |e| { _ = &e; continue :outer; };
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch {
+                // skip
+                continue;
+            };
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch |e| {
+                // skip
+                _ = e;
+                // still skip
+                continue; // trailing
+            };
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = pool.alloc(a) catch continue;
+        }
+    }

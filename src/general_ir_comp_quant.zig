@@ -213,7 +213,7 @@ pub fn is_safe_hoist_bound_set(
     assert(set_node != invalid);
     assert(env_id < self.env.cells.items.len);
     if (!self.allow_const_fold) return false;
-    const smi = MaskAnalyzer.analyze(self.env, set_node, env_id, false);
+    const smi = self.note_mask(MaskAnalyzer.analyze(self.env, set_node, env_id, false));
     if (!smi.parallel_safe or !smi.closed or !smi.pure_total or
         smi.read_cur != 0 or smi.read_nxt != 0) return false;
     const raw = (try eval_const_node(self.env, set_node, env_id)) orelse return false;
@@ -391,7 +391,7 @@ pub fn is_error_free_val_expr(
 }
 
 pub fn find_one_point_eq(
-    self: *const Compiler,
+    self: *Compiler,
     root: NodeId,
     root_env: u32,
     bname: StrId,

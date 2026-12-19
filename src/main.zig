@@ -200,7 +200,7 @@ fn load_zone(
         error.EnvironmentVariableMissing => null,
         else => return err,
     };
-    const zone = localtime.load(io, arena, tz);
+    const zone = try localtime.load(io, arena, tz);
     assert(!(zone.windows and zone.tzif != null));
     assert(zone.windows == (builtin.target.os.tag == .windows));
     return zone;
@@ -223,7 +223,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.process.exit(0);
     }
     const env_libs = try collect_env_libraries(arena_state.allocator(), init.environ);
-    const env_path = init.environ.getAlloc(arena_state.allocator(), "PATH") catch null;
+    const arena = arena_state.allocator();
+    const env_path: ?[]const u8 = init.environ.getAlloc(arena, "PATH") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => null,
+        else => return err,
+    };
     const zone = try load_zone(io, arena_state.allocator(), init.environ);
     const cpu_count: u32 = if (needs_cpu_count(collected.argv))
         @intCast(@max(try std.Thread.getCpuCount(), 1))

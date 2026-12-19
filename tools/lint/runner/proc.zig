@@ -140,7 +140,10 @@ pub fn needTool(job: *Job, name: []const u8) ![]const u8 {
         const cand = try std.fs.path.join(a, &.{ dir, name });
         const kind = try fileKind(job, cand);
         if (kind != null and kind.? == .file) {
-            Dir.cwd().access(job.ctx.io, cand, .{ .execute = true }) catch continue;
+            Dir.cwd().access(job.ctx.io, cand, .{ .execute = true }) catch |err| switch (err) {
+                error.FileNotFound, error.AccessDenied => continue,
+                else => return err,
+            };
             return cand;
         }
     }
@@ -376,29 +379,41 @@ const guardrail_paths = [_][]const u8{
     "sgconfig.yml",
 };
 
+/// Directories whose Zig sources feed cross-file checks (`xfile-recursion` reads both).
+const zig_scan_dirs = [_][]const u8{ "src", "tools" };
+
+/// True when `ls-files --others` reports any untracked `.zig` under `src/` or `tools/`.
+fn untrackedZigExists(job: *Job) !bool {
+    assert(std.fs.path.isAbsolute(job.ctx.root));
+    const a = job.alloc();
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(a, &.{ "ls-files", "--others", "--exclude-standard", "-z", "--" });
+    try args.appendSlice(a, &zig_scan_dirs);
+    const u = try git(job, args.items, git_timeout);
+    if (u.code != 0) return gitFailure(job, "git ls-files", u);
+    assert(u.code == 0);
+    for (try splitNul(a, u.stdout)) |f| {
+        if (std.mem.endsWith(u8, f, ".zig")) return true;
+    }
+    return false;
+}
+
 /// True when the working tree differs from the index for `files`, the guardrail
-/// config/baseline files, or (with `check_src`) any Zig under src/.
-fn workingTreeDiverges(job: *Job, files: []const []const u8, check_src: bool) !bool {
+/// config/baseline files, or (with `check_zig`) any Zig under `src/` or `tools/`.
+fn workingTreeDiverges(job: *Job, files: []const []const u8, check_zig: bool) !bool {
     assert(files.len > 0);
+    assert(zig_scan_dirs.len == 2);
     const a = job.alloc();
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(a, &.{ "diff", "--name-only", "-z", "--" });
     try args.appendSlice(a, files);
     try args.appendSlice(a, &guardrail_paths);
-    if (check_src) try args.append(a, "src");
+    if (check_zig) try args.appendSlice(a, &zig_scan_dirs);
     const r = try git(job, args.items, git_timeout);
     if (r.code != 0) return gitFailure(job, "git diff", r);
     if (r.stdout.len > 0) return true;
-    if (!check_src) return false;
-    const ls_args = [_][]const u8{
-        "ls-files", "--others", "--exclude-standard", "-z", "--", "src",
-    };
-    const u = try git(job, &ls_args, git_timeout);
-    if (u.code != 0) return gitFailure(job, "git ls-files", u);
-    for (try splitNul(a, u.stdout)) |f| {
-        if (std.mem.endsWith(u8, f, ".zig")) return true;
-    }
-    return false;
+    if (!check_zig) return false;
+    return untrackedZigExists(job);
 }
 
 /// Materialize every staged blob under `dest` (an existing directory).
@@ -417,9 +432,9 @@ pub const WorkRoot = struct {
     is_temp: bool,
 };
 
-pub fn stagedWorkRoot(job: *Job, files: []const []const u8, check_src: bool) !WorkRoot {
+pub fn stagedWorkRoot(job: *Job, files: []const []const u8, check_zig: bool) !WorkRoot {
     assert(files.len > 0);
-    if (!try workingTreeDiverges(job, files, check_src)) {
+    if (!try workingTreeDiverges(job, files, check_zig)) {
         return .{ .path = job.ctx.root, .is_temp = false };
     }
     const tmp = try makeTemp(job, "ttla-staged-");

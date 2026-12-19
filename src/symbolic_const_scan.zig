@@ -317,13 +317,14 @@ fn step_const_val_ident(
         }
     }
     if (it.mode != .val_expr) {
-        if (self.state_var_of(it.node, it.env, it.bind)) |sr| {
+        if (try self.state_var_of(it.node, it.env, it.bind)) |sr| {
             const sid = self.var_schemas[sr.vi];
             if (sid == invalid) return false;
             return append_schema_keys_for(self, sid, it.mode, w.out);
         }
     }
-    const nxt = self.unwrap_zero_arg_def(id.name, id.module_alias, it.env) orelse return false;
+    const nxt = (try self.unwrap_zero_arg_def(id.name, id.module_alias, it.env)) orelse
+        return false;
     if (it.depth >= max_call_depth) return false;
     return w.push_scoped(it, nxt.node, nxt.env, invalid, 1);
 }

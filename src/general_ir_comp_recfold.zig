@@ -119,7 +119,7 @@ pub fn is_always_eager_let(self: *const Compiler, node: NodeId, env_id: u32) boo
     };
 }
 
-pub fn is_let_cache_worthy(self: *const Compiler, node: NodeId, env: u32, is_let: bool) bool {
+pub fn is_let_cache_worthy(self: *Compiler, node: NodeId, env: u32, is_let: bool) bool {
     assert(node != invalid);
     assert(env < self.env.cells.items.len);
     return switch (self.env.node(node)) {
@@ -127,7 +127,7 @@ pub fn is_let_cache_worthy(self: *const Compiler, node: NodeId, env: u32, is_let
         .fcn_apply => is_let,
         .ident => |id| blk: {
             if (!is_let) break :blk false;
-            const res = self.env.resolve_ref(id.name, id.module_alias, env, &.{}) catch
+            const res = self.resolve_ref_or_flag(id.name, id.module_alias, env, &.{}) orelse
                 break :blk false;
             if (res.kind != .sym or res.sym.kind != .def) break :blk false;
             const d = self.env.def_of(res.sym.id);
@@ -327,7 +327,7 @@ const FoldCombiner = struct {
 };
 
 pub fn resolve_fold_combiner(
-    self: *const Compiler,
+    self: *Compiler,
     comb_node: NodeId,
     env: u32,
     bl: u16,
@@ -348,7 +348,7 @@ pub fn resolve_fold_combiner(
                     return null;
                 }
             }
-            const res = self.env.resolve_ref(a.op_name, a.module_alias, env, &.{}) catch {
+            const res = self.resolve_ref_or_flag(a.op_name, a.module_alias, env, &.{}) orelse {
                 if (a.module_alias == invalid) {
                     if (fold_bin_op_name(self.env, a.op_name)) |bin_op| {
                         return .{ .is_builtin = false, .op = bin_op };

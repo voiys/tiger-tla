@@ -162,7 +162,7 @@ pub fn collect_enum_set_universe(
     assert(self.env.frozen);
     for (0..r.len) |i| {
         const eid = self.val_ids.items[r.start + i];
-        if (self.try_const_value_of(eid)) |cv| {
+        if (try self.try_const_value_of(eid)) |cv| {
             try out.append(self.gpa, cv);
             continue;
         }
@@ -189,7 +189,7 @@ pub fn canonicalize_universe(
     assert(raw.len <= max_fcn_dom * 8);
     assert(self.env.frozen);
     if (raw.len == 0) return true;
-    const sv = self.env.pool.mk_set(raw) catch return error.EvalFailed;
+    const sv = try self.env.pool.mk_set(raw);
     return collect_small_set(self.gpa, self.env, sv, max_fcn_dom, out);
 }
 
@@ -346,8 +346,8 @@ pub fn encode_scalar_const_eq(
     assert(elem < self.vals.items.len);
     assert(usym < self.vals.items.len);
     assert(uk != none_val);
-    if (self.try_const_value_of(elem)) |cv| {
-        const same = self.env.pool.value_eq(cv, uk) catch return error.EvalFailed;
+    if (try self.try_const_value_of(elem)) |cv| {
+        const same = try self.env.pool.value_eq(cv, uk);
         return if (same) smt.lit_true else smt.lit_false;
     }
     const ve = self.vals.items[elem];

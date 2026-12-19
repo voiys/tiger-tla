@@ -121,7 +121,8 @@ pub fn step_ref(
             return;
         }
     }
-    const res = self.env.resolve_ref(name, alias, env, args) catch {
+    const res = self.env.resolve_ref(name, alias, env, args) catch |err| {
+        self.note_oom(err);
         self.push_args(args, env, primed);
         if (alias == invalid and self.env.any_shadowed_ops == 0 and
             fold_bin_op_name(self.env, name) != null)

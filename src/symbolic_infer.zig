@@ -255,7 +255,7 @@ pub const SchemaInfer = struct {
         n: NodeId,
         env_id: u32,
         bind_id: u32,
-    ) ?struct { vi: u32, primed: bool } {
+    ) SymError!?struct { vi: u32, primed: bool } {
         assert(n != invalid);
         assert(env_id < self.env.cells.items.len);
         assert(self.var_schemas.len == self.env.var_count());
@@ -292,7 +292,10 @@ pub const SchemaInfer = struct {
             e2.ident.module_alias,
             cur_env,
             &.{},
-        ) catch return null;
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
         if (res.kind == .sym and res.sym.kind == .variable) {
             const vi = self.env.var_index.get(res.name) orelse return null;
             return .{ .vi = vi, .primed = primed };

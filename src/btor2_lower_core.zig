@@ -154,8 +154,8 @@ pub fn step_expr(self: *ExprLowerer, nid: NodeId, cur_env: u32) BtorError!void {
             .bv_int = try self.b.const_i64(self.int_width, iv),
         }),
         .str_lit => |sid| {
-            const sv = self.env.pool.mk_str(sid) catch return error.OutOfMemory;
-            const pv = self.env.pool.promote(sv) catch return error.EvalFailed;
+            const sv = try self.env.pool.mk_str(sid);
+            const pv = try self.env.pool.promote(sv);
             try self.vstack.append(self.arena, .{ .const_val = pv });
         },
         .at_val => {
@@ -233,9 +233,9 @@ pub fn lower_const_fallback(self: *ExprLowerer, nid: NodeId, cur_env: u32) BtorE
         self.env.reset_scratch();
         return error.Unsupported;
     };
-    const pv = self.env.pool.promote(v) catch {
+    const pv = self.env.pool.promote(v) catch |err| {
         self.env.reset_scratch();
-        return error.EvalFailed;
+        return err;
     };
     self.env.reset_scratch();
     try self.vstack.append(self.arena, try self.sym_from_const(pv));
@@ -298,7 +298,11 @@ pub fn lower_ident(
             return;
         }
     }
-    if (self.env.resolve_def_in_env(cur_env, alias, name) catch null) |rd| {
+    const found = self.env.resolve_def_in_env(cur_env, alias, name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => null,
+    };
+    if (found) |rd| {
         const def = self.env.def_of(rd.def);
         if (def.params.len == 0 and def.body != invalid) {
             if (self.call_depth >= max_call_depth) return error.Unsupported;
@@ -450,9 +454,9 @@ pub fn eval_op_const(self: *ExprLowerer, nid: NodeId, cur_env: u32) BtorError!Sy
         self.env.reset_scratch();
         return error.Unsupported;
     };
-    const pv = self.env.pool.promote(v) catch {
+    const pv = self.env.pool.promote(v) catch |err| {
         self.env.reset_scratch();
-        return error.EvalFailed;
+        return err;
     };
     self.env.reset_scratch();
     return self.sym_from_const(pv);
@@ -513,7 +517,7 @@ pub fn as_int(self: *ExprLowerer, sv: SymVal) BtorError!u32 {
     };
 }
 
-pub fn const_of_sym(self: *ExprLowerer, sv: SymVal) ?ValueId {
+pub fn const_of_sym(self: *ExprLowerer, sv: SymVal) error{OutOfMemory}!?ValueId {
     assert(self.env.pool.consistent());
     if (sv == .const_val) return sv.const_val;
     if (sv == .bv_bool) {
@@ -529,8 +533,14 @@ pub fn const_of_sym(self: *ExprLowerer, sv: SymVal) ?ValueId {
             else => null,
         };
         if (val_opt) |iv| {
-            const id = self.env.pool.mk_int(iv) catch return null;
-            return self.env.pool.promote(id) catch null;
+            const id = self.env.pool.mk_int(iv) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
+            return self.env.pool.promote(id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => null,
+            };
         }
     }
     return null;
@@ -543,11 +553,10 @@ pub fn try_const_record(self: *ExprLowerer, fields: []const RecFieldVal) BtorErr
     var vals: [64]ValueId = undefined;
     for (fields, 0..) |f, i| {
         names[i] = f.name;
-        vals[i] = self.const_of_sym(f.val) orelse return null;
+        vals[i] = (try self.const_of_sym(f.val)) orelse return null;
     }
-    const rec = self.env.pool.mk_record(names[0..fields.len], vals[0..fields.len]) catch
-        return error.EvalFailed;
-    return self.env.pool.promote(rec) catch return error.EvalFailed;
+    const rec = try self.env.pool.mk_record(names[0..fields.len], vals[0..fields.len]);
+    return try self.env.pool.promote(rec);
 }
 
 pub fn sym_eq(self: *ExprLowerer, a: SymVal, b: SymVal) BtorError!u32 {

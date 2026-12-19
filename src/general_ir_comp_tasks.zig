@@ -201,6 +201,15 @@ pub fn push_at(
     });
 }
 
+/// Rolls the unit back, but raises a sticky OOM first: an OOM-driven abort must not look like
+/// an ordinary "cannot compile this unit" fallback.
+pub fn rollback_checked(self: *Compiler) error{OutOfMemory}!u32 {
+    assert(self.unit_code_start <= self.code.items.len);
+    assert(self.code.items.len == self.spans.items.len);
+    if (self.oom) return error.OutOfMemory;
+    return self.rollback_unit();
+}
+
 pub fn compile_unit_expr(
     self: *Compiler,
     root: NodeId,
@@ -216,11 +225,11 @@ pub fn compile_unit_expr(
     const entry: u32 = @intCast(self.code.items.len);
     const has_hdr = try self.begin_unit_top_cache(root_env, root);
     try self.compile_subexpr(root, root_env, false);
-    if (self.aborted) return self.rollback_unit();
+    if (self.aborted) return rollback_checked(self);
     try self.finish_unit_top_cache(entry, has_hdr, root);
-    if (self.aborted) return self.rollback_unit();
+    if (self.aborted) return rollback_checked(self);
     _ = try self.emit(.{ .op = if (want_bool) .ret_bool else .ret_val }, root);
-    return if (self.aborted) self.rollback_unit() else entry;
+    return if (self.aborted) try rollback_checked(self) else entry;
 }
 
 pub fn compile_unit_action(self: *Compiler, root: NodeId, root_env: u32) error{OutOfMemory}!u32 {
@@ -233,11 +242,11 @@ pub fn compile_unit_action(self: *Compiler, root: NodeId, root_env: u32) error{O
     const has_hdr = try self.begin_unit_top_cache(root_env, root);
     try self.push_at(.action, root, root_env, false, 0);
     try self.run_tasks();
-    if (self.aborted) return self.rollback_unit();
+    if (self.aborted) return rollback_checked(self);
     try self.finish_unit_top_cache(entry, has_hdr, root);
-    if (self.aborted) return self.rollback_unit();
+    if (self.aborted) return rollback_checked(self);
     _ = try self.emit(.{ .op = .emit_action }, root);
-    return if (self.aborted) self.rollback_unit() else entry;
+    return if (self.aborted) try rollback_checked(self) else entry;
 }
 
 pub fn compile_subexpr(
@@ -537,7 +546,7 @@ pub fn en_push_param(es: *EnState, name: StrId) void {
 }
 
 pub fn en_expr_unprimed(
-    self: *const Compiler,
+    self: *Compiler,
     es: *const EnState,
     node: NodeId,
     env: u32,
@@ -555,7 +564,9 @@ pub fn en_expr_unprimed(
         bnames[nb] = pn;
         nb += 1;
     }
-    const mi = MaskAnalyzer.analyze_with_bounds(self.env, node, env, false, bnames[0..nb]);
+    const mi = self.note_mask(
+        MaskAnalyzer.analyze_with_bounds(self.env, node, env, false, bnames[0..nb]),
+    );
     return mi.closed and mi.parallel_safe and mi.read_nxt == 0 and mi.write == 0;
 }
 

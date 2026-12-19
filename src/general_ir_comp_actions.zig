@@ -25,6 +25,8 @@ const max_inline_depth = ir_common.max_inline_depth;
 const ir_comp = @import("general_ir_comp.zig");
 const Compiler = ir_comp.Compiler;
 const ir_comp_model = @import("general_ir_comp_model.zig");
+const ir_comp_tasks = @import("general_ir_comp_tasks.zig");
+const rollback_checked = ir_comp_tasks.rollback_checked;
 const ClauseItem = ir_comp_model.ClauseItem;
 const ir_mask = @import("general_ir_mask.zig");
 const MaskAnalyzer = ir_mask.MaskAnalyzer;
@@ -47,17 +49,17 @@ pub fn compile_unit_expr_with_locals(
     const has_hdr = try self.begin_unit_top_cache(root_env, root);
     var head: u16 = 0;
     for (names, 0..) |nm, k| {
-        head = (try self.bind_slot(nm, head, @intCast(k))) orelse return self.rollback_unit();
+        head = (try self.bind_slot(nm, head, @intCast(k))) orelse return rollback_checked(self);
     }
     self.next_local = @intCast(names.len);
     self.max_unit_local = self.next_local;
     try self.push_at(.expr, root, root_env, false, head);
     try self.run_tasks();
-    if (self.aborted) return self.rollback_unit();
+    if (self.aborted) return rollback_checked(self);
     try self.finish_unit_top_cache(entry, has_hdr, root);
-    if (self.aborted) return self.rollback_unit();
+    if (self.aborted) return rollback_checked(self);
     _ = try self.emit(.{ .op = .ret_bool }, root);
-    return if (self.aborted) self.rollback_unit() else entry;
+    return if (self.aborted) try rollback_checked(self) else entry;
 }
 
 const IndexedTarget = struct {
@@ -140,6 +142,16 @@ const IdxWalker = struct {
         return false;
     }
 
+    /// `resolve_var_id` with the walker's sticky `oom` flag: OOM is recorded, never lost.
+    fn var_id(self: *IdxWalker, name: StrId, alias: StrId, env: u32) ?u32 {
+        assert(name != invalid);
+        assert(env < self.c.env.cells.items.len);
+        return self.c.resolve_var_id(name, alias, env) catch {
+            self.oom = true;
+            return null;
+        };
+    }
+
     fn try_match_fcn_apply(self: *IdxWalker, fa: anytype, env: u32) bool {
         assert(fa.fcn != invalid);
         assert(self.arity == 1 or self.arity == 2);
@@ -153,11 +165,8 @@ const IdxWalker = struct {
             {
                 return false;
             }
-            const vi = self.c.resolve_var_id(
-                fe.ident.name,
-                fe.ident.module_alias,
-                env,
-            ) orelse return false;
+            const vi = self.var_id(fe.ident.name, fe.ident.module_alias, env) orelse
+                return false;
             if (vi >= max_mask_vars or !self.matches_arg(args[0], env, 0)) return false;
             self.indexed_mask |= @as(u64, 1) << @intCast(vi);
             return true;
@@ -170,11 +179,8 @@ const IdxWalker = struct {
             {
                 return false;
             }
-            const vi = self.c.resolve_var_id(
-                fe.ident.name,
-                fe.ident.module_alias,
-                env,
-            ) orelse return false;
+            const vi = self.var_id(fe.ident.name, fe.ident.module_alias, env) orelse
+                return false;
             if (vi >= max_mask_vars) return false;
             const bit = @as(u64, 1) << @intCast(vi);
             if (self.matches_arg(args[0], env, 0)) {
@@ -192,11 +198,7 @@ const IdxWalker = struct {
         if (args1.len != 1) return false;
         const be = self.c.env.node(fe.fcn_apply.fcn);
         if (be != .ident) return false;
-        const vi = self.c.resolve_var_id(
-            be.ident.name,
-            be.ident.module_alias,
-            env,
-        ) orelse return false;
+        const vi = self.var_id(be.ident.name, be.ident.module_alias, env) orelse return false;
         if (vi >= max_mask_vars) return false;
         if (self.matches_arg(args1[0], env, 0) and self.matches_arg(args[0], env, 1)) {
             self.indexed_mask |= @as(u64, 1) << @intCast(vi);
@@ -337,7 +339,7 @@ const IdxWalker = struct {
                 return;
             }
         }
-        if (self.c.resolve_var_id(name, alias, env)) |vi| {
+        if (self.var_id(name, alias, env)) |vi| {
             if (vi < max_mask_vars) {
                 self.unindexed_mask |= @as(u64, 1) << @intCast(vi);
             } else {
@@ -448,8 +450,9 @@ pub fn compile_actions(self: *Compiler, parallel_safe: *bool) error{OutOfMemory}
     const acts = self.env.actions.items;
     assert(acts.len <= std.math.maxInt(u32));
     const out = try self.gpa.alloc(CompiledAction, acts.len);
+    errdefer self.gpa.free(out);
     for (acts, 0..) |a, ai| {
-        const mi = MaskAnalyzer.analyze(self.env, a.node, a.env, true);
+        const mi = self.note_mask(MaskAnalyzer.analyze(self.env, a.node, a.env, true));
         if (!mi.parallel_safe) parallel_safe.* = false;
         var ca: CompiledAction = .{
             .action_id = @intCast(ai),
@@ -489,23 +492,22 @@ const VarPath = struct {
     key2: ValueId = none,
 };
 
-pub fn match_var_path(self: *Compiler, node: NodeId, env: u32) ?VarPath {
+pub fn match_var_path(self: *Compiler, node: NodeId, env: u32) error{OutOfMemory}!?VarPath {
     assert(node != invalid);
     assert(env < self.env.cells.items.len);
     switch (self.env.node(node)) {
         .ident => |id| {
-            const vi = self.resolve_var_id(id.name, id.module_alias, env) orelse return null;
+            const vi = (try self.resolve_var_id(id.name, id.module_alias, env)) orelse return null;
             if (vi >= invalid_u16) return null;
             return .{ .var_idx = @intCast(vi) };
         },
         .fcn_apply => |fa| {
             const args = self.env.node_ids(fa.args);
             if (args.len != 1) return null;
-            const pkey = (self.eval_promoted_const(args[0], env) catch return null) orelse
-                return null;
+            const pkey = (try self.eval_promoted_const(args[0], env)) orelse return null;
             switch (self.env.node(fa.fcn)) {
                 .ident => |id| {
-                    const vi = self.resolve_var_id(id.name, id.module_alias, env) orelse
+                    const vi = (try self.resolve_var_id(id.name, id.module_alias, env)) orelse
                         return null;
                     if (vi >= invalid_u16) return null;
                     return .{ .var_idx = @intCast(vi), .key1 = pkey };
@@ -515,14 +517,13 @@ pub fn match_var_path(self: *Compiler, node: NodeId, env: u32) ?VarPath {
                     if (a1.len != 1) return null;
                     const fn1 = self.env.node(fa1.fcn);
                     if (fn1 != .ident) return null;
-                    const vi = self.resolve_var_id(
+                    const vi = (try self.resolve_var_id(
                         fn1.ident.name,
                         fn1.ident.module_alias,
                         env,
-                    ) orelse return null;
+                    )) orelse return null;
                     if (vi >= invalid_u16) return null;
-                    const pk1 = (self.eval_promoted_const(a1[0], env) catch return null) orelse
-                        return null;
+                    const pk1 = (try self.eval_promoted_const(a1[0], env)) orelse return null;
                     return .{ .var_idx = @intCast(vi), .key1 = pk1, .key2 = pkey };
                 },
                 else => return null,
@@ -531,14 +532,18 @@ pub fn match_var_path(self: *Compiler, node: NodeId, env: u32) ?VarPath {
         .field_access => |fa| {
             const rnode = self.env.node(fa.rec);
             if (rnode != .ident) return null;
-            const vi = self.resolve_var_id(
+            const vi = (try self.resolve_var_id(
                 rnode.ident.name,
                 rnode.ident.module_alias,
                 env,
-            ) orelse return null;
+            )) orelse return null;
             if (vi >= invalid_u16) return null;
-            const s_val = self.env.pool.mk_str(fa.field) catch return null;
-            const pkey = self.env.pool.promote(s_val) catch return null;
+            const s_val = self.env.pool.mk_str(fa.field) catch |err| {
+                return ir_common.null_unless_oom(VarPath, err);
+            };
+            const pkey = self.env.pool.promote(s_val) catch |err| {
+                return ir_common.null_unless_oom(VarPath, err);
+            };
             return .{ .var_idx = @intCast(vi), .key1 = pkey };
         },
         else => return null,
@@ -582,7 +587,7 @@ pub fn extract_dispatch_index(
                         try self.try_refine_head_field(ca, second, second_env);
                     }
                 } else if (o.kind == .in_set) {
-                    self.match_index_in_set(ca, args[0], args[1], env);
+                    try self.match_index_in_set(ca, args[0], args[1], env);
                 }
                 return;
             },
@@ -627,7 +632,7 @@ pub fn match_index_side(
     assert(var_side != invalid);
     assert(val_side != invalid);
     assert(env < self.env.cells.items.len);
-    const vp = self.match_var_path(var_side, env) orelse return false;
+    const vp = (try self.match_var_path(var_side, env)) orelse return false;
     const pval = (try self.eval_promoted_const(val_side, env)) orelse return false;
     ca.index_var = vp.var_idx;
     ca.index_op = dop;

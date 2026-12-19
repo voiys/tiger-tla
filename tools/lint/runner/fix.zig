@@ -1,7 +1,7 @@
 //! Pure-Zig mechanical autofix orchestrator (`zig build lint-fix`).
 //!
 //! Runs three bounded passes without any wrapper shell script:
-//!   1. `ast-grep scan --config sgconfig.yml -U` (up to 3 passes for chained matches)
+//!   1. `ast-grep scan --config sgconfig.yml -U` (up to 6 passes for chained matches)
 //!   2. `zlinter-sweep --fix` (via `tools.zlinterFix`)
 //!   3. `zig fmt`
 //!
@@ -17,6 +17,7 @@ const Job = proc.Job;
 
 const max_ast_grep_passes: usize = 6;
 const default_targets = [_][]const u8{ "src", "tools", "build.zig" };
+const skip_dirs = [_][]const u8{ ".zig-cache", "zig-out", "zig-pkg", "node_modules", ".git" };
 
 fn isZigPath(path: []const u8) bool {
     assert(path.len > 0);
@@ -32,17 +33,50 @@ fn filterZig(a: Allocator, files: []const []const u8) ![]const []const u8 {
     return out.items;
 }
 
-fn snapshotDiff(job: *Job, targets: []const []const u8) ![]const u8 {
+fn strLess(_: void, lhs: []const u8, rhs: []const u8) bool {
+    assert(lhs.len > 0);
+    assert(rhs.len > 0);
+    return std.mem.order(u8, lhs, rhs) == .lt;
+}
+
+/// Sorted absolute `.zig` paths under `targets` (directories are walked, files taken as-is).
+fn collectZigPaths(job: *Job, targets: []const []const u8) ![]const []const u8 {
     assert(targets.len > 0);
+    assert(std.fs.path.isAbsolute(job.ctx.root));
     const a = job.alloc();
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(a, &.{ "git", "diff", "--" });
-    try argv.appendSlice(a, targets);
-    const r = try proc.run(job, argv.items, .{ .cwd = job.ctx.root, .timeout_s = proc.t_short });
-    if (r.code != 0) {
-        return job.fail("lint_fix: git diff failed:\n{s}", .{try r.combined(a)});
+    var out: std.ArrayList([]const u8) = .empty;
+    for (targets) |t| {
+        const abs = if (std.fs.path.isAbsolute(t)) t else try std.fs.path.join(a, &.{
+            job.ctx.root, t,
+        });
+        const kind = try proc.fileKind(job, abs);
+        if (kind == null) return job.fail("lint_fix: no such target: {s}", .{t});
+        if (kind.? == .directory) {
+            try out.appendSlice(a, try proc.listTree(job, abs, &.{".zig"}, &skip_dirs));
+        } else if (kind.? == .file and isZigPath(abs)) {
+            try out.append(a, abs);
+        }
     }
-    return r.stdout;
+    std.mem.sort([]const u8, out.items, {}, strLess);
+    return out.items;
+}
+
+/// Content digest of every target `.zig` file (path + bytes), identical for tracked and
+/// untracked files and free of git subprocesses.
+fn snapshotDigest(job: *Job, targets: []const []const u8) !u64 {
+    assert(targets.len > 0);
+    var h = std.hash.Wyhash.init(0);
+    const paths = try collectZigPaths(job, targets);
+    for (paths) |path| {
+        const bytes = try proc.readFile(job, path);
+        const len: u64 = bytes.len;
+        h.update(path);
+        h.update(&.{0});
+        h.update(std.mem.asBytes(&len));
+        h.update(bytes);
+    }
+    assert(h.total_len >= paths.len);
+    return h.final();
 }
 
 fn runAstGrepPass(job: *Job, targets: []const []const u8) !usize {
@@ -55,7 +89,7 @@ fn runAstGrepPass(job: *Job, targets: []const []const u8) !usize {
     try argv.appendSlice(a, &.{ exe, "scan", "--config", cfg, "-U" });
     try argv.appendSlice(a, targets);
 
-    var prev = try snapshotDiff(job, targets);
+    var prev = try snapshotDigest(job, targets);
     var passes: usize = 0;
     while (passes < max_ast_grep_passes) {
         passes += 1;
@@ -63,8 +97,8 @@ fn runAstGrepPass(job: *Job, targets: []const []const u8) !usize {
         if (r.code >= 2) {
             return job.fail("lint_fix: ast-grep exited {d}:\n{s}", .{ r.code, try r.combined(a) });
         }
-        const after = try snapshotDiff(job, targets);
-        if (std.mem.eql(u8, prev, after)) break;
+        const after = try snapshotDigest(job, targets);
+        if (prev == after) break;
         prev = after;
     }
     assert(passes >= 1);

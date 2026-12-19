@@ -228,12 +228,15 @@ pub fn badPerfField(perf: Json) ?[]const u8 {
 }
 
 /// Last line of `output` that is a JSON object holding a `status` key (`--perf-json`).
-pub fn parsePerfJson(a: Allocator, output: []const u8) ?Json {
+pub fn parsePerfJson(a: Allocator, output: []const u8) error{OutOfMemory}!?Json {
     var it = std.mem.splitBackwardsScalar(u8, output, '\n');
     while (it.next()) |raw| {
         const s = std.mem.trim(u8, raw, trim_set);
         if (s.len < 2 or s[0] != '{' or s[s.len - 1] != '}') continue;
-        const obj = std.json.parseFromSliceLeaky(Json, a, s, .{}) catch continue;
+        const obj = std.json.parseFromSliceLeaky(Json, a, s, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         if (obj == .object and obj.object.contains("status")) return obj;
     }
     return null;
@@ -461,7 +464,7 @@ pub fn runCaseOnce(ctx: *const Ctx, ca: CaseArgs) !Res {
     const argv = try buildArgv(ctx.a, ca);
     const run_cwd = std.fs.path.dirname(ca.spec) orelse ".";
     const m = try measure(ctx, argv, run_cwd, ca.timeout_s);
-    const parsed = parsePerfJson(ctx.a, m.output);
+    const parsed = try parsePerfJson(ctx.a, m.output);
     const perf: Json = if (parsed) |p| (objGet(p, "perf") orelse .null) else .null;
     var status = statusOf(parsed, m.timed_out);
     var tail: []const u8 = if (parsed == null) lastLines(m.output, tail_lines) else "";
@@ -491,10 +494,10 @@ test "parsePerfJson takes the last status-bearing JSON object line" {
     const text =
         "{\"status\":\"ok\",\"distinct\":1}\nnoise {x}\n  {\"nostatus\":1}  \n" ++
         "{\"status\":\"ok\",\"distinct\":4,\"perf\":{\"tier\":\"jit\"}}\r\n{broken}\n";
-    const got = parsePerfJson(arena.allocator(), text).?;
+    const got = (try parsePerfJson(arena.allocator(), text)).?;
     try std.testing.expectEqual(@as(?i64, 4), intField(got, "distinct"));
     try std.testing.expectEqualStrings("jit", strField(objGet(got, "perf").?, "tier").?);
-    try std.testing.expect(parsePerfJson(arena.allocator(), "no json\n{}\n") == null);
+    try std.testing.expect(try parsePerfJson(arena.allocator(), "no json\n{}\n") == null);
 }
 
 test "buildArgv puts workers, extra args, config and spec in ttla order" {

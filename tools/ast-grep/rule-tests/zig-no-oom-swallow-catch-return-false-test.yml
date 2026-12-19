@@ -50,3 +50,18 @@ invalid:
         };
         return true;
     }
+  - |
+    fn f() bool {
+        _ = work() catch |e| { _ = &e; return false; };
+        return true;
+    }
+  - |
+    fn f() bool {
+        _ = work() catch |e| {
+            // best effort
+            _ = &e;
+            // really
+            return false; // trailing
+        };
+        return true;
+    }

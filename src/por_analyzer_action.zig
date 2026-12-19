@@ -8,11 +8,13 @@ const AstStore = ast.AstStore;
 const NodeId = ast.NodeId;
 const invalid = intern.invalid_id;
 
+const por_domains = @import("por_domains.zig");
 const por_types = @import("por_types.zig");
 
 const max_inline_depth = por_types.max_inline_depth;
+const soft_val = por_domains.soft_val;
 
-pub fn step_unchanged(self: anytype, n: NodeId, env: u32) void {
+pub fn step_unchanged(self: anytype, n: NodeId, env: u32) error{OutOfMemory}!void {
     assert(n != invalid);
     assert(env < self.env.cells.items.len);
     const e = self.env.node(n);
@@ -26,7 +28,7 @@ pub fn step_unchanged(self: anytype, n: NodeId, env: u32) void {
         return;
     }
     if (e == .ident) {
-        if (self.resolve_var(e.ident.name, e.ident.module_alias, env)) |vi| {
+        if (try self.resolve_var(e.ident.name, e.ident.module_alias, env)) |vi| {
             if (self.touch_nxt_var(vi)) {
                 self.mark_var_full_rw(vi);
             } else {
@@ -51,11 +53,11 @@ pub fn step_unchanged(self: anytype, n: NodeId, env: u32) void {
     self.push(.{ .kind = .expr, .node = n, .env = env, .primed = true });
 }
 
-pub fn step_action(self: anytype, n: NodeId, env: u32) void {
+pub fn step_action(self: anytype, n: NodeId, env: u32) error{OutOfMemory}!void {
     assert(n != invalid);
     assert(env < self.env.cells.items.len);
     switch (self.env.node(n)) {
-        .op => |o| self.step_action_op(n, o.kind, self.env.node_ids(o.args), env),
+        .op => |o| try self.step_action_op(n, o.kind, self.env.node_ids(o.args), env),
         .if_expr => |i| {
             if (!self.begin_branch()) return;
             self.push(.{ .kind = .action, .node = i.else_br, .env = env });
@@ -106,7 +108,7 @@ pub fn step_action_op(
     kind: ast.OpKind,
     args: []const NodeId,
     env: u32,
-) void {
+) error{OutOfMemory}!void {
     assert(n != invalid);
     assert(env < self.env.cells.items.len);
     switch (kind) {
@@ -142,9 +144,9 @@ pub fn step_action_op(
             self.has_enabled = true;
             self.closed = false;
         },
-        .eq => self.step_action_eq(n, args, env),
+        .eq => try self.step_action_eq(n, args, env),
         .in_set, .subseteq => {
-            if (self.as_primed_var(args[0], env)) |vi| {
+            if (try self.as_primed_var(args[0], env)) |vi| {
                 if (self.touch_nxt_var(vi)) {
                     self.mark_var_full_rw(vi);
                 } else {
@@ -159,16 +161,21 @@ pub fn step_action_op(
     }
 }
 
-pub fn step_action_eq(self: anytype, n: NodeId, args: []const NodeId, env: u32) void {
+pub fn step_action_eq(
+    self: anytype,
+    n: NodeId,
+    args: []const NodeId,
+    env: u32,
+) error{OutOfMemory}!void {
     assert(n != invalid);
     assert(args.len == 2);
-    const vi = self.as_primed_var(args[0], env) orelse {
+    const vi = (try self.as_primed_var(args[0], env)) orelse {
         self.push(.{ .kind = .expr, .node = n, .env = env, .primed = false });
         return;
     };
     const rhs = self.env.node(args[1]);
     if (rhs == .ident) {
-        if (self.resolve_var(rhs.ident.name, rhs.ident.module_alias, env)) |rvi| {
+        if (try self.resolve_var(rhs.ident.name, rhs.ident.module_alias, env)) |rvi| {
             if (rvi == vi) {
                 if (self.touch_nxt_var(vi)) {
                     self.mark_var_full_rw(vi);
@@ -188,9 +195,9 @@ pub fn step_action_eq(self: anytype, n: NodeId, args: []const NodeId, env: u32) 
     if (rhs == .except) {
         const base = self.env.node(rhs.except.base);
         if (base == .ident) {
-            if (self.resolve_var(base.ident.name, base.ident.module_alias, env)) |bvi| {
+            if (try self.resolve_var(base.ident.name, base.ident.module_alias, env)) |bvi| {
                 if (bvi == vi) {
-                    self.step_var_except_write(vi, rhs.except.updates, env);
+                    try self.step_var_except_write(vi, rhs.except.updates, env);
                     return;
                 }
             }
@@ -205,7 +212,7 @@ pub fn step_var_except_write(
     vi: u32,
     updates_r: ast.RangeSlice,
     env: u32,
-) void {
+) error{OutOfMemory}!void {
     assert(vi < self.slots.n_vars);
     assert(env < self.env.cells.items.len);
     const ups = AstStore.get_slice(ast.ExceptUpdate, &self.env.store.except_updates, updates_r);
@@ -224,7 +231,7 @@ pub fn step_var_except_write(
             self.mark_var_full_rw(vi);
             continue;
         }
-        self.record_except_head(vi, path[0], env);
+        try self.record_except_head(vi, path[0], env);
         for (path[1..]) |pe| {
             if (!pe.is_field) {
                 self.push(.{ .kind = .expr, .node = pe.key_node, .env = env, .primed = false });
@@ -238,13 +245,13 @@ pub fn record_except_head(
     vi: u32,
     pe0: ast.ExceptPathElem,
     env: u32,
-) void {
+) error{OutOfMemory}!void {
     assert(vi < self.slots.n_vars);
     assert(env < self.env.cells.items.len);
     const kval = if (pe0.is_field)
-        self.env.pool.mk_str(pe0.field_name) catch null
+        try soft_val(&self.env.pool, self.env.pool.mk_str(pe0.field_name))
     else
-        self.eval_const_key(pe0.key_node, env);
+        try self.eval_const_key(pe0.key_node, env);
     if (kval) |kv| {
         if (self.discover_only) {
             self.slots.register_key(&self.env.pool, vi, kv);

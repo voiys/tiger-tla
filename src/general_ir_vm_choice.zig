@@ -121,7 +121,9 @@ pub fn proj_powerset_elem(
     };
     for (pf.univ_elems[0..pf.univ_len], 0..) |u, idx| {
         if (u == projected) return @as(u16, 1) << @intCast(idx);
-        const eq = pool.value_eq(u, projected) catch return null;
+        const eq = pool.value_eq(u, projected) catch |err| {
+            return ir_common.null_unless_oom(u16, err);
+        };
         if (eq) return @as(u16, 1) << @intCast(idx);
     }
     return invalid_u16;

@@ -473,12 +473,21 @@ pub fn infer_if_hint(self: *ExtCompiler, yes_t: Term, no_t: Term) Err!?ValKind {
             }
             continue;
         }
-        if (self.peek_expr_kind(cur) catch null) |pk| {
+        if (try self.peek_kind_or_null(cur)) |pk| {
             try self.accum_hint_kind(&dyn_kind, &dyn_conflict, pk);
         }
     }
     if (dyn_conflict) return null;
     return self.finalize_inferred_hint(dyn_kind, consts[0..n_consts]);
+}
+
+pub fn peek_kind_or_null(self: *ExtCompiler, root: Term) error{OutOfMemory}!?ValKind {
+    assert(root.node < self.ctx.store.nodes.items.len);
+    assert(root.env < self.ctx.env.cells.items.len);
+    return self.peek_expr_kind(root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return null,
+    };
 }
 
 pub fn peek_expr_kind(self: *ExtCompiler, root: Term) Err!?ValKind {

@@ -42,7 +42,10 @@ pub fn elapsed_since(io: std.Io, start: std.Io.Timestamp) u64 {
 
 pub fn out_of_memory(gpa: Allocator) Outcome {
     comptime assert(types.CheckStatus.runtime_error.exit_code() == 255);
-    const message = gpa.dupe(u8, "Out of memory.") catch null;
+    const message = gpa.dupe(u8, "Out of memory.") catch |err| switch (err) {
+        // Already reporting OOM: a missing message is the boundary's explicit fallback.
+        error.OutOfMemory => null,
+    };
     if (message) |m| assert(m.len > 0);
     return .{ .result = .{ .status = .runtime_error, .message = message } };
 }

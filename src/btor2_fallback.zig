@@ -40,6 +40,20 @@ const FallbackHint = struct {
     enums: std.ArrayList(ValueId) = .empty,
 };
 
+fn resolve_def_soft(
+    env: *ModelEnv,
+    cur_env: u32,
+    alias: StrId,
+    name: StrId,
+) BtorError!?ModelEnv.ResolvedDef {
+    assert(name != invalid);
+    assert(cur_env < env.cells.items.len);
+    return env.resolve_def_in_env(cur_env, alias, name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => null,
+    };
+}
+
 pub fn fallback_infer_schema(arena: Allocator, env: *ModelEnv) BtorError!ModelSchema {
     const n = env.var_count();
     assert(env.frozen);
@@ -48,8 +62,7 @@ pub fn fallback_infer_schema(arena: Allocator, env: *ModelEnv) BtorError!ModelSc
     const hints = try arena.alloc(FallbackHint, n);
     @memset(hints, .{});
     if (env.strings.lookup("TypeOK")) |tn| {
-        const res = env.resolve_def_in_env(env.root_env(), invalid, tn) catch null;
-        if (res) |rd| {
+        if (try resolve_def_soft(env, env.root_env(), invalid, tn)) |rd| {
             const def = env.def_of(rd.def);
             if (def.params.len == 0 and def.body != invalid) {
                 try scan_domain_hints(arena, env, hints, def.body, rd.env);
@@ -88,7 +101,10 @@ fn scan_domain_hints(
             .ident => |id| try scan_domain_ident(arena, env, id, it.env, it.depth, &stack),
             .apply => |ap| try scan_domain_apply(arena, env, ap, it.env, it.depth, &stack),
             .let_in => |lt| {
-                const lenv = env.bind_let_defs(it.env, lt.defs, lt.insts) catch continue;
+                const lenv = env.bind_let_defs(it.env, lt.defs, lt.insts) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => continue,
+                };
                 try stack.append(arena, .{ .node = lt.body, .env = lenv, .depth = it.depth });
             },
             .quant => |q| {
@@ -110,7 +126,7 @@ fn scan_domain_ident(
     assert(id.name != invalid);
     assert(cur_env < env.cells.items.len);
     if (depth >= 8) return;
-    const rd = (env.resolve_def_in_env(cur_env, id.module_alias, id.name) catch null) orelse return;
+    const rd = (try resolve_def_soft(env, cur_env, id.module_alias, id.name)) orelse return;
     const def = env.def_of(rd.def);
     if (def.params.len == 0 and def.body != invalid) {
         try stack.append(arena, .{ .node = def.body, .env = rd.env, .depth = depth + 1 });
@@ -128,8 +144,7 @@ fn scan_domain_apply(
     assert(ap.op_name != invalid);
     assert(cur_env < env.cells.items.len);
     if (depth >= 6) return;
-    const rd = (env.resolve_def_in_env(cur_env, ap.module_alias, ap.op_name) catch null) orelse
-        return;
+    const rd = (try resolve_def_soft(env, cur_env, ap.module_alias, ap.op_name)) orelse return;
     const def = env.def_of(rd.def);
     if (def.body != invalid and def.params.len == ap.args.len) {
         const call_env = env.bind_call_args(rd.env, rd.def, cur_env, env.node_ids(ap.args)) catch

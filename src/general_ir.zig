@@ -311,6 +311,7 @@ pub fn eval_const_node(env: *ModelEnv, node: NodeId, env_id: u32) error{OutOfMem
     const mark = env.mark_scratch();
     errdefer env.restore_scratch_env(mark);
     const mi = MaskAnalyzer.analyze(env, node, env_id, false);
+    if (mi.oom) return error.OutOfMemory;
     if (!mi.parallel_safe or !mi.closed or mi.read_cur != 0 or mi.read_nxt != 0) {
         env.restore_scratch_env(mark);
         return null;

@@ -115,7 +115,7 @@ pub fn resolve_apply_filter_target(
         }
     }
     if (d == invalid) {
-        const res = self.env.resolve_ref(ap.op_name, ap.module_alias, u.env, all_args) catch
+        const res = self.resolve_ref_or_flag(ap.op_name, ap.module_alias, u.env, all_args) orelse
             return null;
         if (res.kind != .sym or res.sym.kind != .def) return null;
         const ov_res = self.resolve_pure_def_override(res.sym.id, res.scope) orelse return null;
@@ -255,7 +255,7 @@ pub fn is_lazy_subseteq_rhs(
     return false;
 }
 
-pub fn single_field_rec_name(self: *const Compiler, n0: NodeId, env0: u32, bl0: u16) ?StrId {
+pub fn single_field_rec_name(self: *Compiler, n0: NodeId, env0: u32, bl0: u16) ?StrId {
     assert(n0 != invalid);
     assert(env0 < self.env.cells.items.len);
     const u = self.unwrap_field_rec_base(n0, env0, bl0);

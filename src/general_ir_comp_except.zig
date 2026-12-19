@@ -186,7 +186,7 @@ pub fn body_may_produce_record(self: *const Compiler, n0: NodeId, field: StrId) 
 }
 
 pub fn call_returns_record(
-    self: *const Compiler,
+    self: *Compiler,
     node: NodeId,
     env: u32,
     bl: u16,
@@ -237,7 +237,7 @@ pub fn try_start_field_proj(self: *Compiler, ti: usize, rec: NodeId, field: StrI
 }
 
 pub fn except_proj_other_field(
-    self: *const Compiler,
+    self: *Compiler,
     updates_r: ast.RangeSlice,
     field: StrId,
     env: u32,

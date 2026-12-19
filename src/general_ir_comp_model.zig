@@ -34,6 +34,7 @@ const free_slice_fields = ir_common.free_slice_fields;
 const max_unit_locals = ir_common.max_unit_locals;
 const ir_comp = @import("general_ir_comp.zig");
 const Compiler = ir_comp.Compiler;
+const rollback_checked = @import("general_ir_comp_tasks.zig").rollback_checked;
 const ir_mask = @import("general_ir_mask.zig");
 const MaskAnalyzer = ir_mask.MaskAnalyzer;
 const safe_to_promote_const = Compiler.safe_to_promote_const;
@@ -91,11 +92,11 @@ pub fn compile_model(self: *Compiler) error{OutOfMemory}!CompiledModel {
     const acts = try self.compile_actions(&parallel_safe);
     errdefer self.gpa.free(acts);
     if (env.symmetry) |sp| {
-        const mi = MaskAnalyzer.analyze(env, sp.node, sp.env, false);
+        const mi = self.note_mask(MaskAnalyzer.analyze(env, sp.node, sp.env, false));
         if (!mi.parallel_safe) parallel_safe = false;
     }
     for (env.init_preds.items) |ip| {
-        const mi = MaskAnalyzer.analyze(env, ip.node, ip.env, true);
+        const mi = self.note_mask(MaskAnalyzer.analyze(env, ip.node, ip.env, true));
         if (!mi.parallel_safe) parallel_safe = false;
     }
     try self.compile_pending_rec_defs();
@@ -155,6 +156,7 @@ pub fn finish_model(
 /// Moves the unit's code, spans, constants and rec-def lists out of `self` into a model.
 pub fn take_base_model(self: *Compiler) error{OutOfMemory}!CompiledModel {
     assert(self.code.items.len == self.spans.items.len);
+    if (self.oom) return error.OutOfMemory;
     var m: CompiledModel = .empty;
     errdefer free_slice_fields(&m, self.gpa);
     m.code = try self.code.toOwnedSlice(self.gpa);
@@ -216,6 +218,7 @@ pub fn compile_live_atoms(
         plans[k] = try self.compile_one_live_atom(sp);
     }
     try self.compile_pending_rec_defs();
+    if (self.oom) return error.OutOfMemory;
     return .{ .model = try self.take_base_model(), .atoms = plans };
 }
 
@@ -291,7 +294,8 @@ pub fn compile_one_live_atom(self: *Compiler, sp: LiveAtomSpec) error{OutOfMemor
             plan.enabled_plain = true;
             break :blk inner_id;
         };
-        const mi = MaskAnalyzer.analyze(self.env, act_node, sp.env, true);
+        const mi = self.note_mask(MaskAnalyzer.analyze(self.env, act_node, sp.env, true));
+        if (self.oom) return error.OutOfMemory;
         if (!mi.parallel_safe) return plan;
         const entry = try self.compile_unit_action(act_node, sp.env);
         if (entry != invalid_pc) {
@@ -304,7 +308,8 @@ pub fn compile_one_live_atom(self: *Compiler, sp: LiveAtomSpec) error{OutOfMemor
     }
     const is_val = sp.kind == .value_expr;
     const allow_nxt = sp.kind == .action_pred;
-    const mi = MaskAnalyzer.analyze(self.env, sp.node, sp.env, allow_nxt);
+    const mi = self.note_mask(MaskAnalyzer.analyze(self.env, sp.node, sp.env, allow_nxt));
+    if (self.oom) return error.OutOfMemory;
     if (!mi.parallel_safe) return plan;
     plan.entry = try self.compile_unit_expr(sp.node, sp.env, allow_nxt, !is_val);
     if (plan.entry != invalid_pc) {
@@ -327,6 +332,7 @@ pub fn compile_preds(
     assert(self.code.items.len == self.spans.items.len);
     assert(preds.len <= std.math.maxInt(u32));
     const out = try self.gpa.alloc(CompiledPred, preds.len);
+    errdefer self.gpa.free(out);
     var seen: std.ArrayList(SeenClause) = .empty;
     defer seen.deinit(self.gpa);
     for (preds, 0..) |p, k| {
@@ -351,7 +357,7 @@ pub fn compile_one_pred(
 ) error{OutOfMemory}!CompiledPred {
     assert(p.node != invalid);
     assert(p.env < self.env.cells.items.len);
-    const mi = MaskAnalyzer.analyze(self.env, p.node, p.env, false);
+    const mi = self.note_mask(MaskAnalyzer.analyze(self.env, p.node, p.env, false));
     if (!mi.parallel_safe) parallel_safe.* = false;
     var cp: CompiledPred = .{
         .source_node = p.node,
@@ -383,7 +389,11 @@ pub const ClauseItem = struct {
     q_span: NodeId = invalid,
 };
 
-pub fn unwrap_pure_node(self: *Compiler, root: NodeId, root_env: u32) ClauseItem {
+pub fn unwrap_pure_node(
+    self: *Compiler,
+    root: NodeId,
+    root_env: u32,
+) error{OutOfMemory}!ClauseItem {
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
     var cur: ClauseItem = .{ .node = root, .env = root_env };
@@ -395,10 +405,13 @@ pub fn unwrap_pure_node(self: *Compiler, root: NodeId, root_env: u32) ClauseItem
             continue;
         }
         if (e == .ident) {
-            if (self.resolve_var_id(e.ident.name, e.ident.module_alias, cur.env) != null) {
+            if ((try self.resolve_var_id(e.ident.name, e.ident.module_alias, cur.env)) != null) {
                 return cur;
             }
-            const exp = self.env.expand_goal(cur.node, cur.env) catch return cur;
+            const exp = self.env.expand_goal(cur.node, cur.env) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return cur,
+            };
             if (exp) |ex| {
                 if (ex.def != invalid and
                     (self.env.def_of(ex.def).is_recursive or self.env.def_impure.items[ex.def]))
@@ -419,7 +432,7 @@ pub fn collect_pred_conjuncts(
     root: NodeId,
     root_env: u32,
     out: *[32]ClauseItem,
-) ?usize {
+) error{OutOfMemory}!?usize {
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
     var stk: [64]ClauseItem = undefined;
@@ -429,7 +442,7 @@ pub fn collect_pred_conjuncts(
     var hops: u32 = 0;
     while (sp > 0 and hops < 128) : (hops += 1) {
         sp -= 1;
-        const cur = self.unwrap_pure_node(stk[sp].node, stk[sp].env);
+        const cur = try self.unwrap_pure_node(stk[sp].node, stk[sp].env);
         const e = self.env.node(cur.node);
         if (e == .op and (e.op.kind == .and_op or e.op.kind == .conj_list)) {
             const args = self.env.node_ids(e.op.args);
@@ -457,7 +470,7 @@ pub fn eval_pure_const_node(
     assert(node != invalid);
     assert(env_id < self.env.cells.items.len);
     if (!self.allow_const_fold) return null;
-    const mi = MaskAnalyzer.analyze(self.env, node, env_id, false);
+    const mi = self.note_mask(MaskAnalyzer.analyze(self.env, node, env_id, false));
     if (!mi.parallel_safe or !mi.closed or !mi.pure_total or
         mi.read_cur != 0 or mi.read_nxt != 0) return null;
     return eval_const_node(self.env, node, env_id);
@@ -512,7 +525,7 @@ pub fn try_split_forall_conj(
     assert(it.q_arity == 0);
     assert(it.node != invalid);
     assert(count.* <= out.len);
-    const qp = self.extract_forall_parts(it) orelse return false;
+    const qp = (try self.extract_forall_parts(it)) orelse return false;
     const dom1 = (try self.eval_promoted_const(qp.sets[0].node, qp.sets[0].env)) orelse
         return false;
     if (!self.env.pool.is_set(dom1) or !self.env.pool.enumerable(dom1)) return false;
@@ -523,18 +536,19 @@ pub fn try_split_forall_conj(
         if (!self.env.pool.is_set(dom2) or !self.env.pool.enumerable(dom2)) return false;
     }
     var sub: [32]ClauseItem = undefined;
-    const sn = self.collect_pred_conjuncts(qp.body.node, qp.body.env, &sub) orelse return false;
+    const sn = (try self.collect_pred_conjuncts(qp.body.node, qp.body.env, &sub)) orelse
+        return false;
     if (sn < 2 or count.* + sn > out.len) return false;
     var all_mask: u64 = 0;
     var sub_masks: [32]u64 = @splat(0);
     for (sub[0..sn], 0..) |s, si| {
-        const smi = MaskAnalyzer.analyze_with_bounds(
+        const smi = self.note_mask(MaskAnalyzer.analyze_with_bounds(
             self.env,
             s.node,
             s.env,
             false,
             qp.names[0..qp.arity],
-        );
+        ));
         if (!smi.parallel_safe or !smi.closed or !smi.pure_total) return false;
         sub_masks[si] = smi.read_cur;
         all_mask |= smi.read_cur;
@@ -577,16 +591,16 @@ pub fn compile_unit_forall_const(
     var body_rels: [2]u16 = undefined;
     var head: u16 = 0;
     for (names, 0..) |nm, k| {
-        const slot = self.alloc_locals(1) orelse return self.rollback_unit();
-        const cid = (try self.intern_const(doms[k])) orelse return self.rollback_unit();
+        const slot = self.alloc_locals(1) orelse return rollback_checked(self);
+        const cid = (try self.intern_const(doms[k])) orelse return rollback_checked(self);
         _ = try self.emit(.{ .op = .load_const, .a = cid }, span);
         init_pcs[k] = try self.emit(.{ .op = .quant_init, .flags = 1, .a = slot }, span);
         body_rels[k] = self.rel_pc();
-        head = (try self.bind_slot(nm, head, slot)) orelse return self.rollback_unit();
+        head = (try self.bind_slot(nm, head, slot)) orelse return rollback_checked(self);
     }
     try self.push_task(.{ .kind = .expr, .node = body, .env = body_env, .bind_limit = head });
     try self.run_tasks();
-    if (self.aborted) return self.rollback_unit();
+    if (self.aborted) return rollback_checked(self);
     var k: usize = names.len;
     while (k > 0) {
         k -= 1;
@@ -596,7 +610,7 @@ pub fn compile_unit_forall_const(
         self.code.items[npc].a = end_rel;
     }
     _ = try self.emit(.{ .op = .ret_bool }, body);
-    return if (self.aborted) self.rollback_unit() else entry;
+    return if (self.aborted) try rollback_checked(self) else entry;
 }
 
 pub fn expand_pred_items(
@@ -608,7 +622,7 @@ pub fn expand_pred_items(
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
     var raw: [32]ClauseItem = undefined;
-    const rn = self.collect_pred_conjuncts(root, root_env, &raw) orelse return null;
+    const rn = (try self.collect_pred_conjuncts(root, root_env, &raw)) orelse return null;
     var count: usize = 0;
     for (raw[0..rn]) |it| {
         if (try self.try_split_forall_conj(it, out, &count)) continue;

@@ -200,7 +200,7 @@ pub fn step_infer_close_ctor(
     };
 }
 
-pub fn node_uses_sym_const(self: *SchemaInfer, root: NodeId, env0: u32) bool {
+pub fn node_uses_sym_const(self: *SchemaInfer, root: NodeId, env0: u32) SymError!bool {
     assert(root != invalid);
     assert(env0 < self.env.cells.items.len);
     assert(self.env.frozen);
@@ -213,7 +213,7 @@ pub fn node_uses_sym_const(self: *SchemaInfer, root: NodeId, env0: u32) bool {
         switch (self.env.node(it.n)) {
             .ident => |id| {
                 if (self.is_sym_int_const(id.name)) return true;
-                if (self.unwrap_zero_arg_def(id.name, id.module_alias, it.e)) |nxt| {
+                if (try self.unwrap_zero_arg_def(id.name, id.module_alias, it.e)) |nxt| {
                     _ = st.push(.{ .n = nxt.node, .e = nxt.env });
                 }
             },
@@ -246,12 +246,22 @@ pub fn eval_const_if_level0(self: *SchemaInfer, n: NodeId, env_id: u32) SymError
     assert(n != invalid);
     assert(env_id < self.env.cells.items.len);
     assert(self.env.frozen);
-    if (self.node_uses_sym_const(n, env_id)) return null;
-    const lvl = self.env.node_level_in_env(n, env_id) catch return null;
+    if (try self.node_uses_sym_const(n, env_id)) return null;
+    const lvl = self.env.node_level_in_env(n, env_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
     if (lvl != 0) return null;
     defer self.env.reset_scratch();
-    const v = self.env.eval_const_bounded(n, env_id, true, const_eval_budget) catch return null;
-    const perm = self.env.pool.promote_keep_lazy(v) catch return null;
+    const v = self.env.eval_const_bounded(n, env_id, true, const_eval_budget) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
+    const perm = self.env.pool.promote_keep_lazy(v) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
     return perm;
 }
 

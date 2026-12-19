@@ -1,0 +1,81 @@
+id: zig-no-oom-swallow-catch-null
+valid:
+  - |
+    fn f() void {
+        const n = std.fmt.parseInt(u32, s, 10) catch null;
+        _ = n;
+    }
+  - |
+    fn f() void {
+        const n = std.fmt.parseUnsigned(u32, s, 10) catch null;
+        _ = n;
+    }
+  - |
+    fn f() void {
+        const n = std.fmt.charToDigit(c, 10) catch null;
+        _ = n;
+    }
+  - |
+    fn f() void {
+        const n = std.fmt.bufPrint(&buf, "{d}", .{x}) catch null;
+        _ = n;
+    }
+  - |
+    fn f() void {
+        const n = std.math.add(u32, a, b) catch null;
+        _ = n;
+    }
+  - |
+    fn f() void {
+        const n = std.math.sub(u32, a, b) catch null;
+        _ = n;
+    }
+  - |
+    fn f() void {
+        const v = list.append(a, x) catch |err| switch (err) {
+            error.OutOfMemory => null,
+        };
+        _ = v;
+    }
+  - |
+    fn f() void {
+        const v = std.math.add(u32, a, b) catch |err| switch (err) {
+            error.Overflow => null,
+        };
+        _ = v;
+    }
+  - |
+    fn f() void {
+        const v = work() catch 0;
+        _ = v;
+    }
+  - |
+    test "tests may use catch null" {
+        const v = work() catch null;
+        _ = v;
+    }
+invalid:
+  - |
+    fn f() void {
+        const v = work() catch null;
+        _ = v;
+    }
+  - |
+    fn f() void {
+        const v = pool.alloc(a) catch null;
+        _ = v;
+    }
+  - |
+    fn f() void {
+        const v = work() catch (null);
+        _ = v;
+    }
+  - |
+    fn f() ?u32 {
+        return work(a) catch null;
+    }
+  - |
+    fn f() void {
+        const v = other.parseInt(s) catch null;
+        _ = v;
+    }

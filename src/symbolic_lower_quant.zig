@@ -539,7 +539,10 @@ pub fn expand_enabled_def(self: *Lowerer, n: NodeId, env_id: u32, bind_id: u32) 
             return null;
         }
     }
-    const res = self.env.resolve_ref(name, alias, env_id, args) catch return null;
+    const res = self.env.resolve_ref(name, alias, env_id, args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
     if (res.kind != .sym or res.sym.kind != .def) return null;
     const d = self.env.def_of(res.sym.id);
     const rest = args[res.skip..];

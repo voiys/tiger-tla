@@ -117,7 +117,7 @@ pub fn emit_unchanged(
         }
         if (e == .ident) {
             if (self.lookup_bind(e.ident.name, bind_limit) == null) {
-                if (self.resolve_var_id(e.ident.name, e.ident.module_alias, cur.env)) |vi| {
+                if (try self.resolve_var_id(e.ident.name, e.ident.module_alias, cur.env)) |vi| {
                     _ = try self.emit(.{ .op = .unchanged_var, .a = @intCast(vi) }, cur.node);
                     continue;
                 }
@@ -141,6 +141,16 @@ pub fn emit_unchanged(
 }
 
 const VarRef = struct { vi: u32, is_nxt: bool };
+
+/// `resolve_var_id` for helpers that cannot widen: OOM is recorded in `oom`, which `emit` raises.
+fn var_id_or_flag(self: *Compiler, name: StrId, alias: StrId, env: u32) ?u32 {
+    assert(name != invalid);
+    assert(env < self.env.cells.items.len);
+    return self.resolve_var_id(name, alias, env) catch {
+        self.oom = true;
+        return null;
+    };
+}
 const VarRefMode = enum { primed, any, cur };
 
 pub fn resolve_var_ref_ex(
@@ -191,7 +201,7 @@ pub fn resolve_var_ref_ex(
             }
         }
         if (mode == .primed and !primed) return null;
-        const vi = self.resolve_var_id(e.ident.name, e.ident.module_alias, env) orelse
+        const vi = var_id_or_flag(self, e.ident.name, e.ident.module_alias, env) orelse
             return null;
         return .{ .vi = vi, .is_nxt = primed };
     }
@@ -212,7 +222,10 @@ pub fn step_local_var_ref(
 ) LocalVarStep {
     assert(name != invalid);
     assert(env < self.env.cells.items.len);
-    const res = self.env.resolve_ref(name, invalid, env, &.{}) catch return .stop;
+    const res = self.env.resolve_ref(name, invalid, env, &.{}) catch |err| {
+        if (err == error.OutOfMemory) self.oom = true;
+        return .stop;
+    };
     if (res.kind != .local) return .fallthrough;
     const cell = self.env.cells.items[res.cell];
     if (cell.kind == .thunk and cell.a != invalid) {

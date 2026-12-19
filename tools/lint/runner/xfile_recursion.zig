@@ -5,12 +5,14 @@
 //! and `self: anytype` callbacks from split siblings (`<prefix>_*.zig`) back to `<prefix>.zig`.
 //!
 //! Strictly iterative (zero recursion inside this checker) and under-approximating: every
-//! reported cycle is a concrete call chain spanning at least two distinct files.
+//! reported cycle is a concrete call chain spanning at least two distinct files. Cycles come
+//! from iterative Tarjan SCCs (`xfile_scc.zig`), so shorter same-file cycles cannot mask one.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const proc = @import("proc.zig");
 const xfile_ast = @import("xfile_ast.zig");
+const xfile_scc = @import("xfile_scc.zig");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Job = proc.Job;
@@ -76,6 +78,49 @@ const Frame = struct {
     scopes: []const Ast.Node.Index,
 };
 
+/// Pass-1 work item: `scope` names the enclosing container (`null` at file level).
+const DeclFrame = struct { node: Ast.Node.Index, scope: ?[]const u8 };
+
+const Hop = struct { file: u32, scope: ?[]const u8, name: []const u8 };
+
+/// Map key for a binding declared inside container `scope` (plain `name` at file level).
+fn bindKey(a: Allocator, scope: ?[]const u8, name: []const u8) ![]const u8 {
+    assert(name.len > 0);
+    assert(std.mem.indexOfScalar(u8, name, 0) == null);
+    const sn = scope orelse return name;
+    assert(sn.len > 0);
+    return std.fmt.allocPrint(a, "{s}\x00{s}", .{ sn, name });
+}
+
+/// Binding declared exactly in `scope` (no fallback): member-style lookups.
+fn getScoped(
+    V: type,
+    a: Allocator,
+    map: std.StringHashMapUnmanaged(V),
+    scope: ?[]const u8,
+    name: []const u8,
+) !?V {
+    assert(name.len > 0);
+    assert(std.mem.indexOfScalar(u8, name, 0) == null);
+    return map.get(try bindKey(a, scope, name));
+}
+
+/// Binding visible from `scope`: the container's own declaration, else the file level one.
+fn getLexical(
+    V: type,
+    a: Allocator,
+    map: std.StringHashMapUnmanaged(V),
+    scope: ?[]const u8,
+    name: []const u8,
+) !?V {
+    assert(name.len > 0);
+    assert(std.mem.indexOfScalar(u8, name, 0) == null);
+    if (scope != null) {
+        if (try getScoped(V, a, map, scope, name)) |v| return v;
+    }
+    return getScoped(V, a, map, null, name);
+}
+
 fn lineOf(source: []const u8, offset: usize) u32 {
     assert(offset <= source.len);
     const n = std.mem.count(u8, source[0..offset], "\n") + 1;
@@ -119,26 +164,43 @@ fn unwrapTypeText(tree: Ast, type_expr: Ast.Node.Index) []const u8 {
     return text;
 }
 
-fn parseSelfType(fi: *const FileInfo, tree: Ast, type_expr: Ast.Node.Index) ?TypeRef {
+fn parseSelfType(
+    a: Allocator,
+    fi: *const FileInfo,
+    file_id: u32,
+    scope: ?[]const u8,
+    tree: Ast,
+    type_expr: Ast.Node.Index,
+) !?TypeRef {
     assert(fi.rel.len > 0);
     assert(type_expr != .root);
     const clean = unwrapTypeText(tree, type_expr);
     if (std.mem.indexOfScalar(u8, clean, '.')) |dot| {
-        const mod = clean[0..dot];
         const rest = clean[dot + 1 ..];
         if (std.mem.indexOfScalar(u8, rest, '.') != null) return null;
-        const imp = fi.imports.get(mod) orelse return null;
-        if (imp.member != null) return null;
-        return .{ .file = imp.file, .scope_name = rest };
+        const imp = try getLexical(ImportInfo, a, fi.imports, scope, clean[0..dot]);
+        if (imp == null or imp.?.member != null) return null;
+        return .{ .file = imp.?.file, .scope_name = rest };
     }
-    if (fi.imports.get(clean)) |imp| return .{ .file = imp.file, .scope_name = imp.member };
-    const al = fi.aliases.get(clean) orelse return null;
-    const imp = fi.imports.get(al.target_alias) orelse return null;
+    if (try getLexical(ImportInfo, a, fi.imports, scope, clean)) |imp| {
+        return .{ .file = imp.file, .scope_name = imp.member };
+    }
+    if (fi.containers.contains(clean)) return .{ .file = file_id, .scope_name = clean };
+    const al = (try getLexical(AliasInfo, a, fi.aliases, scope, clean)) orelse return null;
+    const imp = (try getLexical(ImportInfo, a, fi.imports, scope, al.target_alias)) orelse
+        return null;
     if (imp.member != null) return null;
     return .{ .file = imp.file, .scope_name = al.member };
 }
 
-fn recordVarDecl(a: Allocator, g: *Graph, file_id: u32, tree: Ast, n: Ast.Node.Index) !void {
+fn recordVarDecl(
+    a: Allocator,
+    g: *Graph,
+    file_id: u32,
+    tree: Ast,
+    n: Ast.Node.Index,
+    scope: ?[]const u8,
+) !void {
     assert(file_id < g.files.items.len);
     const vd = tree.fullVarDecl(n) orelse return;
     const init_n = vd.ast.init_node.unwrap() orelse return;
@@ -153,26 +215,23 @@ fn recordVarDecl(a: Allocator, g: *Graph, file_id: u32, tree: Ast, n: Ast.Node.I
         }
         return;
     }
+    const key = try bindKey(a, scope, name);
     if (isImportTag(tag)) {
-        if (try importLit(a, tree, fi.rel, init_n)) |rel| {
-            if (g.file_by_rel.get(rel)) |target| {
-                try fi.imports.put(a, name, .{ .file = target, .member = null });
-            }
-        }
+        const rel = try importLit(a, tree, fi.rel, init_n) orelse return;
+        const target = g.file_by_rel.get(rel) orelse return;
+        try fi.imports.put(a, key, .{ .file = target, .member = null });
         return;
     }
     if (tag != .field_access) return;
     const lhs, const mem_tok = tree.nodeData(init_n).node_and_token;
     const member = tree.tokenSlice(mem_tok);
     if (isImportTag(tree.nodeTag(lhs))) {
-        if (try importLit(a, tree, fi.rel, lhs)) |rel| {
-            if (g.file_by_rel.get(rel)) |target| {
-                try fi.imports.put(a, name, .{ .file = target, .member = member });
-            }
-        }
+        const rel = try importLit(a, tree, fi.rel, lhs) orelse return;
+        const target = g.file_by_rel.get(rel) orelse return;
+        try fi.imports.put(a, key, .{ .file = target, .member = member });
     } else if (tree.nodeTag(lhs) == .identifier) {
         const alias_name = tree.tokenSlice(tree.nodeMainToken(lhs));
-        try fi.aliases.put(a, name, .{ .target_alias = alias_name, .member = member });
+        try fi.aliases.put(a, key, .{ .target_alias = alias_name, .member = member });
     }
 }
 
@@ -192,6 +251,7 @@ fn recordFnDecl(
     const name_tok = proto.name_token orelse return null;
     const name = tree.tokenSlice(name_tok);
     const fi = &g.files.items[file_id];
+    const scope_name = fi.container_names.get(scope);
     var self_name: ?[]const u8 = null;
     var self_type: ?TypeRef = null;
     var self_anytype = false;
@@ -204,7 +264,7 @@ fn recordFnDecl(
             }
         } else if (first.name_token != null and first.type_expr != null) {
             self_name = tree.tokenSlice(first.name_token.?);
-            self_type = parseSelfType(fi, tree, first.type_expr.?);
+            self_type = try parseSelfType(a, fi, file_id, scope_name, tree, first.type_expr.?);
         }
     }
     const id: u32 = @intCast(g.fns.items.len);
@@ -212,7 +272,7 @@ fn recordFnDecl(
     try g.fns.append(a, .{
         .file = file_id,
         .scope = scope,
-        .scope_name = fi.container_names.get(scope),
+        .scope_name = scope_name,
         .name = name,
         .line = lineOf(source, tree.tokenStart(name_tok)),
         .self_name = self_name,
@@ -276,24 +336,45 @@ fn recordCall(
     }
 }
 
+/// Name and init node when `n` is `const Name = struct/enum/union { ... }`.
+fn containerBinding(
+    tree: Ast,
+    n: Ast.Node.Index,
+) ?struct { init: Ast.Node.Index, name: []const u8 } {
+    assert(n != .root);
+    assert(@backingInt(n) < tree.nodes.len);
+    const vd = tree.fullVarDecl(n) orelse return null;
+    const init_n = vd.ast.init_node.unwrap() orelse return null;
+    if (!isContainer(tree.nodeTag(init_n))) return null;
+    return .{ .init = init_n, .name = tree.tokenSlice(vd.ast.mut_token + 1) };
+}
+
 fn extractFilePass1(a: Allocator, g: *Graph, file_id: u32, tree: Ast) !void {
     assert(file_id < g.files.items.len);
     assert(tree.nodes.len > 0);
-    var stack: std.ArrayList(Ast.Node.Index) = .empty;
+    var stack: std.ArrayList(DeclFrame) = .empty;
     var kids: std.ArrayList(Ast.Node.Index) = .empty;
-    try stack.append(a, .root);
-    while (stack.pop()) |n| {
-        const tag = tree.nodeTag(n);
-        if (tag == .test_decl) continue;
+    try stack.append(a, .{ .node = .root, .scope = null });
+    while (stack.pop()) |fr| {
+        const tag = tree.nodeTag(fr.node);
+        if (tag == .test_decl or tag == .fn_decl) continue;
+        var cont: @TypeOf(containerBinding(tree, fr.node)) = null;
         switch (tag) {
             .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
-                try recordVarDecl(a, g, file_id, tree, n);
+                try recordVarDecl(a, g, file_id, tree, fr.node, fr.scope);
+                cont = containerBinding(tree, fr.node);
             },
             else => {},
         }
         kids.clearRetainingCapacity();
-        try pushChildren(a, tree, n, &kids);
-        for (kids.items) |k| try stack.append(a, k);
+        try pushChildren(a, tree, fr.node, &kids);
+        for (kids.items) |k| {
+            var sc = fr.scope;
+            if (cont) |c| {
+                if (c.init == k) sc = c.name;
+            }
+            try stack.append(a, .{ .node = k, .scope = sc });
+        }
     }
 }
 
@@ -358,6 +439,39 @@ fn lookupScopeFn(a: Allocator, fi: *const FileInfo, scope: Ast.Node.Index, name:
     return fi.fn_by_scope.get(key);
 }
 
+fn aliasHop(a: Allocator, g: *const Graph, file_id: u32, scope: ?[]const u8, al: AliasInfo) !?Hop {
+    assert(file_id < g.files.items.len);
+    assert(al.member.len > 0);
+    const fi = &g.files.items[file_id];
+    if (try getLexical(ImportInfo, a, fi.imports, scope, al.target_alias)) |imp| {
+        return .{ .file = imp.file, .scope = imp.member, .name = al.member };
+    }
+    const inner = (try getLexical(AliasInfo, a, fi.aliases, scope, al.target_alias)) orelse
+        return null;
+    const imp = (try getLexical(ImportInfo, a, fi.imports, scope, inner.target_alias)) orelse
+        return null;
+    if (imp.member != null) return null;
+    return .{ .file = imp.file, .scope = inner.member, .name = al.member };
+}
+
+fn nextHop(
+    a: Allocator,
+    g: *const Graph,
+    file_id: u32,
+    scope: ?[]const u8,
+    name: []const u8,
+) !?Hop {
+    assert(file_id < g.files.items.len);
+    assert(name.len > 0);
+    const fi = &g.files.items[file_id];
+    if (try getScoped(AliasInfo, a, fi.aliases, scope, name)) |al| {
+        return aliasHop(a, g, file_id, scope, al);
+    }
+    const imp = (try getScoped(ImportInfo, a, fi.imports, scope, name)) orelse return null;
+    const member = imp.member orelse return null;
+    return .{ .file = imp.file, .scope = null, .name = member };
+}
+
 fn resolveInFile(
     a: Allocator,
     g: *const Graph,
@@ -373,40 +487,58 @@ fn resolveInFile(
     var hops: usize = 0;
     while (hops < max_alias_hops) : (hops += 1) {
         const fi = &g.files.items[file_id];
-        if (scope_name) |sn| {
-            const sc = fi.containers.get(sn) orelse return null;
-            if (try lookupScopeFn(a, fi, sc, name)) |id| return id;
-            if (fi.aliases.get(name)) |al| {
-                const imp = fi.imports.get(al.target_alias) orelse return null;
-                file_id = imp.file;
-                scope_name = imp.member;
-                name = al.member;
-                continue;
-            }
-            return null;
-        }
-        if (try lookupScopeFn(a, fi, .root, name)) |id| return id;
-        if (fi.aliases.get(name)) |al| {
-            const imp = fi.imports.get(al.target_alias) orelse return null;
-            file_id = imp.file;
-            scope_name = imp.member;
-            name = al.member;
-            continue;
-        }
-        if (fi.imports.get(name)) |imp| {
-            if (imp.member) |m| {
-                file_id = imp.file;
-                scope_name = null;
-                name = m;
-                continue;
-            }
-        }
-        return null;
+        var scope_node: Ast.Node.Index = .root;
+        if (scope_name) |sn| scope_node = fi.containers.get(sn) orelse return null;
+        if (try lookupScopeFn(a, fi, scope_node, name)) |id| return id;
+        const hop = (try nextHop(a, g, file_id, scope_name, name)) orelse return null;
+        file_id = hop.file;
+        scope_name = hop.scope;
+        name = hop.name;
     }
     return null;
 }
 
-fn resolveUniqueInParent(g: *const Graph, fi: *const FileInfo, name: []const u8) ?u32 {
+/// Count `scope\x00name` bindings in `map`; `found` receives the scope of the last match.
+fn scopedMatches(
+    V: type,
+    map: std.StringHashMapUnmanaged(V),
+    name: []const u8,
+    found: *?[]const u8,
+) u32 {
+    assert(name.len > 0);
+    assert(std.mem.indexOfScalar(u8, name, 0) == null);
+    var count: u32 = 0;
+    var it = map.keyIterator();
+    while (it.next()) |key| {
+        const sep = std.mem.indexOfScalar(u8, key.*, 0) orelse continue;
+        if (!std.mem.eql(u8, key.*[sep + 1 ..], name)) continue;
+        found.* = key.*[0..sep];
+        count += 1;
+    }
+    assert(count <= map.count());
+    return count;
+}
+
+/// A parent file without a fn called `name` may still re-export it at file level or from
+/// exactly one container (`pub const name = sub.name;`).
+fn parentReexport(a: Allocator, g: *const Graph, pid: u32, name: []const u8) !?u32 {
+    assert(pid < g.files.items.len);
+    assert(name.len > 0);
+    if (try resolveInFile(a, g, pid, null, name)) |id| return id;
+    const pfi = &g.files.items[pid];
+    var scope: ?[]const u8 = null;
+    var matches = scopedMatches(AliasInfo, pfi.aliases, name, &scope);
+    matches += scopedMatches(ImportInfo, pfi.imports, name, &scope);
+    if (matches != 1) return null;
+    return resolveInFile(a, g, pid, scope, name);
+}
+
+fn resolveUniqueInParent(
+    a: Allocator,
+    g: *const Graph,
+    fi: *const FileInfo,
+    name: []const u8,
+) !?u32 {
     assert(fi.rel.len > 0);
     assert(name.len > 0);
     const base = std.fs.path.basename(fi.rel);
@@ -424,9 +556,53 @@ fn resolveUniqueInParent(g: *const Graph, fi: *const FileInfo, name: []const u8)
             std.fmt.bufPrint(&buf, "{s}/{s}.zig", .{ dir, pbase }) catch return null;
         const pid = g.file_by_rel.get(rel) orelse continue;
         const pfi = &g.files.items[pid];
-        if ((pfi.fn_by_name_count.get(name) orelse 0) == 1) return pfi.fn_by_name_last.get(name);
+        const count = pfi.fn_by_name_count.get(name) orelse 0;
+        if (count == 1) return pfi.fn_by_name_last.get(name);
+        if (count == 0) {
+            if (try parentReexport(a, g, pid, name)) |id| return id;
+        }
     }
     return null;
+}
+
+fn resolveSelfCall(a: Allocator, g: *const Graph, caller: FnInfo, name: []const u8) !?u32 {
+    assert(caller.file < g.files.items.len);
+    assert(name.len > 0);
+    const fi = &g.files.items[caller.file];
+    if (try lookupScopeFn(a, fi, caller.scope, name)) |id| return id;
+    if (caller.self_type) |tr| return resolveInFile(a, g, tr.file, tr.scope_name, name);
+    if (caller.scope_name != null) {
+        if (try resolveInFile(a, g, caller.file, caller.scope_name, name)) |id| return id;
+    }
+    if (caller.self_anytype) return resolveUniqueInParent(a, g, fi, name);
+    return null;
+}
+
+fn resolveReceiverCall(a: Allocator, g: *const Graph, caller: FnInfo, c: CallInfo) !?u32 {
+    assert(c.recv_name != null);
+    assert(caller.file < g.files.items.len);
+    const fi = &g.files.items[caller.file];
+    const rname = c.recv_name.?;
+    const scope = caller.scope_name;
+    if (c.recv_sub) |sub| {
+        const imp = (try getLexical(ImportInfo, a, fi.imports, scope, rname)) orelse return null;
+        if (imp.member != null) return null;
+        return resolveInFile(a, g, imp.file, sub, c.callee_name);
+    }
+    const is_self = std.mem.eql(u8, rname, "Self") or
+        (caller.self_name != null and std.mem.eql(u8, rname, caller.self_name.?));
+    if (is_self) return resolveSelfCall(a, g, caller, c.callee_name);
+    if (fi.containers.contains(rname)) {
+        return resolveInFile(a, g, caller.file, rname, c.callee_name);
+    }
+    if (try getLexical(ImportInfo, a, fi.imports, scope, rname)) |imp| {
+        return resolveInFile(a, g, imp.file, imp.member, c.callee_name);
+    }
+    const al = (try getLexical(AliasInfo, a, fi.aliases, scope, rname)) orelse return null;
+    const imp = (try getLexical(ImportInfo, a, fi.imports, scope, al.target_alias)) orelse
+        return null;
+    if (imp.member != null) return null;
+    return resolveInFile(a, g, imp.file, al.member, c.callee_name);
 }
 
 fn resolveCall(a: Allocator, g: *const Graph, c: CallInfo) !?u32 {
@@ -434,90 +610,13 @@ fn resolveCall(a: Allocator, g: *const Graph, c: CallInfo) !?u32 {
     const caller = g.fns.items[c.caller];
     const fi = &g.files.items[caller.file];
     assert(fi.rel.len > 0);
-    if (c.recv_name == null) {
-        var i = c.scope_chain.len;
-        while (i > 0) {
-            i -= 1;
-            if (try lookupScopeFn(a, fi, c.scope_chain[i], c.callee_name)) |id| return id;
-        }
-        return resolveInFile(a, g, caller.file, null, c.callee_name);
+    if (c.recv_name != null) return resolveReceiverCall(a, g, caller, c);
+    var i = c.scope_chain.len;
+    while (i > 0) {
+        i -= 1;
+        if (try lookupScopeFn(a, fi, c.scope_chain[i], c.callee_name)) |id| return id;
     }
-    const rname = c.recv_name.?;
-    if (c.recv_sub) |sub| {
-        const imp = fi.imports.get(rname) orelse return null;
-        if (imp.member != null) return null;
-        return resolveInFile(a, g, imp.file, sub, c.callee_name);
-    }
-    const is_self = std.mem.eql(u8, rname, "Self") or
-        (caller.self_name != null and std.mem.eql(u8, rname, caller.self_name.?));
-    if (is_self) {
-        if (try lookupScopeFn(a, fi, caller.scope, c.callee_name)) |id| return id;
-        if (caller.self_type) |tr| {
-            return resolveInFile(a, g, tr.file, tr.scope_name, c.callee_name);
-        }
-        if (caller.self_anytype) return resolveUniqueInParent(g, fi, c.callee_name);
-        return null;
-    }
-    if (fi.containers.get(rname)) |sc| return lookupScopeFn(a, fi, sc, c.callee_name);
-    if (fi.imports.get(rname)) |imp| {
-        return resolveInFile(a, g, imp.file, imp.member, c.callee_name);
-    }
-    if (fi.aliases.get(rname)) |al| {
-        const imp = fi.imports.get(al.target_alias) orelse return null;
-        if (imp.member != null) return null;
-        return resolveInFile(a, g, imp.file, al.member, c.callee_name);
-    }
-    return null;
-}
-
-fn findXfileCycle(
-    a: Allocator,
-    g: *const Graph,
-    start: u32,
-    visited: []u32,
-    parent: []u32,
-    queue: *std.ArrayList(u32),
-) !?[]u32 {
-    assert(start < g.fns.items.len);
-    assert(visited.len == g.fns.items.len);
-    assert(parent.len == visited.len);
-    queue.clearRetainingCapacity();
-    const stamp = start + 1;
-    const start_file = g.fns.items[start].file;
-    var found_end: ?u32 = null;
-    for (g.edges[start].items) |callee| {
-        if (callee == start or visited[callee] == stamp) continue;
-        visited[callee] = stamp;
-        parent[callee] = start;
-        try queue.append(a, callee);
-    }
-    var head: usize = 0;
-    search: while (head < queue.items.len) : (head += 1) {
-        const cur = queue.items[head];
-        for (g.edges[cur].items) |callee| {
-            if (callee == start) {
-                found_end = cur;
-                break :search;
-            }
-            if (visited[callee] == stamp) continue;
-            visited[callee] = stamp;
-            parent[callee] = cur;
-            try queue.append(a, callee);
-        }
-    }
-    const end = found_end orelse return null;
-    var path: std.ArrayList(u32) = .empty;
-    var cur = end;
-    var multi_file = false;
-    while (cur != start) {
-        if (g.fns.items[cur].file != start_file) multi_file = true;
-        try path.append(a, cur);
-        cur = parent[cur];
-    }
-    if (!multi_file) return null;
-    try path.append(a, start);
-    std.mem.reverse(u32, path.items);
-    return path.items;
+    return resolveInFile(a, g, caller.file, null, c.callee_name);
 }
 
 fn collectFiles(job: *Job, root: []const u8) ![]const []const u8 {
@@ -569,6 +668,21 @@ fn analyzeGraph(job: *Job, root: []const u8, rels: []const []const u8) !Graph {
     return g;
 }
 
+fn reportCycles(job: *Job, g: *const Graph, cycles: []const []const u32) !void {
+    assert(cycles.len > 0);
+    assert(cycles[0].len >= 2);
+    for (cycles[0..@min(cycles.len, max_report_cycles)]) |cyc| {
+        for (cyc, 0..) |fid, k| {
+            const fn_i = g.fns.items[fid];
+            if (k > 0) try job.say(" -> ", .{});
+            try job.say("{s}:{d} {s}", .{ g.files.items[fn_i.file].rel, fn_i.line, fn_i.name });
+        }
+        const first = g.fns.items[cyc[0]];
+        const first_rel = g.files.items[first.file].rel;
+        try job.say(" -> {s}:{d} {s}\n", .{ first_rel, first.line, first.name });
+    }
+}
+
 /// Check `root` for cross-file call cycles spanning `src/` and `tools/`.
 pub fn run(job: *Job, work_root: []const u8) !bool {
     assert(work_root.len > 0);
@@ -577,34 +691,13 @@ pub fn run(job: *Job, work_root: []const u8) !bool {
     const rels = try collectFiles(job, work_root);
     const g = try analyzeGraph(job, work_root, rels);
     const n = g.fns.items.len;
-    const visited = try a.alloc(u32, n);
-    const parent = try a.alloc(u32, n);
-    @memset(visited, 0);
-    var queue: std.ArrayList(u32) = .empty;
-    var reported = try a.alloc(bool, n);
-    @memset(reported, false);
-    var cycles: usize = 0;
-    for (0..n) |i| {
-        const start: u32 = @intCast(i);
-        if (reported[start]) continue;
-        const cyc = try findXfileCycle(a, &g, start, visited, parent, &queue) orelse continue;
-        cycles += 1;
-        for (cyc) |fid| reported[fid] = true;
-        if (cycles <= max_report_cycles) {
-            for (cyc, 0..) |fid, k| {
-                const fn_i = g.fns.items[fid];
-                const rel = g.files.items[fn_i.file].rel;
-                if (k > 0) try job.say(" -> ", .{});
-                try job.say("{s}:{d} {s}", .{ rel, fn_i.line, fn_i.name });
-            }
-            const first = g.fns.items[cyc[0]];
-            const first_rel = g.files.items[first.file].rel;
-            try job.say(" -> {s}:{d} {s}\n", .{ first_rel, first.line, first.name });
-        }
-    }
-    if (cycles > 0) {
+    const file_of = try a.alloc(u32, n);
+    for (g.fns.items, file_of) |f, *slot| slot.* = f.file;
+    const cycles = try xfile_scc.crossFileCycles(a, g.edges, file_of);
+    if (cycles.len > 0) {
+        try reportCycles(job, &g, cycles);
         try job.say("xfile_recursion: {d} cross-file cycle(s) across {d} files / {d} fns", .{
-            cycles, g.files.items.len, n,
+            cycles.len, g.files.items.len, n,
         });
         return false;
     }
@@ -612,66 +705,40 @@ pub fn run(job: *Job, work_root: []const u8) !bool {
     return true;
 }
 
-/// Canary proving direct cross-file, `self: anytype` parent/child, and acyclic calls behave.
-pub fn canary(job: *Job) !bool {
-    assert(job.ctx.root.len > 0);
+/// Write `files` under `<tmp>/src` and require `run` to report clean iff `want_clean`.
+fn canaryCase(
+    job: *Job,
+    files: []const xfile_scc.Fixture,
+    want_clean: bool,
+    what: []const u8,
+) !void {
+    assert(files.len >= 2);
+    assert(what.len > 0);
     const tmp = try proc.makeTemp(job, "xfile-rec-canary-");
     defer proc.removeTree(job, tmp);
-    try proc.makePath(job, try std.fs.path.join(job.alloc(), &.{ tmp, "src" }));
-    const a_src = "const b = @import(\"b.zig\");\npub fn fa() void { b.fb(); }\n";
-    const b_src = "const a = @import(\"a.zig\");\npub fn fb() void { a.fa(); }\n";
-    try proc.writeFile(job, try std.fs.path.join(job.alloc(), &.{ tmp, "src", "a.zig" }), a_src);
-    try proc.writeFile(job, try std.fs.path.join(job.alloc(), &.{ tmp, "src", "b.zig" }), b_src);
-    if (try run(job, tmp)) return job.fail("xfile_recursion missed direct a<->b cycle", .{});
-    job.out.clearRetainingCapacity();
-
-    const tmp2 = try proc.makeTemp(job, "xfile-rec-any-");
-    defer proc.removeTree(job, tmp2);
-    try proc.makePath(job, try std.fs.path.join(job.alloc(), &.{ tmp2, "src" }));
-    const p_src =
-        \\const sub = @import("parent_sub.zig");
-        \\const S = struct { pub fn tick(self: *S) void { sub.step(self); } };
-        \\
-    ;
-    const s_src = "pub fn step(self: anytype) void { self.tick(); }\n";
-    const p_path = try std.fs.path.join(job.alloc(), &.{ tmp2, "src", "parent.zig" });
-    const s_path = try std.fs.path.join(job.alloc(), &.{ tmp2, "src", "parent_sub.zig" });
-    try proc.writeFile(job, p_path, p_src);
-    try proc.writeFile(job, s_path, s_src);
-    if (try run(job, tmp2)) {
-        return job.fail("xfile_recursion missed parent<->sub anytype cycle", .{});
+    const a = job.alloc();
+    try proc.makePath(job, try std.fs.path.join(a, &.{ tmp, "src" }));
+    for (files) |f| {
+        try proc.writeFile(job, try std.fs.path.join(a, &.{ tmp, "src", f.name }), f.src);
     }
+    const clean = try run(job, tmp);
     job.out.clearRetainingCapacity();
+    if (clean != want_clean) return job.fail("xfile_recursion {s}", .{what});
+}
 
-    const tmp3 = try proc.makeTemp(job, "xfile-rec-ok-");
-    defer proc.removeTree(job, tmp3);
-    try proc.makePath(job, try std.fs.path.join(job.alloc(), &.{ tmp3, "src" }));
-    const ok_a = "const b = @import(\"b.zig\");\npub fn fa() void { b.fb(); }\n";
-    const ok_b = "pub fn fb() void {}\n";
-    try proc.writeFile(job, try std.fs.path.join(job.alloc(), &.{ tmp3, "src", "a.zig" }), ok_a);
-    try proc.writeFile(job, try std.fs.path.join(job.alloc(), &.{ tmp3, "src", "b.zig" }), ok_b);
-    if (!try run(job, tmp3)) return job.fail("xfile_recursion false-positived acyclic pair", .{});
-    job.out.clearRetainingCapacity();
-
-    const tmp4 = try proc.makeTemp(job, "xfile-rec-alias-");
-    defer proc.removeTree(job, tmp4);
-    try proc.makePath(job, try std.fs.path.join(job.alloc(), &.{ tmp4, "src" }));
-    const al_a =
-        \\const b = @import("b.zig");
-        \\const S = b.S;
-        \\pub fn f(self: *S) void { self.bar(); }
-        \\
-    ;
-    const al_b =
-        \\const a = @import("a.zig");
-        \\pub const S = struct { pub fn bar(self: *S) void { a.f(self); } };
-        \\
-    ;
-    try proc.writeFile(job, try std.fs.path.join(job.alloc(), &.{ tmp4, "src", "a.zig" }), al_a);
-    try proc.writeFile(job, try std.fs.path.join(job.alloc(), &.{ tmp4, "src", "b.zig" }), al_b);
-    if (try run(job, tmp4)) return job.fail("xfile_recursion missed alias-mediated cycle", .{});
-    job.out.clearRetainingCapacity();
-    try job.say("caught direct + anytype + alias cycles and passed acyclic pair", .{});
+/// Canary proving direct, anytype, alias, re-export and masked cycles are caught while an
+/// acyclic pair stays clean.
+pub fn canary(job: *Job) !bool {
+    assert(job.ctx.root.len > 0);
+    assert(xfile_scc.canary_masked.len == 2);
+    try canaryCase(job, &xfile_scc.canary_direct, false, "missed direct a<->b cycle");
+    try canaryCase(job, &xfile_scc.canary_anytype, false, "missed parent<->sub anytype cycle");
+    try canaryCase(job, &xfile_scc.canary_acyclic, true, "false-positived acyclic pair");
+    try canaryCase(job, &xfile_scc.canary_alias, false, "missed alias-mediated cycle");
+    try canaryCase(job, &xfile_scc.canary_reexport, false, "missed container re-export cycle");
+    try canaryCase(job, &xfile_scc.canary_parent_reexport, false, "missed parent re-export cycle");
+    try canaryCase(job, &xfile_scc.canary_masked, false, "missed cycle masked by same-file cycles");
+    try job.say("caught direct + anytype + alias + re-export + masked cycles", .{});
     return true;
 }
 

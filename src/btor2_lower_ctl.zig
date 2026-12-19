@@ -450,7 +450,7 @@ pub fn apply_fcn_val(self: *ExprLowerer, fcn: SymVal, key: SymVal) BtorError!Sym
     assert(self.int_width >= 16);
     if (fcn == .fcn) {
         if (fcn.fcn.keys.len == 0) return error.Unsupported;
-        if (self.const_of_sym(key)) |ck| {
+        if (try self.const_of_sym(key)) |ck| {
             const idx = (try find_val_index(&self.env.pool, fcn.fcn.keys, ck)) orelse
                 return error.Unsupported;
             return fcn.fcn.vals[idx];
@@ -476,9 +476,9 @@ pub fn apply_fcn_val(self: *ExprLowerer, fcn: SymVal, key: SymVal) BtorError!Sym
         return acc;
     }
     if (fcn == .const_val) {
-        if (self.const_of_sym(key)) |ck| {
-            const v = self.env.pool.fcn_apply(fcn.const_val, ck) catch return error.EvalFailed;
-            return self.sym_from_const(self.env.pool.promote(v) catch return error.EvalFailed);
+        if (try self.const_of_sym(key)) |ck| {
+            const v = try self.env.pool.fcn_apply(fcn.const_val, ck);
+            return self.sym_from_const(try self.env.pool.promote(v));
         }
     }
     return error.Unsupported;
@@ -614,7 +614,7 @@ pub fn apply_except_fcn(
     assert(self.int_width >= 16);
     if (base == .fcn) {
         const out = try self.arena.dupe(SymVal, base.fcn.vals);
-        if (self.const_of_sym(key)) |ck| {
+        if (try self.const_of_sym(key)) |ck| {
             if (try find_val_index(&self.env.pool, base.fcn.keys, ck)) |idx| {
                 out[idx] = val;
             }

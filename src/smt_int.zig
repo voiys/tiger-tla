@@ -100,6 +100,15 @@ pub fn patch_int_vars(self: *Solver) void {
     }
 }
 
+/// Maps an `ArithError` result to `null`; `ArithError` carries no `OutOfMemory`.
+fn overflow_to_null(result: anytype) ?@typeInfo(@TypeOf(result)).error_union.payload {
+    assert(@typeInfo(@TypeOf(result)) == .error_union);
+    assert(@typeInfo(@TypeOf(result)).error_union.error_set == ArithError);
+    return result catch |err| switch (err) {
+        error.ArithmeticOverflow => null,
+    };
+}
+
 pub fn try_patch_col(self: *Solver, col: u32) void {
     assert(col < self.svars.items.len);
     assert(!self.svars.items[col].is_basic);
@@ -112,8 +121,8 @@ pub fn try_patch_col(self: *Solver, col: u32) void {
         var step: i128 = 1;
         while (step <= coeff.den) : (step += 1) {
             for ([_]i128{ step, -step }) |delta| {
-                const add = Rat.mul(coeff, Rat.from_int(delta)) catch continue;
-                const cand = Rat.add(bval, add) catch continue;
+                const add = overflow_to_null(Rat.mul(coeff, Rat.from_int(delta))) orelse continue;
+                const cand = overflow_to_null(Rat.add(bval, add)) orelse continue;
                 if (!cand.is_int()) continue;
                 const keeps = self.delta_keeps_bounds(col, delta) catch |err| switch (err) {
                     error.ArithmeticOverflow => false,
@@ -305,14 +314,15 @@ pub fn build_gmi_row_cut(
             if (sv.ub.?.reason != lit_true) try reasons.append(self.gpa, neg(sv.ub.?.reason));
             continue;
         }
-        const c = if (at_lb) (rt.coeff.neg() catch return null) else rt.coeff;
+        const c = if (at_lb) (overflow_to_null(rt.coeff.neg()) orelse return null) else rt.coeff;
         const r = c.frac();
-        const cmp_r = r.cmp(f0) catch return null;
-        const h = (if (cmp_r != .gt)
+        const cmp_r = overflow_to_null(r.cmp(f0)) orelse return null;
+        const h_res = if (cmp_r != .gt)
             Rat.div(r, f0)
         else
-            Rat.div(.{ .num = r.den - r.num, .den = r.den }, one_m_f0)) catch return null;
-        lcm = lcm_i128(lcm, h.den) catch return null;
+            Rat.div(.{ .num = r.den - r.num, .den = r.den }, one_m_f0);
+        const h = overflow_to_null(h_res) orelse return null;
+        lcm = overflow_to_null(lcm_i128(lcm, h.den)) orelse return null;
         if (lcm > 1000) return null;
         const bnd = if (at_lb) sv.lb.? else sv.ub.?;
         if (bnd.reason != lit_true) try reasons.append(self.gpa, neg(bnd.reason));
@@ -339,15 +349,16 @@ pub fn scale_gmi_terms(
     if (lcm > max_cut_coeff) return null;
     var offset: i128 = lcm;
     for (gterms) |gt| {
-        const scale = checked_mul(gt.h.num, @divExact(lcm, gt.h.den)) catch return null;
+        const scale_res = checked_mul(gt.h.num, @divExact(lcm, gt.h.den));
+        const scale = overflow_to_null(scale_res) orelse return null;
         if (scale > max_cut_coeff or scale < -max_cut_coeff) return null;
-        const prod = checked_mul(scale, gt.bound_val) catch return null;
+        const prod = overflow_to_null(checked_mul(scale, gt.bound_val)) orelse return null;
         if (gt.at_lb) {
-            offset = checked_add(offset, prod) catch return null;
-            const neg_s = checked_neg(scale) catch return null;
+            offset = overflow_to_null(checked_add(offset, prod)) orelse return null;
+            const neg_s = overflow_to_null(checked_neg(scale)) orelse return null;
             if (!try self.append_svar_to_orig(gt.col, neg_s, cut_terms)) return null;
         } else {
-            offset = checked_sub(offset, prod) catch return null;
+            offset = overflow_to_null(checked_sub(offset, prod)) orelse return null;
             if (!try self.append_svar_to_orig(gt.col, scale, cut_terms)) return null;
         }
     }

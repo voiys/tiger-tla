@@ -268,7 +268,7 @@ pub fn infer_case_hint(
         const bt = t.with(arm.body);
         if (try self.ctx.eval_const(bt)) |cv| {
             try consts.append(self.ctx.gpa, cv);
-        } else if (self.peek_expr_kind(bt) catch null) |pk| {
+        } else if (try self.peek_kind_or_null(bt)) |pk| {
             try self.accum_hint_kind(&dyn_kind, &dyn_conflict, pk);
         }
     }
@@ -276,7 +276,7 @@ pub fn infer_case_hint(
         const ot = t.with(other);
         if (try self.ctx.eval_const(ot)) |cv| {
             try consts.append(self.ctx.gpa, cv);
-        } else if (self.peek_expr_kind(ot) catch null) |pk| {
+        } else if (try self.peek_kind_or_null(ot)) |pk| {
             try self.accum_hint_kind(&dyn_kind, &dyn_conflict, pk);
         }
     }

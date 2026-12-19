@@ -86,11 +86,12 @@ pub const DiskTraceLog = struct {
                 self.file.close(self.io);
                 self.file_open = false;
             }
-            const full = join_path(gpa, self.dir_path, self.file_name) catch null;
-            if (full) |p| {
-                defer gpa.free(p);
-                std.Io.Dir.cwd().deleteFile(self.io, p) catch {};
-            }
+            // Stack path: deinit cannot report OOM. A path past the OS limit was never creatable.
+            var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const sep: []const u8 = if (self.dir_path[self.dir_path.len - 1] == '/') "" else "/";
+            const parts = .{ self.dir_path, sep, self.file_name };
+            const full = std.fmt.bufPrint(&path_buf, "{s}{s}{s}", parts) catch null;
+            if (full) |p| std.Io.Dir.cwd().deleteFile(self.io, p) catch {};
         }
         self.tail.deinit(gpa);
         gpa.destroy(self.raw_buf);

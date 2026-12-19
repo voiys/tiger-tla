@@ -205,14 +205,20 @@ fn card_upper_bound(ctx: ExtCtx, raw: Term) Err!?i32 {
     if (xs.len != 1) return null;
     const st = try ctx.expand(t.with(xs[0]));
     if (try ctx.eval_const(st)) |sv| {
-        const es = ctx.enumerate_set(sv, lower.max_items) catch return null;
+        const es = ctx.enumerate_set(sv, lower.max_items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return null,
+        };
         assert(es.len <= lower.max_items);
         return @intCast(es.len);
     }
     const sn = ctx.expr(st);
     if (sn == .set_filter) {
         const sv = (try ctx.eval_const(st.with(sn.set_filter.bound.set_node))) orelse return null;
-        const es = ctx.enumerate_set(sv, lower.max_items) catch return null;
+        const es = ctx.enumerate_set(sv, lower.max_items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return null,
+        };
         assert(es.len <= lower.max_items);
         return @intCast(es.len);
     }

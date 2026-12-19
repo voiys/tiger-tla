@@ -1,0 +1,160 @@
+id: zig-no-oom-swallow-catch-break
+valid:
+  - |
+    fn f() void {
+        while (it.next()) |s| {
+            const n = std.fmt.parseInt(u32, s, 10) catch break;
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |s| {
+            const n = std.fmt.parseUnsigned(u32, s, 10) catch { break; };
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        outer: while (it.next()) |c| {
+            const n = std.fmt.charToDigit(c, 10) catch break :outer;
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |c| {
+            const n = std.fmt.bufPrint(&buf, "{d}", .{c}) catch |e| { _ = e; break; };
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            const n = std.math.add(u32, a, 1) catch break;
+            _ = n;
+        }
+    }
+  - |
+    fn f() void {
+        const v = blk: {
+            const n = std.math.sub(u32, a, 1) catch break :blk 0;
+            break :blk n;
+        };
+        _ = v;
+    }
+  - |
+    fn f() !void {
+        while (it.next()) |a| {
+            _ = pool.alloc(a) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => break,
+            };
+        }
+    }
+  - |
+    fn f() !bool {
+        return blk: {
+            break :blk work() catch |err| break :blk try oom_or_false(err);
+        };
+    }
+  - |
+    fn f() !bool {
+        return blk: {
+            _ = work() catch |err| { break :blk try oom_or_false(err); };
+            break :blk true;
+        };
+    }
+  - |
+    test "tests may use catch break" {
+        while (it.next()) |a| {
+            _ = work(a) catch break;
+        }
+    }
+invalid:
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch break;
+        }
+    }
+  - |
+    fn f() void {
+        outer: while (it.next()) |a| {
+            _ = work(a) catch break :outer;
+        }
+    }
+  - |
+    fn f() void {
+        const v = blk: {
+            const n = work() catch break :blk 0;
+            break :blk n;
+        };
+        _ = v;
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch { break; };
+        }
+    }
+  - |
+    fn f() void {
+        outer: while (it.next()) |a| {
+            _ = work(a) catch { break :outer; };
+        }
+    }
+  - |
+    fn f() void {
+        const v = blk: {
+            const n = work() catch { break :blk 0; };
+            break :blk n;
+        };
+        _ = v;
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch |e| { _ = e; break; };
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch |e| { _ = &e; break; };
+        }
+    }
+  - |
+    fn f() void {
+        const v = blk: {
+            const n = work() catch |e| { _ = &e; break :blk 0; };
+            break :blk n;
+        };
+        _ = v;
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch {
+                // stop
+                break;
+            };
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = work(a) catch |e| {
+                // stop
+                _ = e;
+                // still stop
+                break; // trailing
+            };
+        }
+    }
+  - |
+    fn f() void {
+        while (it.next()) |a| {
+            _ = pool.alloc(a) catch break;
+        }
+    }

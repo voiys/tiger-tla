@@ -352,7 +352,10 @@ pub const ExtCtx = struct {
     ) Err!?Term {
         assert(cur.env < self.env.cells.items.len);
         assert(fa.rec < self.store.nodes.items.len);
-        const rec_t = self.expand_shallow(cur.with(fa.rec)) catch return null;
+        const rec_t = self.expand_shallow(cur.with(fa.rec)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return null,
+        };
         const rn = self.expr(rec_t);
         if (rn != .record) return null;
         const fs = ast.AstStore.get_slice(ast.FieldNode, &self.store.field_nodes, rn.record);
@@ -384,7 +387,10 @@ pub const ExtCtx = struct {
         const fargs = self.args(fa.args);
         if (fargs.len == 0) return null;
         const arg_v = (try self.eval_fcn_arg_val(cur, fargs)) orelse return null;
-        const fcn_t = self.expand_shallow(cur.with(fa.fcn)) catch return null;
+        const fcn_t = self.expand_shallow(cur.with(fa.fcn)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return null,
+        };
         const fn_e = self.expr(fcn_t);
         if (fn_e == .op and fn_e.op.kind == .tuple and fargs.len == 1) {
             if (self.env.pool.tag(arg_v) != .int_v) return null;
@@ -404,7 +410,10 @@ pub const ExtCtx = struct {
             if (bs.len != 1 or bs[0].set_node == none) return null;
             if (!bs[0].is_tuple and bs[0].names.len != 1) return null;
             const dom_v = (try self.eval_const(fcn_t.with(bs[0].set_node))) orelse return null;
-            const keys = self.enumerate_set(dom_v, max_items) catch return null;
+            const keys = self.enumerate_set(dom_v, max_items) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bail => return null,
+            };
             if ((try self.find_val(keys, arg_v)) == null) return null;
             const bt = try self.bind_bound(fcn_t, bs[0], arg_v);
             return bt.with(fn_e.fcn_def.body);

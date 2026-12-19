@@ -47,13 +47,13 @@ pub fn collect_pure_bind_names(self: *Compiler, bind_limit: u16, out: *[16]StrId
         switch (lb.kind) {
             .slot, .const_val => {},
             .thunk => {
-                const mi = MaskAnalyzer.analyze_with_bounds(
+                const mi = self.note_mask(MaskAnalyzer.analyze_with_bounds(
                     self.env,
                     lb.node,
                     lb.env,
                     false,
                     out[0..count],
-                );
+                ));
                 if (!mi.closed or !mi.pure_total or mi.has_partial or mi.has_arith) return null;
             },
             else => return null,
@@ -81,7 +81,13 @@ pub fn order_short_circuit_args(
         0;
     var costs: [8]u8 = undefined;
     for (args, 0..) |a, i| {
-        const mi = MaskAnalyzer.analyze_with_bounds(self.env, a, t.env, false, bnames[0..nb]);
+        const mi = self.note_mask(MaskAnalyzer.analyze_with_bounds(
+            self.env,
+            a,
+            t.env,
+            false,
+            bnames[0..nb],
+        ));
         if (!mi.closed or !mi.pure_total or mi.has_partial) return false;
         costs[i] = if (mi.has_arith) 255 else short_circuit_arg_cost(self.env, a, t.env);
         out[i] = a;
@@ -248,7 +254,7 @@ pub fn try_compile_direct_apply(
     return true;
 }
 
-pub fn is_trivial_total_expr(self: *const Compiler, node: NodeId, env: u32, bl: u16) bool {
+pub fn is_trivial_total_expr(self: *Compiler, node: NodeId, env: u32, bl: u16) bool {
     assert(node != invalid);
     assert(env < self.env.cells.items.len);
     return switch (self.env.node(node)) {
@@ -259,7 +265,7 @@ pub fn is_trivial_total_expr(self: *const Compiler, node: NodeId, env: u32, bl: 
                     break :blk lb.kind == .slot or lb.kind == .const_val;
                 }
             }
-            const res = self.env.resolve_ref(id.name, id.module_alias, env, &.{}) catch
+            const res = self.resolve_ref_or_flag(id.name, id.module_alias, env, &.{}) orelse
                 break :blk false;
             if (res.kind == .local) break :blk self.env.cells.items[res.cell].kind == .val;
             if (res.kind == .value) break :blk true;
@@ -273,7 +279,7 @@ pub fn is_trivial_total_expr(self: *const Compiler, node: NodeId, env: u32, bl: 
 }
 
 pub fn resolve_direct_pure_def(
-    self: *const Compiler,
+    self: *Compiler,
     node: NodeId,
     env: u32,
     bl: u16,
@@ -287,7 +293,7 @@ pub fn resolve_direct_pure_def(
     };
     if (alias == invalid and self.lookup_bind(name, bl) != null) return null;
     const all_args = self.env.node_ids(args_r);
-    const res = self.env.resolve_ref(name, alias, env, all_args) catch return null;
+    const res = self.resolve_ref_or_flag(name, alias, env, all_args) orelse return null;
     var d: DefId = invalid;
     if (res.kind == .local) {
         const cell = self.env.cells.items[res.cell];
@@ -304,7 +310,7 @@ pub fn resolve_direct_pure_def(
 }
 
 pub fn step_ident_zero_arg_def(
-    self: *const Compiler,
+    self: *Compiler,
     cur_n: NodeId,
     cur_env: u32,
     follow_over: bool,
@@ -313,7 +319,7 @@ pub fn step_ident_zero_arg_def(
     assert(cur_env < self.env.cells.items.len);
     const e = self.env.node(cur_n);
     if (e != .ident) return null;
-    const res = self.env.resolve_ref(e.ident.name, e.ident.module_alias, cur_env, &.{}) catch
+    const res = self.resolve_ref_or_flag(e.ident.name, e.ident.module_alias, cur_env, &.{}) orelse
         return null;
     if (res.kind == .expr) return .{ .node = res.node, .env = res.env };
     if (res.kind != .sym or res.sym.kind != .def) return null;
@@ -332,7 +338,7 @@ pub fn step_ident_zero_arg_def(
 }
 
 pub fn resolve_tuple_proj(
-    self: *const Compiler,
+    self: *Compiler,
     fcn0: NodeId,
     arg0: NodeId,
     env0: u32,
@@ -378,7 +384,7 @@ const ResolvedFcnDef = struct {
 };
 
 pub fn resolve_nonrec_fcn_def(
-    self: *const Compiler,
+    self: *Compiler,
     fcn0: NodeId,
     env0: u32,
     bl0: u16,

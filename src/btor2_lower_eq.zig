@@ -224,7 +224,7 @@ pub fn enum_eq_other(self: *ExprLowerer, e: SymVal, other: SymVal) BtorError!?u3
     assert(e == .bv_enum);
     const w = self.b.width_of(e.bv_enum.nid);
     assert(w >= 1);
-    if (self.const_of_sym(other)) |cv| {
+    if (try self.const_of_sym(other)) |cv| {
         if (try find_val_index(&self.env.pool, e.bv_enum.vals, cv)) |i| {
             return try self.b.cmp_op(.eq, e.bv_enum.nid, try self.b.const_u64(w, i));
         }
@@ -370,7 +370,7 @@ pub fn eval_in_bv_set(
     assert(universe.len <= max_bv_bits);
     assert(mask_nid >= 1);
     if (universe.len == 0) return self.b.zero1;
-    const cv_opt = self.const_of_sym(elem) orelse
+    const cv_opt = (try self.const_of_sym(elem)) orelse
         if (elem == .record) try self.try_const_record(elem.record) else null;
     if (cv_opt) |cv| {
         const idx = (try find_val_index(&self.env.pool, universe, cv)) orelse
@@ -569,7 +569,7 @@ pub fn eval_set_enum(
         const cv_opt: ?ValueId = if (a == .record)
             try self.try_const_record(a.record)
         else
-            self.const_of_sym(a);
+            try self.const_of_sym(a);
         if (cv_opt) |cv| {
             try consts.append(self.env.gpa, cv);
         } else {

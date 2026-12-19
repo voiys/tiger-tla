@@ -256,13 +256,13 @@ pub fn try_unroll_const_dep_quant(
     if (ibs.len != 1 or ibs[0].set_node == invalid) return false;
     const bname = self.env.str_ids(bounds[0].names)[0];
     if (!self.expr_refs_any_name(ibs[0].set_node, t.env, &.{bname})) return false;
-    const dmi = MaskAnalyzer.analyze_with_bounds(
+    const dmi = self.note_mask(MaskAnalyzer.analyze_with_bounds(
         self.env,
         ibs[0].set_node,
         t.env,
         false,
         &.{bname},
-    );
+    ));
     if (!dmi.parallel_safe or !dmi.closed or !dmi.pure_total or
         dmi.read_cur != 0 or dmi.read_nxt != 0) return false;
     const s = (try self.resolve_small_const_set(

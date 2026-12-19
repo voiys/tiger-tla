@@ -239,8 +239,7 @@ pub const DapSession = struct {
 
         const cfg_path = try resolve_cfg_path_owned(self.gpa, spec_path, cfg_path_opt);
         defer self.gpa.free(cfg_path);
-        const cfg_src = mem_util.read_file_capped(self.gpa, io, cfg_path, 4 * 1024 * 1024) catch
-            null;
+        const cfg_src = try read_optional_cfg(self.gpa, io, cfg_path);
         if (cfg_src) |cs| {
             defer self.gpa.free(cs);
             var cdiag: cfg_parser.Diagnostic = .{};
@@ -504,6 +503,18 @@ pub const DapSession = struct {
         try self.push_event("stopped", body.items, out_msgs);
     }
 };
+
+/// The `.cfg` text at `cfg_path`, or null when it cannot be read (the file is optional);
+/// running out of memory is an error. The caller owns the result.
+fn read_optional_cfg(gpa: Allocator, io: std.Io, cfg_path: []const u8) error{OutOfMemory}!?[]u8 {
+    assert(cfg_path.len > 0);
+    assert(cfg_path.len <= std.fs.max_path_bytes);
+    const cfg_max = 4 * 1024 * 1024;
+    return mem_util.read_file_capped(gpa, io, cfg_path, cfg_max) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
 
 // ==================================================================== Native Transports
 

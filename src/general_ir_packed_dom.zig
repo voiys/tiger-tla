@@ -13,6 +13,14 @@ const ValuePool = value.ValuePool;
 const none = value.none;
 const invalid_u16: u16 = std.math.maxInt(u16);
 
+/// `null` for an evaluation failure; `error.OutOfMemory` is forwarded, never swallowed.
+fn null_unless_oom(T: type, err: value.Error) error{OutOfMemory}!?T {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.EvalFailed => null,
+    };
+}
+
 pub fn FoldMatch(Inst: type) type {
     return struct { inst: Inst, consumed: usize };
 }
@@ -524,7 +532,7 @@ pub fn try_fold_bitset_const(
     Inst: type,
     sc: anytype,
     i: usize,
-) ?FoldMatch(Inst) {
+) error{OutOfMemory}!?FoldMatch(Inst) {
     const body = sc.body;
     assert(i < body.len);
     assert(sc.tgt.len == body.len + 1);
@@ -535,7 +543,9 @@ pub fn try_fold_bitset_const(
         n1.flags < 4 and n1.a < sc.schema.n_vars)
     {
         const univ = sc.schema.bitset_univ_of_var(n1.a) orelse return null;
-        const b_opt = univ.lookup(sc.pool, sc.model.consts[cur.a]) catch return null;
+        const b_opt = univ.lookup(sc.pool, sc.model.consts[cur.a]) catch |err| {
+            return null_unless_oom(FoldMatch(Inst), err);
+        };
         if (b_opt) |bit| {
             return .{
                 .inst = .{
@@ -558,7 +568,9 @@ pub fn try_fold_bitset_const(
     if (n2.op != .in_set and n2.op != .not_in_set) return null;
     const univ = sc.schema.bitset_univ_of_var(n1.a) orelse return null;
     const neg: u8 = @intFromBool(n2.op == .not_in_set);
-    const bit_opt = univ.lookup(sc.pool, sc.model.consts[cur.a]) catch return null;
+    const bit_opt = univ.lookup(sc.pool, sc.model.consts[cur.a]) catch |err| {
+        return null_unless_oom(FoldMatch(Inst), err);
+    };
     const base = sc.schema.var_slot_start[n1.a];
     const slot_a = if (bit_opt) |bit| base + (bit >> 5) else base;
     const bit_b = if (bit_opt) |bit| bit & 31 else invalid_u16;
@@ -574,11 +586,11 @@ pub fn try_fold_bitset(
     comptime domain_loop_flag: u8,
     sc: anytype,
     i: usize,
-) ?FoldMatch(Inst) {
+) error{OutOfMemory}!?FoldMatch(Inst) {
     const body = sc.body;
     assert(i < body.len);
     assert(sc.tgt.len == body.len + 1);
-    if (try_fold_bitset_const(Inst, sc, i)) |m| return m;
+    if (try try_fold_bitset_const(Inst, sc, i)) |m| return m;
     const cur = body[i];
     const is_nxt = cur.op == .load_nxt_var;
     if ((cur.op != .load_cur_var and !is_nxt) or cur.a >= sc.schema.n_vars or

@@ -334,7 +334,7 @@ pub fn step_ho_seq_body(self: *Compiler, ti: usize, ci: usize) error{OutOfMemory
     try self.push_at(.expr, op_b.body, ctx.op_env, ctx.primed, op_b.head);
 }
 
-pub fn resolve_pure_bin_builtin(self: *const Compiler, arg: NodeId, env: u32, bl: u16) ?stdlib.Fn {
+pub fn resolve_pure_bin_builtin(self: *Compiler, arg: NodeId, env: u32, bl: u16) ?stdlib.Fn {
     assert(arg != invalid);
     assert(env < self.env.cells.items.len);
     const id = switch (self.env.node(arg)) {
@@ -342,7 +342,7 @@ pub fn resolve_pure_bin_builtin(self: *const Compiler, arg: NodeId, env: u32, bl
         else => return null,
     };
     if (id.module_alias == invalid and self.lookup_bind(id.name, bl) != null) return null;
-    const res = self.env.resolve_ref(id.name, id.module_alias, env, &.{}) catch return null;
+    const res = self.resolve_ref_or_flag(id.name, id.module_alias, env, &.{}) orelse return null;
     if (res.kind == .builtin) {
         const info = stdlib.table[res.builtin].info;
         return if (info.arity == 2 and is_vm_pure_builtin(info)) info.id else null;

@@ -490,7 +490,7 @@ pub fn step_fcn_single(self: *Lowerer) SymError!void {
     _ = self.frames.pop();
     const val_id = self.vstack.pop().?;
     const key_id = self.vstack.pop().?;
-    const kv = self.try_const_value_of(key_id) orelse return error.Unsupported;
+    const kv = (try self.try_const_value_of(key_id)) orelse return error.Unsupported;
     const built = try self.mk_fcn_canon(&.{kv}, &.{val_id});
     self.set_val_def(built, try self.combine_defs(&.{ key_id, val_id }));
     try self.vstack.append(self.gpa, built);

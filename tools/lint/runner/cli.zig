@@ -57,6 +57,8 @@ pub const Cli = struct {
     mode: Mode,
     staged: bool = false,
     files: []const []const u8 = &.{},
+    /// True when `--files` was passed, even with zero entries (an explicit empty scope).
+    files_explicit: bool = false,
     jscpd: JscpdOpts = .{},
     history: HistoryOpts = .{},
     passthrough: ?[]const []const u8 = null,
@@ -260,6 +262,7 @@ pub fn parse(a: Allocator, argv: []const []const u8, why: *[]const u8) ParseErro
         .mode = mode,
         .staged = raw.staged,
         .files = raw.files orelse &.{},
+        .files_explicit = raw.files != null,
         .passthrough = raw.passthrough,
     };
 }
@@ -346,6 +349,19 @@ test "fix and xfile-recursion modes parse scope correctly" {
     const xr = try parse(arena.allocator(), &.{ "--mode", "xfile-recursion" }, &why);
     try std.testing.expect(xr.mode == .xfile_recursion and !xr.staged and xr.files.len == 0);
     try expectUsage(&.{ "--mode", "fix", "--staged", "--files", "x" }, "exclusive");
+}
+
+test "fix with an empty --files list stays an explicit empty scope" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var why: []const u8 = "";
+    const empty = try parse(arena.allocator(), &.{ "--mode", "fix", "--files" }, &why);
+    try std.testing.expect(empty.mode == .fix and empty.files.len == 0);
+    try std.testing.expect(empty.files_explicit);
+    const whole = try parse(arena.allocator(), &.{ "--mode", "fix" }, &why);
+    try std.testing.expect(!whole.files_explicit and whole.files.len == 0);
+    const one = try parse(arena.allocator(), &.{ "--mode", "fix", "--files", "a.zig" }, &why);
+    try std.testing.expect(one.files_explicit and one.files.len == 1);
 }
 
 test "zigmax mode takes no scope and no passthrough" {

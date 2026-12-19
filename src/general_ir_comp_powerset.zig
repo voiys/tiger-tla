@@ -36,7 +36,7 @@ const ProjMatch = struct {
 };
 
 pub fn match_elem_proj(
-    self: *const Compiler,
+    self: *Compiler,
     expr: NodeId,
     elem_name: StrId,
     env_id: u32,
@@ -113,7 +113,7 @@ pub fn build_powerset_filter(
             const raw_e = pool.elem_at(mc, j);
             const ev = pool.promote(raw_e) catch |err|
                 if (err == error.OutOfMemory) return error.OutOfMemory else return null;
-            const ui = find_or_add_univ(pool, &pf, ev) orelse return null;
+            const ui = (try find_or_add_univ(pool, &pf, ev)) orelse return null;
             mask |= @as(u16, 1) << @intCast(ui);
         }
         pf.accept_bits[mask >> 6] |= @as(u64, 1) << @intCast(mask & 63);
@@ -123,12 +123,16 @@ pub fn build_powerset_filter(
     return idx;
 }
 
-pub fn find_or_add_univ(pool: *ValuePool, pf: *PowersetFilter, v: ValueId) ?u8 {
+pub fn find_or_add_univ(
+    pool: *ValuePool,
+    pf: *PowersetFilter,
+    v: ValueId,
+) error{OutOfMemory}!?u8 {
     assert(pf.univ_len <= 12);
     assert(v != none);
     for (pf.univ_elems[0..pf.univ_len], 0..) |u, idx| {
         if (u == v) return @intCast(idx);
-        const eq = pool.value_eq(u, v) catch return null;
+        const eq = pool.value_eq(u, v) catch |err| return ir_common.null_unless_oom(u8, err);
         if (eq) return @intCast(idx);
     }
     if (pf.univ_len >= 12) return null;
@@ -250,7 +254,7 @@ pub fn build_card_ps_filter(
     while (i < bn) : (i += 1) {
         const ev = pool.promote(pool.elem_at(bc, i)) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
-        _ = find_or_add_univ(pool, &pf, ev) orelse return null;
+        _ = (try find_or_add_univ(pool, &pf, ev)) orelse return null;
     }
     const total_m: u32 = @as(u32, 1) << @intCast(pf.univ_len);
     var mask: u32 = 0;
@@ -437,7 +441,7 @@ const PeeledDefParam = struct {
 };
 
 pub fn peel_def_with_param(
-    self: *const Compiler,
+    self: *Compiler,
     ap: @FieldType(ast.Expr, "apply"),
     env_id: u32,
     arg_name: StrId,
@@ -445,7 +449,7 @@ pub fn peel_def_with_param(
     assert(env_id < self.env.cells.items.len);
     assert(arg_name != invalid);
     const all_args = self.env.node_ids(ap.args);
-    const res = self.env.resolve_ref(ap.op_name, ap.module_alias, env_id, all_args) catch
+    const res = self.resolve_ref_or_flag(ap.op_name, ap.module_alias, env_id, all_args) orelse
         return null;
     const args = all_args[res.skip..];
     if (res.kind != .sym or res.sym.kind != .def or res.scope == invalid) return null;
@@ -513,8 +517,13 @@ pub fn try_find_narrow_bitset_var(
             .ident => |i| i,
             else => continue,
         };
-        const res = self.env.resolve_ref(id.name, id.module_alias, cur_env, &.{}) catch
-            continue;
+        const res = (try ir_common.resolve_ref_soft(
+            self.env,
+            id.name,
+            id.module_alias,
+            cur_env,
+            &.{},
+        )) orelse continue;
         if (res.kind != .sym or res.sym.kind != .variable) continue;
         const vi = self.env.var_index.get(res.name) orelse continue;
         if (vi >= max_mask_vars or self.var_subset_univ[vi] == none) continue;
@@ -572,12 +581,12 @@ pub fn resolve_hoist_body(
                 if (ap.module_alias != invalid or str_in_slice(forbid[0..nf.*], ap.op_name)) {
                     break;
                 }
-                const res = self.env.resolve_ref(
+                const res = self.resolve_ref_or_flag(
                     ap.op_name,
                     ap.module_alias,
                     cur_env,
                     all_args,
-                ) catch break;
+                ) orelse break;
                 if (res.kind != .sym or res.sym.kind != .def or res.scope == invalid) break;
                 const def = self.env.def_of(res.sym.id);
                 const prms = self.env.def_params(res.sym.id);

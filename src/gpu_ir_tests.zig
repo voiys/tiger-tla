@@ -132,7 +132,10 @@ test "lower_env lowers DieHard and bitpack example specs cleanly" {
         "examples/tlaplus-examples/lamport_mutex/MCLamportMutex.tla",
     };
     for (specs) |spec_path| {
-        std.Io.Dir.cwd().access(io, spec_path, .{}) catch continue;
+        std.Io.Dir.cwd().access(io, spec_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
         var file_env: LoadedEnv = undefined;
         try file_env.load_file(gpa, io, spec_path, null, &.{});
         defer file_env.deinit(gpa);

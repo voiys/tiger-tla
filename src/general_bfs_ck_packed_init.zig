@@ -3,6 +3,7 @@ const ast = @import("ast.zig");
 const std = @import("std");
 const assert = std.debug.assert;
 const dispatch_mod = @import("general_bfs_dispatch.zig");
+const eval_cold = @import("eval_cold.zig");
 const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
 const packed_row = @import("packed_row.zig");
@@ -28,7 +29,7 @@ pub fn peel_view_node(
     self: *const Checker,
     nid0: ast.NodeId,
     env0: u32,
-) ?ViewHead {
+) BfsError!?ViewHead {
     assert(nid0 != intern.invalid_id);
     assert(env0 < self.env.cells.items.len);
     assert(self.n <= 64);
@@ -39,12 +40,8 @@ pub fn peel_view_node(
         switch (self.env.node(nid)) {
             .label => |lb| nid = lb.body,
             .ident => |id| {
-                const res = self.env.resolve_ref(
-                    id.name,
-                    id.module_alias,
-                    env_id,
-                    &.{},
-                ) catch return null;
+                const res_r = self.env.resolve_ref(id.name, id.module_alias, env_id, &.{});
+                const res = (try eval_cold.or_oom(res_r)) orelse return null;
                 if (res.kind != .sym) return null;
                 if (res.sym.kind == .variable) {
                     const vi = self.env.var_index.get(res.name) orelse return null;
@@ -79,20 +76,20 @@ pub fn resolve_single_view_var(
     self: *const Checker,
     nid0: ast.NodeId,
     env0: u32,
-) ?u6 {
+) BfsError!?u6 {
     assert(nid0 != intern.invalid_id);
     assert(env0 < self.env.cells.items.len);
     assert(self.n <= 64);
-    const head = self.peel_view_node(nid0, env0) orelse return null;
+    const head = (try self.peel_view_node(nid0, env0)) orelse return null;
     return head.var_idx;
 }
 
-pub fn resolve_view_var_mask(self: *const Checker) ?u64 {
+pub fn resolve_view_var_mask(self: *const Checker) BfsError!?u64 {
     assert(self.env.frozen);
     assert(self.n == self.env.var_count());
     const v = self.env.view orelse return std.math.maxInt(u64);
     if (self.n == 0 or self.n > 64) return null;
-    const head = self.peel_view_node(v.node, v.env) orelse return null;
+    const head = (try self.peel_view_node(v.node, v.env)) orelse return null;
     if (head.var_idx) |vi| return @as(u64, 1) << vi;
     const o = switch (self.env.node(head.nid)) {
         .op => |o| o,
@@ -103,13 +100,13 @@ pub fn resolve_view_var_mask(self: *const Checker) ?u64 {
     if (args.len == 0) return null;
     var mask: u64 = 0;
     for (args) |arg| {
-        const vi = self.resolve_single_view_var(arg, head.env_id) orelse return null;
+        const vi = (try self.resolve_single_view_var(arg, head.env_id)) orelse return null;
         mask |= @as(u64, 1) << vi;
     }
     return if (mask != 0) mask else null;
 }
 
-pub fn can_init_packed(self: *const Checker) bool {
+pub fn can_init_packed(self: *const Checker) BfsError!bool {
     assert(self.metadata_valid());
     assert(!self.packed_active);
     if (self.packed_disabled or self.env.loaded_trace_len > 0) return false;
@@ -118,7 +115,7 @@ pub fn can_init_packed(self: *const Checker) bool {
         if (h.on_step_fn != null) return false;
         if (h.periodic_live_fn != null and h.periodic_live_packed_fn == null) return false;
     }
-    const bad_view = self.resolve_view_var_mask() == null or
+    const bad_view = (try self.resolve_view_var_mask()) == null or
         (self.env.view != null and (self.has_symmetry() or self.record));
     const bad_sym = self.has_symmetry() and (self.direct_sym.small_m < 2 or self.record);
     return !(self.disk_frontier_active() or self.opts.store_dir != null or
@@ -133,7 +130,7 @@ pub fn can_init_packed(self: *const Checker) bool {
 pub fn try_init_packed(self: *Checker) BfsError!void {
     assert(self.metadata_valid());
     assert(!self.packed_active);
-    if (!self.can_init_packed()) return;
+    if (!try self.can_init_packed()) return;
     const n_inits = self.count();
     if (self.n == 0 or self.n > packed_row.max_vars or n_inits == 0) return;
     var schema = packed_row.PackedSchema.infer_from_inits_ext(
@@ -152,7 +149,7 @@ pub fn try_init_packed(self: *Checker) BfsError!void {
         return;
     }
     errdefer schema.deinit(self.gpa);
-    schema.view_var_mask = self.resolve_view_var_mask().?;
+    schema.view_var_mask = (try self.resolve_view_var_mask()).?;
     var leaves: packed_row.PackedLeafPool = .empty;
     errdefer leaves.deinit(self.gpa);
     const dst_list = if (self.frontier) |*front| &front.curr_packed else &self.packed_rows;

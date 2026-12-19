@@ -23,7 +23,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var failed = false;
 
     for (dirs) |dir_path| {
-        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{
+            .iterate = true,
+        }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.AccessDenied => continue,
+            else => return err,
+        };
         defer dir.close(io);
         var iter = dir.iterate();
         while (try iter.next(io)) |entry| {

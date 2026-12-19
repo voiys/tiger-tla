@@ -70,11 +70,15 @@ pub const Zone = struct {
 
 /// Load the local zone the way libc and the JVM pick it: TZ when set, else /etc/localtime.
 /// `tz_env` is the raw TZ value, or null when TZ is unset.
-pub fn load(io: std.Io, arena: std.mem.Allocator, tz_env: ?[]const u8) Zone {
+pub fn load(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    tz_env: ?[]const u8,
+) error{OutOfMemory}!Zone {
     if (comptime builtin.target.os.tag == .windows) return .{ .windows = true };
     const is_free = builtin.target.os.tag == .freestanding or builtin.target.os.tag == .wasi;
     if (comptime is_free) return .utc;
-    const value = tz_env orelse return load_file(io, arena, "/etc/localtime") orelse .utc;
+    const value = tz_env orelse return try load_file(io, arena, "/etc/localtime") orelse .utc;
     // An empty TZ means UTC, as in glibc and musl.
     if (value.len == 0 or value.len > tz_env_len_max) return .utc;
     assert(value.len <= tz_env_len_max);
@@ -82,10 +86,10 @@ pub fn load(io: std.Io, arena: std.mem.Allocator, tz_env: ?[]const u8) Zone {
     if (name.len == 0) return .utc;
     assert(name.len > 0);
     assert(name.len <= value.len);
-    if (name[0] == '/') return load_file(io, arena, name) orelse .utc;
+    if (name[0] == '/') return try load_file(io, arena, name) orelse .utc;
     if (std.mem.indexOf(u8, name, "..") == null) {
-        const path = std.fmt.allocPrint(arena, "{s}{s}", .{ zoneinfo_dir, name }) catch return .utc;
-        if (load_file(io, arena, path)) |zone| return zone;
+        const path = try std.fmt.allocPrint(arena, "{s}{s}", .{ zoneinfo_dir, name });
+        if (try load_file(io, arena, path)) |zone| return zone;
     }
     if (value[0] != ':') {
         if (parse_rule(value)) |rule| return .{ .rule = rule };
@@ -93,14 +97,22 @@ pub fn load(io: std.Io, arena: std.mem.Allocator, tz_env: ?[]const u8) Zone {
     return .utc;
 }
 
-fn load_file(io: std.Io, arena: std.mem.Allocator, path: []const u8) ?Zone {
+/// The zone in the TZif file at `path`; null when it is absent or unusable, but running out
+/// of memory is an error.
+fn load_file(io: std.Io, arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?Zone {
     assert(path.len > 0);
     assert(path.len <= tz_env_len_max + zoneinfo_dir.len);
     const limit: std.Io.Limit = .limited(tzif_size_max);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, limit) catch return null;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, limit) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     assert(bytes.len <= tzif_size_max);
     var reader: std.Io.Reader = .fixed(bytes);
-    const tz = std.tz.Tz.parse(arena, &reader) catch return null;
+    const tz = std.tz.Tz.parse(arena, &reader) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     for (tz.timetypes) |tt| {
         if (@abs(tt.offset) > offset_abs_max) return null;
     }
@@ -478,7 +490,7 @@ test "Zone: system zoneinfo agrees with its own POSIX footer" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const zone = load(testing.io, arena, "Europe/Zagreb");
+    const zone = try load(testing.io, arena, "Europe/Zagreb");
     const tz = zone.tzif orelse return error.SkipZigTest; // No zoneinfo on this machine.
     try testing.expect(tz.transitions.len > 0);
     // 2026-07-01 is CEST, 2026-12-07 is CET, through the TZif table or the footer rule.
@@ -488,8 +500,8 @@ test "Zone: system zoneinfo agrees with its own POSIX footer" {
     try testing.expectEqual(@as(i32, 7200), zone.offset(days_from_civil(2100, 7, 1) * 86400));
     // Before 1970 Zagreb was not on CET rules yet in every year, but 1900 is well defined.
     _ = zone.offset(days_from_civil(1900, 1, 1) * 86400);
-    const empty = load(testing.io, arena, "");
+    const empty = try load(testing.io, arena, "");
     try testing.expectEqual(@as(i32, 0), empty.offset(0));
-    const posix = load(testing.io, arena, "IST-5:30");
+    const posix = try load(testing.io, arena, "IST-5:30");
     try testing.expectEqual(@as(i32, 19800), posix.offset(0));
 }

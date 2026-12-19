@@ -33,6 +33,8 @@ const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
 const Task = ir_comp_ctx.Task;
 const ir_mask = @import("general_ir_mask.zig");
 const MaskAnalyzer = ir_mask.MaskAnalyzer;
+const rollback_checked = @import("general_ir_comp_tasks.zig").rollback_checked;
+const MaskInfo = ir_mask.MaskInfo;
 
 pub fn match_index_in_set(
     self: *Compiler,
@@ -40,12 +42,12 @@ pub fn match_index_in_set(
     elem_node: NodeId,
     set_node: NodeId,
     env: u32,
-) void {
+) error{OutOfMemory}!void {
     assert(elem_node != invalid);
     assert(set_node != invalid);
     assert(env < self.env.cells.items.len);
-    const vp = self.match_var_path(set_node, env) orelse return;
-    const pelem = (self.eval_promoted_const(elem_node, env) catch return) orelse return;
+    const vp = (try self.match_var_path(set_node, env)) orelse return;
+    const pelem = (try self.eval_promoted_const(elem_node, env)) orelse return;
     ca.index_var = vp.var_idx;
     ca.index_op = .elem_in_var;
     ca.index_key = vp.key1;
@@ -72,7 +74,7 @@ pub fn is_head_of_path(
         args,
     ) catch |err| return false_unless_oom(err);
     if (res.kind != .builtin or stdlib.table[res.builtin].info.id != .head) return false;
-    const vp = self.match_var_path(args[0], env) orelse return false;
+    const vp = (try self.match_var_path(args[0], env)) orelse return false;
     return vp.var_idx == ca.index_var and vp.key1 == ca.index_key and vp.key2 == ca.index_key2;
 }
 
@@ -150,20 +152,27 @@ pub fn match_head_field_eq(
     return true;
 }
 
-pub fn resolve_var_id(self: *Compiler, name: StrId, alias: StrId, env: u32) ?u32 {
+pub fn resolve_var_id(
+    self: *Compiler,
+    name: StrId,
+    alias: StrId,
+    env: u32,
+) error{OutOfMemory}!?u32 {
     assert(name != invalid);
     assert(env < self.env.cells.items.len);
-    const res = self.env.resolve_ref(name, alias, env, &.{}) catch return null;
+    const res = (try ir_common.resolve_ref_soft(self.env, name, alias, env, &.{})) orelse
+        return null;
     if (res.kind == .sym and res.sym.kind == .variable) return self.env.var_index.get(res.name);
     if (res.kind == .expr) {
         const e = self.env.node(res.node);
         if (e == .ident) {
-            const res2 = self.env.resolve_ref(
+            const res2 = (try ir_common.resolve_ref_soft(
+                self.env,
                 e.ident.name,
                 e.ident.module_alias,
                 res.env,
                 &.{},
-            ) catch return null;
+            )) orelse return null;
             if (res2.kind == .sym and res2.sym.kind == .variable) {
                 return self.env.var_index.get(res2.name);
             }
@@ -172,13 +181,42 @@ pub fn resolve_var_id(self: *Compiler, name: StrId, alias: StrId, env: u32) ?u32
     return null;
 }
 
-pub fn expand_frozen_goal(self: *Compiler, node: NodeId, env: u32) ?ModelEnv.Expansion {
+/// `resolve_ref` for helpers that cannot widen: an evaluation failure is `null`; OOM is
+/// recorded in `oom` (raised by the next `emit`), never lost.
+pub fn resolve_ref_or_flag(
+    self: *Compiler,
+    name: StrId,
+    alias: StrId,
+    env: u32,
+    args: []const NodeId,
+) ?ModelEnv.Res {
+    assert(name != invalid);
+    assert(env < self.env.cells.items.len);
+    return self.env.resolve_ref(name, alias, env, args) catch |err| {
+        if (err == error.OutOfMemory) self.oom = true;
+        return null;
+    };
+}
+
+/// Passes a mask analysis through; its sticky OOM is recorded in `oom` for the next `emit`.
+pub fn note_mask(self: *Compiler, mi: MaskInfo) MaskInfo {
+    assert(self.env.frozen);
+    assert(self.code.items.len == self.spans.items.len);
+    if (mi.oom) self.oom = true;
+    return mi;
+}
+
+pub fn expand_frozen_goal(
+    self: *Compiler,
+    node: NodeId,
+    env: u32,
+) error{OutOfMemory}!?ModelEnv.Expansion {
     assert(node != invalid);
     assert(env < self.env.cells.items.len);
     const mark = self.env.mark_scratch();
-    const exp = self.env.expand_goal(node, env) catch {
+    const exp = self.env.expand_goal(node, env) catch |err| {
         self.env.restore_scratch_env(mark);
-        return null;
+        return ir_common.null_unless_oom(ModelEnv.Expansion, err);
     };
     if (exp) |ex| {
         if (ex.env < self.env.cells_frozen) return ex;
@@ -217,13 +255,13 @@ pub fn compile_guard_prefix(self: *Compiler, root: NodeId, root_env: u32) error{
             continue;
         }
         if (e == .ident or e == .apply) {
-            if (self.expand_frozen_goal(cur.node, cur.env)) |ex| {
+            if (try self.expand_frozen_goal(cur.node, cur.env)) |ex| {
                 stack[sp] = .{ .node = ex.node, .env = ex.env };
                 sp += 1;
                 continue;
             }
         }
-        const mi = MaskAnalyzer.analyze(self.env, cur.node, cur.env, true);
+        const mi = self.note_mask(MaskAnalyzer.analyze(self.env, cur.node, cur.env, true));
         if (!mi.closed or !mi.parallel_safe or mi.write != 0 or mi.read_nxt != 0) break;
         if (e == .op) switch (e.op.kind) {
             .unchanged, .or_op, .disj_list, .box_act, .angle_act => break,
@@ -243,7 +281,7 @@ pub fn compile_guard_prefix(self: *Compiler, root: NodeId, root_env: u32) error{
     const pbase = self.patches.items.len;
     for (guards[0..gcount], 0..) |g, i| {
         try self.compile_subexpr(g.node, g.env, false);
-        if (self.aborted) return self.rollback_unit();
+        if (self.aborted) return rollback_checked(self);
         if (i + 1 < gcount) {
             const jpc = try self.emit(.{ .op = .jmp_false_keep }, g.node);
             try self.patches.append(self.gpa, jpc);
@@ -253,9 +291,9 @@ pub fn compile_guard_prefix(self: *Compiler, root: NodeId, root_env: u32) error{
     for (self.patches.items[pbase..]) |jpc| self.code.items[jpc].a = end_rel;
     self.patches.shrinkRetainingCapacity(pbase);
     try self.finish_unit_top_cache(entry, has_hdr, guards[gcount - 1].node);
-    if (self.aborted) return self.rollback_unit();
+    if (self.aborted) return rollback_checked(self);
     _ = try self.emit(.{ .op = .ret_bool }, guards[gcount - 1].node);
-    return if (self.aborted) self.rollback_unit() else entry;
+    return if (self.aborted) try rollback_checked(self) else entry;
 }
 
 /// Clears every per-unit scratch list and cursor shared by `reset_unit` and `rollback_unit`.
@@ -477,6 +515,7 @@ pub fn release_locals(self: *Compiler, saved: u16) void {
 pub fn emit(self: *Compiler, inst: Inst, span: NodeId) error{OutOfMemory}!u32 {
     assert(self.code.items.len == self.spans.items.len);
     assert(span != invalid);
+    if (self.oom) return error.OutOfMemory;
     if (self.code.items.len >= invalid_pc - 2 or
         self.code.items.len - self.unit_code_start >= max_code_per_unit)
     {
@@ -512,9 +551,12 @@ pub fn intern_u16_key(
 pub fn intern_const(self: *Compiler, v: ValueId) error{OutOfMemory}!?u16 {
     assert(v != none);
     assert(self.env.pool.consistent());
-    const p = self.env.pool.promote(v) catch {
-        self.aborted = true;
-        return null;
+    const p = self.env.pool.promote(v) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => {
+            self.aborted = true;
+            return null;
+        },
     };
     return self.intern_u16_key(ValueId, &self.consts, p);
 }

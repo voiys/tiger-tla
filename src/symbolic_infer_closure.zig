@@ -178,7 +178,7 @@ pub fn step_closure_ident(self: *SchemaInfer, id: anytype, top: *ClosureFrame) S
             return null;
         }
     }
-    const nxt = self.unwrap_zero_arg_def(id.name, id.module_alias, top.env) orelse
+    const nxt = (try self.unwrap_zero_arg_def(id.name, id.module_alias, top.env)) orelse
         return .{ 0, 0 };
     if (top.depth >= max_call_depth) return error.Unsupported;
     top.depth += 1;
@@ -317,7 +317,7 @@ pub fn check_closure_atomic(
         try self.check_closure_eq_side(args[0], args[1], fr, is_next, &m);
         try self.check_closure_eq_side(args[1], args[0], fr, is_next, &m);
     } else if (kind == .in_set and args.len == 2) {
-        if (self.state_var_of(args[0], fr.env, fr.bind)) |sr| {
+        if (try self.state_var_of(args[0], fr.env, fr.bind)) |sr| {
             if (sr.primed == is_next) {
                 const e_opt = try self.infer_set_elem_schema_bound(args[1], fr.env, fr.bind);
                 const esid = e_opt orelse return error.Unsupported;
@@ -329,7 +329,7 @@ pub fn check_closure_atomic(
             }
         }
     } else if (kind == .subseteq and args.len == 2) {
-        if (self.state_var_of(args[0], fr.env, fr.bind)) |sr| {
+        if (try self.state_var_of(args[0], fr.env, fr.bind)) |sr| {
             if (sr.primed == is_next and
                 self.schemas.nodes.items[self.var_schemas[sr.vi]].kind == .fin_set)
             {
@@ -348,7 +348,7 @@ pub fn check_closure_atomic(
             }
         }
     } else if (kind == .unchanged and args.len == 1 and is_next) {
-        self.mark_unchanged_mask(args[0], fr.env, fr.bind, &m);
+        try self.mark_unchanged_mask(args[0], fr.env, fr.bind, &m);
     } else if (kind == .seq_cat) {
         return error.Unsupported;
     }
@@ -366,7 +366,7 @@ pub fn check_closure_eq_side(
     assert(lhs != invalid);
     assert(rhs != invalid);
     assert(fr.env < self.env.cells.items.len);
-    const sr = self.state_var_of(lhs, fr.env, fr.bind) orelse return;
+    const sr = (try self.state_var_of(lhs, fr.env, fr.bind)) orelse return;
     if (sr.primed != is_next) return;
     const rsid = (try self.infer_expr_schema_bound(rhs, fr.env, fr.bind)) orelse
         return error.Unsupported;
@@ -382,7 +382,7 @@ pub fn mark_unchanged_mask(
     env0: u32,
     bind0: u32,
     m: *[2]u64,
-) void {
+) SymError!void {
     assert(root != invalid);
     assert(env0 < self.env.cells.items.len);
     assert(self.env.frozen);
@@ -393,7 +393,7 @@ pub fn mark_unchanged_mask(
     while (st.len > 0) : (steps += 1) {
         if (steps >= 256) break;
         const it = st.pop();
-        if (self.state_var_of(it.n, it.e, it.b)) |sr| {
+        if (try self.state_var_of(it.n, it.e, it.b)) |sr| {
             if (!sr.primed) mask_set(m, sr.vi);
             continue;
         }
@@ -413,7 +413,7 @@ pub fn mark_unchanged_mask(
                         }
                     }
                 }
-                if (self.unwrap_zero_arg_def(id.name, id.module_alias, it.e)) |nxt| {
+                if (try self.unwrap_zero_arg_def(id.name, id.module_alias, it.e)) |nxt| {
                     if (it.d < max_call_depth) {
                         _ = st.push(.{
                             .n = nxt.node,

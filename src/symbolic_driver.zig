@@ -626,7 +626,10 @@ pub fn collect_lowerer_witnesses(
     for (low.skolems.items) |sk| {
         if (sk.step != step) continue;
         if (!low.solver.model_bool(sk.guard_lit)) continue;
-        const val = low.decode_sym_val(sk.sym_val) catch continue;
+        const val = low.decode_sym_val(sk.sym_val) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unsupported, error.ArithmeticOverflow, error.EvalFailed => continue,
+        };
         try out.append(gpa, .{
             .quant_node = sk.quant_node,
             .var_name = sk.var_name,

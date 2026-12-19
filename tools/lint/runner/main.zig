@@ -327,13 +327,12 @@ fn modePrecommit(a: Allocator, ctx: *const proc.Ctx, job: *Job, parsed: cli.Cli)
         try proc.printOut(ctx.io, "lint_runner: nothing to check (no staged files)\n", .{});
         return 0;
     }
-    var check_src = false;
+    var check_zig = false;
     for (raw) |f| {
-        const is_src_zig = std.mem.endsWith(u8, f, ".zig") and std.mem.startsWith(u8, f, "src/");
-        check_src = check_src or is_src_zig;
+        if (std.mem.endsWith(u8, f, ".zig")) check_zig = true;
     }
     const wr: proc.WorkRoot = if (parsed.staged)
-        try proc.stagedWorkRoot(job, raw, check_src)
+        try proc.stagedWorkRoot(job, raw, check_zig)
     else
         .{ .path = ctx.root, .is_temp = false };
     defer if (wr.is_temp) proc.removeTree(job, wr.path);
@@ -451,6 +450,10 @@ fn modeFix(job: *Job, parsed: cli.Cli) !u8 {
         try proc.printOut(job.ctx.io, "lint_fix: nothing to fix (no staged files)\n", .{});
         return 0;
     }
+    if (parsed.files_explicit and files.len == 0) {
+        try proc.printOut(job.ctx.io, "lint_fix: nothing to fix (no files)\n", .{});
+        return 0;
+    }
     const ok = try fix.run(job, files);
     try proc.printOut(job.ctx.io, "{s}\n", .{std.mem.trimEnd(u8, job.out.items, "\n")});
     return if (ok) 0 else 1;
@@ -560,4 +563,5 @@ test "every runner module is reachable from the test root" {
     _ = @import("fix.zig");
     _ = @import("xfile_ast.zig");
     _ = @import("xfile_recursion.zig");
+    _ = @import("xfile_scc.zig");
 }

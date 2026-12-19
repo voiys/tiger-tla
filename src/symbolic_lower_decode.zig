@@ -24,7 +24,7 @@ const DecodeItem = Lowerer.DecodeItem;
 const PrimeScanItem = Lowerer.PrimeScanItem;
 const composite_len = Lowerer.composite_len;
 
-pub fn primed_var_index(self: *Lowerer, n: NodeId, env_id: u32) ?u32 {
+pub fn primed_var_index(self: *Lowerer, n: NodeId, env_id: u32) SymError!?u32 {
     assert(n != invalid);
     assert(env_id < self.env.cells.items.len);
     const e = self.env.node(n);
@@ -37,7 +37,10 @@ pub fn primed_var_index(self: *Lowerer, n: NodeId, env_id: u32) ?u32 {
         ie.ident.module_alias,
         env_id,
         &.{},
-    ) catch return null;
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
     if (res.kind == .sym and res.sym.kind == .variable) return self.env.var_index.get(res.name);
     return null;
 }

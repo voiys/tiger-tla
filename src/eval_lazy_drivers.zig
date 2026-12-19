@@ -94,7 +94,11 @@ pub fn lazy_lookup(self: *ModelEnv, lf: ValueId, arg: ValueId) Error!?ValueId {
     const e = self.pool.get(lf);
     assert(e.tag == .lazy_fcn);
     if (self.lazy_parts(lf).rec == invalid) return null;
-    const fp = (self.pool.value_fp(arg) catch return null).fold64();
+    const fp128 = self.pool.value_fp(arg) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
+    const fp = fp128.fold64();
     const hit = self.memo.get(.{ .handle = e.b, .fp = fp }) orelse return null;
     if (!try self.pool.value_eq(hit.arg, arg)) return null;
     return hit.result;

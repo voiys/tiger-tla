@@ -208,7 +208,13 @@ pub fn is_pure_indep_expr(
         (self.collect_pure_bind_names(bind_limit, &bnames) orelse return false)
     else
         0;
-    const mi = MaskAnalyzer.analyze_with_bounds(self.env, root, env_id, false, bnames[0..nb]);
+    const mi = self.note_mask(MaskAnalyzer.analyze_with_bounds(
+        self.env,
+        root,
+        env_id,
+        false,
+        bnames[0..nb],
+    ));
     return mi.closed and mi.pure_total and mi.read_nxt == 0 and mi.write == 0;
 }
 
@@ -305,7 +311,7 @@ const InterBoundGuard = struct {
 };
 
 pub fn peel_2arg_def_body(
-    self: *const Compiler,
+    self: *Compiler,
     node: NodeId,
     env_id: u32,
     n0: StrId,
@@ -315,7 +321,7 @@ pub fn peel_2arg_def_body(
     assert(env_id < self.env.cells.items.len);
     const ap = self.env.node(node).apply;
     const args = self.env.node_ids(ap.args);
-    const res = self.env.resolve_ref(ap.op_name, ap.module_alias, env_id, args) catch
+    const res = self.resolve_ref_or_flag(ap.op_name, ap.module_alias, env_id, args) orelse
         return null;
     if (res.kind != .sym or res.sym.kind != .def or res.scope == invalid) return null;
     const def = self.env.def_of(res.sym.id);
@@ -382,7 +388,7 @@ pub fn find_inter_bound_guard(
 }
 
 pub fn match_one_bound_guard(
-    self: *const Compiler,
+    self: *Compiler,
     ca: NodeId,
     cur_env: u32,
     p0: StrId,
@@ -396,7 +402,9 @@ pub fn match_one_bound_guard(
     assert(p1 != invalid);
     if (!self.expr_refs_any_name(ca, cur_env, &.{p0}) or
         self.expr_refs_any_name(ca, cur_env, &.{p1})) return null;
-    const mi = MaskAnalyzer.analyze_with_bounds(self.env, ca, cur_env, false, bnames);
+    const mi = self.note_mask(
+        MaskAnalyzer.analyze_with_bounds(self.env, ca, cur_env, false, bnames),
+    );
     if (mi.closed and mi.pure_total and mi.read_nxt == 0 and mi.write == 0) {
         return .{ .node = ca, .env = cur_env, .param = p0, .is_def = is_def };
     }
@@ -404,7 +412,7 @@ pub fn match_one_bound_guard(
 }
 
 pub fn peel_conj_2arg_guard(
-    self: *const Compiler,
+    self: *Compiler,
     ca: NodeId,
     cur_env: u32,
     p0: StrId,
@@ -531,7 +539,9 @@ pub fn try_compile_action_quant_filter(
     if (!is_single_simple_bound(bounds)) return false;
     const t = self.tasks.items[ti];
     const src = (try self.resolve_quant_filter_src(bounds[0].set_node, t)) orelse return false;
-    const mi_set = MaskAnalyzer.analyze(self.env, src.bound.set_node, src.env, false);
+    const mi_set = self.note_mask(
+        MaskAnalyzer.analyze(self.env, src.bound.set_node, src.env, false),
+    );
     if (mi_set.read_cur == 0 and mi_set.read_nxt == 0) {
         if (src.pushed_apply) self.binds.shrinkRetainingCapacity(src.apply_bbase);
         return false;

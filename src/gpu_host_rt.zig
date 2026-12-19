@@ -439,7 +439,10 @@ pub const HostRuntime = struct {
         assert(cur_vals.len == env.var_count());
         const bind_env = try append_region_bindings(env, reg);
         const pred: eval.Pred = .{ .name = none, .node = reg.node, .env = bind_env };
-        return env.eval_value(pred, cur_vals, nxt_slice) catch null;
+        return env.eval_value(pred, cur_vals, nxt_slice) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
     }
 };
 

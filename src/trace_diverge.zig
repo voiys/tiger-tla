@@ -68,7 +68,10 @@ pub fn collect_divergence_candidates(
     {
         for (self.frontier.items) |fid| {
             const r = self.row(fid);
-            const mm = self.count_mismatches(oi, r) catch continue;
+            const mm = self.count_mismatches(oi, r) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => continue,
+            };
             if (mm < best_mm) {
                 best_mm = mm;
                 best_row.clearRetainingCapacity();
@@ -104,9 +107,12 @@ pub fn scan_divergence_from(
     try self.cur.appendSlice(self.gpa, self.row(fid));
     self.succ_rows.clearRetainingCapacity();
     self.succ_acts.clearRetainingCapacity();
-    self.env.eval_next(self.cur.items, &self.succ_rows, &self.succ_acts) catch {
+    self.env.eval_next(self.cur.items, &self.succ_rows, &self.succ_acts) catch |err| {
         self.env.reset_scratch();
-        return;
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return,
+        }
     };
     for (self.succ_acts.items, 0..) |ai, k| {
         const a = self.env.actions.items[ai];
@@ -117,12 +123,18 @@ pub fn scan_divergence_from(
         );
         try cand_acts.append(self.gpa, label);
         const t = self.succ_rows.items[k * self.n ..][0..self.n];
-        const mm = self.count_mismatches(oi, t) catch continue;
+        const mm = self.count_mismatches(oi, t) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => continue,
+        };
         if (mm < best_mm.*) {
             best_mm.* = mm;
             best_row.clearRetainingCapacity();
             for (t) |v| {
-                const pv = self.env.pool.promote(v) catch break;
+                const pv = self.env.pool.promote(v) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => break,
+                };
                 try best_row.append(self.gpa, pv);
             }
             if (best_row.items.len != self.n) best_row.clearRetainingCapacity();

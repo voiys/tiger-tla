@@ -227,7 +227,7 @@ pub const AstChecker = struct {
             .dot_dot,
             => {
                 for (args) |a| {
-                    if (self.expr_sym_block(a, cur_env)) |b| {
+                    if (try self.expr_sym_block(a, cur_env)) |b| {
                         self.cand.disqualify(b, "order/arithmetic on symmetric domain");
                     }
                 }
@@ -245,9 +245,9 @@ pub const AstChecker = struct {
     ) OomError!void {
         assert(fcn != invalid);
         assert(cur_env < self.env.cells.items.len);
-        if (self.is_seq_expr(fcn, cur_env)) {
+        if (try self.is_seq_expr(fcn, cur_env)) {
             for (args) |a| {
-                if (self.expr_sym_block(a, cur_env)) |b| {
+                if (try self.expr_sym_block(a, cur_env)) |b| {
                     self.cand.disqualify(b, "sequence indexed by symmetric element");
                 }
             }
@@ -256,7 +256,7 @@ pub const AstChecker = struct {
         for (args) |a| try self.push_expr(a, cur_env);
     }
 
-    fn is_seq_expr(self: *AstChecker, n: NodeId, cur_env: u32) bool {
+    fn is_seq_expr(self: *AstChecker, n: NodeId, cur_env: u32) OomError!bool {
         assert(n != invalid);
         assert(cur_env < self.env.cells.items.len);
         return switch (self.env.node(n)) {
@@ -268,7 +268,10 @@ pub const AstChecker = struct {
                     ap.module_alias,
                     cur_env,
                     args,
-                ) catch break :blk false;
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => break :blk false,
+                };
                 if (res.kind != .builtin) break :blk false;
                 break :blk switch (stdlib.table[res.builtin].info.id) {
                     .append, .tail, .sub_seq, .select_seq, .cons, .front, .reverse => true,
@@ -326,7 +329,7 @@ pub const AstChecker = struct {
         assert(body != invalid);
         assert(cur_env < self.env.cells.items.len);
         const names = AstStore.get_slice(StrId, &self.env.store.str_ids, bound.names);
-        const taint = self.set_expr_sym_block(bound.set_node, cur_env) orelse no_block;
+        const taint = (try self.set_expr_sym_block(bound.set_node, cur_env)) orelse no_block;
         if (!try self.push_bound_slice(names, taint)) return;
         try self.push_expr(body, cur_env);
         try self.push_expr(bound.set_node, cur_env);
@@ -354,7 +357,7 @@ pub const AstChecker = struct {
         }
         for (bounds) |b| {
             const names = AstStore.get_slice(StrId, &self.env.store.str_ids, b.names);
-            const taint = self.set_expr_sym_block(b.set_node, cur_env) orelse no_block;
+            const taint = (try self.set_expr_sym_block(b.set_node, cur_env)) orelse no_block;
             if (self.bsp + names.len > max_bound_depth) {
                 self.bsp -= added;
                 self.global_fail = "binder depth exceeded";
@@ -440,7 +443,7 @@ pub const AstChecker = struct {
             return;
         };
         switch (res.kind) {
-            .builtin => self.check_builtin_ref(res.builtin, args, cur_env),
+            .builtin => try self.check_builtin_ref(res.builtin, args, cur_env),
             .local => try self.check_cell_value(res.cell),
             .value => try self.check_value_for_pinned(res.node),
             .expr, .lambda => try self.push_expr(res.node, res.env),
@@ -454,7 +457,7 @@ pub const AstChecker = struct {
         bi: u32,
         args: []const NodeId,
         cur_env: u32,
-    ) void {
+    ) OomError!void {
         assert(bi < stdlib.table.len);
         assert(cur_env < self.env.cells.items.len);
         const id = stdlib.table[bi].info.id;
@@ -464,7 +467,7 @@ pub const AstChecker = struct {
         }
         if (is_order_or_arith_builtin(id)) {
             for (args) |a| {
-                if (self.expr_sym_block(a, cur_env)) |b| {
+                if (try self.expr_sym_block(a, cur_env)) |b| {
                     self.cand.disqualify(b, "order/arithmetic builtin on symmetric domain");
                 }
             }
@@ -484,7 +487,7 @@ pub const AstChecker = struct {
             .constant => try self.check_constant_ref(res.name, args, cur_env),
             .def => try self.visit_def_ref(res.sym.id, res.scope),
             .inst => self.global_fail = "opaque instance reference",
-            .builtin => self.check_builtin_ref(res.sym.id, args, cur_env),
+            .builtin => try self.check_builtin_ref(res.sym.id, args, cur_env),
         }
     }
 
@@ -507,10 +510,10 @@ pub const AstChecker = struct {
             const sc = self.env.over_scope(ov);
             try self.visit_def_ref(ov.def, sc);
         }
-        if (ov.builtin != invalid) self.check_builtin_ref(ov.builtin, args, cur_env);
+        if (ov.builtin != invalid) try self.check_builtin_ref(ov.builtin, args, cur_env);
         if (ov.table_len > 0) {
             for (args) |a| {
-                if (self.expr_sym_block(a, cur_env)) |b| {
+                if (try self.expr_sym_block(a, cur_env)) |b| {
                     self.cand.disqualify(b, "constant table indexed by symmetric element");
                 }
             }
@@ -572,7 +575,7 @@ pub const AstChecker = struct {
     fn check_value_for_pinned(self: *AstChecker, val: ValueId) OomError!void {
         assert(val != none);
         assert(self.cand.count <= max_blocks);
-        if (extract_model_block(self.env, val)) |blk| {
+        if (try extract_model_block(self.env, val)) |blk| {
             var i: u8 = 0;
             while (i < self.cand.count) : (i += 1) {
                 if (blocks_equal(&self.cand.blocks[i], &blk)) return;
@@ -593,7 +596,7 @@ pub const AstChecker = struct {
     }
 
     /// Iteratively checks if `root` denotes a candidate symmetric set (zero recursion).
-    fn set_expr_sym_block(self: *AstChecker, root: NodeId, cur_env: u32) ?u8 {
+    fn set_expr_sym_block(self: *AstChecker, root: NodeId, cur_env: u32) OomError!?u8 {
         assert(root != invalid);
         assert(cur_env < self.env.cells.items.len);
         var stack: [16]NodeId = undefined;
@@ -606,8 +609,11 @@ pub const AstChecker = struct {
             switch (self.env.node(n)) {
                 .ident => |id| {
                     if (id.module_alias == invalid and self.lookup_bound(id.name) != null) continue;
-                    const res = self.env.resolve_ref(id.name, id.module_alias, cur_env, &.{}) catch
-                        continue;
+                    const rr = self.env.resolve_ref(id.name, id.module_alias, cur_env, &.{});
+                    const res = rr catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.EvalFailed => continue,
+                    };
                     if (res.kind == .sym and res.sym.kind == .constant) {
                         if (self.cand.const_block.get(res.name)) |b| return b;
                     }
@@ -637,7 +643,7 @@ pub const AstChecker = struct {
     }
 
     /// Returns the candidate block index if `n` directly refers to a symmetric element/bound var.
-    fn expr_sym_block(self: *AstChecker, n: NodeId, cur_env: u32) ?u8 {
+    fn expr_sym_block(self: *AstChecker, n: NodeId, cur_env: u32) OomError!?u8 {
         assert(n != invalid);
         assert(cur_env < self.env.cells.items.len);
         return switch (self.env.node(n)) {
@@ -647,8 +653,11 @@ pub const AstChecker = struct {
                         break :blk if (be.sym_block != no_block) be.sym_block else null;
                     }
                 }
-                const res = self.env.resolve_ref(id.name, id.module_alias, cur_env, &.{}) catch
-                    break :blk null;
+                const rr = self.env.resolve_ref(id.name, id.module_alias, cur_env, &.{});
+                const res = rr catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => break :blk null,
+                };
                 if (res.kind == .sym and res.sym.kind == .constant) {
                     break :blk self.cand.const_block.get(res.name) orelse
                         self.cand.elem_block.get(res.name);

@@ -515,7 +515,11 @@ pub fn step_call_arg(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
             return;
         }
     }
-    const rd = (self.env.resolve_def_in_env(fr.env, alias, op_name) catch null) orelse {
+    const found = self.env.resolve_def_in_env(fr.env, alias, op_name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => null,
+    };
+    const rd = found orelse {
         self.vstack.shrinkRetainingCapacity(base);
         return self.lower_const_fallback(fr.node, fr.env);
     };

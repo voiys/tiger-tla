@@ -612,7 +612,7 @@ const UnaryDefRes = struct {
     arg: NodeId,
 };
 
-pub fn unwrap_unary_pure_def(self: *const Compiler, node: NodeId, env_id: u32) ?UnaryDefRes {
+pub fn unwrap_unary_pure_def(self: *Compiler, node: NodeId, env_id: u32) ?UnaryDefRes {
     assert(node != invalid);
     assert(env_id < self.env.cells.items.len);
     assert(self.env.frozen);
@@ -621,7 +621,7 @@ pub fn unwrap_unary_pure_def(self: *const Compiler, node: NodeId, env_id: u32) ?
         else => return null,
     };
     const all_args = self.env.node_ids(ap.args);
-    const res = self.env.resolve_ref(ap.op_name, ap.module_alias, env_id, all_args) catch
+    const res = self.resolve_ref_or_flag(ap.op_name, ap.module_alias, env_id, all_args) orelse
         return null;
     const args = all_args[res.skip..];
     if (args.len != 1) return null;

@@ -5,6 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const community = @import("community.zig");
+const eval_cold = @import("eval_cold.zig");
 const et = @import("eval_types.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
@@ -624,9 +625,9 @@ fn is_enabled_node(self: anytype, n: NodeId) bool {
 fn lvl_subexpr(self: anytype, it: LevelItem, cx: *LevelCtx) Error!void {
     assert(it.node != invalid);
     assert(it.mod < self.mod_syms.items.len);
-    const sub = if (it.env != invalid) self.resolve_subexpr(it.node, it.env) catch null else null;
-    if (sub == null) return lvl_push_plain_kids(self, it, cx);
-    const s = sub.?;
+    if (it.env == invalid) return lvl_push_plain_kids(self, it, cx);
+    const sub = try eval_cold.or_oom(self.resolve_subexpr(it.node, it.env));
+    const s = sub orelse return lvl_push_plain_kids(self, it, cx);
     const sm = self.scopes.items[self.scope_of(s.env)].module;
     try cx.work.append(self.gpa, .{
         .node = s.node,

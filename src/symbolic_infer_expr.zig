@@ -315,7 +315,7 @@ pub fn resolve_infer_ident(
     if (self.is_sym_int_const(name)) {
         return try w.emit(try self.schemas.add_prim(self.gpa, .int));
     }
-    if (self.state_var_of(cur_n.*, cur_e.*, cur_b.*)) |sr| {
+    if (try self.state_var_of(cur_n.*, cur_e.*, cur_b.*)) |sr| {
         const existing = self.var_schemas[sr.vi];
         if (existing == invalid) return .fail;
         return try w.emit(existing);
@@ -324,7 +324,7 @@ pub fn resolve_infer_ident(
         const sid = (try self.schema_from_value(cv)) orelse return .fail;
         return try w.emit(sid);
     }
-    const next = self.unwrap_zero_arg_def(name, alias, cur_e.*) orelse return .fail;
+    const next = (try self.unwrap_zero_arg_def(name, alias, cur_e.*)) orelse return .fail;
     if (cur_d.* >= max_call_depth) return .fail;
     cur_d.* += 1;
     cur_n.* = next.node;

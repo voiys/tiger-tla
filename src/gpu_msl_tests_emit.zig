@@ -3,6 +3,24 @@
 const gpu_ir = @import("gpu_ir.zig");
 const gpu_msl = @import("gpu_msl.zig");
 const std = @import("std");
+const assert = std.debug.assert;
+
+fn try_lower_spec(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+) !?gpu_ir.GpuProgram {
+    assert(spec_path.len > 0);
+    std.Io.Dir.cwd().access(io, spec_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_file(gpa, io, spec_path, null, &.{});
+    defer loaded.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    return try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
+}
 
 test "gpu_msl: emits complete MSL 3.1 and CUDA C++ kernels for example specs" {
     const testing = std.testing;
@@ -22,12 +40,7 @@ test "gpu_msl: emits complete MSL 3.1 and CUDA C++ kernels for example specs" {
         "examples/fast-suite/Philosophers/Philosophers.tla",
     };
     for (specs) |spec_path| {
-        std.Io.Dir.cwd().access(io, spec_path, .{}) catch continue;
-        var loaded: gpu_ir.LoadedEnv = undefined;
-        try loaded.load_file(gpa, io, spec_path, null, &.{});
-        defer loaded.deinit(gpa);
-        var diag: gpu_ir.LowerDiag = .{};
-        var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
+        var prog = (try try_lower_spec(gpa, io, spec_path)) orelse continue;
         defer prog.deinit(gpa);
 
         const msl_src = try gpu_msl.emit_kernel(gpa, &prog, .msl);
@@ -63,12 +76,7 @@ test "gpu_msl: dense bitmap, hash rehash kernels, and noinline VM emitted per vi
         "examples/tlaplus-examples/lamport_mutex/MCLamportMutex.tla",
     };
     for (specs) |spec_path| {
-        std.Io.Dir.cwd().access(io, spec_path, .{}) catch continue;
-        var loaded: gpu_ir.LoadedEnv = undefined;
-        try loaded.load_file(gpa, io, spec_path, null, &.{});
-        defer loaded.deinit(gpa);
-        var diag: gpu_ir.LowerDiag = .{};
-        var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
+        var prog = (try try_lower_spec(gpa, io, spec_path)) orelse continue;
         defer prog.deinit(gpa);
         const hash_src = try gpu_msl.emit_kernel_mode(gpa, &prog, .msl, .hash);
         defer gpa.free(hash_src);

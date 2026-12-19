@@ -89,7 +89,9 @@ export fn wasm_abi_version() u32 {
 
 export fn wasm_alloc(len: usize) ?[*]u8 {
     if (len == 0 or len > buffer_max) return null;
-    const bytes = allocator.alloc(u8, len) catch return null;
+    const bytes = allocator.alloc(u8, len) catch |err| switch (err) {
+        error.OutOfMemory => return null,
+    };
     assert(bytes.len == len);
     assert(bytes.len <= buffer_max);
     return bytes.ptr;

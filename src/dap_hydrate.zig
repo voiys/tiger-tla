@@ -140,7 +140,7 @@ pub fn hydrate_init_step(
     defer b.env.reset_scratch();
     b.env.eval_init(&init_rows) catch |err| if (err == error.OutOfMemory) return err;
 
-    if (find_matching_row(self.gpa, &b.env, init_rows.items, step0, null, null)) |idx| {
+    if (try find_matching_row(self.gpa, &b.env, init_rows.items, step0, null, null)) |idx| {
         return try promote_row(self.gpa, &b.env, init_rows.items[idx * n .. (idx + 1) * n]);
     }
     return try hydrate_step_by_eval(self, step0, n);
@@ -168,7 +168,7 @@ pub fn hydrate_next_step(
         b.env.eval_next(prev_vals, &succ_rows, &succ_acts) catch |err| {
             if (err == error.OutOfMemory) return err;
         };
-        if (find_matching_row(
+        if (try find_matching_row(
             self.gpa,
             &b.env,
             succ_rows.items,

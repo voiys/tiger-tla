@@ -54,9 +54,9 @@ pub fn match_per_cell_filter(
     if (b.is_tuple or b.names.len != 1 or b.set_node == invalid) return none;
     const x_name = self.str_ids(b.names)[0];
     if (x_name == f_name) return none;
-    const d_val = self.eval_const_simple(b.set_node, env) orelse return none;
+    const d_val = (try self.eval_const_simple(b.set_node, env)) orelse return none;
     if (!self.pool.is_set(d_val)) return none;
-    const same = self.pool.value_eq(d_val, dom) catch return none;
+    const same = (try or_oom(self.pool.value_eq(d_val, dom))) orelse return none;
     if (!same) return none;
     const rng_sz = self.pool.known_size(rng);
     if (rng_sz <= 0 or rng_sz > 65536) return none;
@@ -72,7 +72,7 @@ pub fn match_per_cell_filter(
     var j: u32 = 0;
     while (j < m) : (j += 1) {
         const v = self.pool.kid(r_enum, j);
-        const ok = eval_cell_atoms(self, atoms[0..n_atoms], v) orelse return none;
+        const ok = (try eval_cell_atoms(self, atoms[0..n_atoms], v)) orelse return none;
         if (ok) try kept.append(self.gpa, v);
     }
     return try self.pool.mk_set_sorted(.scratch, kept.items);
@@ -116,7 +116,7 @@ fn match_cell_atom(
     switch (o.kind) {
         .in_set, .not_in_set, .subseteq => {
             if (!self.is_fcn_at(args[0], f_name, x_name)) return null;
-            const s = self.eval_const_simple(args[1], env) orelse return null;
+            const s = (try self.eval_const_simple(args[1], env)) orelse return null;
             if (!self.pool.is_set(s) or self.pool.tag(s) == .filter_set) return null;
             const k: CellAtomKind = switch (o.kind) {
                 .in_set => .in_set,
@@ -127,21 +127,21 @@ fn match_cell_atom(
         },
         .eq, .ne, .lt, .le, .gt, .ge => {
             if (try is_card_of_fcn(self, args[0], f_name, x_name, env)) {
-                const rv = self.eval_const_simple(args[1], env) orelse return null;
+                const rv = (try self.eval_const_simple(args[1], env)) orelse return null;
                 if (self.pool.tag(rv) != .int_v) return null;
                 return .{ .kind = .card_cmp, .op = o.kind, .rhs = rv };
             }
             if (try is_card_of_fcn(self, args[1], f_name, x_name, env)) {
-                const lv = self.eval_const_simple(args[0], env) orelse return null;
+                const lv = (try self.eval_const_simple(args[0], env)) orelse return null;
                 if (self.pool.tag(lv) != .int_v) return null;
                 return .{ .kind = .card_cmp, .op = flip_cmp(o.kind), .rhs = lv };
             }
             if (self.is_fcn_at(args[0], f_name, x_name)) {
-                const rv = self.eval_const_simple(args[1], env) orelse return null;
+                const rv = (try self.eval_const_simple(args[1], env)) orelse return null;
                 return .{ .kind = .val_cmp, .op = o.kind, .rhs = rv };
             }
             if (self.is_fcn_at(args[1], f_name, x_name)) {
-                const lv = self.eval_const_simple(args[0], env) orelse return null;
+                const lv = (try self.eval_const_simple(args[0], env)) orelse return null;
                 return .{ .kind = .val_cmp, .op = flip_cmp(o.kind), .rhs = lv };
             }
             return null;
@@ -183,7 +183,11 @@ fn flip_cmp(op: ast.OpKind) ast.OpKind {
     };
 }
 
-fn eval_cell_atoms(self: anytype, atoms: []const CellAtom, v: ValueId) ?bool {
+fn eval_cell_atoms(
+    self: anytype,
+    atoms: []const CellAtom,
+    v: ValueId,
+) error{OutOfMemory}!?bool {
     assert(atoms.len > 0);
     assert(v != none);
     const err_len = self.pool.err_msg.items.len;
@@ -199,17 +203,19 @@ fn eval_cell_atoms(self: anytype, atoms: []const CellAtom, v: ValueId) ?bool {
             },
             .val_cmp => blk: {
                 if (a.op == .eq or a.op == .ne) {
-                    const eq = self.pool.value_eq(v, a.rhs) catch return null;
+                    const eq_r = or_oom(self.pool.value_eq(v, a.rhs));
+                    const eq = (try eq_r) orelse return null;
                     break :blk if (a.op == .eq) eq else !eq;
                 }
                 if (self.pool.tag(v) != .int_v or self.pool.tag(a.rhs) != .int_v) return null;
                 const ord = std.math.order(self.pool.int_of(v), self.pool.int_of(a.rhs));
                 break :blk cmp_order(ord, a.op);
             },
-            .in_set => self.pool.contains(a.rhs, v) catch return null,
-            .not_in_set => !(self.pool.contains(a.rhs, v) catch return null),
+            .in_set => (try or_oom(self.pool.contains(a.rhs, v))) orelse return null,
+            .not_in_set => !((try or_oom(self.pool.contains(a.rhs, v))) orelse return null),
             .subseteq => blk: {
-                const res = stdlib.subseteq(&self.pool, v, a.rhs) catch return null;
+                const sub_r = or_oom(stdlib.subseteq(&self.pool, v, a.rhs));
+                const res = (try sub_r) orelse return null;
                 break :blk self.pool.bool_of(res);
             },
         };
@@ -232,10 +238,15 @@ fn cmp_order(ord: std.math.Order, op: ast.OpKind) bool {
     };
 }
 
-fn is_interval_1_to(self: anytype, n: NodeId, target: i64, env: u32) bool {
+fn is_interval_1_to(
+    self: anytype,
+    n: NodeId,
+    target: i64,
+    env: u32,
+) error{OutOfMemory}!bool {
     assert(n != invalid);
     assert(target >= 1);
-    const v = self.eval_const_simple(n, env) orelse return false;
+    const v = (try self.eval_const_simple(n, env)) orelse return false;
     if (self.pool.tag(v) == .interval) {
         return self.pool.get(v).i == 1 and self.pool.interval_hi(v) == target;
     }
@@ -245,7 +256,12 @@ fn is_interval_1_to(self: anytype, n: NodeId, target: i64, env: u32) bool {
     return false;
 }
 
-fn is_name_plus_one(self: anytype, n: NodeId, name: StrId, env: u32) bool {
+fn is_name_plus_one(
+    self: anytype,
+    n: NodeId,
+    name: StrId,
+    env: u32,
+) error{OutOfMemory}!bool {
     assert(n != invalid);
     assert(name != invalid);
     const o = switch (self.node(n)) {
@@ -256,11 +272,11 @@ fn is_name_plus_one(self: anytype, n: NodeId, name: StrId, env: u32) bool {
     const args = self.node_ids(o.args);
     if (args.len != 2) return false;
     if (self.is_ident(args[0], name)) {
-        const r = self.eval_const_simple(args[1], env) orelse return false;
+        const r = (try self.eval_const_simple(args[1], env)) orelse return false;
         return self.pool.tag(r) == .int_v and self.pool.int_of(r) == 1;
     }
     if (self.is_ident(args[1], name)) {
-        const l = self.eval_const_simple(args[0], env) orelse return false;
+        const l = (try self.eval_const_simple(args[0], env)) orelse return false;
         return self.pool.tag(l) == .int_v and self.pool.int_of(l) == 1;
     }
     return false;
@@ -287,7 +303,7 @@ pub fn match_mono_conjunct(
     const i_name = self.str_ids(b1.names)[0];
     if (i_name == f_name) return .none;
     // Form 1: \A i \in 1..P : \A j \in (i+1)..P : f[i] op f[j]
-    if (is_interval_1_to(self, b1.set_node, p_len, env)) {
+    if (try is_interval_1_to(self, b1.set_node, p_len, env)) {
         const q2 = switch (self.node(q1.body)) {
             .quant => |q| q,
             else => return .none,
@@ -303,13 +319,13 @@ pub fn match_mono_conjunct(
         };
         if (d2.kind != .dot_dot) return .none;
         const d2a = self.node_ids(d2.args);
-        if (d2a.len != 2 or !is_name_plus_one(self, d2a[0], i_name, env)) return .none;
-        const hi_v = self.eval_const_simple(d2a[1], env) orelse return .none;
+        if (d2a.len != 2 or !try is_name_plus_one(self, d2a[0], i_name, env)) return .none;
+        const hi_v = (try self.eval_const_simple(d2a[1], env)) orelse return .none;
         if (self.pool.tag(hi_v) != .int_v or self.pool.int_of(hi_v) != p_len) return .none;
         return match_order_cmp(self, q2.body, f_name, i_name, j_name);
     }
     // Form 2: \A i \in 1..(P-1) : f[i] op f[i+1]
-    if (is_interval_1_to(self, b1.set_node, p_len - 1, env)) {
+    if (try is_interval_1_to(self, b1.set_node, p_len - 1, env)) {
         const o = switch (self.node(q1.body)) {
             .op => |op| op,
             else => return .none,
@@ -317,7 +333,7 @@ pub fn match_mono_conjunct(
         const args = self.node_ids(o.args);
         if (args.len != 2) return .none;
         const lhs_i = self.is_fcn_at(args[0], f_name, i_name);
-        const rhs_next = is_fcn_at_plus_one(self, args[1], f_name, i_name, env);
+        const rhs_next = try is_fcn_at_plus_one(self, args[1], f_name, i_name, env);
         if (lhs_i and rhs_next) return op_to_mono(o.kind);
     }
     return .none;
@@ -333,7 +349,7 @@ fn is_interval_1_to_len_or(
     assert(n != invalid);
     assert(target >= 1);
     assert(f_name != invalid);
-    if (is_interval_1_to(self, n, target, env)) return true;
+    if (try is_interval_1_to(self, n, target, env)) return true;
     const o = switch (self.node(n)) {
         .op => |op| op,
         else => return false,
@@ -341,7 +357,7 @@ fn is_interval_1_to_len_or(
     if (o.kind != .dot_dot) return false;
     const args = self.node_ids(o.args);
     if (args.len != 2) return false;
-    const lo_v = self.eval_const_simple(args[0], env) orelse return false;
+    const lo_v = (try self.eval_const_simple(args[0], env)) orelse return false;
     if (self.pool.tag(lo_v) != .int_v or self.pool.int_of(lo_v) != 1) return false;
     const ap = switch (self.node(args[1])) {
         .apply => |a| a,
@@ -403,7 +419,7 @@ fn is_fcn_at_plus_one(
     f_name: StrId,
     i_name: StrId,
     env: u32,
-) bool {
+) error{OutOfMemory}!bool {
     assert(n != invalid);
     assert(f_name != i_name);
     const fa = switch (self.node(n)) {
@@ -412,7 +428,7 @@ fn is_fcn_at_plus_one(
     };
     const args = self.node_ids(fa.args);
     if (args.len != 1 or !self.is_ident(fa.fcn, f_name)) return false;
-    return is_name_plus_one(self, args[0], i_name, env);
+    return try is_name_plus_one(self, args[0], i_name, env);
 }
 
 fn match_order_cmp(
@@ -479,7 +495,7 @@ pub fn match_sum_conjunct(
         op = flip_cmp(o.kind);
         target_node = args[0];
     }
-    const tv = self.eval_const_simple(target_node, env) orelse return null;
+    const tv = (try self.eval_const_simple(target_node, env)) orelse return null;
     if (self.pool.tag(tv) != .int_v) return null;
     const target = self.pool.int_of(tv);
     return switch (op) {
@@ -502,14 +518,14 @@ fn is_certified_sum_expr(
     assert(p_len >= 2);
     assert(p_len <= 64);
     assert(n != invalid);
-    if (is_explicit_sum(self, n, p_len, f_name, env)) return true;
+    if (try is_explicit_sum(self, n, p_len, f_name, env)) return true;
     const ap = switch (self.node(n)) {
         .apply => |a| a,
         else => return false,
     };
     const args = self.node_ids(ap.args);
     if (args.len != 2 or !self.is_ident(args[0], f_name)) return false;
-    if (!is_interval_1_to(self, args[1], p_len, env)) return false;
+    if (!try is_interval_1_to(self, args[1], p_len, env)) return false;
     const ref = self.resolve_ref(ap.op_name, ap.module_alias, env, args);
     const res = (try or_oom(ref)) orelse return false;
     if (res.kind != .sym or res.sym.kind != .def) return false;
@@ -523,7 +539,7 @@ fn is_explicit_sum(
     p_len: u32,
     f_name: StrId,
     env: u32,
-) bool {
+) error{OutOfMemory}!bool {
     assert(p_len >= 2);
     assert(p_len <= 64);
     assert(root != invalid);
@@ -550,7 +566,7 @@ fn is_explicit_sum(
         };
         const args = self.node_ids(fa.args);
         if (args.len != 1 or !self.is_ident(fa.fcn, f_name)) return false;
-        const kv = self.eval_const_simple(args[0], env) orelse return false;
+        const kv = (try self.eval_const_simple(args[0], env)) orelse return false;
         if (self.pool.tag(kv) != .int_v) return false;
         const k = self.pool.int_of(kv);
         if (k < 1 or k > p_len) return false;

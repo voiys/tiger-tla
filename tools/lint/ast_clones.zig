@@ -146,7 +146,12 @@ fn collectZigFiles(
     var head: usize = 0;
     while (head < queue.items.len) : (head += 1) {
         const dir_path = queue.items[head];
-        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{
+            .iterate = true,
+        }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.AccessDenied => continue,
+            else => return err,
+        };
         defer dir.close(io);
         var it = dir.iterate();
         while (try it.next(io)) |entry| {

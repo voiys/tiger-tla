@@ -26,6 +26,17 @@ valid:
     test "tests may ignore cleanup errors" {
         write() catch {};
     }
+  - |
+    fn f(io: std.Io, path: []const u8) void {
+        std.Io.Dir.cwd().deleteFile(io, path) catch |e| { _ = &e; };
+    }
+  - |
+    fn f() void {
+        write() catch |err| switch (err) {
+            error.WriteFailed => {},
+            else => {},
+        };
+    }
 invalid:
   - |
     fn f() void {
@@ -61,5 +72,30 @@ invalid:
     fn f() void {
         write() catch |e| {
             _ = e;
+        };
+    }
+  - |
+    fn f() void {
+        write() catch ({});
+    }
+  - |
+    fn f() void {
+        write() catch |e| { _ = &e; };
+    }
+  - |
+    fn f() void {
+        write() catch |e| {
+            // ignore
+            _ = &e;
+        };
+    }
+  - |
+    fn f() void {
+        write() catch |e| switch (e) { else => {} };
+    }
+  - |
+    fn f() void {
+        write() catch |e| switch (e) {
+            else => {},
         };
     }
