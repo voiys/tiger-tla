@@ -351,23 +351,17 @@ test "invalid: a pin does not cover a differently named file" {
 test "valid: legacy_limits table is strictly sorted and above default max_lines" {
     const default_cfg = Config{};
     try std.testing.expect(default_cfg.warn_lines < default_cfg.max_lines);
-    for (legacy_limits, 0..) |entry, idx| {
+    const pins: []const FileLimit = &legacy_limits;
+    for (pins, 0..) |entry, idx| {
         try std.testing.expect(entry.max_lines > default_cfg.max_lines);
         if (idx > 0) {
-            try std.testing.expect(std.mem.lessThan(u8, legacy_limits[idx - 1].path, entry.path));
+            try std.testing.expect(std.mem.lessThan(u8, pins[idx - 1].path, entry.path));
         }
     }
 }
 
-/// Files already over `Config.max_lines` (1000), pinned at their exact current size.
-pub const legacy_limits = [_]FileLimit{
-    .{ .path = "src/btor2.zig", .max_lines = 6311 },
-    .{ .path = "src/eval.zig", .max_lines = 12299 },
-    .{ .path = "src/general_ir.zig", .max_lines = 27493 },
-    .{ .path = "src/gpu_lower.zig", .max_lines = 10975 },
-    .{ .path = "src/symbolic.zig", .max_lines = 10725 },
-    .{ .path = "src/value.zig", .max_lines = 8283 },
-};
+/// Files already over `Config.max_lines` (1000) — burned down to zero.
+pub const legacy_limits = [_]FileLimit{};
 
 const std = @import("std");
 const zlinter = @import("zlinter");
