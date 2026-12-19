@@ -159,7 +159,9 @@ pub fn push_expr_children_cap(
         else => {},
     }
     const opts: ast_kids.VisitOpts = .{ .include_let_insts = false };
-    ast_kids.push_children_slice(env.store, nid, opts, stack, sp) catch return false;
+    ast_kids.push_children_slice(env.store, nid, opts, stack, sp) catch |err| switch (err) {
+        error.Overflow => return false,
+    };
     return true;
 }
 

@@ -34,6 +34,7 @@ const ast_kids = @import("ast_kids.zig");
 const mem_util = @import("mem_util.zig");
 const et = @import("eval_types.zig");
 const eval_levels = @import("eval_levels.zig");
+const eval_cold = @import("eval_cold.zig");
 
 pub const ValueId = value.ValueId;
 pub const ValuePool = value.ValuePool;
@@ -672,6 +673,8 @@ pub const ModelEnv = struct {
         if (e == error.OutOfMemory) return error.OutOfMemory;
         return error.ConfigFailed;
     }
+
+    const or_oom = eval_cold.or_oom;
 
     fn undefined_ident(self: *ModelEnv, name: StrId) Error {
         assert(self.cells.items.len >= self.cells_frozen);
@@ -2495,7 +2498,7 @@ pub const ModelEnv = struct {
             const tsym = self.mod_syms.items[tm].get(sub.target) orelse continue;
             if (tsym.kind != .variable) continue;
             for (iparams, 0..) |ip, k| {
-                if (self.expr_uses_name(sub.expr, ip.name)) {
+                if (try self.expr_uses_name(sub.expr, ip.name)) {
                     const al = (try self.eval_level(args[k], invalid, m, params)).level;
                     if (al >= 2) return self.parse_fail(
                         "Level error: variable {s} substituted by action/temporal argument.",
@@ -2506,18 +2509,18 @@ pub const ModelEnv = struct {
         }
     }
 
-    fn expr_uses_name(self: *const ModelEnv, root: NodeId, name: StrId) bool {
+    fn expr_uses_name(self: *const ModelEnv, root: NodeId, name: StrId) Error!bool {
         assert(root != invalid);
         assert(name != invalid);
         var stack: std.ArrayList(NodeId) = .empty;
         defer stack.deinit(self.gpa);
-        stack.append(self.gpa, root) catch return false;
+        try stack.append(self.gpa, root);
         var visits: u32 = 0;
         while (stack.pop()) |n| : (visits += 1) {
             if (visits > 1 << 14) break;
             if (self.node(n) == .ident and self.node(n).ident.module_alias == invalid and
                 self.node(n).ident.name == name) return true;
-            self.node_children(n, &stack) catch return false;
+            try self.node_children(n, &stack);
         }
         return false;
     }
@@ -3375,7 +3378,7 @@ pub const ModelEnv = struct {
                 return true;
             },
             .subexpr => {
-                const sub = self.resolve_subexpr(n, env) catch return false;
+                const sub = (try or_oom(self.resolve_subexpr(n, env))) orelse return false;
                 try work.appendSlice(self.gpa, &.{ sub.node, sub.env, name, invalid });
                 return true;
             },
@@ -3385,7 +3388,8 @@ pub const ModelEnv = struct {
                 for (self.node_ids(args)) |a| {
                     if (try self.level_of(a, env) != 0) return false;
                 }
-                const exp = (self.expand_goal(n, env) catch return false) orelse return false;
+                const got = (try or_oom(self.expand_goal(n, env))) orelse return false;
+                const exp = got orelse return false;
                 try work.appendSlice(self.gpa, &.{ exp.node, exp.env, exp.name, exp.def });
                 return true;
             },
@@ -3653,8 +3657,8 @@ pub const ModelEnv = struct {
         if (body != .op or body.op.kind != .imp) return def.body;
         const args = self.node_ids(body.op.args);
         if (args.len != 2) return def.body;
-        if (self.theorem_lhs_matches_spec(args[0], env)) return args[1];
-        if (self.node(args[0]) == .ident and self.is_spec_like_ident(args[0], env)) {
+        if (try self.theorem_lhs_matches_spec(args[0], env)) return args[1];
+        if (self.node(args[0]) == .ident and try self.is_spec_like_ident(args[0], env)) {
             return self.config_fail(
                 "The theorem {s} cannot be checked as a property.",
                 .{self.name_text(name)},
@@ -3663,15 +3667,17 @@ pub const ModelEnv = struct {
         return def.body;
     }
 
-    fn theorem_lhs_matches_spec(self: *ModelEnv, lhs: NodeId, env: u32) bool {
+    fn theorem_lhs_matches_spec(self: *ModelEnv, lhs: NodeId, env: u32) error{OutOfMemory}!bool {
         assert(lhs != invalid);
         assert(env < self.cells.items.len);
         if (self.cfg.spec_name == invalid) return false;
         const e = self.node(lhs);
         if (e != .ident or e.ident.module_alias != invalid) return false;
         if (self.has_non_identity_substs(env)) return false;
-        const spec_rd = self.root_def(self.cfg.spec_name, "specification") catch return false;
-        const res = self.resolve_ref(e.ident.name, invalid, env, &.{}) catch return false;
+        const spec = self.root_def(self.cfg.spec_name, "specification");
+        const spec_rd = (try or_oom(spec)) orelse return false;
+        const res = (try or_oom(self.resolve_ref(e.ident.name, invalid, env, &.{}))) orelse
+            return false;
         return res.kind == .sym and res.sym.kind == .def and res.sym.id == spec_rd.def;
     }
 
@@ -3699,15 +3705,16 @@ pub const ModelEnv = struct {
         return false;
     }
 
-    fn is_spec_like_ident(self: *ModelEnv, lhs: NodeId, env: u32) bool {
+    fn is_spec_like_ident(self: *ModelEnv, lhs: NodeId, env: u32) error{OutOfMemory}!bool {
         assert(lhs != invalid);
         assert(env < self.cells.items.len);
         const e = self.node(lhs);
         if (e != .ident or e.ident.module_alias != invalid) return false;
-        const res = self.resolve_ref(e.ident.name, invalid, env, &.{}) catch return false;
+        const res = (try or_oom(self.resolve_ref(e.ident.name, invalid, env, &.{}))) orelse
+            return false;
         if (res.kind != .sym or res.sym.kind != .def) return false;
         const sc_root = self.scopes.items[res.scope].root;
-        const lvl = self.def_level_in(res.sym.id, sc_root) catch return false;
+        const lvl = (try or_oom(self.def_level_in(res.sym.id, sc_root))) orelse return false;
         return lvl == 3;
     }
 
@@ -4311,6 +4318,286 @@ pub const ModelEnv = struct {
     pub const ResKind = et.ResKind;
     pub const Res = et.Res;
 
+    /// A name to resolve: `alias!name` (or a plain `name`) in `env`.
+    const RefQuery = struct { name: StrId, alias: StrId, env: u32 };
+
+    /// Frames of the resolver machine (`rm_run`): name resolution, instance arguments and
+    /// subexpression labels need each other, so their steps push frames on a bounded explicit
+    /// stack instead of calling each other.
+    const rm_frames_max: u32 = 64;
+    const rm_steps_max: u32 = 1 << 20;
+
+    /// `resolve_ref_cutoff`: `q`, then through instance substitutions (`fresh`: `q` is pending).
+    const RmRef = struct {
+        q: RefQuery,
+        args: []const NodeId,
+        cutoff: u32,
+        name0: StrId,
+        r: Res = undefined,
+        skip: u32 = 0,
+        hops: u32 = 0,
+        fresh: bool = true,
+    };
+
+    /// `alias_target`: the instance chain `it` from `env`; `inst` awaits its parameters.
+    const RmAlias = struct {
+        alias: StrId,
+        final_name: StrId,
+        env: u32,
+        args: []const NodeId,
+        it: std.mem.SplitIterator(u8, .scalar),
+        cur: u32,
+        first: bool = true,
+        skip: u32 = 0,
+        sc: u32 = invalid,
+        std_mask: u32 = 0,
+        inst: InstId = invalid,
+    };
+
+    /// `alias_label`: `def_name(args)!it...!final_name` (`last`: `final_name` is pending).
+    const RmLabel = struct {
+        def_name: StrId,
+        it: std.mem.SplitIterator(u8, .scalar),
+        final_name: StrId,
+        cur_env: u32,
+        caller: u32,
+        args: []const NodeId,
+        pos: usize,
+        last: bool = false,
+    };
+
+    /// Selector arguments: `nodes` (else `vals`) from `pos` on, evaluated in `caller`; or,
+    /// when `strict` names the operator, `nodes[k]` for parameter `k`.
+    const ArgSrc = struct {
+        nodes: []const NodeId,
+        vals: []const ValueId,
+        caller: u32,
+        pos: usize,
+        strict: StrId = invalid,
+    };
+
+    const ArgRef = union(enum) { node: NodeId, val: ValueId };
+
+    /// `subexpr_start_def`: definition `name` in `env`, its parameters bound from `src`.
+    const RmStartDef = struct { name: StrId, env: u32, src: ArgSrc, d: DefId = invalid };
+
+    /// `subexpr_find_name`: LET definition or label `nm` in `cur` (`body`: the definition's).
+    const RmFind = struct {
+        cur: SubRes,
+        nm: StrId,
+        call_args: []const NodeId,
+        src: ArgSrc,
+        body: NodeId = invalid,
+    };
+
+    /// `params` bound onto `env` from `src`, one `bind_arg` each; `a` awaits its resolution.
+    const RmBinds = struct {
+        params: []const ast.Param,
+        env: u32,
+        src: ArgSrc,
+        k: u32 = 0,
+        a: NodeId = invalid,
+    };
+
+    const RmFrame = union(enum) {
+        ref: RmRef,
+        alias: RmAlias,
+        label: RmLabel,
+        start_def: RmStartDef,
+        find: RmFind,
+        binds: RmBinds,
+    };
+
+    /// What a frame returns; `pos` is its next unconsumed selector argument.
+    const RmVal = union(enum) {
+        res: Res,
+        at: AliasTarget,
+        bound: struct { env: u32, pos: usize },
+        sub: struct { sr: SubRes, pos: usize },
+    };
+
+    /// A frame's step: return to the frame below, push `call`, or become `tail`.
+    const RmAct = union(enum) { ret: RmVal, call: RmFrame, tail: RmFrame };
+
+    /// Runs the resolver machine from `first`. The first step runs without a stack: most
+    /// resolutions finish there.
+    fn rm_run(self: *ModelEnv, first: RmFrame) Error!RmVal {
+        assert(self.cells.items.len > 0);
+        assert(self.scopes.items.len > 0);
+        var bottom = first;
+        const act = try self.rm_step(&bottom, null);
+        if (act == .ret) return act.ret;
+        return self.rm_run_stack(bottom, act);
+    }
+
+    /// The resolver machine below `bottom`, whose first step asked for `act0`. Frames hold no
+    /// pointers into each other, so they live by value on a stack of `rm_frames_max`.
+    fn rm_run_stack(self: *ModelEnv, bottom: RmFrame, act0: RmAct) Error!RmVal {
+        assert(act0 != .ret);
+        assert(self.cells.items.len > 0);
+        var stack: [rm_frames_max]RmFrame = undefined;
+        stack[0] = bottom;
+        var len: u32 = 1;
+        var act = act0;
+        var steps: u32 = 0;
+        while (steps < rm_steps_max) : (steps += 1) {
+            assert(len >= 1 and len <= rm_frames_max);
+            var ret: ?RmVal = null;
+            switch (act) {
+                .ret => |v| {
+                    len -= 1;
+                    if (len == 0) return v;
+                    ret = v;
+                },
+                .call => |c| {
+                    if (len == rm_frames_max) return self.fail(
+                        "Name resolution nests deeper than {d} frames.",
+                        .{rm_frames_max},
+                    );
+                    stack[len] = c;
+                    len += 1;
+                },
+                .tail => |c| stack[len - 1] = c,
+            }
+            act = try self.rm_step(&stack[len - 1], ret);
+        }
+        return self.fail("Name resolution takes more than {d} steps.", .{rm_steps_max});
+    }
+
+    /// One step of frame `f`; `ret` is what the frame it called returned.
+    fn rm_step(self: *ModelEnv, f: *RmFrame, ret: ?RmVal) Error!RmAct {
+        assert(self.cells.items.len > 0);
+        assert(ret == null or f.* != .ref or ret.? == .at);
+        return switch (f.*) {
+            .ref => |*x| self.rm_ref(x, ret),
+            .alias => |*x| self.alias_target(x, ret),
+            .label => |*x| self.alias_label(x, ret),
+            .start_def => |*x| self.rm_start_def(x, ret),
+            .find => |*x| self.rm_find_name(x, ret),
+            .binds => |*x| self.rm_binds(x, ret),
+        };
+    }
+
+    fn rm_ref_frame(q: RefQuery, args: []const NodeId, cutoff: u32) RmFrame {
+        assert(q.name != invalid);
+        assert(q.env != invalid);
+        return .{ .ref = .{ .q = q, .args = args, .cutoff = cutoff, .name0 = q.name } };
+    }
+
+    /// `resolve_ref_cutoff` step: `resolve`, then through instance substitutions. A name with an
+    /// alias first calls an `alias_target` frame.
+    fn rm_ref(self: *ModelEnv, f: *RmRef, ret: ?RmVal) Error!RmAct {
+        assert(f.hops <= hops_max);
+        assert(f.cutoff == invalid or f.cutoff < self.drivers.items.len);
+        if (ret) |v| rm_ref_take(f, try self.resolve(f.q.name, f.q.alias, f.q.env, v.at));
+        var iter: u32 = 0;
+        while (iter <= hops_max) : (iter += 1) {
+            if (f.fresh) {
+                f.fresh = false;
+                if (f.q.alias != invalid and f.q.alias != self.auto_sym_alias) {
+                    const args: []const NodeId = if (f.hops == 0) f.args else &.{};
+                    return .{ .call = self.alias_frame(f.q, args) };
+                }
+                rm_ref_take(f, try self.resolve(f.q.name, f.q.alias, f.q.env, no_alias));
+            }
+            const r = f.r;
+            if (r.kind != .sym or (r.sym.kind != .constant and r.sym.kind != .variable)) break;
+            const sc = self.scopes.items[r.scope];
+            if (sc.inst == invalid) break;
+            if (f.cutoff != invalid and r.sym.kind == .variable and
+                self.is_enabled_cutoff(r.scope, f.cutoff)) break;
+            f.hops += 1;
+            if (f.hops > hops_max) return self.fail(
+                "The substitutions for {s} do not end.",
+                .{self.name_text(f.name0)},
+            );
+            switch (self.subst_res(r, sc)) {
+                .res => |x| rm_ref_take(f, x),
+                .q => |q| {
+                    f.q = q;
+                    f.fresh = true;
+                },
+            }
+        }
+        assert(f.r.skip <= f.args.len);
+        return .{ .ret = .{ .res = f.r } };
+    }
+
+    /// `r` as the current resolution of `f`: the first one fixes `skip`, the ones through
+    /// substitutions keep it.
+    fn rm_ref_take(f: *RmRef, r: Res) void {
+        assert(r.name != invalid);
+        assert(f.hops <= hops_max);
+        f.r = r;
+        if (f.hops == 0) {
+            f.skip = r.skip;
+            return;
+        }
+        f.r.skip = f.skip;
+        f.r.followed = true;
+    }
+
+    /// `binds` step: binds `params` onto `env` from `src` (`bind_arg` each). An operator
+    /// argument that names an operator calls a `ref` frame for it.
+    fn rm_binds(self: *ModelEnv, f: *RmBinds, ret: ?RmVal) Error!RmAct {
+        assert(f.k <= f.params.len);
+        assert(f.env < self.cells.items.len);
+        if (ret) |v| {
+            f.env = try self.bind_op_res(f.env, f.params[f.k].name, f.a, f.src.caller, v.res);
+            f.k += 1;
+        }
+        while (f.k < f.params.len) : (f.k += 1) {
+            const prm = f.params[f.k];
+            switch (try self.src_next(&f.src, prm.name, f.k)) {
+                .val => |x| f.env = try self.bind_val(f.env, prm.name, x),
+                .node => |a| if (prm.arity == 0) {
+                    f.env = try self.bind_value_arg(f.env, prm.name, a, f.src.caller);
+                } else switch (try self.bind_op_pre(f.env, prm.name, a, f.src.caller)) {
+                    .env => |e| f.env = e,
+                    .ref => |q| {
+                        f.a = a;
+                        return .{ .call = rm_ref_frame(q.q, q.args, invalid) };
+                    },
+                },
+            }
+        }
+        return .{ .ret = .{ .bound = .{ .env = f.env, .pos = f.src.pos } } };
+    }
+
+    /// The next selector argument of `src` for parameter `name` (number `k`).
+    fn src_next(self: *ModelEnv, src: *ArgSrc, name: StrId, k: u32) Error!ArgRef {
+        assert(name != invalid);
+        assert(src.strict != invalid or src.pos <= @max(src.nodes.len, src.vals.len));
+        if (src.strict != invalid) {
+            if (k >= src.nodes.len) return self.fail(
+                "Subexpression operator {s} argument count mismatch.",
+                .{self.name_text(src.strict)},
+            );
+            return .{ .node = src.nodes[k] };
+        }
+        const have = if (src.nodes.len > 0) src.nodes.len else src.vals.len;
+        if (src.pos >= have) return self.fail(
+            "Subexpression selector missing argument for {s}.",
+            .{self.name_text(name)},
+        );
+        src.pos += 1;
+        if (src.nodes.len > 0) return .{ .node = src.nodes[src.pos - 1] };
+        return .{ .val = src.vals[src.pos - 1] };
+    }
+
+    fn arg_src(nodes: []const NodeId, vals: []const ValueId, caller: u32, pos: usize) ArgSrc {
+        assert(nodes.len == 0 or vals.len == 0);
+        assert(pos <= @max(nodes.len, vals.len));
+        return .{ .nodes = nodes, .vals = vals, .caller = caller, .pos = pos };
+    }
+
+    /// A frame's return of subexpression `sr`, with `pos` the next unconsumed argument.
+    fn rm_sub(sr: SubRes, pos: usize) RmAct {
+        assert(sr.node != invalid);
+        assert(sr.env != invalid);
+        return .{ .ret = .{ .sub = .{ .sr = sr, .pos = pos } } };
+    }
+
     pub fn in_instance(self: *const ModelEnv, sc: u32) bool {
         assert(sc < self.scopes.items.len);
         const base = self.scopes.items[sc].base;
@@ -4340,15 +4627,10 @@ pub const ModelEnv = struct {
         return mask;
     }
 
-    /// What `alias!name` (or a plain `name`) denotes in `env`. `args` are the arguments of the
-    /// use: parameterized instances of the alias take theirs from the front (`Res.skip`).
-    fn resolve(
-        self: *ModelEnv,
-        name: StrId,
-        alias: StrId,
-        env: u32,
-        args: []const NodeId,
-    ) Error!Res {
+    /// What `alias!name` (or a plain `name`) denotes in `env`; `at` is what `alias_target` found
+    /// for the alias (unused without one). Parameterized instances of the alias take their
+    /// arguments from the front of the use's (`Res.skip`).
+    fn resolve(self: *ModelEnv, name: StrId, alias: StrId, env: u32, at: AliasTarget) Error!Res {
         assert(name != invalid);
         assert(env < self.cells.items.len);
         if (alias != invalid and alias == self.auto_sym_alias) {
@@ -4359,9 +4641,7 @@ pub const ModelEnv = struct {
             };
         }
         var r: Res = .{ .kind = .missing, .name = name };
-        var alias_std_mask: u32 = 0;
         if (alias != invalid) {
-            const at = try self.alias_target(alias, name, env, args);
             if (at.label_node != invalid) {
                 return .{
                     .kind = .expr,
@@ -4372,7 +4652,6 @@ pub const ModelEnv = struct {
                 };
             }
             r.skip = at.skip;
-            alias_std_mask = at.std_mask;
             if (at.scope != invalid) r = try self.scope_res(r, at.scope);
         } else if (self.lookup_local(env, name)) |c| {
             const cell = self.cells.items[c];
@@ -4385,7 +4664,7 @@ pub const ModelEnv = struct {
             const b = self.builtin_names.get(name) orelse builtin_index(self.name_text(name));
             if (b) |bi| {
                 const req = stdlib.builtin_std_mask(bi);
-                const avail = if (alias != invalid) alias_std_mask else self.env_std_mask(env);
+                const avail = if (alias != invalid) at.std_mask else self.env_std_mask(env);
                 if (req == 0 or (avail & req) == req) {
                     r.kind = .builtin;
                     r.builtin = bi;
@@ -4541,23 +4820,8 @@ pub const ModelEnv = struct {
     ) Error!Res {
         assert(name != invalid);
         assert(cutoff_di == invalid or cutoff_di < self.drivers.items.len);
-        var r = try self.resolve(name, alias, env, args);
-        const skip = r.skip;
-        var hops: u32 = 0;
-        while (r.kind == .sym and (r.sym.kind == .constant or r.sym.kind == .variable)) {
-            const sc = self.scopes.items[r.scope];
-            if (sc.inst == invalid) break;
-            if (cutoff_di != invalid and r.sym.kind == .variable and
-                self.is_enabled_cutoff(r.scope, cutoff_di)) break;
-            hops += 1;
-            if (hops > hops_max) return self.fail(
-                "The substitutions for {s} do not end.",
-                .{self.name_text(name)},
-            );
-            r = try self.subst_res(r, sc);
-            r.skip = skip;
-            r.followed = true;
-        }
+        const q: RefQuery = .{ .name = name, .alias = alias, .env = env };
+        const r = (try self.rm_run(rm_ref_frame(q, args, cutoff_di))).res;
         assert(r.skip <= args.len);
         return r;
     }
@@ -4605,27 +4869,31 @@ pub const ModelEnv = struct {
         return null;
     }
 
-    /// What the substitution of instance scope `r.scope` (= `sc`) for `r.name` denotes.
-    fn subst_res(self: *ModelEnv, r: Res, sc: Scope) Error!Res {
+    const SubstStep = union(enum) { res: Res, q: RefQuery };
+
+    /// What the substitution of instance scope `r.scope` (= `sc`) for `r.name` denotes, or the
+    /// name it is there, still to resolve.
+    fn subst_res(self: *ModelEnv, r: Res, sc: Scope) SubstStep {
         assert(r.kind == .sym);
         assert(sc.inst != invalid);
+        const env = sc.subst_env;
         const expr = self.subst_of(r.scope, r.name) orelse {
-            return self.resolve(r.name, invalid, sc.subst_env, &.{});
+            return .{ .q = .{ .name = r.name, .alias = invalid, .env = env } };
         };
         switch (self.node(expr)) {
-            .ident => |i| return self.resolve(i.name, i.module_alias, sc.subst_env, &.{}),
+            .ident => |i| return .{ .q = .{ .name = i.name, .alias = i.module_alias, .env = env } },
             .apply => |a| if (a.args.len == 0) {
-                return self.resolve(a.op_name, a.module_alias, sc.subst_env, &.{});
+                return .{ .q = .{ .name = a.op_name, .alias = a.module_alias, .env = env } };
             },
-            .lambda => return .{
+            .lambda => return .{ .res = .{
                 .kind = .lambda,
                 .name = r.name,
                 .node = expr,
-                .env = sc.subst_env,
-            },
+                .env = env,
+            } },
             else => {},
         }
-        return .{ .kind = .expr, .name = r.name, .node = expr, .env = sc.subst_env };
+        return .{ .res = .{ .kind = .expr, .name = r.name, .node = expr, .env = env } };
     }
 
     const AliasTarget = struct {
@@ -4635,60 +4903,94 @@ pub const ModelEnv = struct {
         label_node: NodeId = invalid,
         label_env: u32 = invalid,
     };
+    const no_alias: AliasTarget = .{ .scope = invalid, .skip = 0 };
 
-    /// The scope that the instance chain `A!B!...` names from `env`, or a labeled subexpression
-    /// reached through a definition (`Op(a)!lab(x)!label2`). Parameterized instances and
-    /// definitions take their arguments from the front of `args`, evaluated in `env`.
-    fn alias_target(
-        self: *ModelEnv,
-        alias: StrId,
-        final_name: StrId,
-        env: u32,
-        args: []const NodeId,
-    ) Error!AliasTarget {
-        assert(alias != invalid);
-        assert(env < self.cells.items.len);
-        var it = std.mem.splitScalar(u8, self.name_text(alias), '!');
-        var cur = env;
-        var first = true;
-        var skip: u32 = 0;
-        var sc: u32 = invalid;
-        var std_mask: u32 = 0;
-        while (it.next()) |part| : (first = false) {
-            if (!first and sc == invalid) return self.undefined_ident(alias);
-            const pid = self.strings.lookup(part) orelse return self.undefined_ident(alias);
-            const ni = self.try_named_inst(pid, cur, first) catch |err| return err;
-            if (ni == null) {
-                return self.alias_label(pid, it.rest(), final_name, cur, env, args, skip);
-            }
-            const in = self.store.insts.items[ni.?.inst];
+    /// `alias_target` step: the scope that the instance chain `A!B!...` names from `env`, or (by
+    /// an `alias_label` tail frame) a labeled subexpression reached through a definition
+    /// (`Op(a)!lab(x)!label2`). Parameterized instances take their arguments from the front of
+    /// `args`, evaluated in `env`, by a `binds` frame.
+    fn alias_target(self: *ModelEnv, f: *RmAlias, ret: ?RmVal) Error!RmAct {
+        assert(f.alias != invalid);
+        assert(f.env < self.cells.items.len);
+        if (ret) |v| {
+            f.skip = @intCast(v.bound.pos);
+            try self.alias_open(f, v.bound.env);
+        }
+        while (f.it.next()) |part| {
+            if (!f.first and f.sc == invalid) return self.undefined_ident(f.alias);
+            const pid = self.strings.lookup(part) orelse return self.undefined_ident(f.alias);
+            const ni = try self.try_named_inst(pid, f.cur, f.first) orelse {
+                return .{ .tail = self.label_frame(f, pid) };
+            };
+            f.first = false;
+            f.inst = ni.inst;
+            const in = self.store.insts.items[ni.inst];
             const params = AstStore.get_slice(ast.Param, &self.store.params, in.params);
-            if (skip + params.len > args.len) return self.fail(
+            if (f.skip + params.len > f.args.len) return self.fail(
                 "The instance {s} requires {d} arguments.",
                 .{ part, params.len },
             );
-            var penv = ni.?.env;
-            for (params, args[skip..][0..params.len]) |prm, a| {
-                penv = try self.bind_arg(penv, prm, a, env);
-            }
-            skip += @intCast(params.len);
-            sc = invalid;
-            std_mask = 0;
-            if (self.module_by_name(in.module_name) != null) {
-                sc = try self.inst_scope(ni.?.inst, penv);
-                cur = self.scopes.items[sc].root;
-                std_mask = self.env_std_mask(cur);
-            } else if (stdlib.is_std_module(self.name_text(in.module_name))) {
-                std_mask = stdlib.std_module_mask(self.name_text(in.module_name));
-            } else {
-                return self.fail(
-                    "Cannot find source file for module {s}.",
-                    .{self.name_text(in.module_name)},
-                );
-            }
+            if (params.len > 0) return .{ .call = .{ .binds = .{
+                .params = params,
+                .env = ni.env,
+                .src = .{ .nodes = f.args, .vals = &.{}, .caller = f.env, .pos = f.skip },
+            } } };
+            try self.alias_open(f, ni.env);
         }
-        assert(!first);
-        return .{ .scope = sc, .skip = skip, .std_mask = std_mask };
+        assert(!f.first);
+        return .{ .ret = .{ .at = .{ .scope = f.sc, .skip = f.skip, .std_mask = f.std_mask } } };
+    }
+
+    fn alias_frame(self: *const ModelEnv, q: RefQuery, args: []const NodeId) RmFrame {
+        assert(q.alias != invalid);
+        assert(q.env < self.cells.items.len);
+        return .{ .alias = .{
+            .alias = q.alias,
+            .final_name = q.name,
+            .env = q.env,
+            .args = args,
+            .it = std.mem.splitScalar(u8, self.name_text(q.alias), '!'),
+            .cur = q.env,
+        } };
+    }
+
+    /// Enters instance `f.inst`, its parameters bound in `penv`: its scope, or the standard
+    /// module it names.
+    fn alias_open(self: *ModelEnv, f: *RmAlias, penv: u32) Error!void {
+        assert(f.inst != invalid);
+        assert(penv < self.cells.items.len);
+        const in = self.store.insts.items[f.inst];
+        f.sc = invalid;
+        f.std_mask = 0;
+        if (self.module_by_name(in.module_name) != null) {
+            f.sc = try self.inst_scope(f.inst, penv);
+            f.cur = self.scopes.items[f.sc].root;
+            f.std_mask = self.env_std_mask(f.cur);
+        } else if (stdlib.is_std_module(self.name_text(in.module_name))) {
+            f.std_mask = stdlib.std_module_mask(self.name_text(in.module_name));
+        } else {
+            return self.fail(
+                "Cannot find source file for module {s}.",
+                .{self.name_text(in.module_name)},
+            );
+        }
+    }
+
+    /// The `alias_label` frame for the rest of `f`'s chain, from definition `def_name` on.
+    fn label_frame(self: *const ModelEnv, f: *const RmAlias, def_name: StrId) RmFrame {
+        assert(def_name != invalid);
+        assert(f.cur < self.cells.items.len);
+        var it = std.mem.splitScalar(u8, f.it.rest(), '!');
+        if (f.it.rest().len == 0) it.index = null;
+        return .{ .label = .{
+            .def_name = def_name,
+            .it = it,
+            .final_name = f.final_name,
+            .cur_env = f.cur,
+            .caller = f.env,
+            .args = f.args,
+            .pos = f.skip,
+        } };
     }
 
     fn try_named_inst(self: *ModelEnv, part: StrId, env: u32, first: bool) Error!?NamedInst {
@@ -4714,36 +5016,32 @@ pub const ModelEnv = struct {
         return .{ .inst = inst, .env = self.scopes.items[r.scope].root };
     }
 
-    /// Resolves `Def(args)!lab1(args)!...final_name(args)` when `part` names a definition
-    /// instead of a named INSTANCE (K10 subexpression label selectors).
-    fn alias_label(
-        self: *ModelEnv,
-        def_name: StrId,
-        rest: []const u8,
-        final_name: StrId,
-        cur_env: u32,
-        caller: u32,
-        args: []const NodeId,
-        skip0: u32,
-    ) Error!AliasTarget {
-        assert(def_name != invalid);
-        assert(final_name != invalid);
-        var pos: usize = skip0;
-        var sr = try self.subexpr_start_def(def_name, cur_env, args, &.{}, caller, &pos);
-        if (rest.len > 0) {
-            var it = std.mem.splitScalar(u8, rest, '!');
-            while (it.next()) |seg| {
-                const sid = self.strings.lookup(seg) orelse return self.undefined_ident(def_name);
-                sr = try self.subexpr_find_name(sr, sid, &.{}, args, &.{}, caller, &pos);
-            }
-        }
-        sr = try self.subexpr_find_name(sr, final_name, &.{}, args, &.{}, caller, &pos);
-        return .{
+    /// `alias_label` step: resolves `Def(args)!lab1(args)!...final_name(args)` when the chain's
+    /// part names a definition instead of a named INSTANCE (K10 subexpression label selectors).
+    fn alias_label(self: *ModelEnv, f: *RmLabel, ret: ?RmVal) Error!RmAct {
+        assert(f.def_name != invalid);
+        assert(f.final_name != invalid);
+        const src: ArgSrc = .{ .nodes = f.args, .vals = &.{}, .caller = f.caller, .pos = f.pos };
+        const v = ret orelse return .{ .call = .{ .start_def = .{
+            .name = f.def_name,
+            .env = f.cur_env,
+            .src = src,
+        } } };
+        f.pos = v.sub.pos;
+        if (f.last) return .{ .ret = .{ .at = .{
             .scope = invalid,
-            .skip = @intCast(pos),
-            .label_node = sr.node,
-            .label_env = sr.env,
-        };
+            .skip = @intCast(f.pos),
+            .label_node = v.sub.sr.node,
+            .label_env = v.sub.sr.env,
+        } } };
+        var nm = f.final_name;
+        if (f.it.next()) |seg| {
+            nm = self.strings.lookup(seg) orelse return self.undefined_ident(f.def_name);
+        } else f.last = true;
+        var next = src;
+        next.pos = f.pos;
+        const find: RmFind = .{ .cur = v.sub.sr, .nm = nm, .call_args = &.{}, .src = next };
+        return .{ .call = .{ .find = find } };
     }
 
     const NamedInst = struct { inst: InstId, env: u32 };
@@ -4810,19 +5108,47 @@ pub const ModelEnv = struct {
     fn bind_op_arg(self: *ModelEnv, env: u32, name: StrId, a: NodeId, caller: u32) Error!u32 {
         assert(env < self.cells.items.len);
         assert(name != invalid);
+        const ref = switch (try self.bind_op_pre(env, name, a, caller)) {
+            .env => |e| return e,
+            .ref => |q| q,
+        };
+        const res = try self.resolve_ref(ref.q.name, ref.q.alias, caller, ref.args);
+        return self.bind_op_res(env, name, a, caller, res);
+    }
+
+    const OpArgPre = union(enum) { env: u32, ref: struct { q: RefQuery, args: []const NodeId } };
+
+    /// An operator argument that binds without name resolution (a LAMBDA or a subexpression
+    /// selector), or else the reference to resolve in `caller`.
+    fn bind_op_pre(self: *ModelEnv, env: u32, name: StrId, a: NodeId, caller: u32) Error!OpArgPre {
+        assert(env < self.cells.items.len);
+        assert(name != invalid);
         const e = self.node(a);
-        if (e == .lambda) return self.bind(env, .op_lambda, name, a, caller);
-        if (e == .subexpr) return self.bind(env, .op_subexpr, name, a, caller);
+        if (e == .lambda) return .{ .env = try self.bind(env, .op_lambda, name, a, caller) };
+        if (e == .subexpr) return .{ .env = try self.bind(env, .op_subexpr, name, a, caller) };
         const ref = ident_or_apply_ref(e) orelse return self.fail(
             "An operator argument must be the name of an operator or a LAMBDA.",
             .{},
         );
-        const nm = ref.name;
-        const alias = ref.alias;
-        const args_r = ref.args;
-        const args: []const NodeId = if (alias != invalid) self.node_ids(args_r) else &.{};
-        const res = try self.resolve_ref(nm, alias, caller, args);
-        if (res.skip != args.len) return self.fail(
+        const args: []const NodeId = if (ref.alias != invalid) self.node_ids(ref.args) else &.{};
+        const q: RefQuery = .{ .name = ref.name, .alias = ref.alias, .env = caller };
+        return .{ .ref = .{ .q = q, .args = args } };
+    }
+
+    /// Binds operator argument `a`, a reference that `res` is in `caller`.
+    fn bind_op_res(
+        self: *ModelEnv,
+        env: u32,
+        name: StrId,
+        a: NodeId,
+        caller: u32,
+        res: Res,
+    ) Error!u32 {
+        assert(env < self.cells.items.len);
+        assert(name != invalid);
+        const ref = ident_or_apply_ref(self.node(a)).?;
+        const qualified = ref.alias != invalid;
+        if (res.skip != (if (qualified) ref.args.len else 0)) return self.fail(
             "An operator argument must be the name of an operator or a LAMBDA.",
             .{},
         );
@@ -4831,7 +5157,7 @@ pub const ModelEnv = struct {
                 const c = self.cells.items[res.cell];
                 return self.bind(env, c.kind, name, c.a, c.b);
             },
-            .sym => if (self.res_override_in(res, self.scope_of(caller), alias != invalid)) |ov| {
+            .sym => if (self.res_override_in(res, self.scope_of(caller), qualified)) |ov| {
                 if (ov.def != invalid) {
                     return self.bind(env, .op_def, name, ov.def, self.over_env(ov));
                 }
@@ -4846,7 +5172,7 @@ pub const ModelEnv = struct {
             },
             .value, .missing => {},
         }
-        return self.undefined_ident(nm);
+        return self.undefined_ident(ref.name);
     }
 
     pub fn override_applies(
@@ -4908,8 +5234,23 @@ pub const ModelEnv = struct {
         return self.resolve_subexpr_apply(n, env, &.{}, &.{}, env);
     }
 
+    const sx_frames_max: u32 = 32;
+
+    /// One selector chain of `resolve_subexpr_apply`: its steps are `steps[lo..]` of the shared
+    /// list, applied from `env` with unbound arguments from `nodes` / `vals` (`pos` on).
+    const SxFrame = struct {
+        lo: usize,
+        env: u32,
+        nodes: []const NodeId,
+        vals: []const ValueId,
+        caller: u32,
+        pos: usize = 0,
+    };
+
     /// Iteratively resolves a chain of `.subexpr` / `.apply_expr` selectors starting from `n`,
-    /// consuming any unbound operator arguments from `extra_nodes` or `extra_vals` (K10).
+    /// consuming any unbound operator arguments from `extra_nodes` or `extra_vals` (K10). A chain
+    /// that starts at an operator argument bound to another selector resolves that one first, on
+    /// a stack of at most `sx_frames_max` chains.
     fn resolve_subexpr_apply(
         self: *ModelEnv,
         n: NodeId,
@@ -4922,6 +5263,47 @@ pub const ModelEnv = struct {
         assert(extra_nodes.len == 0 or extra_vals.len == 0);
         var steps: std.ArrayList(SubStep) = .empty;
         defer steps.deinit(self.gpa);
+        var frames: [sx_frames_max]SxFrame = undefined;
+        var req: SubReq = .{
+            .node = n,
+            .env = base_env,
+            .args = extra_nodes,
+            .caller = caller,
+            .name = invalid,
+        };
+        var vals = extra_vals;
+        var deep: u32 = 0;
+        var cur: SubRes = while (deep < sx_frames_max) : (deep += 1) {
+            frames[deep] = .{
+                .lo = steps.items.len,
+                .env = req.env,
+                .nodes = req.args,
+                .vals = vals,
+                .caller = req.caller,
+            };
+            const fr = &frames[deep];
+            const base = try self.subexpr_chain(req.node, &steps);
+            switch (try self.subexpr_start(base, fr.env, fr.nodes, fr.vals, fr.caller, &fr.pos)) {
+                .done => |sr| break sr,
+                .sub => |q| req = q,
+            }
+            vals = &.{};
+        } else return self.fail("Subexpression selectors nest deeper than {d}.", .{sx_frames_max});
+        var k: u32 = deep + 1;
+        while (k > 0) {
+            k -= 1;
+            cur = try self.subexpr_apply_chain(cur, steps.items[frames[k].lo..], &frames[k]);
+            steps.shrinkRetainingCapacity(frames[k].lo);
+            if (k > 0) cur = .{ .node = cur.node, .env = cur.env };
+        }
+        return cur;
+    }
+
+    /// Appends the selector steps from `n` down to the start of its chain (outermost first) to
+    /// `steps`, and returns that start.
+    fn subexpr_chain(self: *ModelEnv, n: NodeId, steps: *std.ArrayList(SubStep)) Error!NodeId {
+        assert(n != invalid);
+        assert(steps.items.len < 1 << 20);
         var base = n;
         var guard: u32 = 0;
         while (guard < hops_max) : (guard += 1) {
@@ -4938,39 +5320,49 @@ pub const ModelEnv = struct {
                 else => break,
             }
         }
-        var pos: usize = 0;
-        var cur = try self.subexpr_start(base, base_env, extra_nodes, extra_vals, caller, &pos);
-        var k: usize = steps.items.len;
+        return base;
+    }
+
+    /// Applies `steps` (innermost last) of chain `fr` to its start `start`.
+    fn subexpr_apply_chain(
+        self: *ModelEnv,
+        start: SubRes,
+        steps: []const SubStep,
+        fr: *SxFrame,
+    ) Error!SubRes {
+        assert(start.node != invalid);
+        assert(fr.env < self.cells.items.len);
+        var cur = start;
+        var k: usize = steps.len;
         while (k > 0) {
             k -= 1;
-            const st = steps.items[k];
-            switch (st) {
+            switch (steps[k]) {
                 .part => |part| {
                     var call_args: []const NodeId = &.{};
-                    if (part == .name and k > 0 and steps.items[k - 1] == .apply_args) {
+                    if (part == .name and k > 0 and steps[k - 1] == .apply_args) {
                         k -= 1;
-                        call_args = self.node_ids(steps.items[k].apply_args);
+                        call_args = self.node_ids(steps[k].apply_args);
                     }
                     cur = try self.subexpr_step(
                         cur,
                         part,
                         call_args,
-                        base_env,
-                        extra_nodes,
-                        extra_vals,
-                        caller,
-                        &pos,
+                        fr.env,
+                        fr.nodes,
+                        fr.vals,
+                        fr.caller,
+                        &fr.pos,
                     );
                 },
                 .apply_args => |ar| {
                     cur = try self.subexpr_bind_node(
                         cur,
                         self.node_ids(ar),
-                        base_env,
-                        extra_nodes,
-                        extra_vals,
-                        caller,
-                        &pos,
+                        fr.env,
+                        fr.nodes,
+                        fr.vals,
+                        fr.caller,
+                        &fr.pos,
                         false,
                     );
                 },
@@ -4979,6 +5371,10 @@ pub const ModelEnv = struct {
         return cur;
     }
 
+    const SubStart = union(enum) { done: SubRes, sub: SubReq };
+
+    /// Where the selector chain starting at `base` starts, or the selector an operator argument
+    /// there is bound to (resolved first by `resolve_subexpr_apply`).
     fn subexpr_start(
         self: *ModelEnv,
         base: NodeId,
@@ -4987,13 +5383,13 @@ pub const ModelEnv = struct {
         extra_vals: []const ValueId,
         caller: u32,
         pos: *usize,
-    ) Error!SubRes {
+    ) Error!SubStart {
         assert(base != invalid);
         assert(env < self.cells.items.len);
         const e = self.node(base);
         if (e == .ident) {
             if (e.ident.module_alias != invalid) {
-                return self.subexpr_start_alias(
+                return .{ .done = try self.subexpr_start_alias(
                     e.ident.module_alias,
                     e.ident.name,
                     env,
@@ -5002,22 +5398,16 @@ pub const ModelEnv = struct {
                     extra_vals,
                     caller,
                     pos,
-                );
+                ) };
             }
-            if (try self.expand_goal(base, env)) |exp| return .{
-                .node = exp.node,
-                .env = exp.env,
-                .is_statement = exp.def != invalid and self.def_of(exp.def).is_statement,
-            };
-            return self.subexpr_start_def(e.ident.name, env, extra_nodes, extra_vals, caller, pos);
+            if (try self.subexpr_start_exp(base, env)) |st| return st;
+            const nm = e.ident.name;
+            const sr = try self.subexpr_start_def(nm, env, extra_nodes, extra_vals, caller, pos);
+            return .{ .done = sr };
         }
         if (e == .apply) {
-            if (try self.expand_goal(base, env)) |exp| return .{
-                .node = exp.node,
-                .env = exp.env,
-                .is_statement = exp.def != invalid and self.def_of(exp.def).is_statement,
-            };
-            return self.subexpr_start_alias(
+            if (try self.subexpr_start_exp(base, env)) |st| return st;
+            return .{ .done = try self.subexpr_start_alias(
                 e.apply.module_alias,
                 e.apply.op_name,
                 env,
@@ -5026,9 +5416,25 @@ pub const ModelEnv = struct {
                 extra_vals,
                 caller,
                 pos,
-            );
+            ) };
         }
-        return .{ .node = base, .env = env };
+        return .{ .done = .{ .node = base, .env = env } };
+    }
+
+    /// The start of a selector chain at the use `base` of a definition or operator argument, or
+    /// null when `base` expands to nothing.
+    fn subexpr_start_exp(self: *ModelEnv, base: NodeId, env: u32) Error!?SubStart {
+        assert(base != invalid);
+        assert(env < self.cells.items.len);
+        const exp = switch (try self.expand_step(base, env)) {
+            .sub => |q| return .{ .sub = q },
+            .done => |d| d orelse return null,
+        };
+        return .{ .done = .{
+            .node = exp.node,
+            .env = exp.env,
+            .is_statement = exp.def != invalid and self.def_of(exp.def).is_statement,
+        } };
     }
 
     fn subexpr_start_alias(
@@ -5135,41 +5541,54 @@ pub const ModelEnv = struct {
     ) Error!SubRes {
         assert(name != invalid);
         assert(env < self.cells.items.len);
-        const r = try self.resolve_ref(name, invalid, env, &.{});
-        var d: DefId = invalid;
+        const src = arg_src(extra_nodes, extra_vals, caller, pos.*);
+        const start: RmStartDef = .{ .name = name, .env = env, .src = src };
+        const v = (try self.rm_run(.{ .start_def = start })).sub;
+        pos.* = v.pos;
+        return v.sr;
+    }
+
+    /// `subexpr_start_def` step: the body of the definition `name` denotes in `env` (by a `ref`
+    /// frame), its parameters bound from `src` by a `binds` frame.
+    fn rm_start_def(self: *ModelEnv, f: *RmStartDef, ret: ?RmVal) Error!RmAct {
+        assert(f.name != invalid);
+        assert(f.env < self.cells.items.len);
+        const v = ret orelse {
+            const q: RefQuery = .{ .name = f.name, .alias = invalid, .env = f.env };
+            return .{ .call = rm_ref_frame(q, &.{}, invalid) };
+        };
+        if (v == .bound) return .{ .ret = .{ .sub = .{ .sr = .{
+            .node = self.def_of(f.d).body,
+            .env = v.bound.env,
+            .is_statement = self.def_of(f.d).is_statement,
+        }, .pos = v.bound.pos } } };
+        const r = v.res;
         var denv: u32 = invalid;
         switch (r.kind) {
             .local => {
                 const c = self.cells.items[r.cell];
                 if (c.kind == .let_val or c.kind == .op_let or c.kind == .op_def) {
-                    d = c.a;
+                    f.d = c.a;
                     denv = c.b;
                 } else if (c.kind == .thunk) {
-                    return .{ .node = c.a, .env = c.b };
+                    return rm_sub(.{ .node = c.a, .env = c.b }, f.src.pos);
                 }
             },
-            .sym => if (self.res_override_in(r, self.scope_of(env), false)) |ov| {
+            .sym => if (self.res_override_in(r, self.scope_of(f.env), false)) |ov| {
                 if (ov.def != invalid) {
-                    d = ov.def;
+                    f.d = ov.def;
                     denv = self.over_env(ov);
                 }
             } else if (r.sym.kind == .def and self.def_of(r.sym.id).inst_id == invalid) {
-                d = r.sym.id;
+                f.d = r.sym.id;
                 denv = self.scopes.items[r.scope].root;
             },
-            .expr => return .{ .node = r.node, .env = r.env },
+            .expr => return rm_sub(.{ .node = r.node, .env = r.env }, f.src.pos),
             else => {},
         }
-        if (d == invalid or self.def_of(d).body == invalid) return self.undefined_ident(name);
-        var benv = denv;
-        for (self.def_params(d)) |prm| {
-            benv = try self.subexpr_bind_one(benv, prm, extra_nodes, extra_vals, caller, pos);
-        }
-        return .{
-            .node = self.def_of(d).body,
-            .env = benv,
-            .is_statement = self.def_of(d).is_statement,
-        };
+        if (f.d == invalid or self.def_of(f.d).body == invalid) return self.undefined_ident(f.name);
+        const binds: RmBinds = .{ .params = self.def_params(f.d), .env = denv, .src = f.src };
+        return .{ .call = .{ .binds = binds } };
     }
 
     fn subexpr_bind_one(
@@ -5183,22 +5602,13 @@ pub const ModelEnv = struct {
     ) Error!u32 {
         assert(env < self.cells.items.len);
         assert(prm.name != invalid);
-        if (extra_nodes.len > 0) {
-            if (pos.* >= extra_nodes.len) return self.fail(
-                "Subexpression selector missing argument for {s}.",
-                .{self.name_text(prm.name)},
-            );
-            const a = extra_nodes[pos.*];
-            pos.* += 1;
-            return self.bind_arg(env, prm, a, caller);
-        }
-        if (pos.* >= extra_vals.len) return self.fail(
-            "Subexpression selector missing argument for {s}.",
-            .{self.name_text(prm.name)},
-        );
-        const v = extra_vals[pos.*];
-        pos.* += 1;
-        return self.bind_val(env, prm.name, v);
+        var src = arg_src(extra_nodes, extra_vals, caller, pos.*);
+        const arg = try self.src_next(&src, prm.name, 0);
+        pos.* = src.pos;
+        return switch (arg) {
+            .node => |a| self.bind_arg(env, prm, a, caller),
+            .val => |x| self.bind_val(env, prm.name, x),
+        };
     }
 
     fn subexpr_step(
@@ -5521,7 +5931,7 @@ pub const ModelEnv = struct {
 
     fn subexpr_find_name(
         self: *ModelEnv,
-        cur0: SubRes,
+        cur: SubRes,
         nm: StrId,
         call_args: []const NodeId,
         extra_nodes: []const NodeId,
@@ -5529,51 +5939,49 @@ pub const ModelEnv = struct {
         caller: u32,
         pos: *usize,
     ) Error!SubRes {
-        assert(cur0.node != invalid);
+        assert(cur.node != invalid);
         assert(nm != invalid);
-        var cur = cur0;
-        if (self.node(cur.node) == .label and self.node(cur.node).label.name != nm) {
+        const src = arg_src(extra_nodes, extra_vals, caller, pos.*);
+        const find: RmFind = .{ .cur = cur, .nm = nm, .call_args = call_args, .src = src };
+        const v = (try self.rm_run(.{ .find = find })).sub;
+        pos.* = v.pos;
+        return v.sr;
+    }
+
+    /// `subexpr_find_name` step: the LET definition `nm` directly in `cur` (its parameters bound
+    /// by a `binds` frame), or else the label `nm` below it.
+    fn rm_find_name(self: *ModelEnv, f: *RmFind, ret: ?RmVal) Error!RmAct {
+        assert(f.cur.node != invalid);
+        assert(f.nm != invalid);
+        if (ret) |v| return .{ .ret = .{ .sub = .{
+            .sr = .{ .node = f.body, .env = v.bound.env },
+            .pos = v.bound.pos,
+        } } };
+        var cur = f.cur;
+        if (self.node(cur.node) == .label and self.node(cur.node).label.name != f.nm) {
             cur.node = self.node(cur.node).label.body;
         }
-        if (self.node(cur.node) != .let_in) {
-            return self.subexpr_search_label(
-                cur,
-                nm,
-                call_args,
-                extra_nodes,
-                extra_vals,
-                caller,
-                pos,
-            );
-        }
-        const l = self.node(cur.node).let_in;
-        const lenv = try self.bind_let(l.defs, l.insts, cur.env);
-        for (AstStore.get_slice(DefId, &self.store.def_ids, l.defs)) |d| {
-            const def = self.def_of(d);
-            if (def.name != nm or def.inst_id != invalid) continue;
-            var benv = lenv;
-            for (self.def_params(d), 0..) |prm, k| {
-                if (call_args.len == 0) {
-                    benv = try self.subexpr_bind_one(
-                        benv,
-                        prm,
-                        extra_nodes,
-                        extra_vals,
-                        caller,
-                        pos,
-                    );
-                    continue;
+        if (self.node(cur.node) == .let_in) {
+            const l = self.node(cur.node).let_in;
+            const lenv = try self.bind_let(l.defs, l.insts, cur.env);
+            for (AstStore.get_slice(DefId, &self.store.def_ids, l.defs)) |d| {
+                const def = self.def_of(d);
+                if (def.name != f.nm or def.inst_id != invalid) continue;
+                f.body = def.body;
+                var src = f.src;
+                if (f.call_args.len > 0) {
+                    src.nodes = f.call_args;
+                    src.vals = &.{};
+                    src.strict = f.nm;
                 }
-                if (k >= call_args.len) return self.fail(
-                    "Subexpression operator {s} argument count mismatch.",
-                    .{self.name_text(nm)},
-                );
-                benv = try self.bind_arg(benv, prm, call_args[k], caller);
+                const binds: RmBinds = .{ .params = self.def_params(d), .env = lenv, .src = src };
+                return .{ .call = .{ .binds = binds } };
             }
-            return .{ .node = def.body, .env = benv };
+            cur = .{ .node = l.body, .env = lenv };
         }
-        cur = .{ .node = l.body, .env = lenv };
-        return self.subexpr_search_label(cur, nm, call_args, extra_nodes, extra_vals, caller, pos);
+        var src = f.src;
+        const sr = try self.subexpr_search_label(cur, f.nm, f.call_args, &src);
+        return .{ .ret = .{ .sub = .{ .sr = sr, .pos = src.pos } } };
     }
 
     fn subexpr_push_children(
@@ -5598,10 +6006,7 @@ pub const ModelEnv = struct {
         cur: SubRes,
         nm: StrId,
         call_args: []const NodeId,
-        extra_nodes: []const NodeId,
-        extra_vals: []const ValueId,
-        caller: u32,
-        pos: *usize,
+        src: *ArgSrc,
     ) Error!SubRes {
         assert(cur.node != invalid);
         assert(nm != invalid);
@@ -5631,23 +6036,18 @@ pub const ModelEnv = struct {
             }
             var benv = item.env;
             for (self.str_ids(lb.params), 0..) |pnm, k| {
-                const prm: ast.Param = .{ .name = pnm, .arity = 0 };
-                if (call_args.len == 0) {
-                    benv = try self.subexpr_bind_one(
-                        benv,
-                        prm,
-                        extra_nodes,
-                        extra_vals,
-                        caller,
-                        pos,
-                    );
-                    continue;
-                }
-                if (k >= call_args.len) return self.fail(
+                if (call_args.len > 0 and k >= call_args.len) return self.fail(
                     "Label {s} argument count mismatch.",
                     .{self.name_text(nm)},
                 );
-                benv = try self.bind_value_arg(benv, pnm, call_args[k], caller);
+                const arg: ArgRef = if (call_args.len > 0)
+                    .{ .node = call_args[k] }
+                else
+                    try self.src_next(src, pnm, @intCast(k));
+                benv = switch (arg) {
+                    .node => |a| try self.bind_value_arg(benv, pnm, a, src.caller),
+                    .val => |x| try self.bind_val(benv, pnm, x),
+                };
             }
             return .{ .node = lb.body, .env = benv };
         }
@@ -8666,13 +9066,6 @@ pub const ModelEnv = struct {
         prune: value.IntPrune = .{},
     };
 
-    const CellAtomKind = enum(u8) { card_cmp, val_cmp, in_set, not_in_set, subseteq };
-    const CellAtom = struct {
-        kind: CellAtomKind,
-        op: ast.OpKind = .eq,
-        rhs: ValueId = none,
-    };
-
     pub fn eval_const_simple(self: *ModelEnv, root: NodeId, env: u32) ?ValueId {
         assert(root != invalid);
         assert(env < self.cells.items.len);
@@ -8714,7 +9107,8 @@ pub const ModelEnv = struct {
                 },
                 .op => |o| {
                     const args = self.node_ids(o.args);
-                    if (!self.step_const_op(o.kind, args, &work, &wsp, &vals, &vsp)) return null;
+                    const stepped = self.step_const_op(o.kind, args, &work, &wsp, &vals, &vsp);
+                    if (!(stepped catch return null)) return null;
                 },
                 else => return null,
             }
@@ -8764,7 +9158,7 @@ pub const ModelEnv = struct {
         wsp: *usize,
         vals: []ValueId,
         vsp: *usize,
-    ) bool {
+    ) Error!bool {
         assert(wsp.* > 0);
         assert(vsp.* <= vals.len);
         const top_w = &work[wsp.* - 1];
@@ -8788,7 +9182,7 @@ pub const ModelEnv = struct {
             if (vsp.* < 1 or self.pool.tag(vals[vsp.* - 1]) != .int_v) return false;
             const x = -self.pool.int_of(vals[vsp.* - 1]);
             if (x < value.tlc_int_min or x > value.tlc_int_max) return false;
-            vals[vsp.* - 1] = self.pool.mk_int(x) catch return false;
+            vals[vsp.* - 1] = try self.pool.mk_int(x);
             return true;
         }
         if (vsp.* < 2) return false;
@@ -8799,7 +9193,7 @@ pub const ModelEnv = struct {
         const ai = self.pool.int_of(a);
         const bi = self.pool.int_of(b);
         const out = switch (kind) {
-            .dot_dot => self.pool.mk_interval(ai, bi) catch return false,
+            .dot_dot => try self.pool.mk_interval(ai, bi),
             .add, .sub, .mul => blk: {
                 const r: i128 = switch (kind) {
                     .add => @as(i128, ai) + bi,
@@ -8808,7 +9202,7 @@ pub const ModelEnv = struct {
                     else => unreachable,
                 };
                 if (r < value.tlc_int_min or r > value.tlc_int_max) return false;
-                break :blk self.pool.mk_int(@intCast(r)) catch return false;
+                break :blk try self.pool.mk_int(@intCast(r));
             },
             else => return false,
         };
@@ -8817,7 +9211,7 @@ pub const ModelEnv = struct {
         return true;
     }
 
-    fn is_ident(self: *const ModelEnv, n: NodeId, target: StrId) bool {
+    pub fn is_ident(self: *const ModelEnv, n: NodeId, target: StrId) bool {
         assert(n != invalid);
         assert(target != invalid);
         return switch (self.node(n)) {
@@ -8826,7 +9220,7 @@ pub const ModelEnv = struct {
         };
     }
 
-    fn is_fcn_at(self: *const ModelEnv, n: NodeId, f_name: StrId, arg_name: StrId) bool {
+    pub fn is_fcn_at(self: *const ModelEnv, n: NodeId, f_name: StrId, arg_name: StrId) bool {
         assert(n != invalid);
         assert(f_name != invalid);
         const fa = switch (self.node(n)) {
@@ -8838,7 +9232,7 @@ pub const ModelEnv = struct {
         return self.is_ident(fa.fcn, f_name) and self.is_ident(args[0], arg_name);
     }
 
-    fn flatten_conjs(self: *const ModelEnv, root: NodeId, out: *[32]NodeId) usize {
+    pub fn flatten_conjs(self: *const ModelEnv, root: NodeId, out: *[32]NodeId) usize {
         assert(root != invalid);
         assert(out.len == 32);
         var stack: [32]NodeId = undefined;
@@ -8886,7 +9280,7 @@ pub const ModelEnv = struct {
         if (n_conjs == 0) return plan;
         if (tag == .fcn_set) {
             const e = self.pool.get(s);
-            const ov = try self.match_per_cell_filter(e.a, e.b, f_name, conjs[0], env);
+            const ov = try eval_cold.match_per_cell_filter(self, e.a, e.b, f_name, conjs[0], env);
             if (ov != none) {
                 plan.range_override = ov;
                 return plan;
@@ -8896,13 +9290,13 @@ pub const ModelEnv = struct {
         const sum_safe = @as(i128, shape.n) * @max(@abs(shape.lo), @abs(shape.hi)) <=
             value.tlc_int_max;
         for (conjs[0..n_conjs]) |cj| {
-            const m = self.match_mono_conjunct(shape.n, f_name, cj, env);
+            const m = try eval_cold.match_mono_conjunct(self, shape.n, f_name, cj, env);
             if (m != .none) {
                 if (plan.prune.mono == .none) plan.prune.mono = m;
                 continue;
             }
             if (sum_safe) {
-                if (self.match_sum_conjunct(shape.n, f_name, cj, env)) |sb| {
+                if (try eval_cold.match_sum_conjunct(self, shape.n, f_name, cj, env)) |sb| {
                     plan.prune.has_sum = true;
                     plan.prune.sum_lo = @max(plan.prune.sum_lo, sb.lo);
                     plan.prune.sum_hi = @min(plan.prune.sum_hi, sb.hi);
@@ -8955,291 +9349,6 @@ pub const ModelEnv = struct {
         return null;
     }
 
-    fn match_per_cell_filter(
-        self: *ModelEnv,
-        dom: ValueId,
-        rng: ValueId,
-        f_name: StrId,
-        conj: NodeId,
-        env: u32,
-    ) Error!ValueId {
-        assert(dom != none and rng != none);
-        assert(conj != invalid);
-        const q = switch (self.node(conj)) {
-            .quant => |qu| qu,
-            else => return none,
-        };
-        if (!q.is_forall or q.bounds.len != 1) return none;
-        const b = self.bound_at(q.bounds.start);
-        if (b.is_tuple or b.names.len != 1 or b.set_node == invalid) return none;
-        const x_name = self.str_ids(b.names)[0];
-        if (x_name == f_name) return none;
-        const d_val = self.eval_const_simple(b.set_node, env) orelse return none;
-        if (!self.pool.is_set(d_val)) return none;
-        const same = self.pool.value_eq(d_val, dom) catch return none;
-        if (!same) return none;
-        const rng_sz = self.pool.known_size(rng);
-        if (rng_sz <= 0 or rng_sz > 65536) return none;
-        var atoms: [8]CellAtom = undefined;
-        const n_atoms = self.extract_cell_atoms(q.body, f_name, x_name, env, &atoms) orelse {
-            return none;
-        };
-        if (n_atoms == 0) return none;
-        const r_enum = try self.pool.elems(rng);
-        const m = self.pool.get(r_enum).n;
-        var kept: std.ArrayList(ValueId) = .empty;
-        defer kept.deinit(self.gpa);
-        var j: u32 = 0;
-        while (j < m) : (j += 1) {
-            const v = self.pool.kid(r_enum, j);
-            const ok = self.eval_cell_atoms(atoms[0..n_atoms], v) orelse return none;
-            if (ok) try kept.append(self.gpa, v);
-        }
-        return try self.pool.mk_set_sorted(.scratch, kept.items);
-    }
-
-    fn extract_cell_atoms(
-        self: *ModelEnv,
-        body: NodeId,
-        f_name: StrId,
-        x_name: StrId,
-        env: u32,
-        out: *[8]CellAtom,
-    ) ?usize {
-        assert(body != invalid);
-        assert(f_name != x_name);
-        var conjs: [32]NodeId = undefined;
-        const nc = self.flatten_conjs(body, &conjs);
-        if (nc == 0 or nc > out.len) return null;
-        for (conjs[0..nc], 0..) |cj, i| {
-            out[i] = self.match_cell_atom(cj, f_name, x_name, env) orelse return null;
-        }
-        return nc;
-    }
-
-    fn match_cell_atom(
-        self: *ModelEnv,
-        n: NodeId,
-        f_name: StrId,
-        x_name: StrId,
-        env: u32,
-    ) ?CellAtom {
-        assert(n != invalid);
-        assert(f_name != x_name);
-        const o = switch (self.node(n)) {
-            .op => |op| op,
-            else => return null,
-        };
-        const args = self.node_ids(o.args);
-        if (args.len != 2) return null;
-        switch (o.kind) {
-            .in_set, .not_in_set, .subseteq => {
-                if (!self.is_fcn_at(args[0], f_name, x_name)) return null;
-                const s = self.eval_const_simple(args[1], env) orelse return null;
-                if (!self.pool.is_set(s) or self.pool.tag(s) == .filter_set) return null;
-                const k: CellAtomKind = switch (o.kind) {
-                    .in_set => .in_set,
-                    .not_in_set => .not_in_set,
-                    else => .subseteq,
-                };
-                return .{ .kind = k, .rhs = s };
-            },
-            .eq, .ne, .lt, .le, .gt, .ge => {
-                if (self.is_card_of_fcn(args[0], f_name, x_name, env)) {
-                    const rv = self.eval_const_simple(args[1], env) orelse return null;
-                    if (self.pool.tag(rv) != .int_v) return null;
-                    return .{ .kind = .card_cmp, .op = o.kind, .rhs = rv };
-                }
-                if (self.is_card_of_fcn(args[1], f_name, x_name, env)) {
-                    const lv = self.eval_const_simple(args[0], env) orelse return null;
-                    if (self.pool.tag(lv) != .int_v) return null;
-                    return .{ .kind = .card_cmp, .op = flip_cmp(o.kind), .rhs = lv };
-                }
-                if (self.is_fcn_at(args[0], f_name, x_name)) {
-                    const rv = self.eval_const_simple(args[1], env) orelse return null;
-                    return .{ .kind = .val_cmp, .op = o.kind, .rhs = rv };
-                }
-                if (self.is_fcn_at(args[1], f_name, x_name)) {
-                    const lv = self.eval_const_simple(args[0], env) orelse return null;
-                    return .{ .kind = .val_cmp, .op = flip_cmp(o.kind), .rhs = lv };
-                }
-                return null;
-            },
-            else => return null,
-        }
-    }
-
-    fn is_card_of_fcn(
-        self: *ModelEnv,
-        n: NodeId,
-        f_name: StrId,
-        x_name: StrId,
-        env: u32,
-    ) bool {
-        assert(n != invalid);
-        assert(f_name != x_name);
-        const ap = switch (self.node(n)) {
-            .apply => |a| a,
-            else => return false,
-        };
-        const args = self.node_ids(ap.args);
-        if (args.len != 1 or !self.is_fcn_at(args[0], f_name, x_name)) return false;
-        const res = self.resolve_ref(ap.op_name, ap.module_alias, env, args) catch return false;
-        return res.kind == .builtin and stdlib.table[res.builtin].info.id == .cardinality;
-    }
-
-    fn flip_cmp(op: ast.OpKind) ast.OpKind {
-        assert(op == .eq or op == .ne or op == .lt or op == .le or op == .gt or op == .ge);
-        assert(op != .add);
-        return switch (op) {
-            .lt => .gt,
-            .le => .ge,
-            .gt => .lt,
-            .ge => .le,
-            else => op,
-        };
-    }
-
-    fn eval_cell_atoms(self: *ModelEnv, atoms: []const CellAtom, v: ValueId) ?bool {
-        assert(atoms.len > 0);
-        assert(v != none);
-        const err_len = self.pool.err_msg.items.len;
-        defer self.pool.restore_err_len(err_len);
-        for (atoms) |a| {
-            const ok = switch (a.kind) {
-                .card_cmp => blk: {
-                    if (!self.pool.is_set(v)) return null;
-                    const sz = self.pool.known_size(v);
-                    if (sz < 0) return null;
-                    const rhs = self.pool.int_of(a.rhs);
-                    break :blk cmp_order(std.math.order(sz, rhs), a.op);
-                },
-                .val_cmp => blk: {
-                    if (a.op == .eq or a.op == .ne) {
-                        const eq = self.pool.value_eq(v, a.rhs) catch return null;
-                        break :blk if (a.op == .eq) eq else !eq;
-                    }
-                    if (self.pool.tag(v) != .int_v or self.pool.tag(a.rhs) != .int_v) return null;
-                    const ord = std.math.order(self.pool.int_of(v), self.pool.int_of(a.rhs));
-                    break :blk cmp_order(ord, a.op);
-                },
-                .in_set => self.pool.contains(a.rhs, v) catch return null,
-                .not_in_set => !(self.pool.contains(a.rhs, v) catch return null),
-                .subseteq => blk: {
-                    const res = stdlib.subseteq(&self.pool, v, a.rhs) catch return null;
-                    break :blk self.pool.bool_of(res);
-                },
-            };
-            if (!ok) return false;
-        }
-        return true;
-    }
-
-    fn cmp_order(ord: std.math.Order, op: ast.OpKind) bool {
-        assert(op == .eq or op == .ne or op == .lt or op == .le or op == .gt or op == .ge);
-        assert(ord == .lt or ord == .eq or ord == .gt);
-        return switch (op) {
-            .eq => ord == .eq,
-            .ne => ord != .eq,
-            .lt => ord == .lt,
-            .le => ord != .gt,
-            .gt => ord == .gt,
-            .ge => ord != .lt,
-            else => unreachable,
-        };
-    }
-
-    fn is_interval_1_to(self: *ModelEnv, n: NodeId, target: i64, env: u32) bool {
-        assert(n != invalid);
-        assert(target >= 1);
-        const v = self.eval_const_simple(n, env) orelse return false;
-        if (self.pool.tag(v) == .interval) {
-            return self.pool.get(v).i == 1 and self.pool.interval_hi(v) == target;
-        }
-        if (self.pool.is_sorted_set(v) and self.pool.get(v).n == @as(u32, @intCast(target))) {
-            return self.pool.is_one_to_n(self.pool.set_kids_slice(v));
-        }
-        return false;
-    }
-
-    fn is_name_plus_one(self: *ModelEnv, n: NodeId, name: StrId, env: u32) bool {
-        assert(n != invalid);
-        assert(name != invalid);
-        const o = switch (self.node(n)) {
-            .op => |op| op,
-            else => return false,
-        };
-        if (o.kind != .add) return false;
-        const args = self.node_ids(o.args);
-        if (args.len != 2) return false;
-        if (self.is_ident(args[0], name)) {
-            const r = self.eval_const_simple(args[1], env) orelse return false;
-            return self.pool.tag(r) == .int_v and self.pool.int_of(r) == 1;
-        }
-        if (self.is_ident(args[1], name)) {
-            const l = self.eval_const_simple(args[0], env) orelse return false;
-            return self.pool.tag(l) == .int_v and self.pool.int_of(l) == 1;
-        }
-        return false;
-    }
-
-    fn match_mono_conjunct(
-        self: *ModelEnv,
-        p_len: u32,
-        f_name: StrId,
-        conj: NodeId,
-        env: u32,
-    ) value.MonoKind {
-        assert(p_len >= 2);
-        assert(conj != invalid);
-        const q1 = switch (self.node(conj)) {
-            .quant => |q| q,
-            else => return .none,
-        };
-        if (!q1.is_forall or q1.bounds.len != 1) return .none;
-        const b1 = self.bound_at(q1.bounds.start);
-        if (b1.is_tuple or b1.set_node == invalid) return .none;
-        if (b1.names.len == 2) return self.match_mono_pair_quant(p_len, f_name, b1, q1.body, env);
-        if (b1.names.len != 1) return .none;
-        const i_name = self.str_ids(b1.names)[0];
-        if (i_name == f_name) return .none;
-        // Form 1: \A i \in 1..P : \A j \in (i+1)..P : f[i] op f[j]
-        if (self.is_interval_1_to(b1.set_node, p_len, env)) {
-            const q2 = switch (self.node(q1.body)) {
-                .quant => |q| q,
-                else => return .none,
-            };
-            if (!q2.is_forall or q2.bounds.len != 1) return .none;
-            const b2 = self.bound_at(q2.bounds.start);
-            if (b2.is_tuple or b2.names.len != 1 or b2.set_node == invalid) return .none;
-            const j_name = self.str_ids(b2.names)[0];
-            if (j_name == f_name or j_name == i_name) return .none;
-            const d2 = switch (self.node(b2.set_node)) {
-                .op => |o| o,
-                else => return .none,
-            };
-            if (d2.kind != .dot_dot) return .none;
-            const d2a = self.node_ids(d2.args);
-            if (d2a.len != 2 or !self.is_name_plus_one(d2a[0], i_name, env)) return .none;
-            const hi_v = self.eval_const_simple(d2a[1], env) orelse return .none;
-            if (self.pool.tag(hi_v) != .int_v or self.pool.int_of(hi_v) != p_len) return .none;
-            return self.match_order_cmp(q2.body, f_name, i_name, j_name);
-        }
-        // Form 2: \A i \in 1..(P-1) : f[i] op f[i+1]
-        if (self.is_interval_1_to(b1.set_node, p_len - 1, env)) {
-            const o = switch (self.node(q1.body)) {
-                .op => |op| op,
-                else => return .none,
-            };
-            const args = self.node_ids(o.args);
-            if (args.len != 2) return .none;
-            const lhs_i = self.is_fcn_at(args[0], f_name, i_name);
-            const rhs_next = self.is_fcn_at_plus_one(args[1], f_name, i_name, env);
-            if (lhs_i and rhs_next) return op_to_mono(o.kind);
-        }
-        return .none;
-    }
-
     fn filter_prefers_stream(self: *const ModelEnv, pred: NodeId) bool {
         assert(pred != invalid);
         assert(self.store.nodes.items.len > 0);
@@ -9249,332 +9358,6 @@ pub const ModelEnv = struct {
             if (self.node(cj) == .quant and self.node(cj).quant.is_forall) return true;
         }
         return false;
-    }
-
-    fn is_interval_1_to_len_or(
-        self: *ModelEnv,
-        n: NodeId,
-        target: i64,
-        f_name: StrId,
-        env: u32,
-    ) bool {
-        assert(n != invalid and target >= 1);
-        if (self.is_interval_1_to(n, target, env)) return true;
-        const o = switch (self.node(n)) {
-            .op => |op| op,
-            else => return false,
-        };
-        if (o.kind != .dot_dot) return false;
-        const args = self.node_ids(o.args);
-        if (args.len != 2) return false;
-        const lo_v = self.eval_const_simple(args[0], env) orelse return false;
-        if (self.pool.tag(lo_v) != .int_v or self.pool.int_of(lo_v) != 1) return false;
-        const ap = switch (self.node(args[1])) {
-            .apply => |a| a,
-            else => return false,
-        };
-        const a_args = self.node_ids(ap.args);
-        if (a_args.len != 1 or !self.is_ident(a_args[0], f_name)) return false;
-        const res = self.resolve_ref(ap.op_name, ap.module_alias, env, a_args) catch return false;
-        return res.kind == .builtin and stdlib.table[res.builtin].info.id == .len;
-    }
-
-    /// Form 3: \A i, j \in 1..Len(f) : (i < j) => (f[i] op f[j]).
-    fn match_mono_pair_quant(
-        self: *ModelEnv,
-        p_len: u32,
-        f_name: StrId,
-        b1: ast.Bound,
-        body: NodeId,
-        env: u32,
-    ) value.MonoKind {
-        assert(p_len >= 2 and b1.names.len == 2);
-        const nms = self.str_ids(b1.names);
-        const i_name = nms[0];
-        const j_name = nms[1];
-        if (i_name == f_name or j_name == f_name or i_name == j_name) return .none;
-        if (!self.is_interval_1_to_len_or(b1.set_node, p_len, f_name, env)) return .none;
-        const imp = switch (self.node(body)) {
-            .op => |op| op,
-            else => return .none,
-        };
-        if (imp.kind != .imp) return .none;
-        const iargs = self.node_ids(imp.args);
-        if (iargs.len != 2) return .none;
-        const ante = switch (self.node(iargs[0])) {
-            .op => |op| op,
-            else => return .none,
-        };
-        const aargs = self.node_ids(ante.args);
-        if (aargs.len != 2) return .none;
-        const fwd = (ante.kind == .lt and self.is_ident(aargs[0], i_name) and
-            self.is_ident(aargs[1], j_name)) or
-            (ante.kind == .gt and self.is_ident(aargs[0], j_name) and
-                self.is_ident(aargs[1], i_name));
-        if (fwd) return self.match_order_cmp(iargs[1], f_name, i_name, j_name);
-        const rev = (ante.kind == .lt and self.is_ident(aargs[0], j_name) and
-            self.is_ident(aargs[1], i_name)) or
-            (ante.kind == .gt and self.is_ident(aargs[0], i_name) and
-                self.is_ident(aargs[1], j_name));
-        if (rev) return self.match_order_cmp(iargs[1], f_name, j_name, i_name);
-        return .none;
-    }
-
-    fn is_fcn_at_plus_one(
-        self: *ModelEnv,
-        n: NodeId,
-        f_name: StrId,
-        i_name: StrId,
-        env: u32,
-    ) bool {
-        assert(n != invalid);
-        assert(f_name != i_name);
-        const fa = switch (self.node(n)) {
-            .fcn_apply => |a| a,
-            else => return false,
-        };
-        const args = self.node_ids(fa.args);
-        if (args.len != 1 or !self.is_ident(fa.fcn, f_name)) return false;
-        return self.is_name_plus_one(args[0], i_name, env);
-    }
-
-    fn match_order_cmp(
-        self: *const ModelEnv,
-        n: NodeId,
-        f_name: StrId,
-        i_name: StrId,
-        j_name: StrId,
-    ) value.MonoKind {
-        assert(n != invalid);
-        assert(i_name != j_name);
-        const o = switch (self.node(n)) {
-            .op => |op| op,
-            else => return .none,
-        };
-        const args = self.node_ids(o.args);
-        if (args.len != 2) return .none;
-        if (self.is_fcn_at(args[0], f_name, i_name) and self.is_fcn_at(args[1], f_name, j_name)) {
-            return op_to_mono(o.kind);
-        }
-        if (self.is_fcn_at(args[0], f_name, j_name) and self.is_fcn_at(args[1], f_name, i_name)) {
-            return op_to_mono(flip_cmp(o.kind));
-        }
-        return .none;
-    }
-
-    fn op_to_mono(kind: ast.OpKind) value.MonoKind {
-        assert(kind != .add);
-        assert(kind != .sub);
-        return switch (kind) {
-            .le => .le,
-            .lt => .lt,
-            .ge => .ge,
-            .gt => .gt,
-            else => .none,
-        };
-    }
-
-    fn match_sum_conjunct(
-        self: *ModelEnv,
-        p_len: u32,
-        f_name: StrId,
-        conj: NodeId,
-        env: u32,
-    ) ?struct { lo: i64, hi: i64 } {
-        assert(p_len >= 2 and p_len <= 64);
-        assert(conj != invalid);
-        const o = switch (self.node(conj)) {
-            .op => |op| op,
-            else => return null,
-        };
-        switch (o.kind) {
-            .eq, .le, .lt, .ge, .gt => {},
-            else => return null,
-        }
-        const args = self.node_ids(o.args);
-        if (args.len != 2) return null;
-        var op = o.kind;
-        var target_node = args[1];
-        if (!self.is_certified_sum_expr(args[0], p_len, f_name, env)) {
-            if (!self.is_certified_sum_expr(args[1], p_len, f_name, env)) return null;
-            op = flip_cmp(o.kind);
-            target_node = args[0];
-        }
-        const tv = self.eval_const_simple(target_node, env) orelse return null;
-        if (self.pool.tag(tv) != .int_v) return null;
-        const target = self.pool.int_of(tv);
-        return switch (op) {
-            .eq => .{ .lo = target, .hi = target },
-            .le => .{ .lo = std.math.minInt(i64), .hi = target },
-            .lt => .{ .lo = std.math.minInt(i64), .hi = target - 1 },
-            .ge => .{ .lo = target, .hi = std.math.maxInt(i64) },
-            .gt => .{ .lo = target + 1, .hi = std.math.maxInt(i64) },
-            else => unreachable,
-        };
-    }
-
-    fn is_certified_sum_expr(
-        self: *ModelEnv,
-        n: NodeId,
-        p_len: u32,
-        f_name: StrId,
-        env: u32,
-    ) bool {
-        assert(p_len >= 2 and p_len <= 64);
-        assert(n != invalid);
-        if (self.is_explicit_sum(n, p_len, f_name, env)) return true;
-        const ap = switch (self.node(n)) {
-            .apply => |a| a,
-            else => return false,
-        };
-        const args = self.node_ids(ap.args);
-        if (args.len != 2 or !self.is_ident(args[0], f_name)) return false;
-        if (!self.is_interval_1_to(args[1], p_len, env)) return false;
-        const res = self.resolve_ref(ap.op_name, ap.module_alias, env, args) catch return false;
-        if (res.kind != .sym or res.sym.kind != .def) return false;
-        if (self.def_over.contains(res.sym.id)) return false;
-        return self.is_standard_sum_def(res.sym.id);
-    }
-
-    fn is_explicit_sum(
-        self: *ModelEnv,
-        root: NodeId,
-        p_len: u32,
-        f_name: StrId,
-        env: u32,
-    ) bool {
-        assert(p_len >= 2 and p_len <= 64);
-        assert(root != invalid);
-        var stack: [64]NodeId = undefined;
-        var sp: usize = 1;
-        stack[0] = root;
-        var seen: u64 = 0;
-        var count: u32 = 0;
-        while (sp > 0) {
-            sp -= 1;
-            const cur = stack[sp];
-            const e = self.node(cur);
-            if (e == .op and e.op.kind == .add) {
-                const args = self.node_ids(e.op.args);
-                if (args.len != 2 or sp + 2 > stack.len) return false;
-                stack[sp] = args[0];
-                stack[sp + 1] = args[1];
-                sp += 2;
-                continue;
-            }
-            const fa = switch (e) {
-                .fcn_apply => |a| a,
-                else => return false,
-            };
-            const args = self.node_ids(fa.args);
-            if (args.len != 1 or !self.is_ident(fa.fcn, f_name)) return false;
-            const kv = self.eval_const_simple(args[0], env) orelse return false;
-            if (self.pool.tag(kv) != .int_v) return false;
-            const k = self.pool.int_of(kv);
-            if (k < 1 or k > p_len) return false;
-            const bit = @as(u64, 1) << @intCast(k - 1);
-            if ((seen & bit) != 0) return false;
-            seen |= bit;
-            count += 1;
-        }
-        const full: u64 = if (p_len == 64)
-            std.math.maxInt(u64)
-        else
-            (@as(u64, 1) << @intCast(p_len)) - 1;
-        return count == p_len and seen == full;
-    }
-
-    /// Certifies standard set-sum recursion:
-    /// `Op(f, S) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN f[x] + Op(f, S \ {x})`.
-    fn is_standard_sum_def(self: *const ModelEnv, did: DefId) bool {
-        assert(did < self.store.defs.items.len);
-        const def = self.def_of(did);
-        const prms = self.def_params(did);
-        assert(def.body != invalid);
-        if (prms.len != 2 or prms[0].arity != 0 or prms[1].arity != 0) return false;
-        const f_prm = prms[0].name;
-        const s_prm = prms[1].name;
-        const ie = switch (self.node(def.body)) {
-            .if_expr => |i| i,
-            else => return false,
-        };
-        if (!self.is_eq_empty_set(ie.cond, s_prm)) return false;
-        if (self.node(ie.then_br) != .int_lit or self.node(ie.then_br).int_lit != 0) return false;
-        const lt = switch (self.node(ie.else_br)) {
-            .let_in => |l| l,
-            else => return false,
-        };
-        if (lt.insts.len != 0 or lt.defs.len != 1) return false;
-        const ld = self.def_of(AstStore.get_slice(DefId, &self.store.def_ids, lt.defs)[0]);
-        if (ld.params.len != 0) return false;
-        const ch = switch (self.node(ld.body)) {
-            .choose => |c| c,
-            else => return false,
-        };
-        if (ch.bound.is_tuple or ch.bound.set_node == invalid) return false;
-        if (!self.is_ident(ch.bound.set_node, s_prm)) return false;
-        if (self.node(ch.body) != .bool_lit or !self.node(ch.body).bool_lit) return false;
-        const add = switch (self.node(lt.body)) {
-            .op => |o| o,
-            else => return false,
-        };
-        if (add.kind != .add) return false;
-        const aargs = self.node_ids(add.args);
-        if (aargs.len != 2) return false;
-        const a0_fx = self.is_fcn_at(aargs[0], f_prm, ld.name);
-        const a1_fx = self.is_fcn_at(aargs[1], f_prm, ld.name);
-        const rec_arg = if (a0_fx) aargs[1] else if (a1_fx) aargs[0] else return false;
-        return self.is_sum_rec_call(rec_arg, def.name, f_prm, s_prm, ld.name);
-    }
-
-    fn is_eq_empty_set(self: *const ModelEnv, n: NodeId, s_name: StrId) bool {
-        assert(n != invalid);
-        assert(s_name != invalid);
-        const o = switch (self.node(n)) {
-            .op => |op| op,
-            else => return false,
-        };
-        if (o.kind != .eq) return false;
-        const args = self.node_ids(o.args);
-        if (args.len != 2) return false;
-        const is_empty_0 = self.node(args[0]) == .op and
-            self.node(args[0]).op.kind == .set_enum and self.node(args[0]).op.args.len == 0;
-        const is_empty_1 = self.node(args[1]) == .op and
-            self.node(args[1]).op.kind == .set_enum and self.node(args[1]).op.args.len == 0;
-        return (self.is_ident(args[0], s_name) and is_empty_1) or
-            (self.is_ident(args[1], s_name) and is_empty_0);
-    }
-
-    fn is_sum_rec_call(
-        self: *const ModelEnv,
-        n: NodeId,
-        op_name: StrId,
-        f_prm: StrId,
-        s_prm: StrId,
-        x_name: StrId,
-    ) bool {
-        assert(n != invalid);
-        assert(op_name != invalid);
-        const ap = switch (self.node(n)) {
-            .apply => |a| a,
-            else => return false,
-        };
-        if (ap.module_alias != invalid or ap.op_name != op_name) return false;
-        const args = self.node_ids(ap.args);
-        if (args.len != 2 or !self.is_ident(args[0], f_prm)) return false;
-        const diff = switch (self.node(args[1])) {
-            .op => |o| o,
-            else => return false,
-        };
-        if (diff.kind != .set_diff) return false;
-        const dargs = self.node_ids(diff.args);
-        if (dargs.len != 2 or !self.is_ident(dargs[0], s_prm)) return false;
-        const sing = switch (self.node(dargs[1])) {
-            .op => |o| o,
-            else => return false,
-        };
-        if (sing.kind != .set_enum or sing.args.len != 1) return false;
-        return self.is_ident(self.node_ids(sing.args)[0], x_name);
     }
 
     fn ev_quant(
@@ -11248,25 +11031,58 @@ pub const ModelEnv = struct {
         try self.push_eval(b.set_node, env, false);
     }
 
+    /// A use of an operator argument bound to a subexpression selector: `node` in `env`, with the
+    /// use's `args` (evaluated in `caller`); its expansion is named `name`.
+    const SubReq = struct {
+        node: NodeId,
+        env: u32,
+        args: []const NodeId,
+        caller: u32,
+        name: StrId,
+    };
+    const ExpandStep = union(enum) { done: ?Expansion, sub: SubReq };
+
     /// A use of a definition, LET definition, operator argument or substitution, expanded to its
     /// body (TLC enumerates inside definitions), or null for builtins and plain values.
     pub fn expand_goal(self: *ModelEnv, n: NodeId, env: u32) Error!?Expansion {
         assert(n != invalid);
-        const ref = ident_or_apply_ref(self.node(n)) orelse return null;
+        assert(env < self.cells.items.len);
+        const q = switch (try self.expand_step(n, env)) {
+            .done => |exp| return exp,
+            .sub => |q| q,
+        };
+        const sr = try self.resolve_subexpr_apply(q.node, q.env, q.args, &.{}, q.caller);
+        return .{ .node = sr.node, .env = sr.env, .name = q.name, .def = invalid };
+    }
+
+    /// `expand_goal`, except that an operator argument bound to a subexpression selector comes
+    /// back as that selector, still to resolve.
+    fn expand_step(self: *ModelEnv, n: NodeId, env: u32) Error!ExpandStep {
+        assert(n != invalid);
+        const ref = ident_or_apply_ref(self.node(n)) orelse return .{ .done = null };
         const all = self.node_ids(ref.args);
         const res = try self.resolve_ref(ref.name, ref.alias, env, all);
         assert(res.skip <= all.len);
         const args = all[res.skip..];
+        const name = ref.name;
         switch (res.kind) {
-            .sym => return self.expand_def_res(ref.name, ref.alias, res, args, env),
+            .sym => return .{ .done = try self.expand_def_res(name, ref.alias, res, args, env) },
             .expr => if (args.len == 0) {
-                return .{ .node = res.node, .env = res.env, .name = ref.name, .def = invalid };
+                return .{ .done = .{
+                    .node = res.node,
+                    .env = res.env,
+                    .name = name,
+                    .def = invalid,
+                } };
             },
-            .lambda => return self.expand_lambda(res.node, res.env, args, env, ref.name),
-            .local => return self.expand_local(res.cell, args, env, ref.name),
+            .lambda => {
+                const exp = try self.expand_lambda(res.node, res.env, args, env, name);
+                return .{ .done = exp };
+            },
+            .local => return self.expand_local(res.cell, args, env, name),
             else => {},
         }
-        return null;
+        return .{ .done = null };
     }
 
     fn expand_local(
@@ -11275,29 +11091,34 @@ pub const ModelEnv = struct {
         args: []const NodeId,
         env: u32,
         name: StrId,
-    ) Error!?Expansion {
+    ) Error!ExpandStep {
         assert(cell < self.cells.items.len);
         assert(env < self.cells.items.len);
         const c = self.cells.items[cell];
         switch (c.kind) {
             .thunk => if (args.len == 0) {
-                return .{ .node = c.a, .env = c.b, .name = name, .def = invalid };
+                return .{ .done = .{ .node = c.a, .env = c.b, .name = name, .def = invalid } };
             },
             .let_val => if (args.len == 0) {
-                return .{ .node = self.def_of(c.a).body, .env = c.b, .name = name, .def = invalid };
+                const body = self.def_of(c.a).body;
+                return .{ .done = .{ .node = body, .env = c.b, .name = name, .def = invalid } };
             },
             .op_let, .op_def => if (self.def_params(c.a).len == args.len) {
                 const e2 = try self.bind_args(c.a, c.b, args, env);
-                return .{ .node = self.def_of(c.a).body, .env = e2, .name = name, .def = c.a };
+                const body = self.def_of(c.a).body;
+                return .{ .done = .{ .node = body, .env = e2, .name = name, .def = c.a } };
             },
-            .op_lambda => return self.expand_lambda(c.a, c.b, args, env, name),
-            .op_subexpr => {
-                const sr = try self.resolve_subexpr_apply(c.a, c.b, args, &.{}, env);
-                return .{ .node = sr.node, .env = sr.env, .name = name, .def = invalid };
-            },
+            .op_lambda => return .{ .done = try self.expand_lambda(c.a, c.b, args, env, name) },
+            .op_subexpr => return .{ .sub = .{
+                .node = c.a,
+                .env = c.b,
+                .args = args,
+                .caller = env,
+                .name = name,
+            } },
             else => {},
         }
-        return null;
+        return .{ .done = null };
     }
 
     fn expand_lambda(

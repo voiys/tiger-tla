@@ -1,0 +1,612 @@
+//! Checker packed tables, master expansion and fast fingerprint sets.
+const std = @import("std");
+const assert = std.debug.assert;
+const value = @import("value.zig");
+const general_ir = @import("general_ir.zig");
+const packed_row = @import("packed_row.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
+const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
+const dispatch_mod = @import("general_bfs_dispatch.zig");
+const ValueId = value.ValueId;
+const none = value.none;
+const tag_byte = fpset_mod.tag_byte;
+const match_byte = fpset_mod.match_byte;
+const FastFpSet128 = fast_fpset_mod.FastFpSet128;
+const mix128 = fast_fpset_mod.mix128;
+const materialize_row_buf = dispatch_mod.materialize_row_buf;
+
+const gb_checker = @import("general_bfs_checker.zig");
+const gb_common = @import("general_bfs_common.zig");
+const general_bfs = @import("general_bfs.zig");
+const gb_psym = @import("general_bfs_psym.zig");
+const gb_shared_eval = @import("general_bfs_shared_eval.zig");
+const gb_sym_util = @import("general_bfs_sym_util.zig");
+const Checker = gb_checker.Checker;
+const FastConSlot = gb_common.FastConSlot;
+const maybe_reset_packed_scratch_env = gb_common.maybe_reset_packed_scratch_env;
+const BfsError = general_bfs.BfsError;
+const FpSet128 = general_bfs.FpSet128;
+const PackedSymPlan = gb_psym.PackedSymPlan;
+const SharedEval = gb_shared_eval.SharedEval;
+const Failure = gb_sym_util.Failure;
+
+const recent_fp_len = Checker.recent_fp_len;
+const recent_fp_mask = Checker.recent_fp_mask;
+const recent_fp_min_states = Checker.recent_fp_min_states;
+const fast_fp_min_states = Checker.fast_fp_min_states;
+const PackedExpandResult = Checker.PackedExpandResult;
+const MasterInternCtx = Checker.MasterInternCtx;
+const MasterExpRes = Checker.MasterExpRes;
+
+pub fn init_packed_tables(self: *Checker) BfsError!void {
+    assert(self.packed_active);
+    assert(self.packed_schema.active);
+    try self.packed_dispatch.init_slots(
+        self.gpa,
+        &self.packed_schema,
+        &self.env.pool,
+        self.env.compiled.actions,
+    );
+    self.packed_code = try general_ir.PackedCode.build(
+        self.gpa,
+        &self.env.compiled,
+        &self.packed_schema,
+        &self.env.pool,
+        &self.env.def_cache,
+    );
+    try self.leaf_pred_cache.init_clauses(
+        self.gpa,
+        &self.packed_schema,
+        &self.env.pool,
+        self.env.compiled.inv_clauses,
+        &self.packed_code,
+    );
+    try self.build_fast_con_slots();
+    const synced = try self.sync_leaf_range_cache();
+    assert(synced);
+}
+
+pub fn build_fast_con_slots(self: *Checker) error{OutOfMemory}!void {
+    assert(self.packed_active);
+    assert(self.env.frozen);
+    self.fast_constraints_only = false;
+    self.fast_con_mask = packed_row.slot_mask_empty;
+    if (self.fast_con_slots.len > 0) {
+        self.gpa.free(self.fast_con_slots);
+        self.fast_con_slots = &.{};
+    }
+    if (!self.pure_state_constraints_only or self.env.constraints.items.len == 0 or
+        self.env.action_constraints.items.len > 0) return;
+    var list: std.ArrayList(FastConSlot) = .empty;
+    defer list.deinit(self.gpa);
+    var mask = packed_row.slot_mask_empty;
+    for (self.env.constraints.items, 0..) |c, i| {
+        const ci = self.env.compiled.constraints[i];
+        if (ci.source_node != c.node or !ci.masks_closed or !ci.is_pure_total) return;
+        if (ci.all_covered) continue;
+        if (ci.clause_len == 0) return;
+        const clauses = self.env.compiled.inv_clauses[ci.clause_start..][0..ci.clause_len];
+        for (clauses, 0..) |_, off| {
+            const cid = ci.clause_start + @as(u32, @intCast(off));
+            if (cid >= self.leaf_pred_cache.clause_to_row.len) return;
+            const row_idx = self.leaf_pred_cache.clause_to_row[cid];
+            if (row_idx == general_ir.invalid_u16) return;
+            const ent = self.leaf_pred_cache.entries[row_idx];
+            if (ent.single_slot != general_ir.invalid_u16) {
+                try list.append(self.gpa, .{ .slot = ent.single_slot, .pred_row = row_idx });
+                packed_row.slot_mask_set(&mask, ent.single_slot);
+            } else {
+                const st = self.packed_schema.var_slot_start[ent.var_idx];
+                const cnt = self.packed_schema.var_slot_count[ent.var_idx];
+                var k: u16 = 0;
+                while (k < cnt) : (k += 1) {
+                    const s = st + k;
+                    try list.append(self.gpa, .{ .slot = s, .pred_row = row_idx });
+                    packed_row.slot_mask_set(&mask, s);
+                }
+            }
+        }
+    }
+    if (list.items.len == 0) return;
+    self.fast_con_slots = try list.toOwnedSlice(self.gpa);
+    self.fast_con_mask = mask;
+    self.fast_constraints_only = true;
+}
+
+pub fn rehash_inits_packed(
+    self: *Checker,
+    schema: *const packed_row.PackedSchema,
+    leaves: *const packed_row.PackedLeafPool,
+    sym_plan: *const PackedSymPlan,
+    init_packed: []const packed_row.LeafId,
+    n_inits: u32,
+) BfsError!void {
+    assert(schema.active);
+    assert(n_inits > 0);
+    const stride: usize = schema.total_slots;
+    assert(init_packed.len == @as(usize, n_inits) * stride);
+    const min_cap: u64 = @max(@as(u64, n_inits) * 2, 1024);
+    const cap: u64 = std.math.ceilPowerOfTwo(u64, min_cap) catch return error.OutOfMemory;
+    assert(std.math.isPowerOfTwo(cap));
+    assert(cap >= min_cap);
+    var fresh = try FpSet128.init_mode(self.gpa, cap, self.record);
+    errdefer fresh.deinit(self.gpa);
+    if (self.frontier == null) {
+        assert(!sym_plan.active);
+        try self.record_curr_accs.resize(self.gpa, n_inits);
+        self.record_accs_first = 0;
+    } else if (!sym_plan.active) {
+        try self.state_accs.resize(self.gpa, n_inits);
+    }
+    var i: u32 = 0;
+    while (i < n_inits) : (i += 1) {
+        const prow = init_packed[i * stride ..][0..stride];
+        if (sym_plan.active) {
+            const fp = try self.direct_sym.packed_orbit_full_fp(
+                self.gpa,
+                schema,
+                sym_plan,
+                prow,
+            );
+            _ = try fresh.put(self.gpa, fp, i);
+        } else {
+            const acc = packed_row.slot_fp_full(schema, leaves, prow);
+            const fp = mix128(acc);
+            _ = try fresh.put(self.gpa, fp, i);
+            if (self.frontier == null) {
+                self.record_curr_accs.items[i] = acc;
+            } else {
+                self.state_accs.items[i] = acc;
+            }
+        }
+    }
+    if (self.frontier == null) self.state_accs.clearAndFree(self.gpa);
+    self.fps.deinit(self.gpa);
+    self.fps = fresh;
+}
+
+pub fn make_pred_pctx(
+    self: *const Checker,
+    cur_slots: []const packed_row.LeafId,
+    nxt_slots: ?[]const packed_row.LeafId,
+    wbuf: ?*const packed_row.WorkerLeafBuf,
+    op_cache: ?*packed_row.WorkerOpCache,
+) general_ir.PackedExecCtx {
+    assert(self.packed_active);
+    assert(cur_slots.len == self.packed_schema.total_slots);
+    const has_pc = self.packed_code.code.len > 0;
+    return .{
+        .schema = &self.packed_schema,
+        .leaves = &self.packed_leaves,
+        .wbuf = wbuf,
+        .op_cache = op_cache,
+        .cur_slots = cur_slots,
+        .nxt_slots = nxt_slots,
+        .code = if (has_pc) self.packed_code.code else null,
+        .spans = if (has_pc) self.packed_code.spans else null,
+        .rec_entries = self.packed_code.rec_entries,
+        .bitset_descs = self.packed_code.bitset_descs,
+        .bitset_masks = self.packed_code.bitset_masks,
+        .pcode = if (has_pc) &self.packed_code else null,
+        .type_cache = if (self.packed_code.type_sets.len > 0) &self.packed_type_cache else null,
+    };
+}
+
+pub fn sync_leaf_range_cache(self: *Checker) BfsError!bool {
+    assert(self.packed_active);
+    const cur = self.packed_leaves.count();
+    assert(self.leaf_range_synced <= cur);
+    if (cur == self.leaf_range_synced) return true;
+    if (self.packed_sym.active) {
+        const ok = self.packed_sym.sync_global_leaves(
+            self.gpa,
+            &self.packed_leaves,
+            &self.direct_sym,
+            &self.env.pool,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return false,
+        };
+        if (!ok) return false;
+    }
+    if (self.env.compiled.range_sets.len > 0) {
+        try self.leaf_range_cache.sync(
+            self.gpa,
+            &self.env.pool,
+            &self.packed_leaves,
+            self.env.compiled.range_sets,
+            &self.env.compiled.range_var_masks,
+        );
+    }
+    if (self.packed_code.type_sets.len > 0) {
+        try self.packed_type_cache.sync(
+            self.gpa,
+            &self.env.pool,
+            &self.packed_leaves,
+            self.packed_code.type_sets,
+            &self.packed_code.type_var_masks,
+        );
+    }
+    try self.packed_dispatch.sync(
+        self.gpa,
+        &self.env.pool,
+        &self.packed_schema,
+        &self.packed_leaves,
+        self.env.compiled.actions,
+    );
+    try self.leaf_pred_cache.sync(
+        self.gpa,
+        &self.vm,
+        self.env,
+        &self.packed_schema,
+        &self.packed_leaves,
+        &self.packed_code,
+        &self.packed_type_cache,
+    );
+    if (self.dense_active) try self.sync_dense_ords();
+    self.leaf_range_synced = cur;
+    return true;
+}
+
+pub fn intern_leaf_master_cb(
+    ctx_ptr: *anyopaque,
+    pool: *value.ValuePool,
+    vid: ValueId,
+) packed_row.PackError!packed_row.LeafId {
+    const ctx: *MasterInternCtx = @ptrCast(@alignCast(ctx_ptr));
+    assert(vid != none);
+    assert(ctx.ck.packed_active);
+    return ctx.ck.packed_leaves.intern_master(ctx.ck.gpa, pool, vid);
+}
+
+pub inline fn maybe_reset_packed_scratch(self: *Checker) void {
+    assert(self.packed_active);
+    assert(self.env.frozen);
+    maybe_reset_packed_scratch_env(self.env);
+}
+
+pub fn expand_packed(
+    self: *Checker,
+    sid: u32,
+    lvl: u32,
+    deadlock: bool,
+) BfsError!PackedExpandResult {
+    assert(self.packed_active);
+    assert(sid < self.total_distinct);
+    self.maybe_reset_packed_scratch();
+    const raw_cur = self.read_packed_row(sid, &self.packed_cur_buf);
+    if (raw_cur.ptr != &self.packed_cur_buf) {
+        @memcpy(self.packed_cur_buf[0..raw_cur.len], raw_cur);
+    }
+    const cur_slots = self.packed_cur_buf[0..raw_cur.len];
+    value.truncate_list(&self.packed_rows, 0);
+    value.truncate_list(&self.acts, 0);
+    if (!try self.sync_leaf_range_cache()) {
+        self.need_restart_unpacked = true;
+        return .fallback_unpacked;
+    }
+    var mctx: MasterInternCtx = .{ .ck = self };
+    const interner: packed_row.LeafInterner = .{
+        .ctx = @ptrCast(&mctx),
+        .leaves = &self.packed_leaves,
+        .intern_fn = intern_leaf_master_cb,
+    };
+    var stutter_count: u32 = 0;
+    const exp_res = try self.expand_actions_packed_master(
+        sid,
+        cur_slots,
+        interner,
+        &stutter_count,
+    );
+    switch (exp_res) {
+        .ok => {},
+        .shape_mismatch => {
+            self.env.reset_scratch();
+            self.need_restart_unpacked = true;
+            return .fallback_unpacked;
+        },
+        .eval_err => |f| {
+            const res = self.finish_packed_eval_err(sid, lvl, cur_slots, f);
+            self.env.reset_scratch();
+            return res;
+        },
+    }
+    if (self.acts.items.len + stutter_count == 0 and deadlock) {
+        self.env.reset_scratch();
+        return .{ .failure = .{
+            .status = .deadlock,
+            .message = try self.gpa.dupe(u8, "Deadlock reached."),
+            .trace_to = sid,
+        } };
+    }
+    self.generated += stutter_count;
+    const cres = try self.commit_serial_packed_succs(sid, lvl, cur_slots);
+    if (cres != .ok) self.env.reset_scratch();
+    return cres;
+}
+
+pub inline fn can_fast_stutter(self: *const Checker) bool {
+    assert(self.packed_active);
+    assert(self.n <= general_ir.max_mask_vars);
+    return !self.record and self.trace_log == null and self.opts.capture_graph_max == 0 and
+        (self.hooks == null or self.hooks.?.on_step_fn == null) and
+        self.env.constraints.items.len == 0 and
+        self.env.action_constraints.items.len == 0 and
+        self.env.implied_actions.items.len == 0;
+}
+
+pub fn finish_packed_eval_err(
+    self: *Checker,
+    sid: u32,
+    lvl: u32,
+    cur_slots: []const packed_row.LeafId,
+    f: Failure,
+) BfsError!PackedExpandResult {
+    assert(self.packed_active);
+    assert(sid < self.total_distinct);
+    if (self.acts.items.len > 0 and !self.opts.continue_on_error) {
+        const partial = try self.commit_serial_packed_succs(sid, lvl, cur_slots);
+        switch (partial) {
+            .ok => {},
+            .failure => |vf| {
+                if (f.message) |m| self.gpa.free(m);
+                return .{ .failure = vf };
+            },
+            .fallback_unpacked => {
+                if (f.message) |m| self.gpa.free(m);
+                return .fallback_unpacked;
+            },
+        }
+    }
+    return .{ .failure = f };
+}
+
+pub fn expand_actions_packed_master(
+    self: *Checker,
+    sid: u32,
+    cur_slots: []const packed_row.LeafId,
+    interner: packed_row.LeafInterner,
+    stutter_out: *u32,
+) BfsError!MasterExpRes {
+    assert(self.packed_active);
+    assert(cur_slots.len == self.packed_schema.total_slots);
+    const env = self.env;
+    const cm = &env.compiled;
+    var pctx = self.init_batch_pctx(cur_slots, interner);
+    const dense_ok = self.dense_active and self.dense_flat_table.len > 0 and
+        self.can_fast_stutter();
+    pctx.dense_bits_ptr = if (dense_ok) @intFromPtr(self.dense_bits.ptr) else 0;
+    pctx.dense_table_ptr = if (dense_ok) @intFromPtr(self.dense_flat_table.ptr) else 0;
+    return self.expand_actions_packed_master_dispatch(
+        cm,
+        sid,
+        cur_slots,
+        interner,
+        &pctx,
+        stutter_out,
+    );
+}
+
+pub inline fn expand_actions_packed_master_dispatch(
+    self: *Checker,
+    cm: *const general_ir.CompiledModel,
+    sid: u32,
+    cur_slots: []const packed_row.LeafId,
+    interner: packed_row.LeafInterner,
+    pctx: *general_ir.PackedExecCtx,
+    stutter_out: *u32,
+) BfsError!MasterExpRes {
+    return SharedEval.expand_actions_packed_core(self, .{
+        .ck = self,
+        .cm = cm,
+        .sid = sid,
+        .cur_slots = cur_slots,
+        .interner = interner,
+        .pctx = pctx,
+        .stutter_out = stutter_out,
+    });
+}
+
+pub noinline fn expand_action_packed_master_fb(
+    self: *Checker,
+    sid: u32,
+    ai: u32,
+    cur_slots: []const packed_row.LeafId,
+    interner: packed_row.LeafInterner,
+) BfsError!MasterExpRes {
+    assert(self.packed_active);
+    assert(ai < self.env.actions.items.len);
+    var cur_buf: [packed_row.max_vars]ValueId = undefined;
+    const cur_row = materialize_row_buf(
+        &self.packed_schema,
+        &self.packed_leaves,
+        null,
+        &self.env.pool,
+        cur_slots,
+        &cur_buf,
+    ) catch return error.OutOfMemory;
+    value.truncate_list(&self.rows, 0);
+    const acts_before = self.acts.items.len;
+    var deferred_err: ?Failure = null;
+    errdefer if (deferred_err) |df| if (df.message) |m| self.gpa.free(m);
+    self.eval_fallbacks += 1;
+    self.env.eval_next_one(ai, cur_row, &self.rows, &self.acts) catch |err| {
+        deferred_err = try self.spec_eval_failure(err, "", sid, null, -1);
+    };
+    const pack_res = try self.pack_fb_rows(sid, acts_before, interner);
+    if (pack_res != .ok) {
+        if (deferred_err) |df| if (df.message) |m| self.gpa.free(m);
+        value.truncate_list(&self.acts, acts_before);
+        value.truncate_list(
+            &self.packed_rows,
+            acts_before * @as(usize, self.packed_schema.total_slots),
+        );
+        return pack_res;
+    }
+    if (deferred_err) |df| return .{ .eval_err = df };
+    return .ok;
+}
+
+pub inline fn pack_fb_rows(
+    self: *Checker,
+    sid: u32,
+    acts_before: usize,
+    interner: packed_row.LeafInterner,
+) BfsError!MasterExpRes {
+    return SharedEval.pack_fb_rows_core(self, self, sid, acts_before, interner);
+}
+
+pub fn ensure_recent_fps(self: *Checker) BfsError!void {
+    assert(!self.record);
+    assert(self.packed_active);
+    if (self.recent_fps.len > 0 or self.total_distinct < recent_fp_min_states) return;
+    const buf = try self.gpa.alloc(value.Fp128, recent_fp_len);
+    @memset(buf, value.Fp128.zero);
+    self.recent_fps = buf;
+}
+
+pub inline fn recent_fp_hit(self: *const Checker, fp: value.Fp128) bool {
+    assert(self.recent_fps.len == 0 or self.recent_fps.len == recent_fp_len);
+    assert(!self.record);
+    if (self.recent_fps.len == 0 or fp.eql(.zero)) return false;
+    const idx: usize = @intCast((fp.hi ^ (fp.lo >> 17)) & recent_fp_mask);
+    return self.recent_fps[idx].eql(fp);
+}
+
+pub inline fn recent_fp_insert(self: *Checker, fp: value.Fp128) void {
+    assert(self.recent_fps.len == 0 or self.recent_fps.len == recent_fp_len);
+    assert(!self.record);
+    if (self.recent_fps.len == 0 or fp.eql(.zero)) return;
+    const idx: usize = @intCast((fp.hi ^ (fp.lo >> 17)) & recent_fp_mask);
+    self.recent_fps[idx] = fp;
+}
+
+pub fn ensure_fast_fps(self: *Checker) BfsError!void {
+    assert(self.packed_active and !self.record);
+    assert(!self.dense_active);
+    assert(self.n == self.env.var_count());
+    if (self.fast_fps_active or self.total_distinct < fast_fp_min_states) return;
+    if (self.worker_pool != null or self.fast_fps_blocked or self.fp_spill_limit > 0 or
+        self.opts.force_zero_fp or self.exact_keys_active() or self.opts.checkpoint_mins > 0 or
+        self.opts.checkpoint_levels > 0 or self.opts.store_dir != null) return;
+    const cap: u64 = @max(@as(u64, self.fps.capacity()), 8192);
+    var fset = try FastFpSet128.init(self.gpa, cap);
+    errdefer fset.deinit(self.gpa);
+    for (self.fps.groups) |*grp| {
+        for (0..fpset_mod.group_width) |lane| {
+            if (grp.ctrl[lane] >= 0x80) fset.place_empty(grp.fps[lane]);
+        }
+    }
+    assert(fset.count() == self.fps.size);
+    self.fps.deinit(self.gpa);
+    self.fast_fps = fset;
+    self.fast_fps_active = true;
+}
+
+pub fn migrate_fast_fps_to_fps(self: *Checker) BfsError!void {
+    assert(self.fast_fps_active);
+    assert(!self.record);
+    assert(self.fps.groups.len == 0);
+    const total: u64 = self.fast_fps.count();
+    var cap: u64 = @max(@as(u64, self.fast_fps.buckets.len) * 4, 8192);
+    while ((cap / 4) * 3 <= total) {
+        if (cap > std.math.maxInt(u64) / 2) return error.OutOfMemory;
+        cap *= 2;
+    }
+    var next = try FpSet128.init_mode(self.gpa, cap, false);
+    errdefer next.deinit(self.gpa);
+    if (self.fast_fps.has_zero) next.place_empty(.zero, 0);
+    for (self.fast_fps.buckets) |*bkt| {
+        for (bkt.fps) |fp| {
+            if (fp.lo != 0 or fp.hi != 0) next.place_empty(fp, 0);
+        }
+    }
+    assert(next.size == total);
+    next.table_grows = self.fps.table_grows + self.fast_fps.table_grows;
+    self.fast_fps.deinit(self.gpa);
+    self.fps = next;
+    self.fast_fps_active = false;
+    self.fast_fps_blocked = true;
+}
+
+pub fn sync_packed_batch_leaves(self: *Checker, n_succ: usize) BfsError!bool {
+    assert(self.packed_active);
+    assert(self.packed_rows.items.len >= n_succ * self.packed_schema.total_slots);
+    if (self.leaf_range_synced >= self.packed_leaves.val_ids.items.len) return true;
+    const stride: usize = self.packed_schema.total_slots;
+    const raw = &self.packed_schema.slot_is_raw;
+    const vidx = &self.packed_schema.slot_var_idx;
+    for (0..n_succ) |k| {
+        const t_slots = self.packed_rows.items[k * stride ..][0..stride];
+        for (t_slots, 0..) |lid, si| {
+            if (!raw[si] and lid >= self.leaf_range_synced) {
+                self.packed_leaves.mark_var(lid, vidx[si]);
+            }
+        }
+    }
+    return self.sync_leaf_range_cache();
+}
+
+pub fn collect_fast_packed_cands(
+    self: *Checker,
+    sid: u32,
+    cur_slots: []const packed_row.LeafId,
+    cur_acc: value.Fp128,
+    base: usize,
+    end: usize,
+) BfsError!usize {
+    assert(self.packed_active);
+    assert(!self.record);
+    assert(base <= end);
+    assert(end - base <= self.fast_cands.len);
+    const stride: usize = self.packed_schema.total_slots;
+    var n_cands: usize = 0;
+    for (base..end) |k| {
+        const t_slots = self.packed_rows.items[k * stride ..][0..stride];
+        var changed_mask: u64 = 0;
+        const key = try self.serial_packed_fp(sid, cur_slots, t_slots, cur_acc, &changed_mask);
+        if (self.recent_fp_hit(key.fp)) continue;
+        self.prefetch_fp_table(key.fp);
+        self.fast_cands[n_cands] = .{
+            .k = k,
+            .fp = key.fp,
+            .acc = key.acc,
+            .changed_mask = changed_mask,
+        };
+        n_cands += 1;
+    }
+    return n_cands;
+}
+
+pub inline fn prefetch_fp_table(self: *const Checker, fp: value.Fp128) void {
+    if (self.fast_fps_active) {
+        self.fast_fps.prefetch(fp);
+    } else {
+        const g: usize = @intCast(fp.lo & self.fps.group_mask);
+        @prefetch(&self.fps.groups[g], .{ .rw = .read, .locality = 0 });
+    }
+}
+
+pub inline fn put_fast_or_fps(self: *Checker, fp: value.Fp128) BfsError!bool {
+    const hit = if (self.fast_fps_active)
+        try self.fast_fps.put(self.gpa, fp)
+    else
+        (try self.fps.put(self.gpa, fp, self.total_distinct)) != null;
+    self.recent_fp_insert(fp);
+    return hit;
+}
+
+pub fn prefetch_fp_lanes(self: *const Checker, n_cands: usize) void {
+    assert(n_cands <= self.fast_cands.len);
+    assert(!self.fast_fps_active);
+    assert(self.fps.groups.len == self.fps.group_mask + 1);
+    for (self.fast_cands[0..n_cands]) |c| {
+        const g: usize = @intCast(c.fp.lo & self.fps.group_mask);
+        const grp = &self.fps.groups[g];
+        const hits = match_byte(&grp.ctrl, tag_byte(c.fp));
+        if (hits != 0) {
+            const lane: usize = @intCast(@ctz(hits));
+            @prefetch(&grp.fps[lane], .{ .rw = .read, .locality = 1 });
+        }
+    }
+}

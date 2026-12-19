@@ -34,14 +34,43 @@ const ModelEnv = eval.ModelEnv;
 const invalid = intern.invalid_id;
 const none_val = value.none;
 
-const max_nodes_default: u32 = 250_000;
-const max_actions_default: u32 = 512;
-const max_quant_default: u32 = 256;
+const btor2_types = @import("btor2_types.zig");
+pub const BtorError = btor2_types.BtorError;
+pub const ExportOptions = btor2_types.ExportOptions;
+pub const Ic3Options = btor2_types.Ic3Options;
+pub const BadKind = btor2_types.BadKind;
+pub const BadProp = btor2_types.BadProp;
+pub const StateFieldMeta = btor2_types.StateFieldMeta;
+pub const InputMeta = btor2_types.InputMeta;
+pub const ScalarKind = btor2_types.ScalarKind;
+pub const ScalarDomain = btor2_types.ScalarDomain;
+pub const VarKind = btor2_types.VarKind;
+pub const RecFieldMeta = btor2_types.RecFieldMeta;
+pub const VarMeta = btor2_types.VarMeta;
+pub const ExportedModel = btor2_types.ExportedModel;
+pub const ExportSummary = btor2_types.ExportSummary;
+pub const BtorOp = btor2_types.BtorOp;
+pub const BtorNode = btor2_types.BtorNode;
+pub const Bv256 = btor2_types.Bv256;
+const RecFieldVal = btor2_types.RecFieldVal;
+const SymVal = btor2_types.SymVal;
+const LocalBind = btor2_types.LocalBind;
+const LowerFrameKind = btor2_types.LowerFrameKind;
+const LowerFrame = btor2_types.LowerFrame;
+const Binder = btor2_types.Binder;
+const CatchMark = btor2_types.CatchMark;
+const BoolCall = btor2_types.BoolCall;
+const BoolFrame = btor2_types.BoolFrame;
+const BoolNext = btor2_types.BoolNext;
+const max_bv_bits = btor2_types.max_bv_bits;
+const mask_bits64 = btor2_types.mask_bits64;
+
 const max_lower_steps: u32 = 250_000;
 const max_lower_frames: u32 = 2048;
+const max_bool_frames: u32 = 1024;
+const max_bool_steps: u32 = 1 << 22;
 const max_call_depth: u32 = 32;
 const const_eval_budget: u64 = 100_000;
-const max_bv_bits: u32 = 256;
 const max_witness_frames: u32 = 16_384;
 const max_solver_output: usize = 32 * 1024 * 1024;
 const solver_timeout_s: i64 = 120;
@@ -50,256 +79,11 @@ comptime {
     assert(max_bv_bits == 256);
     assert(max_call_depth <= 64);
     assert(max_lower_frames >= 256);
+    assert(max_bool_frames >= 64);
+    assert(max_bool_steps >= max_lower_steps);
 }
 
-pub const BtorError = error{
-    OutOfMemory,
-    Unsupported,
-    EvalFailed,
-    SolverNotFound,
-    SolverFailed,
-    WitnessInvalid,
-    TraceReplayFailed,
-};
-
-pub const ExportOptions = struct {
-    check_deadlock: bool = false,
-    max_actions: u32 = max_actions_default,
-    max_quant_expand: u32 = max_quant_default,
-    max_nodes: u32 = max_nodes_default,
-};
-
-pub const Ic3Options = struct {
-    solver_path: ?[]const u8 = null,
-    path_env: ?[]const u8 = null,
-    check_deadlock: bool = true,
-    max_depth: u32 = 32,
-    diff_trace: bool = false,
-    export_opts: ExportOptions = .{},
-};
-
-pub const BadKind = enum(u8) { invariant, deadlock };
-
-pub const BadProp = struct {
-    bad_idx: u32,
-    nid: u32,
-    kind: BadKind,
-    inv_idx: u32,
-    name: []u8,
-};
-
-pub const StateFieldMeta = struct {
-    state_idx: u32,
-    nid: u32,
-    width: u32,
-    max_code: u64,
-    init_input_idx: u32 = invalid,
-    init_input_nid: u32 = 0,
-    sym: []u8,
-};
-
-pub const InputMeta = struct {
-    input_idx: u32,
-    nid: u32,
-    width: u32,
-    sym: []u8,
-};
-
-pub const ScalarKind = enum(u8) {
-    boolean,
-    integer,
-    enumeration,
-    subset,
-};
-
-pub const ScalarDomain = struct {
-    kind: ScalarKind,
-    lo: i32 = 0,
-    hi: i32 = 0,
-    /// Promoted values living in `env.pool` permanent arena (for enumeration/subset).
-    vals: []const ValueId = &.{},
-    width: u32 = 1,
-    max_code: u64 = 1,
-};
-
-pub const VarKind = enum(u8) {
-    scalar,
-    function,
-    record,
-    sequence,
-};
-
-pub const RecFieldMeta = struct {
-    name: StrId,
-    dom: ScalarDomain,
-    state_idx: u32,
-};
-
-pub const VarMeta = struct {
-    kind: VarKind,
-    name: StrId,
-    /// First `StateFieldMeta` index belonging to this variable.
-    first_state: u32 = 0,
-    state_count: u32 = 0,
-    scalar: ScalarDomain = .{ .kind = .boolean },
-    /// For `.function`: keys promoted in `env.pool`, values share `scalar`.
-    fcn_keys: []const ValueId = &.{},
-    /// For `.record`: per-field descriptors.
-    rec_fields: []const RecFieldMeta = &.{},
-    /// For `.sequence`: element domain is `scalar`, `first_state` is length, rest are elements.
-    seq_cap: u16 = 0,
-};
-
-pub const ExportedModel = struct {
-    btor2_text: []u8,
-    nodes: []BtorNode,
-    states: []StateFieldMeta,
-    inputs: []InputMeta,
-    bads: []BadProp,
-    vars: []VarMeta,
-    use_init_done: bool,
-    init_done_state_idx: u32,
-    exact_domains: bool,
-    deadlock_encoded: bool,
-    action_count: u32,
-    constraint_count: u32,
-    int_width: u32,
-    arena: *std.heap.ArenaAllocator,
-
-    pub fn deinit(self: *ExportedModel, gpa: Allocator) void {
-        assert(self.btor2_text.len > 0);
-        assert(self.arena.child_allocator.vtable == gpa.vtable);
-        gpa.free(self.btor2_text);
-        self.arena.deinit();
-        gpa.destroy(self.arena);
-        self.* = undefined;
-    }
-};
-
-pub const ExportSummary = struct {
-    ok: bool = false,
-    state_count: u32 = 0,
-    input_count: u32 = 0,
-    action_count: u32 = 0,
-    bad_count: u32 = 0,
-    constraint_count: u32 = 0,
-    node_count: u32 = 0,
-    use_init_done: bool = false,
-    message: ?[]u8 = null,
-
-    pub fn deinit(self: *ExportSummary, gpa: Allocator) void {
-        assert(self.ok or self.message != null);
-        assert(self.state_count <= self.node_count);
-        if (self.message) |m| gpa.free(m);
-        self.* = .{};
-    }
-};
-
 // ==================================================================== BTOR2 DAG & serializer
-
-pub const BtorOp = enum(u8) {
-    sort_bitvec,
-    zero,
-    one,
-    ones,
-    const_bin,
-    constd,
-    input,
-    state,
-    init,
-    next,
-    bad,
-    constraint,
-    not_op,
-    neg,
-    slice,
-    uext,
-    sext,
-    eq,
-    neq,
-    and_op,
-    or_op,
-    xor_op,
-    implies,
-    iff,
-    ult,
-    ulte,
-    ugt,
-    ugte,
-    slt,
-    slte,
-    sgt,
-    sgte,
-    add,
-    sub,
-    mul,
-    sdiv,
-    smod,
-    sll,
-    srl,
-    ite,
-
-    fn mnemonic(self: BtorOp) []const u8 {
-        assert(@backingInt(self) <= @backingInt(BtorOp.ite));
-        const name: []const u8 = switch (self) {
-            .sort_bitvec => "sort bitvec",
-            .zero => "zero",
-            .one => "one",
-            .ones => "ones",
-            .const_bin => "const",
-            .constd => "constd",
-            .input => "input",
-            .state => "state",
-            .init => "init",
-            .next => "next",
-            .bad => "bad",
-            .constraint => "constraint",
-            .not_op => "not",
-            .neg => "neg",
-            .slice => "slice",
-            .uext => "uext",
-            .sext => "sext",
-            .eq => "eq",
-            .neq => "neq",
-            .and_op => "and",
-            .or_op => "or",
-            .xor_op => "xor",
-            .implies => "implies",
-            .iff => "iff",
-            .ult => "ult",
-            .ulte => "ulte",
-            .ugt => "ugt",
-            .ugte => "ugte",
-            .slt => "slt",
-            .slte => "slte",
-            .sgt => "sgt",
-            .sgte => "sgte",
-            .add => "add",
-            .sub => "sub",
-            .mul => "mul",
-            .sdiv => "sdiv",
-            .smod => "smod",
-            .sll => "sll",
-            .srl => "srl",
-            .ite => "ite",
-        };
-        assert(name.len > 0);
-        return name;
-    }
-};
-
-pub const BtorNode = struct {
-    nid: u32,
-    op: BtorOp,
-    sid: u32 = 0,
-    width: u32 = 0,
-    a: u32 = 0,
-    b: u32 = 0,
-    c: u32 = 0,
-    val: u64 = 0,
-    bits: []const u8 = &.{},
-    sym: []const u8 = &.{},
-};
 
 const CacheKey = struct {
     op: BtorOp,
@@ -769,14 +553,6 @@ fn sanitize_sym(arena: Allocator, raw: []const u8) BtorError![]u8 {
     return out;
 }
 
-fn mask_bits64(w: u32) u64 {
-    assert(w >= 1);
-    assert(w <= 64);
-    const mask: u64 = if (w == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(w)) - 1;
-    assert(mask != 0);
-    return mask;
-}
-
 fn bit_width_u64(max_val: u64) u32 {
     if (max_val == 0) return 1;
     const w: u32 = @intCast(64 - @clz(max_val));
@@ -785,169 +561,6 @@ fn bit_width_u64(max_val: u64) u32 {
     assert(w == 64 or max_val <= mask_bits64(w));
     return w;
 }
-
-// ==================================================================== 256-bit value for DAG sim
-
-pub const Bv256 = struct {
-    words: [4]u64 = .{ 0, 0, 0, 0 },
-
-    fn from_u64(v: u64) Bv256 {
-        const out: Bv256 = .{ .words = .{ v, 0, 0, 0 } };
-        assert(out.words[0] == v);
-        assert(out.words[1] == 0);
-        return out;
-    }
-
-    fn is_zero(self: Bv256) bool {
-        const z = (self.words[0] | self.words[1] | self.words[2] | self.words[3]) == 0;
-        assert(!z or self.words[0] == 0);
-        assert(!z or self.words[3] == 0);
-        return z;
-    }
-
-    fn get_bit(self: Bv256, idx: u32) bool {
-        assert(idx < max_bv_bits);
-        const w = idx / 64;
-        const sh: u6 = @intCast(idx % 64);
-        assert(w < 4);
-        return ((self.words[w] >> sh) & 1) != 0;
-    }
-
-    fn set_bit(self: *Bv256, idx: u32) void {
-        assert(idx < max_bv_bits);
-        const w = idx / 64;
-        const sh: u6 = @intCast(idx % 64);
-        self.words[w] |= @as(u64, 1) << sh;
-        assert(self.get_bit(idx));
-    }
-
-    fn mask(self: Bv256, width: u32) Bv256 {
-        assert(width >= 1);
-        assert(width <= max_bv_bits);
-        var out = self;
-        var w: u32 = 0;
-        while (w < 4) : (w += 1) {
-            const base = w * 64;
-            if (base >= width) {
-                out.words[w] = 0;
-            } else if (width - base < 64) {
-                out.words[w] &= mask_bits64(width - base);
-            }
-        }
-        assert(width == max_bv_bits or !out.get_bit(width));
-        return out;
-    }
-
-    fn eql(a: Bv256, b: Bv256) bool {
-        assert(a.words.len == 4);
-        assert(b.words.len == 4);
-        const same = std.mem.eql(u64, &a.words, &b.words);
-        assert(!same or a.words[0] == b.words[0]);
-        return same;
-    }
-
-    fn bit_not(self: Bv256, width: u32) Bv256 {
-        assert(width >= 1);
-        assert(width <= max_bv_bits);
-        const out: Bv256 = .{ .words = .{
-            ~self.words[0], ~self.words[1], ~self.words[2], ~self.words[3],
-        } };
-        assert(out.words[0] == ~self.words[0]);
-        return out.mask(width);
-    }
-
-    fn bit_and(a: Bv256, b: Bv256) Bv256 {
-        assert(a.words.len == 4);
-        assert(b.words.len == 4);
-        return .{ .words = .{
-            a.words[0] & b.words[0], a.words[1] & b.words[1],
-            a.words[2] & b.words[2], a.words[3] & b.words[3],
-        } };
-    }
-
-    fn bit_or(a: Bv256, b: Bv256) Bv256 {
-        assert(a.words.len == 4);
-        assert(b.words.len == 4);
-        return .{ .words = .{
-            a.words[0] | b.words[0], a.words[1] | b.words[1],
-            a.words[2] | b.words[2], a.words[3] | b.words[3],
-        } };
-    }
-
-    fn bit_xor(a: Bv256, b: Bv256) Bv256 {
-        assert(a.words.len == 4);
-        assert(b.words.len == 4);
-        return .{ .words = .{
-            a.words[0] ^ b.words[0], a.words[1] ^ b.words[1],
-            a.words[2] ^ b.words[2], a.words[3] ^ b.words[3],
-        } };
-    }
-
-    fn parse_bin(bits: []const u8) BtorError!Bv256 {
-        assert(bits.len <= max_bv_bits);
-        if (bits.len == 0 or bits.len > max_bv_bits) return error.WitnessInvalid;
-        var out: Bv256 = .{};
-        for (bits, 0..) |ch, pos| {
-            const bit_idx: u32 = @intCast(bits.len - 1 - pos);
-            switch (ch) {
-                '1' => out.set_bit(bit_idx),
-                '0', 'x', 'X' => {},
-                else => return error.WitnessInvalid,
-            }
-        }
-        assert(bits.len == max_bv_bits or !out.get_bit(@intCast(bits.len)));
-        return out;
-    }
-
-    fn slice_bits(self: Bv256, hi: u32, lo: u32) Bv256 {
-        assert(lo <= hi);
-        assert(hi < max_bv_bits);
-        var out: Bv256 = .{};
-        var i: u32 = lo;
-        while (i <= hi) : (i += 1) {
-            if (self.get_bit(i)) out.set_bit(i - lo);
-        }
-        assert(hi - lo + 1 == max_bv_bits or !out.get_bit(hi - lo + 1));
-        return out;
-    }
-
-    fn shl(self: Bv256, shift: u32, width: u32) Bv256 {
-        assert(width >= 1);
-        assert(width <= max_bv_bits);
-        if (shift >= width) return .{};
-        var out: Bv256 = .{};
-        var i: u32 = 0;
-        while (i + shift < width) : (i += 1) {
-            if (self.get_bit(i)) out.set_bit(i + shift);
-        }
-        assert(width == max_bv_bits or !out.get_bit(width));
-        return out;
-    }
-
-    fn shr(self: Bv256, shift: u32, width: u32) Bv256 {
-        assert(width >= 1);
-        assert(width <= max_bv_bits);
-        if (shift >= width) return .{};
-        var out: Bv256 = .{};
-        var i: u32 = shift;
-        while (i < width) : (i += 1) {
-            if (self.get_bit(i)) out.set_bit(i - shift);
-        }
-        assert(width == max_bv_bits or !out.get_bit(width));
-        return out;
-    }
-
-    fn as_signed(self: Bv256, width: u32) i64 {
-        assert(width >= 1);
-        assert(width <= 64);
-        const raw = self.words[0] & mask_bits64(width);
-        if (width == 64) return @bitCast(raw);
-        const sign_bit = @as(u64, 1) << @intCast(width - 1);
-        const ext = if ((raw & sign_bit) != 0) raw | ~mask_bits64(width) else raw;
-        assert((ext & mask_bits64(width)) == raw);
-        return @bitCast(ext);
-    }
-};
 
 // ==================================================================== Domain & schema inference
 
@@ -1743,68 +1356,6 @@ fn append_unique_val(
 
 // ==================================================================== Symbolic values & lowerer
 
-const RecFieldVal = struct {
-    name: StrId,
-    val: SymVal,
-};
-
-const SymVal = union(enum) {
-    bv_bool: u32,
-    bv_int: u32,
-    bv_enum: struct { nid: u32, vals: []const ValueId },
-    bv_set: struct { nid: u32, vals: []const ValueId },
-    record: []const RecFieldVal,
-    fcn: struct { keys: []const ValueId, vals: []const SymVal },
-    seq: struct { len_nid: u32, vals: []const SymVal },
-    const_val: ValueId,
-};
-
-const LocalBind = struct {
-    name: StrId,
-    val: SymVal,
-    env: u32,
-};
-
-const LowerFrameKind = enum(u8) {
-    expr,
-    op_eval,
-    if_cond,
-    if_then,
-    if_else,
-    case_arm_guard,
-    case_arm_body,
-    case_other,
-    rec_field,
-    fcn_def_step,
-    fcn_apply_eval,
-    field_access_eval,
-    quant_step,
-    choose_step,
-    except_base,
-    except_key,
-    except_val,
-    call_arg,
-    call_pop,
-    let_pop,
-    prime_pop,
-    set_filter_step,
-    set_map_step,
-};
-
-const LowerFrame = struct {
-    kind: LowerFrameKind,
-    node: NodeId,
-    env: u32,
-    idx: u32 = 0,
-    total: u32 = 0,
-    extra_a: u32 = 0,
-    extra_b: u32 = 0,
-    flag: bool = false,
-    vals_ptr: []const ValueId = &.{},
-    sym_acc: ?SymVal = null,
-    saved_at: ?SymVal = null,
-};
-
 const ExprLowerer = struct {
     arena: Allocator,
     env: *ModelEnv,
@@ -1818,6 +1369,8 @@ const ExprLowerer = struct {
     at_stack: std.ArrayList(SymVal) = .empty,
     frames: std.ArrayList(LowerFrame) = .empty,
     vstack: std.ArrayList(SymVal) = .empty,
+    catch_marks: std.ArrayList(CatchMark) = .empty,
+    bool_frames: std.ArrayList(BoolFrame) = .empty,
     call_depth: u32 = 0,
     steps: u32 = 0,
 
@@ -1828,22 +1381,65 @@ const ExprLowerer = struct {
         const vbase = self.vstack.items.len;
         const lbase = self.locals.items.len;
         const abase = self.at_stack.items.len;
+        const cbase = self.catch_marks.items.len;
         errdefer {
             self.frames.shrinkRetainingCapacity(fbase);
             self.vstack.shrinkRetainingCapacity(vbase);
             self.locals.shrinkRetainingCapacity(lbase);
             self.at_stack.shrinkRetainingCapacity(abase);
+            self.catch_marks.shrinkRetainingCapacity(cbase);
         }
         try self.push_expr(.expr, root, root_env);
         while (self.frames.items.len > fbase) {
-            self.steps += 1;
-            if (self.steps > max_lower_steps) return error.Unsupported;
-            if (self.frames.items.len > max_lower_frames) return error.Unsupported;
-            const fr = self.frames.pop().?;
-            try self.step_frame(fr);
+            self.lower_step() catch |err| try self.recover_bound(err, cbase);
         }
         assert(self.vstack.items.len == vbase + 1);
+        assert(self.catch_marks.items.len == cbase);
         return self.vstack.pop().?;
+    }
+
+    /// Pops and runs one frame. The frame stack is bounded by `max_lower_frames` and the
+    /// whole lowering by `max_lower_steps`; either overflow fails with Unsupported.
+    fn lower_step(self: *ExprLowerer) BtorError!void {
+        assert(self.frames.items.len > 0);
+        assert(self.catch_marks.items.len <= self.frames.items.len);
+        self.steps += 1;
+        if (self.steps > max_lower_steps) return error.Unsupported;
+        if (self.frames.items.len > max_lower_frames) return error.Unsupported;
+        const fr = self.frames.pop().?;
+        try self.step_frame(fr);
+    }
+
+    /// Unwinds a failed step to the innermost open `bound_set` frame of this `lower` call,
+    /// restores the stacks to its `CatchMark` and resumes it with the concrete fallback set.
+    /// A fallback failure unwinds to the next mark; OOM and an unmarked failure escape.
+    fn recover_bound(self: *ExprLowerer, first: BtorError, cbase: usize) BtorError!void {
+        assert(cbase <= self.catch_marks.items.len);
+        assert(self.catch_marks.items.len <= self.frames.items.len);
+        var err = first;
+        while (self.catch_marks.items.len > cbase) {
+            if (err == error.OutOfMemory) return err;
+            const mark = self.catch_marks.pop().?;
+            assert(mark.frame < self.frames.items.len);
+            const fr = self.frames.items[mark.frame];
+            assert(fr.kind == .bound_set);
+            self.frames.shrinkRetainingCapacity(mark.frame);
+            self.vstack.shrinkRetainingCapacity(mark.vstack);
+            self.locals.shrinkRetainingCapacity(mark.locals);
+            self.at_stack.shrinkRetainingCapacity(mark.at_stack);
+            self.call_depth = mark.call_depth;
+            self.prime_active = mark.prime_active;
+            const elems = self.bound_fallback(fr.extra_a, fr.env) catch |e| {
+                err = e;
+                continue;
+            };
+            self.finish_bound(fr, elems) catch |e| {
+                err = e;
+                continue;
+            };
+            return;
+        }
+        return err;
     }
 
     fn lower_bool(self: *ExprLowerer, root: NodeId, root_env: u32) BtorError!u32 {
@@ -1884,6 +1480,7 @@ const ExprLowerer = struct {
             .prime_pop => self.prime_active = fr.flag,
             .set_filter_step => try self.step_set_filter(fr),
             .set_map_step => try self.step_set_map(fr),
+            .bound_set => try self.step_bound_set(fr),
         }
     }
 
@@ -2297,14 +1894,169 @@ const ExprLowerer = struct {
     fn sym_eq(self: *ExprLowerer, a: SymVal, b: SymVal) BtorError!u32 {
         assert(self.b.bv1 == 1);
         assert(self.int_width >= 16);
-        if (a == .bv_bool and b == .bv_bool) return self.b.cmp_op(.eq, a.bv_bool, b.bv_bool);
-        if (a == .bv_int and b == .bv_int) return self.b.cmp_op(.eq, a.bv_int, b.bv_int);
-        if (a == .bv_enum and b == .bv_enum) return self.enum_eq_enum(a, b);
+        return self.bool_run(.{ .eq = .{ a, b } });
+    }
+
+    /// Runs one equality / membership query on the explicit `bool_frames` stack: at most
+    /// `max_bool_frames` suspended queries and `max_bool_steps` transitions, else Unsupported.
+    /// Nodes are emitted in the order the per-kind folds of `bool_child`/`bool_combine` give.
+    fn bool_run(self: *ExprLowerer, call: BoolCall) BtorError!u32 {
+        const base = self.bool_frames.items.len;
+        assert(base <= max_bool_frames);
+        errdefer self.bool_frames.shrinkRetainingCapacity(base);
+        var pending: ?BoolCall = call;
+        var result: ?u32 = null;
+        var steps: u32 = 0;
+        while (steps < max_bool_steps) : (steps += 1) {
+            if (pending) |c| {
+                pending = null;
+                result = try self.bool_open(c);
+            }
+            const depth = self.bool_frames.items.len;
+            if (depth == base) return result.?;
+            if (depth - base > max_bool_frames) return error.Unsupported;
+            const top = &self.bool_frames.items[depth - 1];
+            switch (try self.bool_advance(top, result)) {
+                .call => |c| pending = c,
+                .done => |r| {
+                    self.bool_frames.shrinkRetainingCapacity(depth - 1);
+                    result = r;
+                },
+            }
+        }
+        return error.Unsupported;
+    }
+
+    /// Starts `call`: returns its node when it needs no sub-query, else pushes a frame.
+    fn bool_open(self: *ExprLowerer, call: BoolCall) BtorError!?u32 {
+        assert(self.b.bv1 == 1);
+        assert(self.int_width >= 16);
+        return switch (call) {
+            .eq => |p| self.open_eq(p[0], p[1]),
+            .in_set => |p| self.open_in_set(p[0], p[1]),
+            .subseteq => |p| self.open_subseteq(p[0], p[1]),
+            .in_const => |p| self.eval_in_const_set(p.elem, p.set_v),
+        };
+    }
+
+    fn bool_push(self: *ExprLowerer, fr: BoolFrame) BtorError!?u32 {
+        assert(fr.acc >= 1);
+        assert(fr.idx == 0);
+        try self.bool_frames.append(self.arena, fr);
+        return null;
+    }
+
+    /// Feeds the pending child's node `child` (null on entry) into `fr`, then either asks for
+    /// the next child or finishes with the fold.
+    fn bool_advance(self: *ExprLowerer, fr: *BoolFrame, child: ?u32) BtorError!BoolNext {
+        assert(fr.idx <= fr.total);
+        assert(fr.acc >= 1);
+        if (child) |r| {
+            assert(fr.idx < fr.total);
+            try self.bool_combine(fr, r);
+            fr.idx += 1;
+        }
+        if (fr.idx == fr.total) return .{ .done = fr.acc };
+        return self.bool_child(fr);
+    }
+
+    fn bool_combine(self: *ExprLowerer, fr: *BoolFrame, r: u32) BtorError!void {
+        assert(r >= 1);
+        assert(self.b.width_of(r) == 1);
+        const b = self.b;
+        switch (fr.kind) {
+            .enum_other, .in_bv => {
+                fr.acc = try b.bin_same(.or_op, fr.acc, try b.bin_same(.and_op, fr.pre, r));
+            },
+            .in_elems => fr.acc = try b.bin_same(.or_op, fr.acc, r),
+            .rec_rec, .rec_const, .fcn_fcn, .in_fcn_set, .sub_const => {
+                fr.acc = try b.bin_same(.and_op, fr.acc, r);
+            },
+            .seq_seq, .sub_bv => {
+                fr.acc = try b.bin_same(.and_op, fr.acc, try b.cmp_op(.implies, fr.pre, r));
+            },
+            .set_set => if (fr.idx == 0) {
+                fr.pre = r;
+            } else {
+                fr.acc = try b.bin_same(.and_op, fr.pre, r);
+            },
+        }
+    }
+
+    /// Emits the nodes that precede child `fr.idx` (into `fr.pre`) and names the child query;
+    /// a missing field or key finishes the frame early with FALSE.
+    fn bool_child(self: *ExprLowerer, fr: *BoolFrame) BtorError!BoolNext {
+        const i = fr.idx;
+        assert(i < fr.total);
+        assert(self.int_width >= 16);
+        switch (fr.kind) {
+            .enum_other => {
+                const e = fr.a.bv_enum;
+                const w = self.b.width_of(e.nid);
+                fr.pre = try self.b.cmp_op(.eq, e.nid, try self.b.const_u64(w, i));
+                return .{ .call = .{ .eq = .{ try self.sym_from_const(e.vals[i]), fr.b } } };
+            },
+            .set_set => return .{ .call = .{
+                .subseteq = if (i == 0) .{ fr.a, fr.b } else .{ fr.b, fr.a },
+            } },
+            .rec_rec => {
+                const fa = fr.a.record[i];
+                const fb = find_rec_field(fr.b.record, fa.name) orelse
+                    return .{ .done = self.b.zero1 };
+                return .{ .call = .{ .eq = .{ fa.val, fb } } };
+            },
+            .rec_const => {
+                const fa = fr.a.record[i];
+                const fv = self.env.pool.record_field_fast(fr.b.const_val, fa.name) orelse
+                    return .{ .done = self.b.zero1 };
+                return .{ .call = .{ .eq = .{ fa.val, try self.sym_from_const(fv) } } };
+            },
+            .fcn_fcn => {
+                const fa = fr.a.fcn;
+                const j = (try find_val_index(&self.env.pool, fr.b.fcn.keys, fa.keys[i])) orelse
+                    return .{ .done = self.b.zero1 };
+                return .{ .call = .{ .eq = .{ fa.vals[i], fr.b.fcn.vals[j] } } };
+            },
+            .seq_seq => {
+                const ic = try self.b.const_i64(self.int_width, @intCast(i));
+                fr.pre = try self.b.cmp_op(.ult, ic, fr.aux);
+                return .{ .call = .{ .eq = .{ fr.a.seq.vals[i], fr.b.seq.vals[i] } } };
+            },
+            .in_bv => {
+                fr.pre = try self.b.slice(fr.b.bv_set.nid, i, i);
+                const uv = try self.sym_from_const(fr.b.bv_set.vals[i]);
+                return .{ .call = .{ .eq = .{ fr.a, uv } } };
+            },
+            .in_fcn_set => return .{ .call = .{
+                .in_const = .{ .elem = fr.a.fcn.vals[i], .set_v = fr.b.const_val },
+            } },
+            .in_elems => {
+                const uv = self.env.pool.elem_at(fr.b.const_val, i);
+                return .{ .call = .{ .eq = .{ fr.a, try self.sym_from_const(uv) } } };
+            },
+            .sub_bv => {
+                fr.pre = try self.b.slice(fr.a.bv_set.nid, i, i);
+                const uv = try self.sym_from_const(fr.a.bv_set.vals[i]);
+                return .{ .call = .{ .in_set = .{ uv, fr.b } } };
+            },
+            .sub_const => {
+                const uv = try self.sym_from_const(self.env.pool.elem_at(fr.aux, i));
+                return .{ .call = .{ .in_set = .{ uv, fr.b } } };
+            },
+        }
+    }
+
+    fn open_eq(self: *ExprLowerer, a: SymVal, b: SymVal) BtorError!?u32 {
+        assert(self.b.bv1 == 1);
+        assert(self.int_width >= 16);
+        if (a == .bv_bool and b == .bv_bool) return try self.b.cmp_op(.eq, a.bv_bool, b.bv_bool);
+        if (a == .bv_int and b == .bv_int) return try self.b.cmp_op(.eq, a.bv_int, b.bv_int);
+        if (a == .bv_enum and b == .bv_enum) return try self.enum_eq_enum(a, b);
         if (a == .bv_enum) return self.enum_eq_other(a, b);
         if (b == .bv_enum) return self.enum_eq_other(b, a);
         if (a == .bv_set and b == .bv_set) return self.set_eq_set(a, b);
-        if (a == .bv_set) return self.set_eq_other(a, b);
-        if (b == .bv_set) return self.set_eq_other(b, a);
+        if (a == .bv_set) return try self.set_eq_other(a, b);
+        if (b == .bv_set) return try self.set_eq_other(b, a);
         if (a == .record and b == .record) return self.rec_eq_rec(a.record, b.record);
         if (a == .record and b == .const_val) return self.rec_eq_const(a.record, b.const_val);
         if (b == .record and a == .const_val) return self.rec_eq_const(b.record, a.const_val);
@@ -2341,33 +2093,33 @@ const ExprLowerer = struct {
         return acc;
     }
 
-    fn enum_eq_other(self: *ExprLowerer, e: SymVal, other: SymVal) BtorError!u32 {
+    fn enum_eq_other(self: *ExprLowerer, e: SymVal, other: SymVal) BtorError!?u32 {
         assert(e == .bv_enum);
         const w = self.b.width_of(e.bv_enum.nid);
+        assert(w >= 1);
         if (self.const_of_sym(other)) |cv| {
             if (try find_val_index(&self.env.pool, e.bv_enum.vals, cv)) |i| {
-                return self.b.cmp_op(.eq, e.bv_enum.nid, try self.b.const_u64(w, i));
+                return try self.b.cmp_op(.eq, e.bv_enum.nid, try self.b.const_u64(w, i));
             }
             return self.b.zero1;
         }
-        var acc = self.b.zero1;
-        for (e.bv_enum.vals, 0..) |v, i| {
-            const is_i = try self.b.cmp_op(.eq, e.bv_enum.nid, try self.b.const_u64(w, i));
-            const eq_o = try self.sym_eq(try self.sym_from_const(v), other);
-            acc = try self.b.bin_same(.or_op, acc, try self.b.bin_same(.and_op, is_i, eq_o));
-        }
-        return acc;
+        return self.bool_push(.{
+            .kind = .enum_other,
+            .a = e,
+            .b = other,
+            .total = @intCast(e.bv_enum.vals.len),
+            .acc = self.b.zero1,
+        });
     }
 
-    fn set_eq_set(self: *ExprLowerer, a: SymVal, b: SymVal) BtorError!u32 {
+    fn set_eq_set(self: *ExprLowerer, a: SymVal, b: SymVal) BtorError!?u32 {
         assert(a == .bv_set);
         assert(b == .bv_set);
         if (a.bv_set.vals.ptr == b.bv_set.vals.ptr and a.bv_set.vals.len == b.bv_set.vals.len) {
-            return self.b.cmp_op(.eq, a.bv_set.nid, b.bv_set.nid);
+            return try self.b.cmp_op(.eq, a.bv_set.nid, b.bv_set.nid);
         }
-        const sub1 = try self.eval_subseteq(a, b);
-        const sub2 = try self.eval_subseteq(b, a);
-        return self.b.bin_same(.and_op, sub1, sub2);
+        const one = self.b.one1;
+        return self.bool_push(.{ .kind = .set_set, .a = a, .b = b, .total = 2, .acc = one });
     }
 
     fn set_eq_other(self: *ExprLowerer, s: SymVal, other: SymVal) BtorError!u32 {
@@ -2412,74 +2164,67 @@ const ExprLowerer = struct {
         self: *ExprLowerer,
         a: []const RecFieldVal,
         b: []const RecFieldVal,
-    ) BtorError!u32 {
+    ) BtorError!?u32 {
         assert(a.len <= 64);
         assert(b.len <= 64);
         if (a.len != b.len) return self.b.zero1;
-        var acc = self.b.one1;
-        for (a) |fa| {
-            var found: ?SymVal = null;
-            for (b) |fb| {
-                if (fb.name == fa.name) {
-                    found = fb.val;
-                    break;
-                }
-            }
-            const bv = found orelse return self.b.zero1;
-            const eq = try self.sym_eq(fa.val, bv);
-            acc = try self.b.bin_same(.and_op, acc, eq);
-        }
-        return acc;
+        return self.bool_push(.{
+            .kind = .rec_rec,
+            .a = .{ .record = a },
+            .b = .{ .record = b },
+            .total = @intCast(a.len),
+            .acc = self.b.one1,
+        });
     }
 
-    fn rec_eq_const(self: *ExprLowerer, a: []const RecFieldVal, c: ValueId) BtorError!u32 {
+    fn rec_eq_const(self: *ExprLowerer, a: []const RecFieldVal, c: ValueId) BtorError!?u32 {
         assert(a.len <= 64);
         assert(c != none_val);
         if (self.env.pool.tag(c) != .record) return self.b.zero1;
         const e = self.env.pool.get(c);
         if (e.n != a.len) return self.b.zero1;
-        var acc = self.b.one1;
-        for (a) |fa| {
-            const fv = self.env.pool.record_field_fast(c, fa.name) orelse return self.b.zero1;
-            const eq = try self.sym_eq(fa.val, try self.sym_from_const(fv));
-            acc = try self.b.bin_same(.and_op, acc, eq);
-        }
-        return acc;
+        return self.bool_push(.{
+            .kind = .rec_const,
+            .a = .{ .record = a },
+            .b = .{ .const_val = c },
+            .total = @intCast(a.len),
+            .acc = self.b.one1,
+        });
     }
 
-    fn fcn_eq_fcn(self: *ExprLowerer, a: SymVal, b: SymVal) BtorError!u32 {
+    fn fcn_eq_fcn(self: *ExprLowerer, a: SymVal, b: SymVal) BtorError!?u32 {
         assert(a == .fcn);
         assert(b == .fcn);
         if (a.fcn.keys.len != b.fcn.keys.len) return self.b.zero1;
-        var acc = self.b.one1;
-        for (a.fcn.keys, 0..) |ka, i| {
-            const j = (try find_val_index(&self.env.pool, b.fcn.keys, ka)) orelse
-                return self.b.zero1;
-            const eq = try self.sym_eq(a.fcn.vals[i], b.fcn.vals[j]);
-            acc = try self.b.bin_same(.and_op, acc, eq);
-        }
-        return acc;
+        const n: u32 = @intCast(a.fcn.keys.len);
+        const one = self.b.one1;
+        return self.bool_push(.{ .kind = .fcn_fcn, .a = a, .b = b, .total = n, .acc = one });
     }
 
-    fn seq_eq_seq(self: *ExprLowerer, a: SymVal, b: SymVal) BtorError!u32 {
+    fn seq_eq_seq(self: *ExprLowerer, a: SymVal, b: SymVal) BtorError!?u32 {
         assert(a == .seq);
         assert(b == .seq);
         const la = try self.b.resize_u(a.seq.len_nid, self.int_width);
         const lb = try self.b.resize_u(b.seq.len_nid, self.int_width);
-        var acc = try self.b.cmp_op(.eq, la, lb);
-        const m = @min(a.seq.vals.len, b.seq.vals.len);
-        for (0..m) |i| {
-            const ic = try self.b.const_i64(self.int_width, @intCast(i));
-            const active = try self.b.cmp_op(.ult, ic, la);
-            const eq = try self.sym_eq(a.seq.vals[i], b.seq.vals[i]);
-            acc = try self.b.bin_same(.and_op, acc, try self.b.cmp_op(.implies, active, eq));
-        }
-        return acc;
+        return self.bool_push(.{
+            .kind = .seq_seq,
+            .a = a,
+            .b = b,
+            .total = @intCast(@min(a.seq.vals.len, b.seq.vals.len)),
+            .acc = try self.b.cmp_op(.eq, la, lb),
+            .aux = la,
+        });
     }
 
     fn eval_in_set(self: *ExprLowerer, elem: SymVal, set_sv: SymVal, cur_env: u32) BtorError!u32 {
-        _ = cur_env;
+        assert(cur_env < self.env.cells.items.len);
         assert(self.b.bv1 == 1);
+        return self.bool_run(.{ .in_set = .{ elem, set_sv } });
+    }
+
+    fn open_in_set(self: *ExprLowerer, elem: SymVal, set_sv: SymVal) BtorError!?u32 {
+        assert(self.b.bv1 == 1);
+        assert(self.env.pool.consistent());
         if (set_sv == .bv_set) {
             return self.eval_in_bv_set(elem, set_sv.bv_set.nid, set_sv.bv_set.vals);
         }
@@ -2494,7 +2239,7 @@ const ExprLowerer = struct {
         elem: SymVal,
         mask_nid: u32,
         universe: []const ValueId,
-    ) BtorError!u32 {
+    ) BtorError!?u32 {
         assert(universe.len <= max_bv_bits);
         assert(mask_nid >= 1);
         if (universe.len == 0) return self.b.zero1;
@@ -2503,18 +2248,18 @@ const ExprLowerer = struct {
         if (cv_opt) |cv| {
             const idx = (try find_val_index(&self.env.pool, universe, cv)) orelse
                 return self.b.zero1;
-            return self.b.slice(mask_nid, idx, idx);
+            return try self.b.slice(mask_nid, idx, idx);
         }
-        var acc = self.b.zero1;
-        for (universe, 0..) |uv, i| {
-            const bit = try self.b.slice(mask_nid, @intCast(i), @intCast(i));
-            const eq = try self.sym_eq(elem, try self.sym_from_const(uv));
-            acc = try self.b.bin_same(.or_op, acc, try self.b.bin_same(.and_op, bit, eq));
-        }
-        return acc;
+        return self.bool_push(.{
+            .kind = .in_bv,
+            .a = elem,
+            .b = .{ .bv_set = .{ .nid = mask_nid, .vals = universe } },
+            .total = @intCast(universe.len),
+            .acc = self.b.zero1,
+        });
     }
 
-    fn eval_in_const_set(self: *ExprLowerer, elem: SymVal, set_v: ValueId) BtorError!u32 {
+    fn eval_in_const_set(self: *ExprLowerer, elem: SymVal, set_v: ValueId) BtorError!?u32 {
         assert(set_v != none_val);
         assert(self.env.pool.consistent());
         const tag = self.env.pool.tag(set_v);
@@ -2523,36 +2268,41 @@ const ExprLowerer = struct {
             const hi = try self.b.const_i64(self.int_width, self.env.pool.interval_hi(set_v));
             const ge = try self.b.cmp_op(.sgte, elem.bv_int, lo);
             const le = try self.b.cmp_op(.slte, elem.bv_int, hi);
-            return self.b.bin_same(.and_op, ge, le);
+            return try self.b.bin_same(.and_op, ge, le);
         }
         if (tag == .subset and elem == .bv_set) {
             const base = self.env.pool.get(set_v).a;
-            return self.eval_subseteq(elem, .{ .const_val = base });
+            return self.open_subseteq(elem, .{ .const_val = base });
         }
         if (tag == .fcn_set and elem == .fcn) {
-            const rng = self.env.pool.get(set_v).b;
-            var acc = self.b.one1;
-            for (elem.fcn.vals) |fv| {
-                const ok = try self.eval_in_const_set(fv, rng);
-                acc = try self.b.bin_same(.and_op, acc, ok);
-            }
-            return acc;
+            return self.bool_push(.{
+                .kind = .in_fcn_set,
+                .a = elem,
+                .b = .{ .const_val = self.env.pool.get(set_v).b },
+                .total = @intCast(elem.fcn.vals.len),
+                .acc = self.b.one1,
+            });
         }
         if (!self.env.pool.is_set(set_v)) return error.Unsupported;
         const en = self.env.pool.elems(set_v) catch return error.EvalFailed;
         const cnt = self.env.pool.elem_count(en);
         if (cnt > self.max_quant) return error.Unsupported;
-        var acc = self.b.zero1;
-        var k: u32 = 0;
-        while (k < cnt) : (k += 1) {
-            const uv = self.env.pool.elem_at(en, k);
-            const eq = try self.sym_eq(elem, try self.sym_from_const(uv));
-            acc = try self.b.bin_same(.or_op, acc, eq);
-        }
-        return acc;
+        return self.bool_push(.{
+            .kind = .in_elems,
+            .a = elem,
+            .b = .{ .const_val = en },
+            .total = cnt,
+            .acc = self.b.zero1,
+        });
     }
 
     fn eval_subseteq(self: *ExprLowerer, lhs: SymVal, rhs: SymVal) BtorError!u32 {
+        assert(self.b.bv1 == 1);
+        assert(self.env.pool.consistent());
+        return self.bool_run(.{ .subseteq = .{ lhs, rhs } });
+    }
+
+    fn open_subseteq(self: *ExprLowerer, lhs: SymVal, rhs: SymVal) BtorError!?u32 {
         assert(self.b.bv1 == 1);
         assert(self.env.pool.consistent());
         if (lhs == .bv_set and rhs == .bv_set and lhs.bv_set.vals.ptr == rhs.bv_set.vals.ptr and
@@ -2564,28 +2314,27 @@ const ExprLowerer = struct {
                 lhs.bv_set.nid,
                 try self.b.un_op(.not_op, rhs.bv_set.nid),
             );
-            return self.b.cmp_op(.eq, diff, try self.b.zero(w));
+            return try self.b.cmp_op(.eq, diff, try self.b.zero(w));
         }
         if (lhs == .bv_set) {
-            var acc = self.b.one1;
-            for (lhs.bv_set.vals, 0..) |uv, i| {
-                const bit = try self.b.slice(lhs.bv_set.nid, @intCast(i), @intCast(i));
-                const in_r = try self.eval_in_set(try self.sym_from_const(uv), rhs, 0);
-                acc = try self.b.bin_same(.and_op, acc, try self.b.cmp_op(.implies, bit, in_r));
-            }
-            return acc;
+            return self.bool_push(.{
+                .kind = .sub_bv,
+                .a = lhs,
+                .b = rhs,
+                .total = @intCast(lhs.bv_set.vals.len),
+                .acc = self.b.one1,
+            });
         }
         if (lhs == .const_val and self.env.pool.is_set(lhs.const_val)) {
             const en = self.env.pool.elems(lhs.const_val) catch return error.EvalFailed;
-            const cnt = self.env.pool.elem_count(en);
-            var acc = self.b.one1;
-            var k: u32 = 0;
-            while (k < cnt) : (k += 1) {
-                const uv = self.env.pool.elem_at(en, k);
-                const in_r = try self.eval_in_set(try self.sym_from_const(uv), rhs, 0);
-                acc = try self.b.bin_same(.and_op, acc, in_r);
-            }
-            return acc;
+            return self.bool_push(.{
+                .kind = .sub_const,
+                .a = lhs,
+                .b = rhs,
+                .total = self.env.pool.elem_count(en),
+                .acc = self.b.one1,
+                .aux = en,
+            });
         }
         return error.Unsupported;
     }
@@ -2593,10 +2342,15 @@ const ExprLowerer = struct {
     fn eval_set_bin(
         self: *ExprLowerer,
         kind: ast.OpKind,
-        lhs: SymVal,
-        rhs: SymVal,
+        lhs_in: SymVal,
+        rhs_in: SymVal,
     ) BtorError!SymVal {
         assert(kind == .cup or kind == .cap or kind == .set_diff);
+        // cup / cap commute: put a bitmask operand first.
+        const swap = lhs_in != .bv_set and rhs_in == .bv_set and kind != .set_diff;
+        const lhs = if (swap) rhs_in else lhs_in;
+        const rhs = if (swap) lhs_in else rhs_in;
+        assert(!swap or lhs == .bv_set);
         if (lhs == .bv_set) {
             const univ = lhs.bv_set.vals;
             const rmask = (try self.const_set_as_mask(rhs, univ)) orelse
@@ -2612,9 +2366,6 @@ const ExprLowerer = struct {
                 else => unreachable,
             };
             return .{ .bv_set = .{ .nid = res_nid, .vals = univ } };
-        }
-        if (rhs == .bv_set and kind != .set_diff) {
-            return self.eval_set_bin(kind, rhs, lhs);
         }
         if (lhs == .const_val and rhs == .const_val) {
             return self.eval_const_set_bin(kind, lhs.const_val, rhs.const_val);
@@ -3059,12 +2810,24 @@ const ExprLowerer = struct {
         const bnd = self.env.bound_at(fd.bounds.start);
         const names = self.env.str_ids(bnd.names);
         if (names.len != 1 or bnd.is_tuple) return error.Unsupported;
-        const elems = try self.eval_bound_set(bnd.set_node, cur_env);
-        if (elems.len == 0 or elems.len > 64) return error.Unsupported;
-        try self.begin_elem_iter(.{
-            .kind = .fcn_def_step,
+        try self.push_bound(.{
+            .kind = .bound_set,
             .node = nid,
             .env = cur_env,
+            .extra_b = @backingInt(Binder.fcn_def),
+        }, bnd.set_node);
+    }
+
+    fn fcn_def_body(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
+        const fd = self.env.node(fr.node).fcn_def;
+        assert(fd.bounds.len == 1);
+        assert(fd.body != invalid);
+        if (elems.len == 0 or elems.len > 64) return error.Unsupported;
+        const names = self.env.str_ids(self.env.bound_at(fd.bounds.start).names);
+        try self.begin_elem_iter(.{
+            .kind = .fcn_def_step,
+            .node = fr.node,
+            .env = fr.env,
             .total = @intCast(elems.len),
             .extra_b = names[0],
             .vals_ptr = elems,
@@ -3344,6 +3107,8 @@ const ExprLowerer = struct {
 
     // ---- quantifiers, choose, set_filter, set_map ----
 
+    /// Concrete elements of a bound set outside the frame machine (model compiler only):
+    /// lowered symbolically when that yields a constant set, else evaluated concretely.
     fn eval_bound_set(
         self: *ExprLowerer,
         set_node: NodeId,
@@ -3351,20 +3116,39 @@ const ExprLowerer = struct {
     ) BtorError![]const ValueId {
         assert(set_node != invalid);
         assert(cur_env < self.env.cells.items.len);
-        const sv = self.lower(set_node, cur_env) catch null;
+        const sv = self.lower(set_node, cur_env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
         if (sv) |s| {
-            if (s == .const_val and self.env.pool.is_set(s.const_val)) {
-                const en = self.env.pool.elems(s.const_val) catch return error.EvalFailed;
-                const cnt = self.env.pool.elem_count(en);
-                if (cnt > self.max_quant) return error.Unsupported;
-                const out = try self.arena.alloc(ValueId, cnt);
-                for (0..cnt) |k| {
-                    out[k] = self.env.pool.promote(self.env.pool.elem_at(en, @intCast(k))) catch
-                        return error.EvalFailed;
-                }
-                return out;
-            }
+            if (try self.const_set_elems(s)) |out| return out;
         }
+        return self.bound_fallback(set_node, cur_env);
+    }
+
+    /// The promoted elements of `sv` when it is a constant set, else null.
+    fn const_set_elems(self: *ExprLowerer, sv: SymVal) BtorError!?[]const ValueId {
+        assert(self.env.pool.consistent());
+        assert(self.max_quant >= 1);
+        if (sv != .const_val or !self.env.pool.is_set(sv.const_val)) return null;
+        const en = self.env.pool.elems(sv.const_val) catch return error.EvalFailed;
+        const cnt = self.env.pool.elem_count(en);
+        if (cnt > self.max_quant) return error.Unsupported;
+        const out = try self.arena.alloc(ValueId, cnt);
+        for (0..cnt) |k| {
+            out[k] = self.env.pool.promote(self.env.pool.elem_at(en, @intCast(k))) catch
+                return error.EvalFailed;
+        }
+        return out;
+    }
+
+    fn bound_fallback(
+        self: *ExprLowerer,
+        set_node: NodeId,
+        cur_env: u32,
+    ) BtorError![]const ValueId {
+        assert(set_node != invalid);
+        assert(cur_env < self.env.cells.items.len);
         var elems: std.ArrayList(ValueId) = .empty;
         defer elems.deinit(self.env.gpa);
         self.env.eval_set_elements(set_node, cur_env, &elems) catch {
@@ -3395,19 +3179,26 @@ const ExprLowerer = struct {
                 try flat_sets.append(self.arena, set_vals);
             }
         }
+        return self.quant_rows(flat_sets.items);
+    }
+
+    /// Row-major cartesian product of `sets` (last column fastest), capped at `max_quant` rows.
+    fn quant_rows(self: *ExprLowerer, sets: []const []const ValueId) BtorError![]const ValueId {
+        assert(sets.len > 0);
+        assert(self.max_quant >= 1);
         var total: usize = 1;
-        for (flat_sets.items) |fs| {
+        for (sets) |fs| {
             total = std.math.mul(usize, total, fs.len) catch return error.Unsupported;
             if (total > self.max_quant) return error.Unsupported;
         }
-        const arity = flat_sets.items.len;
+        const arity = sets.len;
         const rows = try self.arena.alloc(ValueId, total * arity);
         for (0..total) |row_idx| {
             var rem = row_idx;
             var col = arity;
             while (col > 0) {
                 col -= 1;
-                const fs = flat_sets.items[col];
+                const fs = sets[col];
                 rows[row_idx * arity + col] = fs[rem % fs.len];
                 rem /= fs.len;
             }
@@ -3415,12 +3206,96 @@ const ExprLowerer = struct {
         return rows;
     }
 
+    /// Opens a `bound_set` frame for `set_node` with its `CatchMark`, then lowers the set
+    /// expression above it; `step_bound_set` or `recover_bound` resumes the binder.
+    fn push_bound(self: *ExprLowerer, proto: LowerFrame, set_node: NodeId) BtorError!void {
+        assert(proto.kind == .bound_set);
+        assert(set_node != invalid);
+        var fr = proto;
+        fr.extra_a = set_node;
+        try self.catch_marks.append(self.arena, .{
+            .frame = @intCast(self.frames.items.len),
+            .vstack = @intCast(self.vstack.items.len),
+            .locals = @intCast(self.locals.items.len),
+            .at_stack = @intCast(self.at_stack.items.len),
+            .call_depth = self.call_depth,
+            .prime_active = self.prime_active,
+        });
+        try self.frames.append(self.arena, fr);
+        try self.push_expr(.expr, set_node, fr.env);
+    }
+
+    fn step_bound_set(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
+        const mark = self.catch_marks.pop().?;
+        assert(mark.frame == self.frames.items.len);
+        assert(self.vstack.items.len == mark.vstack + 1);
+        const sv = self.vstack.pop().?;
+        const elems = (try self.const_set_elems(sv)) orelse
+            try self.bound_fallback(fr.extra_a, fr.env);
+        try self.finish_bound(fr, elems);
+    }
+
+    fn finish_bound(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
+        assert(fr.kind == .bound_set);
+        assert(elems.len <= self.max_quant);
+        const binder: Binder = @fromBackingInt(@intCast(fr.extra_b));
+        switch (binder) {
+            .quant => try self.quant_bound_done(fr, elems),
+            .fcn_def => try self.fcn_def_body(fr, elems),
+            .choose => try self.choose_body(fr, elems),
+            .set_filter => try self.set_filter_body(fr, elems),
+            .set_map => try self.set_map_body(fr, elems),
+        }
+    }
+
     fn start_quant(self: *ExprLowerer, nid: NodeId, q: anytype, cur_env: u32) BtorError!void {
         assert(q.bounds.len > 0);
-        var names: std.ArrayList(StrId) = .empty;
-        const rows = try self.expand_quant_tuples(q.bounds, cur_env, &names);
-        const arity: u32 = @intCast(names.items.len);
+        assert(nid != invalid);
+        try self.push_bound(.{
+            .kind = .bound_set,
+            .node = nid,
+            .env = cur_env,
+            .extra_b = @backingInt(Binder.quant),
+        }, self.env.bound_at(q.bounds.start).set_node);
+    }
+
+    /// Records bound `fr.idx`'s set once per bound name, then opens the next bound or, after
+    /// the last one, expands the rows and starts the body loop.
+    fn quant_bound_done(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
+        const q = self.env.node(fr.node).quant;
+        assert(fr.idx < q.bounds.len);
+        const bnd = self.env.bound_at(q.bounds.start + fr.idx);
+        if (bnd.is_tuple) return error.Unsupported;
+        const names = self.env.str_ids(bnd.names);
+        const sets = try self.arena.alloc([]const ValueId, fr.sets.len + names.len);
+        @memcpy(sets[0..fr.sets.len], fr.sets);
+        @memset(sets[fr.sets.len..], elems);
+        if (fr.idx + 1 < q.bounds.len) {
+            var next = fr;
+            next.idx = fr.idx + 1;
+            next.sets = sets;
+            return self.push_bound(next, self.env.bound_at(q.bounds.start + next.idx).set_node);
+        }
+        var all_names: std.ArrayList(StrId) = .empty;
+        var b_i: u32 = 0;
+        while (b_i < q.bounds.len) : (b_i += 1) {
+            const nms = self.env.str_ids(self.env.bound_at(q.bounds.start + b_i).names);
+            try all_names.appendSlice(self.arena, nms);
+        }
+        assert(all_names.items.len == sets.len);
+        try self.quant_begin(fr, q, all_names.items, try self.quant_rows(sets));
+    }
+
+    fn quant_begin(
+        self: *ExprLowerer,
+        fr: LowerFrame,
+        q: anytype,
+        names: []const StrId,
+        rows: []const ValueId,
+    ) BtorError!void {
+        const arity: u32 = @intCast(names.len);
         assert(arity > 0);
+        assert(rows.len % arity == 0);
         const count: u32 = @intCast(rows.len / arity);
         const init_nid = if (q.is_forall) self.b.one1 else self.b.zero1;
         if (count == 0) {
@@ -3430,8 +3305,8 @@ const ExprLowerer = struct {
         const lmark: u32 = @intCast(self.locals.items.len);
         try self.frames.append(self.arena, .{
             .kind = .quant_step,
-            .node = nid,
-            .env = cur_env,
+            .node = fr.node,
+            .env = fr.env,
             .idx = 0,
             .total = count,
             .extra_a = lmark,
@@ -3439,10 +3314,9 @@ const ExprLowerer = struct {
             .flag = q.is_forall,
             .vals_ptr = rows,
             .sym_acc = .{ .bv_bool = init_nid },
-            .saved_at = .{ .const_val = @intCast(names.items.len) },
         });
-        try self.bind_quant_row(names.items, rows[0..arity], cur_env);
-        try self.push_expr(.expr, q.body, cur_env);
+        try self.bind_quant_row(names, rows[0..arity], fr.env);
+        try self.push_expr(.expr, q.body, fr.env);
     }
 
     fn bind_quant_row(
@@ -3522,7 +3396,17 @@ const ExprLowerer = struct {
         assert(cur_env < self.env.cells.items.len);
         const names = self.env.str_ids(ch.bound.names);
         if (names.len != 1 or ch.bound.is_tuple) return error.Unsupported;
-        const elems = try self.eval_bound_set(ch.bound.set_node, cur_env);
+        try self.push_bound(.{
+            .kind = .bound_set,
+            .node = nid,
+            .env = cur_env,
+            .extra_b = @backingInt(Binder.choose),
+        }, ch.bound.set_node);
+    }
+
+    fn choose_body(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
+        const ch = self.env.node(fr.node).choose;
+        assert(ch.body != invalid);
         if (elems.len == 0) return error.Unsupported;
         assert(elems.len <= self.max_quant);
         const last = elems.len - 1;
@@ -3533,9 +3417,9 @@ const ExprLowerer = struct {
         }
         try self.begin_elem_iter(.{
             .kind = .choose_step,
-            .node = nid,
-            .env = cur_env,
-            .extra_b = names[0],
+            .node = fr.node,
+            .env = fr.env,
+            .extra_b = self.env.str_ids(ch.bound.names)[0],
             .vals_ptr = elems,
             .sym_acc = acc,
         }, @intCast(last - 1), ch.body);
@@ -3561,7 +3445,18 @@ const ExprLowerer = struct {
         assert(cur_env < self.env.cells.items.len);
         const names = self.env.str_ids(sf.bound.names);
         if (names.len != 1 or sf.bound.is_tuple) return error.Unsupported;
-        const elems = try self.eval_bound_set(sf.bound.set_node, cur_env);
+        try self.push_bound(.{
+            .kind = .bound_set,
+            .node = nid,
+            .env = cur_env,
+            .extra_b = @backingInt(Binder.set_filter),
+        }, sf.bound.set_node);
+    }
+
+    fn set_filter_body(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
+        const sf = self.env.node(fr.node).set_filter;
+        assert(sf.pred != invalid);
+        assert(fr.env < self.env.cells.items.len);
         if (elems.len > max_bv_bits) return error.Unsupported;
         const w: u32 = @max(@as(u32, 1), @as(u32, @intCast(elems.len)));
         if (elems.len == 0) {
@@ -3572,10 +3467,10 @@ const ExprLowerer = struct {
         }
         try self.begin_elem_iter(.{
             .kind = .set_filter_step,
-            .node = nid,
-            .env = cur_env,
+            .node = fr.node,
+            .env = fr.env,
             .total = @intCast(elems.len),
-            .extra_b = names[0],
+            .extra_b = self.env.str_ids(sf.bound.names)[0],
             .vals_ptr = elems,
             .sym_acc = .{ .bv_set = .{ .nid = try self.b.zero(w), .vals = elems } },
         }, 0, sf.pred);
@@ -3615,14 +3510,25 @@ const ExprLowerer = struct {
         const bnd = self.env.bound_at(sm.bounds.start);
         const names = self.env.str_ids(bnd.names);
         if (names.len != 1 or bnd.is_tuple) return self.lower_const_fallback(nid, cur_env);
-        const elems = try self.eval_bound_set(bnd.set_node, cur_env);
-        if (elems.len == 0 or elems.len > 64) return self.lower_const_fallback(nid, cur_env);
-        try self.begin_elem_iter(.{
-            .kind = .set_map_step,
+        try self.push_bound(.{
+            .kind = .bound_set,
             .node = nid,
             .env = cur_env,
+            .extra_b = @backingInt(Binder.set_map),
+        }, bnd.set_node);
+    }
+
+    fn set_map_body(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
+        const sm = self.env.node(fr.node).set_map;
+        assert(sm.bounds.len == 1);
+        assert(sm.elem != invalid);
+        if (elems.len == 0 or elems.len > 64) return self.lower_const_fallback(fr.node, fr.env);
+        try self.begin_elem_iter(.{
+            .kind = .set_map_step,
+            .node = fr.node,
+            .env = fr.env,
             .total = @intCast(elems.len),
-            .extra_b = names[0],
+            .extra_b = self.env.str_ids(self.env.bound_at(sm.bounds.start).names)[0],
             .vals_ptr = elems,
         }, 0, sm.elem);
     }
@@ -5611,14 +5517,14 @@ fn replay_and_format_trace(
     defer trace_acts.deinit(gpa);
 
     const s0 = raw_rows[0..n];
-    if (!verify_init_row(gpa, env, s0)) return error.TraceReplayFailed;
+    if (!try verify_init_row(gpa, env, s0)) return error.TraceReplayFailed;
     try trace_rows.appendSlice(gpa, s0);
     try trace_acts.append(gpa, -1);
 
     var prev = s0;
     for (1..total) |k| {
         const cur = raw_rows[k * n .. (k + 1) * n];
-        if (rows_equal(env, prev, cur)) continue;
+        if (try rows_equal(env, prev, cur)) continue;
         const act_id = (try find_step_action(gpa, env, prev, cur)) orelse
             return error.TraceReplayFailed;
         try trace_rows.appendSlice(gpa, cur);
@@ -5662,7 +5568,7 @@ fn replay_and_format_trace(
     return error.TraceReplayFailed;
 }
 
-fn verify_init_row(gpa: Allocator, env: *ModelEnv, row: []const ValueId) bool {
+fn verify_init_row(gpa: Allocator, env: *ModelEnv, row: []const ValueId) BtorError!bool {
     assert(row.len == env.var_count());
     assert(env.frozen);
     var rows: std.ArrayList(ValueId) = .empty;
@@ -5675,7 +5581,7 @@ fn verify_init_row(gpa: Allocator, env: *ModelEnv, row: []const ValueId) bool {
     const n = row.len;
     const total = rows.items.len / n;
     for (0..total) |k| {
-        if (rows_equal(env, rows.items[k * n .. (k + 1) * n], row)) return true;
+        if (try rows_equal(env, rows.items[k * n .. (k + 1) * n], row)) return true;
     }
     return false;
 }
@@ -5699,7 +5605,7 @@ fn find_step_action(
     const n = prev.len;
     for (acts.items, 0..) |ai, k| {
         const cand = rows.items[k * n .. (k + 1) * n];
-        if (rows_equal(env, cand, cur)) return @intCast(ai);
+        if (try rows_equal(env, cand, cur)) return @intCast(ai);
     }
     return null;
 }
@@ -5790,12 +5696,16 @@ fn build_violation_result(
     };
 }
 
-fn rows_equal(env: *ModelEnv, a: []const ValueId, b: []const ValueId) bool {
+/// Values that cannot be compared count as different; OOM propagates.
+fn rows_equal(env: *ModelEnv, a: []const ValueId, b: []const ValueId) error{OutOfMemory}!bool {
     assert(a.len == b.len);
     assert(env.pool.consistent());
     for (a, b) |va, vb| {
         if (va == vb) continue;
-        const eq = env.pool.value_eq(va, vb) catch return false;
+        const eq = env.pool.value_eq(va, vb) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return false,
+        };
         if (!eq) return false;
     }
     return true;

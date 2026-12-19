@@ -22,6 +22,7 @@ const rules = @import("gpu_lower_rules.zig");
 const static_mod = @import("gpu_lower_static.zig");
 const fold_mod = @import("gpu_lower_fold.zig");
 const assign_seq_mod = @import("gpu_lower_assign_seq.zig");
+const lower_types = @import("gpu_lower_types.zig");
 
 const Allocator = std.mem.Allocator;
 const Id = value.ValueId;
@@ -35,7 +36,9 @@ const LowerDiag = gpu_ir.LowerDiag;
 
 pub const max_items: u32 = 512;
 pub const max_subset_elems: u32 = 448;
-pub const max_work: u32 = 1 << 18;
+pub const max_work = lower_types.max_work;
+/// Step budget of one expression drive, nested sub-expressions included (each used to get its own).
+const max_expr_steps: u32 = 4 * max_work;
 const max_branches: u32 = 1024;
 pub const max_total_branches: u32 = 2048;
 pub const max_total_ops: u32 = 131_072;
@@ -46,24 +49,25 @@ pub const max_flat_sym_perms: u32 = 256;
 const max_lut_prod: usize = 256;
 const max_fold_univ: usize = 10;
 
-pub const Err = error{ Bail, OutOfMemory };
+pub const Term = lower_types.Term;
+pub const DomId = lower_types.DomId;
+pub const RecFieldDom = lower_types.RecFieldDom;
+pub const DomKind = lower_types.DomKind;
+pub const DomNode = lower_types.DomNode;
+pub const VarLayoutInfo = lower_types.VarLayoutInfo;
+const BitItem = lower_types.BitItem;
+pub const ValKind = lower_types.ValKind;
+pub const Place = lower_types.Place;
+const SymBinding = lower_types.SymBinding;
+const SymBitRange = lower_types.SymBitRange;
+const SymWorkItem = lower_types.SymWorkItem;
+pub const Err = lower_types.Err;
 const SymPerm = rules.SymPerm;
 const CompileScope = rules.CompileScope;
 pub const BtorScalar = rules.BtorScalar;
 pub const BtorVarDom = rules.BtorVarDom;
 pub const RetainedBtorLayout = rules.RetainedBtorLayout;
 pub const infer_btor_layout = rules.infer_btor_layout;
-
-pub const Term = struct {
-    node: ast.NodeId,
-    env: u32,
-
-    pub fn with(self: Term, id: ast.NodeId) Term {
-        assert(self.env != none);
-        assert(id != none);
-        return .{ .node = id, .env = self.env };
-    }
-};
 
 // =========================================================================
 // Read-Only AST/Value Context Helper
@@ -300,50 +304,87 @@ pub const ExtCtx = struct {
         return error.Bail;
     }
 
-    /// True when evaluating `t0` cannot fail at runtime, so projecting away `t0` from an enclosing
-    /// tuple or record constructor preserves TLC evaluation errors.
-    fn term_is_total(self: ExtCtx, t0: Term, depth: u8) bool {
-        assert(t0.node < self.store.nodes.items.len);
-        assert(t0.env < self.env.cells.items.len);
-        if (depth == 0) return false;
-        const t = self.expand_shallow(t0) catch return false;
+    const TotalItem = struct { t: Term, depth: u8 };
+
+    /// True when evaluating `root` cannot fail at runtime, so projecting away `root` from an
+    /// enclosing tuple or record constructor preserves TLC evaluation errors. Explicit worklist,
+    /// at most `max_items` nodes; past that it answers the conservative false.
+    fn term_is_total(self: ExtCtx, root: Term, depth: u8) Err!bool {
+        assert(root.node < self.store.nodes.items.len);
+        assert(root.env < self.env.cells.items.len);
+        var work: std.ArrayList(TotalItem) = .empty;
+        defer work.deinit(self.gpa);
+        try work.append(self.gpa, .{ .t = root, .depth = depth });
+        var steps: u32 = 0;
+        while (work.pop()) |it| {
+            steps += 1;
+            if (steps > max_items) return false;
+            if (!try self.term_total_step(it, &work)) return false;
+        }
+        assert(steps > 0);
+        return true;
+    }
+
+    /// One `term_is_total` node: false when it may fail, else true after queueing its children.
+    fn term_total_step(self: ExtCtx, it: TotalItem, work: *std.ArrayList(TotalItem)) Err!bool {
+        assert(it.t.node < self.store.nodes.items.len);
+        assert(it.t.env < self.env.cells.items.len);
+        if (it.depth == 0) return false;
+        const t = self.expand_shallow(it.t) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return false,
+        };
         switch (self.expr(t)) {
             .bool_lit, .str_lit => return true,
             .int_lit => |x| return x >= value.tlc_int_min and x <= value.tlc_int_max,
-            .ident => |id| {
-                if (self.variable_of(t) != null) return true;
-                if (id.module_alias == none) {
-                    if (self.lookup_local(t, id.name)) |ci| {
-                        if (self.env.cells.items[ci].kind == .val) return true;
-                    }
-                }
-            },
+            .ident => |id| if (self.ident_is_total(t, id)) return true,
             .record => |fields| {
                 const fs = ast.AstStore.get_slice(ast.FieldNode, &self.store.field_nodes, fields);
                 for (fs) |f| {
-                    if (!self.term_is_total(t.with(f.node), depth - 1)) return false;
+                    try work.append(self.gpa, .{ .t = t.with(f.node), .depth = it.depth - 1 });
                 }
                 return true;
             },
-            .op => |o| {
-                const xs = self.args(o.args);
-                if (o.kind == .tuple) {
-                    for (xs) |x| {
-                        if (!self.term_is_total(t.with(x), depth - 1)) return false;
-                    }
-                    return true;
-                }
-                if (o.kind == .set_enum and xs.len <= 1) {
-                    return xs.len == 0 or self.term_is_total(t.with(xs[0]), depth - 1);
-                }
-                if (o.kind == .prime and xs.len == 1) {
-                    const inner = self.expand_shallow(t.with(xs[0])) catch return false;
-                    return self.variable_of(inner) != null;
-                }
-            },
+            .op => |o| if (try self.op_is_total(t, o, it.depth, work)) |ok| return ok,
             else => {},
         }
-        return (self.eval_const(t) catch return false) != null;
+        const cv = self.eval_const(t) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return false,
+        };
+        return cv != null;
+    }
+
+    fn ident_is_total(self: ExtCtx, t: Term, id: @FieldType(ast.Expr, "ident")) bool {
+        assert(t.node < self.store.nodes.items.len);
+        assert(t.env < self.env.cells.items.len);
+        if (self.variable_of(t) != null) return true;
+        if (id.module_alias != none) return false;
+        const ci = self.lookup_local(t, id.name) orelse return false;
+        return self.env.cells.items[ci].kind == .val;
+    }
+
+    /// `term_is_total` for an operator node: null defers to constant evaluation.
+    fn op_is_total(
+        self: ExtCtx,
+        t: Term,
+        o: @FieldType(ast.Expr, "op"),
+        depth: u8,
+        work: *std.ArrayList(TotalItem),
+    ) Err!?bool {
+        assert(depth > 0);
+        assert(t.env < self.env.cells.items.len);
+        const xs = self.args(o.args);
+        if (o.kind == .tuple or (o.kind == .set_enum and xs.len <= 1)) {
+            for (xs) |x| try work.append(self.gpa, .{ .t = t.with(x), .depth = depth - 1 });
+            return true;
+        }
+        if (o.kind != .prime or xs.len != 1) return null;
+        const inner = self.expand_shallow(t.with(xs[0])) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return false,
+        };
+        return self.variable_of(inner) != null;
     }
 
     fn expand_record_proj(
@@ -361,7 +402,7 @@ pub const ExtCtx = struct {
         for (fs) |fn_n| {
             if (fn_n.name == fa.field) {
                 found = rec_t.with(fn_n.node);
-            } else if (!self.term_is_total(rec_t.with(fn_n.node), 8)) {
+            } else if (!try self.term_is_total(rec_t.with(fn_n.node), 8)) {
                 return null;
             }
         }
@@ -395,7 +436,7 @@ pub const ExtCtx = struct {
             const idx: usize = @intCast(k - 1);
             if (idx >= elems.len) return null;
             for (elems, 0..) |elem, i| {
-                if (i != idx and !self.term_is_total(fcn_t.with(elem), 8)) return null;
+                if (i != idx and !try self.term_is_total(fcn_t.with(elem), 8)) return null;
             }
             assert(elems[idx] < self.store.nodes.items.len);
             return fcn_t.with(elems[idx]);
@@ -600,30 +641,6 @@ pub fn range_of_ints(pool: *const value.ValuePool, xs: []const Id) ?ir.IntRange 
 // =========================================================================
 // Recursive Composite Domain Tree (`DomPool`)
 // =========================================================================
-
-pub const DomId = u32;
-
-pub const RecFieldDom = struct {
-    name: ast.StrId,
-    dom: DomId,
-    rel_off: u16 = 0,
-    width: u16 = 0,
-};
-
-pub const DomKind = union(enum) {
-    boolean,
-    integer: ir.IntRange,
-    enumeration: []const Id,
-    subset: []const Id,
-    record: []RecFieldDom,
-    function: struct { keys: []const Id, elem: DomId, elem_bits: u16 = 0 },
-    sequence: struct { elem: DomId, elem_bits: u16 = 0, len_bits: u8 = 0, capacity: u16 = 0 },
-};
-
-pub const DomNode = struct {
-    kind: DomKind,
-    bits: u16 = 0,
-};
 
 pub const DomPool = struct {
     gpa: Allocator,
@@ -1015,18 +1032,6 @@ pub const DomPool = struct {
 // Domain Inference & Layout Discovery
 // =========================================================================
 
-pub const VarLayoutInfo = struct {
-    dom: DomId = none,
-    offset: u16 = 0,
-    width: u16 = 0,
-    seq_cap: u16 = 0,
-    seq_from_inv: bool = false,
-    int_lo: i32 = std.math.minInt(i32),
-    int_hi: i32 = std.math.maxInt(i32),
-    speculative: bool = false,
-    skip_init_dom: bool = false,
-};
-
 fn root_var_of_expr(ctx: ExtCtx, term0: Term) Err!?u32 {
     assert(term0.node < ctx.store.nodes.items.len);
     var t = term0;
@@ -1076,13 +1081,8 @@ pub fn scan_term_for_domains(
             continue;
         }
         if (n == .quant and n.quant.is_forall) {
-            const bounds = ctx.bounds(n.quant.bounds);
-            if (bounds.len != 1) continue;
-            const set_v = (try ctx.eval_const(t.with(bounds[0].set_node))) orelse continue;
-            const elems = ctx.enumerate_set(set_v, 32) catch continue;
-            if (elems.len == 0) continue;
-            const bterm = bind_probe_bound(ctx, t, bounds[0], elems[0]) catch continue;
-            try work.append(ctx.gpa, bterm.with(n.quant.body));
+            const body = (try probe_forall_body(ctx, t, n.quant)) orelse continue;
+            try work.append(ctx.gpa, body);
             continue;
         }
         if (n == .op and (n.op.kind == .in_set or n.op.kind == .subseteq)) {
@@ -1098,6 +1098,26 @@ pub fn scan_term_for_domains(
         }
     }
     assert(steps > 0);
+}
+
+/// The body of `\A x \in S : body` bound to the first element of constant `S`, so domain scans
+/// see through it; null when `S` is not a small constant set or the binding fails.
+fn probe_forall_body(ctx: ExtCtx, t: Term, q: @FieldType(ast.Expr, "quant")) Err!?Term {
+    assert(q.is_forall);
+    assert(q.body < ctx.store.nodes.items.len);
+    const bounds = ctx.bounds(q.bounds);
+    if (bounds.len != 1) return null;
+    const set_v = (try ctx.eval_const(t.with(bounds[0].set_node))) orelse return null;
+    const elems = ctx.enumerate_set(set_v, 32) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return null,
+    };
+    if (elems.len == 0) return null;
+    const bterm = bind_probe_bound(ctx, t, bounds[0], elems[0]) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return null,
+    };
+    return bterm.with(q.body);
 }
 
 fn try_record_var_dom(
@@ -1539,15 +1559,6 @@ pub const LayoutTables = struct {
 // Extended Compiler: Actions, Invariants, Constraints, Implied Actions
 // =========================================================================
 
-const BitItem = struct { bit_off: u16, val: Id, source: ir.StateSource = .current };
-
-pub const ValKind = union(enum) {
-    boolean,
-    int: ir.IntRange,
-    enum_vals: []const Id,
-    narrow_set: []const Id,
-};
-
 const any_int_kind: ValKind = .{
     .int = .{ .lo = std.math.minInt(i32), .hi = std.math.maxInt(i32) },
 };
@@ -1580,22 +1591,6 @@ fn choose_branch_hint(outer: ?ValKind, inferred: ?ValKind) ?ValKind {
     return branch_eval_hint(inferred);
 }
 
-pub const Place = struct {
-    dom: DomId,
-    off: u16,
-    source: ir.StateSource = .current,
-    var_idx: ?u6 = null,
-};
-
-const SymBinding = struct {
-    name: ast.StrId,
-    kind: union(enum) {
-        filtered_set: []const BitItem,
-        local_val: struct { slot: u4, vk: ValKind },
-        term_alias: Term,
-    },
-};
-
 pub const ExtCompiler = struct {
     ctx: ExtCtx,
     pool: *DomPool,
@@ -1623,6 +1618,8 @@ pub const ExtCompiler = struct {
     prime_depth: u32 = 0,
     at_place: ?Place = null,
     at_val_kind: ?ValKind = null,
+    /// Catch snapshot of the node `eval_node_or_host` is compiling right now (null otherwise).
+    cur_eval: ?ExprFrame = null,
     exact_generated: bool = true,
     decline_reason: ?[]const u8 = null,
 
@@ -1713,16 +1710,6 @@ pub const ExtCompiler = struct {
     pub fn patch_all(self: *ExtCompiler, jumps: []const u32) void {
         assert(self.ops.items.len <= max_work);
         for (jumps) |j| self.patch_jump(j);
-    }
-
-    fn emit_short_exit(
-        self: *ExtCompiler,
-        is_forall: bool,
-        exits: *std.ArrayList(u32),
-    ) Err!void {
-        const jop: GpuOp = if (is_forall) .{ .jump_if_false = 0 } else .{ .jump_if_true = 0 };
-        try exits.append(self.ctx.gpa, try self.emit_jump(jop));
-        assert(exits.items.len > 0);
     }
 
     fn emit_quant_finish(self: *ExtCompiler, is_forall: bool, exits: []const u32) Err!void {
@@ -2216,208 +2203,58 @@ pub const ExtCompiler = struct {
     // Iterative Scalar Expression Compiler (Zero Recursion via Explicit Stack)
     // ---------------------------------------------------------------------
 
+    const ExprTask = lower_types.ExprTask;
+    const ExprFrame = lower_types.ExprFrame;
+    const JumpOp = lower_types.JumpOp;
+    const ExprLabels = lower_types.ExprLabels;
+    const LblJump = lower_types.LblJump;
+    const LblRef = lower_types.LblRef;
+    const ExprProg = lower_types.ExprProg;
+    const ChooseNarrowState = lower_types.ChooseNarrowState;
+    const SetMapNarrowState = lower_types.SetMapNarrowState;
+    const DynDefState = lower_types.DynDefState;
+    const DynTupleState = lower_types.DynTupleState;
+    const CaseState = lower_types.CaseState;
+    const JuncState = lower_types.JuncState;
+    const ChooseState = lower_types.ChooseState;
+    const SetMaskState = lower_types.SetMaskState;
+    const QuantState = lower_types.QuantState;
+    const MultiQuantState = lower_types.MultiQuantState;
+    const PointEqPair = lower_types.PointEqPair;
+    const PointEqState = lower_types.PointEqState;
+    const NarrowQuantState = lower_types.NarrowQuantState;
+    const DynRecState = lower_types.DynRecState;
+    const QuantFrame = lower_types.QuantFrame;
+    const BoundedQuant = lower_types.BoundedQuant;
+    const WAndState = lower_types.WAndState;
+    const WIfState = lower_types.WIfState;
+    const WQuantFilter = lower_types.WQuantFilter;
+    const WQuantState = lower_types.WQuantState;
+    const WitnessTask = lower_types.WitnessTask;
+    const DynExceptState = lower_types.DynExceptState;
+    const AssignCaseState = lower_types.AssignCaseState;
+    const AssignTask = lower_types.AssignTask;
+    pub const FoldMatch = lower_types.FoldMatch;
+    pub const FoldVal = lower_types.FoldVal;
+    pub const GuardMerge = lower_types.GuardMerge;
+    pub const PredTask = lower_types.PredTask;
+    const ActionTerm = lower_types.ActionTerm;
+    const ActionBranch = lower_types.ActionBranch;
+
     const ExprWork = std.ArrayList(ExprTask);
     const AssignWork = std.ArrayList(AssignTask);
     const BranchWork = std.ArrayList(ActionBranch);
     const WitnessWork = std.ArrayList(WitnessTask);
 
-    const ExprTask = union(enum) {
-        eval: struct { term: Term, hint: ?ValKind = null },
-        coerce: ValKind,
-        emit_op: GpuOp,
-        patch: u32,
-        after_if: struct { yes: Term, no: Term, hint: ?ValKind },
-        after_if_yes: struct { no: Term, hint: ?ValKind, j_false: u32 },
-        after_if_no: struct { yes_kind: ValKind, j_end: u32 },
-        case_step: *CaseState,
-        case_after_guard: *CaseState,
-        case_after_body: *CaseState,
-        case_after_tail: *CaseState,
-        imp_after_lhs: Term,
-        imp_after_rhs: u32,
-        junc: *JuncState,
-        junc_step: *JuncState,
-        eq_cmp: struct { rhs: Term },
-        ne_cmp: struct { rhs: Term },
-        eq_finish: struct { lhs_kind: ValKind, neg: bool },
-        bin_int: struct { rhs: Term, op: GpuOp },
-        set_bin: struct { rhs: Term, op: GpuOp },
-        member_in_set: struct { set_term: Term },
-        member_in_narrow_after: struct { elem_term: Term },
-        member_in_narrow_test: []const Id,
-        field_proj: ast.StrId,
-        fcn_idx_after: struct {
-            layout: u32,
-            source: ir.StateSource,
-            key_kind: ValKind,
-            out_kind: ValKind,
-        },
-        prime_pop,
-        ctx_restore: struct { prime_depth: u32, at_place: ?Place },
-        unch_check: Term,
-        box_after_a: Term,
-        box_after_unch: u32,
-        point_eq: *PointEqState,
-        point_eq_rhs: struct {
-            st: *PointEqState,
-            rhs: Term,
-            rhs_prime: bool,
-            rhs_pl: ?Place,
-            rhs_at: ?Place,
-        },
-        point_eq_check: *PointEqState,
-        narrow_quant_after: *NarrowQuantState,
-        narrow_quant_step: *NarrowQuantState,
-        narrow_quant_body_after: *NarrowQuantState,
-        choose_item: *ChooseState,
-        choose_check: *ChooseState,
-        set_mask_item: *SetMaskState,
-        set_mask_or: *SetMaskState,
-        quant_item: *QuantState,
-        quant_step: *QuantState,
-        mquant_item: *MultiQuantState,
-        mquant_step: *MultiQuantState,
-        fold_lut: struct { def_id: ast.DefId, def_scope: u32 },
-        dyn_rec_idx: *DynRecState,
-        dyn_rec_after: *DynRecState,
-        let_pop: struct { bind_len: usize, next_loc: u4 },
-        store_let: struct { name: ast.StrId, slot: u4 },
-    };
-
-    const CaseState = struct {
-        term: Term,
-        arms: []const ast.CaseArm,
-        other: ast.NodeId,
-        hint: ?ValKind,
-        idx: usize = 0,
-        skip_jump: ?u32 = null,
-        end_jumps: std.ArrayList(u32) = .empty,
-        out_kind: ?ValKind = null,
-    };
-
-    const JuncState = struct {
-        terms: []const Term,
-        idx: usize = 0,
-        is_all: bool,
-        is_unchanged: bool = false,
-        exits: std.ArrayList(u32) = .empty,
-    };
-
-    const ChooseState = struct {
-        items: []const BitItem,
-        idx: usize = 0,
-        bound: ast.Bound,
-        pred: Term,
-        proj_field: ?ast.StrId,
-        out_kind: ValKind,
-        end_jumps: std.ArrayList(u32) = .empty,
-    };
-
-    const SetMaskState = struct {
-        items: []const Id,
-        idx: usize = 0,
-        bound: ast.Bound,
-        pred: Term,
-        out_kind: ValKind,
-    };
-
     const no_quant_bit: u16 = std.math.maxInt(u16);
-
-    const QuantState = struct {
-        is_forall: bool,
-        items: []const Id,
-        bit_offs: ?[]const u16,
-        negate_bits: bool = false,
-        idx: usize = 0,
-        skip_jump: ?u32 = null,
-        bound: ast.Bound,
-        body: Term,
-        exits: std.ArrayList(u32) = .empty,
-    };
-
-    const MultiQuantState = struct {
-        is_forall: bool,
-        bounds: []const ast.Bound,
-        body_node: ast.NodeId,
-        frames: [8]QuantFrame = undefined,
-        sp: usize = 0,
-        bit_skips: [8]?u32 = @splat(null),
-        exits: std.ArrayList(u32) = .empty,
-    };
-
-    const PointEqPair = struct {
-        lhs: Term,
-        lhs_prime: bool,
-        lhs_pl: ?Place = null,
-        lhs_at: ?Place = null,
-        rhs: Term,
-        rhs_prime: bool,
-        rhs_pl: ?Place = null,
-        rhs_at: ?Place = null,
-    };
-
-    const PointEqState = struct {
-        pairs: []const PointEqPair,
-        idx: usize = 0,
-        neg: bool = false,
-        exits: std.ArrayList(u32) = .empty,
-    };
-
-    const NarrowQuantState = struct {
-        is_forall: bool,
-        bound: ast.Bound,
-        body: Term,
-        slot: u4 = 0,
-        items: []const Id = &.{},
-        idx: usize = 0,
-        skip_jump: ?u32 = null,
-        exits: std.ArrayList(u32) = .empty,
-    };
-
-    const DynRecState = struct {
-        term: Term,
-        field_nodes: []const ast.FieldNode = &.{},
-        tuple_nodes: []const ast.NodeId = &.{},
-        is_tuple: bool = false,
-        target_elems: []const Id,
-        target_base_off: u16,
-        is_wide_bitset: bool,
-        patch_bit_after: bool = false,
-        field_names: []ast.StrId = &.{},
-        const_vals: []?Id,
-        dyn_indices: std.ArrayList(usize) = .empty,
-        dyn_kinds: std.ArrayList(ValKind) = .empty,
-        dyn_cards: std.ArrayList(u32) = .empty,
-        prod: usize = 1,
-        idx: usize = 0,
-        cur_field_idx: usize = 0,
-    };
 
     pub fn compile_expr(self: *ExtCompiler, root: Term, hint: ?ValKind) Err!ValKind {
         assert(root.node < self.ctx.store.nodes.items.len);
         assert(root.env < self.ctx.env.cells.items.len);
-        const saved_ops = self.ops.items.len;
-        const saved_binds = self.binds.items.len;
-        const saved_loc = self.next_local;
-        const saved_prime = self.prime_depth;
-        return self.compile_expr_inner(root, hint) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Bail => {
-                if (hint != null and saved_prime == 0) {
-                    self.ops.shrinkRetainingCapacity(saved_ops);
-                    self.binds.shrinkRetainingCapacity(saved_binds);
-                    self.next_local = saved_loc;
-                    self.prime_depth = saved_prime;
-                    var lk: ValKind = hint.?;
-                    if (!self.has_local_bind() and
-                        try self.try_emit_host_scalar(root, hint.?, &lk))
-                    {
-                        return lk;
-                    }
-                }
-                return error.Bail;
-            },
-        };
+        assert(self.cur_eval == null);
+        const got = try self.compile_expr_inner(root, hint);
+        assert(self.ops.items.len >= self.tape_start);
+        return got;
     }
 
     pub fn compile_bool_expr(self: *ExtCompiler, root: Term) Err!void {
@@ -2434,21 +2271,127 @@ pub const ExtCompiler = struct {
         assert(self.ops.items.len >= self.tape_start);
     }
 
+    /// Runs `root` on a fresh work stack under a root `ExprFrame`, so a `Bail` anywhere below
+    /// falls back to a host region for `root` exactly as the old synchronous catch did.
     fn compile_expr_inner(self: *ExtCompiler, root: Term, hint: ?ValKind) Err!ValKind {
         assert(root.node < self.ctx.store.nodes.items.len);
         assert(root.env < self.ctx.env.cells.items.len);
         var work: ExprWork = .empty;
         defer work.deinit(self.ctx.gpa);
-        try work.append(self.ctx.gpa, .{ .eval = .{ .term = root, .hint = hint } });
+        try self.push_sub_expr(&work, root, hint);
         var last_kind: ValKind = hint orelse .boolean;
+        try self.drive_expr_work(&work, &last_kind);
+        return last_kind;
+    }
+
+    /// The single expression driver. Bounds: `max_expr_steps` steps and `max_work` pending tasks,
+    /// past which it bails outright (no frame recovery); a task's `Bail` unwinds to the nearest
+    /// `ExprFrame`.
+    fn drive_expr_work(self: *ExtCompiler, work: *ExprWork, last_kind: *ValKind) Err!void {
+        assert(work.items.len > 0);
+        assert(self.cur_eval == null);
         var steps: u32 = 0;
         while (work.pop()) |task| {
             steps += 1;
-            if (steps > max_work) return error.Bail;
-            try self.run_expr_task(&work, task, &last_kind);
+            if (steps > max_expr_steps or work.items.len >= max_work) return error.Bail;
+            self.run_expr_task(work, task, last_kind) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bail => try self.unwind_expr_bail(work, last_kind),
+            };
         }
         assert(steps > 0);
-        return last_kind;
+    }
+
+    fn unwind_expr_bail(self: *ExtCompiler, work: *ExprWork, last_kind: *ValKind) Err!void {
+        assert(self.cur_eval == null);
+        assert(self.tape_start <= self.ops.items.len);
+        while (work.pop()) |task| {
+            if (task != .frame) continue;
+            if (try self.recover_expr_frame(work, task.frame, last_kind)) return;
+        }
+        return error.Bail;
+    }
+
+    fn recover_expr_frame(
+        self: *ExtCompiler,
+        work: *ExprWork,
+        fr: *const ExprFrame,
+        last_kind: *ValKind,
+    ) Err!bool {
+        assert(fr.work_len <= work.items.len);
+        assert(fr.ops_len <= self.ops.items.len);
+        const hint = fr.hint orelse return false;
+        if (fr.prime_depth != 0) return false;
+        work.shrinkRetainingCapacity(fr.work_len);
+        self.ops.shrinkRetainingCapacity(fr.ops_len);
+        self.binds.shrinkRetainingCapacity(fr.binds_len);
+        self.next_local = fr.next_local;
+        self.prime_depth = fr.prime_depth;
+        self.at_place = fr.at_place;
+        if (self.has_local_bind()) return false;
+        var lk: ValKind = hint;
+        if (!try self.try_emit_host_scalar(fr.term, hint, &lk)) return false;
+        last_kind.* = lk;
+        return true;
+    }
+
+    fn snap_frame(
+        self: *const ExtCompiler,
+        work: *const ExprWork,
+        term: Term,
+        hint: ?ValKind,
+    ) ExprFrame {
+        assert(term.node < self.ctx.store.nodes.items.len);
+        assert(self.binds.items.len <= max_work);
+        return .{
+            .term = term,
+            .hint = hint,
+            .work_len = work.items.len,
+            .ops_len = self.ops.items.len,
+            .binds_len = self.binds.items.len,
+            .next_local = self.next_local,
+            .prime_depth = self.prime_depth,
+            .at_place = self.at_place,
+        };
+    }
+
+    /// Pushes `compile_expr(term, hint)` as tasks: an `ExprFrame` catch scope, then the eval.
+    fn push_sub_expr(self: *ExtCompiler, work: *ExprWork, term: Term, hint: ?ValKind) Err!void {
+        assert(term.node < self.ctx.store.nodes.items.len);
+        assert(term.env < self.ctx.env.cells.items.len);
+        const fr = try self.ctx.gpa.create(ExprFrame);
+        fr.* = self.snap_frame(work, term, hint);
+        try work.append(self.ctx.gpa, .{ .frame = fr });
+        try self.push_eval(work, term, hint);
+    }
+
+    fn new_prog(self: *ExtCompiler) Err!ExprProg {
+        assert(self.tape_start <= self.ops.items.len);
+        assert(self.prime_depth <= 8);
+        const lbls = try self.ctx.gpa.create(ExprLabels);
+        lbls.* = .{};
+        return .{ .gpa = self.ctx.gpa, .lbls = lbls };
+    }
+
+    /// Pushes `prog` so it runs in order. From inside `compile_node` this suspends the node: the
+    /// first push also lays down the node's own `ExprFrame` (its `eval_node_or_host` catch).
+    fn push_prog(self: *ExtCompiler, work: *ExprWork, prog: *const ExprProg) Err!void {
+        assert(prog.tasks.items.len > 0);
+        assert(self.tape_start <= self.ops.items.len);
+        if (work.items.len + prog.tasks.items.len >= max_work) return error.Bail;
+        if (self.cur_eval) |*ce| {
+            if (!ce.pushed) {
+                const fr = try self.ctx.gpa.create(ExprFrame);
+                fr.* = ce.*;
+                try work.append(self.ctx.gpa, .{ .frame = fr });
+                ce.pushed = true;
+            }
+        }
+        var i = prog.tasks.items.len;
+        while (i > 0) {
+            i -= 1;
+            try work.append(self.ctx.gpa, prog.tasks.items[i]);
+        }
     }
 
     fn val_kind_to_dom(self: *ExtCompiler, vk: ValKind) Err!DomId {
@@ -2474,7 +2417,10 @@ pub const ExtCompiler = struct {
         if (try self.has_at_in_term(term)) return false;
         if (!self.host_region_budget_ok()) return false;
         const mark = self.pool.nodes.items.len;
-        const tdom = self.val_kind_to_dom(hint) catch return false;
+        const tdom = self.val_kind_to_dom(hint) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return false,
+        };
         const rid = host_lower.register_region(
             self.ctx,
             self.vars,
@@ -2526,8 +2472,11 @@ pub const ExtCompiler = struct {
         last_kind: *ValKind,
     ) Err!void {
         assert(term.node < self.ctx.store.nodes.items.len);
+        assert(self.cur_eval == null);
         const saved_ops = self.ops.items.len;
         const saved_work = work.items.len;
+        self.cur_eval = self.snap_frame(work, term, hint);
+        defer self.cur_eval = null;
         self.compile_node(work, term, hint, last_kind) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Bail => {
@@ -2766,8 +2715,62 @@ pub const ExtCompiler = struct {
                 try self.emit(.{ .fcn_index = .{ .layout = fi.layout, .source = fi.source } });
                 last_kind.* = fi.out_kind;
             },
+            else => try self.run_expr_task_prog(work, task, last_kind),
+        }
+    }
+
+    fn run_expr_task_prog(
+        self: *ExtCompiler,
+        work: *ExprWork,
+        task: ExprTask,
+        last_kind: *ValKind,
+    ) Err!void {
+        assert(self.tape_start <= self.ops.items.len);
+        assert(self.cur_eval == null);
+        switch (task) {
+            .frame => {},
+            .sub_expr => |se| try self.push_sub_expr(work, se.term, se.hint),
+            .set_kind => |vk| last_kind.* = vk,
+            .save_kind => |dst| dst.* = last_kind.*,
+            .lbl_jump => |lj| try self.emit_lbl_jump(lj),
+            .lbl_patch => |at| {
+                self.patch_all(at.list().items);
+                at.list().clearRetainingCapacity();
+            },
+            .lbl_else_push => |ep| try self.emit_lbl_else_push(ep.at, ep.val),
+            .quant_finish => |qf| {
+                try self.emit_quant_finish(qf.is_forall, qf.at.list().items);
+                qf.at.list().clearRetainingCapacity();
+            },
+            .choose_narrow_after => |cn| try self.step_choose_narrow_after(work, cn, last_kind),
+            .set_map_narrow_after => |sm| try self.step_set_map_narrow_after(work, sm, last_kind),
+            .enum_lut_after => |key_v| try self.step_enum_lut_after(key_v, last_kind),
+            .dyn_def_arg => |dd| try self.step_dyn_def_arg(work, dd, last_kind),
+            .dyn_def_item => |dd| try self.step_dyn_def_item(work, dd, last_kind),
+            .dyn_def_body => |dd| try self.step_dyn_def_body(work, dd, last_kind),
+            .dyn_tuple_after => |dt| try self.step_dyn_tuple_after(dt, last_kind),
             else => unreachable,
         }
+    }
+
+    fn emit_lbl_jump(self: *ExtCompiler, lj: LblJump) Err!void {
+        assert(self.tape_start <= self.ops.items.len);
+        const jop: GpuOp = switch (lj.op) {
+            .always => .{ .jump = 0 },
+            .if_false => .{ .jump_if_false = 0 },
+            .if_true => .{ .jump_if_true = 0 },
+        };
+        const at = try self.emit_jump(jop);
+        try lj.at.list().append(self.ctx.gpa, at);
+        assert(at < self.pc());
+    }
+
+    fn emit_lbl_else_push(self: *ExtCompiler, at: LblRef, val: u64) Err!void {
+        const l = at.list();
+        assert(l.items.len == 1);
+        assert(l.items[0] < self.pc());
+        try self.emit_else_push(l.items[0], val);
+        l.clearRetainingCapacity();
     }
 
     fn emit_expr_op(self: *ExtCompiler, op: GpuOp, last_kind: *ValKind) Err!void {
@@ -3337,11 +3340,11 @@ pub const ExtCompiler = struct {
             .field_access => |fa| try self.compile_field_access(work, t, fa, hint, last_kind),
             .quant => |q| try self.compile_quant_node(work, t, q, last_kind),
             .set_filter => |sf| try self.compile_set_filter_node(work, t, sf, last_kind),
-            .set_map => |sm| try self.compile_set_map_node(t, sm, hint, last_kind),
+            .set_map => |sm| try self.compile_set_map_node(work, t, sm, hint, last_kind),
             .choose => |ch| try self.compile_choose_or_minmax(work, t, ch, hint, last_kind),
             .let_in => |li| try self.compile_let_expr(work, t, li, hint),
             .record => |fields_r| try self.compile_dyn_record(work, t, fields_r, hint),
-            .fcn_apply => |fa| try self.compile_dyn_fcn_apply(work, t, fa, hint, last_kind),
+            .fcn_apply => |fa| try self.compile_dyn_fcn_apply(work, t, fa, hint),
             else => return error.Bail,
         }
     }
@@ -3529,7 +3532,7 @@ pub const ExtCompiler = struct {
                 try work.append(self.ctx.gpa, eval_t);
             },
             .unchanged => try self.push_unchanged_check(work, t.with(xs[0]), last_kind),
-            .set_enum => try self.compile_set_enum_node(t, xs, hint, last_kind),
+            .set_enum => try self.compile_set_enum_node(work, t, xs, hint, last_kind),
             .tuple => try self.compile_dyn_tuple(work, t, xs, hint),
             else => return error.Bail,
         }
@@ -3561,6 +3564,7 @@ pub const ExtCompiler = struct {
 
     fn compile_set_enum_node(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         xs: []const ast.NodeId,
         hint: ?ValKind,
@@ -3569,22 +3573,24 @@ pub const ExtCompiler = struct {
         if (hint == null or hint.? != .narrow_set) return error.Bail;
         const univ = hint.?.narrow_set;
         assert(univ.len <= 64);
+        assert(xs.len > 0);
         try self.emit(.{ .push = 0 });
+        var prog = try self.new_prog();
         for (xs) |x| {
             if (try self.ctx.eval_const(t.with(x))) |xv| {
                 const idx = (try self.ctx.find_val(univ, xv)) orelse return error.Bail;
-                try self.emit(.{ .push = @as(u64, 1) << @intCast(idx) });
-                try self.emit(.set_union);
+                try prog.op(.{ .push = @as(u64, 1) << @intCast(idx) });
+                try prog.op(.set_union);
             } else {
                 if (univ.len == 0) return error.Bail;
                 const want: ValKind = .{ .enum_vals = univ };
-                const got = try self.compile_expr(t.with(x), want);
-                try self.emit_coerce_kind(got, want);
-                try self.emit(.{ .set_add_int = .{ .lo = 0, .hi = @intCast(univ.len - 1) } });
+                try prog.sub(t.with(x), want, want);
+                try prog.op(.{ .set_add_int = .{ .lo = 0, .hi = @intCast(univ.len - 1) } });
             }
         }
+        try prog.add(.{ .set_kind = hint.? });
         last_kind.* = hint.?;
-        assert(last_kind.* == .narrow_set);
+        try self.push_prog(work, &prog);
     }
 
     fn try_compile_seq_empty_eq(
@@ -4583,9 +4589,9 @@ pub const ExtCompiler = struct {
         const elem_t = try self.ctx.expand(t.with(xs[0]));
         const set_t = try self.ctx.expand(t.with(xs[1]));
         if (neg) try work.append(self.ctx.gpa, .{ .emit_op = .bool_not });
-        if (try self.try_compile_in_seq_domain(elem_t, set_t, last_kind)) return;
+        if (try self.try_compile_in_seq_domain(work, elem_t, set_t, last_kind)) return;
         if (try self.ctx.eval_const(elem_t)) |ev| {
-            if (try self.compile_in_set_filter(ev, set_t, last_kind)) return;
+            if (try self.compile_in_set_filter(work, ev, set_t, last_kind)) return;
             if (try self.resolve_bit_set(set_t)) |items| {
                 if (try self.find_bit_item(items, ev)) |it| {
                     try self.emit(self.read_bit_item_op(it));
@@ -4663,7 +4669,7 @@ pub const ExtCompiler = struct {
         switch (self.pool.nodes.items[cur.dom].kind) {
             .function => |f| {
                 if (se.tag != .fcn_set) return false;
-                const dom_es = self.ctx.enumerate_set(se.a, max_items) catch return false;
+                const dom_es = (try self.enumerate_or_bail(se.a, max_items)) orelse return false;
                 if (dom_es.len != f.keys.len) return false;
                 for (f.keys) |k| if ((try self.ctx.find_val(dom_es, k)) == null) return false;
                 if (sp.* >= stack.len) return false;
@@ -4696,7 +4702,7 @@ pub const ExtCompiler = struct {
             },
             .subset => |univ| {
                 if (se.tag != .subset) return false;
-                const u_es = self.ctx.enumerate_set(se.a, max_items) catch return false;
+                const u_es = (try self.enumerate_or_bail(se.a, max_items)) orelse return false;
                 for (univ) |el| if ((try self.ctx.find_val(u_es, el)) == null) return false;
                 return true;
             },
@@ -4729,7 +4735,7 @@ pub const ExtCompiler = struct {
                     sp += 2;
                 },
                 else => {
-                    const es = self.ctx.enumerate_set(sv, max_items) catch continue;
+                    const es = (try self.enumerate_or_bail(sv, max_items)) orelse continue;
                     if ((try self.ctx.find_val(es, val)) != null) return true;
                 },
             }
@@ -4745,14 +4751,14 @@ pub const ExtCompiler = struct {
         const se = p.get(set_v);
         switch (self.pool.nodes.items[dom].kind) {
             .boolean => {
-                const es = self.ctx.enumerate_set(set_v, max_items) catch return false;
+                const es = (try self.enumerate_or_bail(set_v, max_items)) orelse return false;
                 return (try self.ctx.find_val(es, value.true_id)) != null and
                     (try self.ctx.find_val(es, value.false_id)) != null;
             },
             .integer => |r| {
                 if (se.tag == .inf_int) return true;
                 if (se.tag == .inf_nat) return r.lo >= 0;
-                const es = self.ctx.enumerate_set(set_v, max_items) catch return false;
+                const es = (try self.enumerate_or_bail(set_v, max_items)) orelse return false;
                 if (range_of_ints(p, es)) |iv_r| return r.lo >= iv_r.lo and r.hi <= iv_r.hi;
                 var iv: i64 = r.lo;
                 while (iv <= r.hi) : (iv += 1) {
@@ -4861,6 +4867,7 @@ pub const ExtCompiler = struct {
 
     fn try_compile_in_seq_domain(
         self: *ExtCompiler,
+        work: *ExprWork,
         elem_t: Term,
         set_t: Term,
         last_kind: *ValKind,
@@ -4896,23 +4903,28 @@ pub const ExtCompiler = struct {
         }
         if (self.next_local >= 15) return error.Bail;
         const slot = self.next_local;
-        self.next_local += 1;
-        defer self.next_local -= 1;
-        try self.compile_int_expr(elem_t);
-        try self.emit(.{ .store_local = slot });
-        try self.emit(.{ .load_local = slot });
-        try self.emit_push_cmp(ir.int_value(1), .ge);
-        const jf = try self.emit_jump(.{ .jump_if_false = 0 });
-        try self.emit(.{ .load_local = slot });
-        try self.emit(.{ .seq_len = .{ .layout = lid, .source = pl.source } });
-        try self.emit(.{ .int_cmp = .le });
-        try self.emit_else_push(jf, 0);
+        var prog = try self.new_prog();
+        try prog.sub(elem_t, any_int_kind, any_int_kind);
+        try prog.op(.{ .store_local = slot });
+        try prog.op(.{ .load_local = slot });
+        try prog.op(.{ .push = ir.int_value(1) });
+        try prog.op(.{ .int_cmp = .ge });
+        try prog.jump(0, .if_false);
+        try prog.op(.{ .load_local = slot });
+        try prog.op(.{ .seq_len = .{ .layout = lid, .source = pl.source } });
+        try prog.op(.{ .int_cmp = .le });
+        try prog.add(.{ .lbl_else_push = .{ .at = prog.ref(0), .val = 0 } });
+        try prog.add(.{ .set_kind = .boolean });
+        try prog.free_locals(self.binds.items.len, slot);
+        try self.push_prog(work, &prog);
+        self.next_local = slot + 1;
         last_kind.* = .boolean;
         return true;
     }
 
     fn compile_in_set_filter(
         self: *ExtCompiler,
+        work: *ExprWork,
         ev: Id,
         set_t: Term,
         last_kind: *ValKind,
@@ -4930,10 +4942,13 @@ pub const ExtCompiler = struct {
         };
         const bit = it.bit_off;
         try self.emit(self.read_bit_op(bit));
-        const j_skip = try self.emit_jump(.{ .jump_if_false = 0 });
+        var prog = try self.new_prog();
+        try prog.lbls.l[0].append(self.ctx.gpa, try self.emit_jump(.{ .jump_if_false = 0 }));
         const bt = try self.ctx.bind_bound(set_t, sf.bound, ev);
-        try self.compile_bool_expr(bt.with(sf.pred));
-        try self.emit_else_push(j_skip, 0);
+        try prog.sub(bt.with(sf.pred), .boolean, .boolean);
+        try prog.add(.{ .lbl_else_push = .{ .at = prog.ref(0), .val = 0 } });
+        try prog.add(.{ .set_kind = .boolean });
+        try self.push_prog(work, &prog);
         last_kind.* = .boolean;
         assert(bit < 512);
         return true;
@@ -5078,7 +5093,7 @@ pub const ExtCompiler = struct {
                 return;
             }
             if (std.mem.eql(u8, name, "FoldFunctionOnSet") and xs.len == 4) {
-                return self.compile_fold_fcn_on_set(t, xs, last_kind);
+                return self.compile_fold_fcn_on_set(work, t, xs, last_kind);
             }
             if (xs.len == 2 and try rules.try_sum_pop_count(self, t, last_kind)) return;
         }
@@ -5182,7 +5197,7 @@ pub const ExtCompiler = struct {
     ) Err!void {
         assert(ch.body < self.ctx.store.nodes.items.len);
         assert(t.env < self.ctx.env.cells.items.len);
-        if (try self.try_compile_minmax_choose(t, ch, last_kind)) return;
+        if (try self.try_compile_minmax_choose(work, t, ch, last_kind)) return;
         try self.compile_choose_node(work, t, ch, null, hint, last_kind);
     }
 
@@ -5332,6 +5347,7 @@ pub const ExtCompiler = struct {
 
     fn try_compile_minmax_choose(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         ch: @FieldType(ast.Expr, "choose"),
         last_kind: *ValKind,
@@ -5342,32 +5358,34 @@ pub const ExtCompiler = struct {
         var cands: [32]Term = undefined;
         const n_cands = (try self.collect_minmax_cands(set_t, &cands)) orelse return false;
         const want_min = (try self.match_minmax_cmp(t, ch, set_t)) orelse return false;
+        var prog = try self.new_prog();
+        last_kind.* = any_int_kind;
+        try prog.sub(cands[0], any_int_kind, any_int_kind);
         if (n_cands == 1) {
-            try self.compile_int_expr(cands[0]);
-            last_kind.* = any_int_kind;
+            try self.push_prog(work, &prog);
             return true;
         }
         if (self.next_local >= 14) return error.Bail;
         const best_slot = self.next_local;
         const cur_slot = self.next_local + 1;
-        self.next_local += 2;
-        defer self.next_local -= 2;
-        try self.compile_int_expr(cands[0]);
-        try self.emit(.{ .store_local = best_slot });
+        try prog.op(.{ .store_local = best_slot });
         for (cands[1..n_cands]) |cand| {
-            try self.compile_int_expr(cand);
-            try self.emit(.{ .store_local = cur_slot });
-            try self.emit(.{ .load_local = cur_slot });
-            try self.emit(.{ .load_local = best_slot });
-            try self.emit(.{ .int_cmp = if (want_min) .lt else .gt });
-            const keep = try self.emit_jump(.{ .jump_if_false = 0 });
-            try self.emit(.{ .load_local = cur_slot });
-            try self.emit(.{ .store_local = best_slot });
-            self.patch_jump(keep);
+            try prog.sub(cand, any_int_kind, any_int_kind);
+            try prog.op(.{ .store_local = cur_slot });
+            try prog.op(.{ .load_local = cur_slot });
+            try prog.op(.{ .load_local = best_slot });
+            try prog.op(.{ .int_cmp = if (want_min) .lt else .gt });
+            try prog.jump(0, .if_false);
+            try prog.op(.{ .load_local = cur_slot });
+            try prog.op(.{ .store_local = best_slot });
+            try prog.patch(0);
         }
-        try self.emit(.{ .load_local = best_slot });
-        last_kind.* = any_int_kind;
-        assert(self.next_local <= 14);
+        try prog.op(.{ .load_local = best_slot });
+        try prog.add(.{ .set_kind = any_int_kind });
+        try prog.free_locals(self.binds.items.len, best_slot);
+        assert(n_cands <= cands.len);
+        try self.push_prog(work, &prog);
+        self.next_local += 2;
         return true;
     }
 
@@ -5486,7 +5504,7 @@ pub const ExtCompiler = struct {
     ) Err!void {
         assert(ch.body < self.ctx.store.nodes.items.len);
         const items = (try self.resolve_bit_set(t.with(ch.bound.set_node))) orelse {
-            return self.compile_choose_narrow(t, ch, proj_field, hint, last_kind);
+            return self.compile_choose_narrow(work, t, ch, proj_field, hint);
         };
         if (items.len == 0) return error.Bail;
         const p = &self.ctx.env.pool;
@@ -5589,63 +5607,88 @@ pub const ExtCompiler = struct {
 
     fn compile_choose_narrow(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         ch: @FieldType(ast.Expr, "choose"),
         proj_field: ?ast.StrId,
         hint: ?ValKind,
-        last_kind: *ValKind,
     ) Err!void {
         assert(ch.body < self.ctx.store.nodes.items.len);
         assert(ch.bound.set_node < self.ctx.store.nodes.items.len);
         if (self.next_local >= 15) return error.Bail;
-        const set_kind = try self.compile_expr(t.with(ch.bound.set_node), null);
+        const cn = try self.ctx.gpa.create(ChooseNarrowState);
+        cn.* = .{ .t = t, .ch = ch, .proj_field = proj_field, .hint = hint };
+        var prog = try self.new_prog();
+        try prog.sub(t.with(ch.bound.set_node), null, null);
+        try prog.add(.{ .choose_narrow_after = cn });
+        try self.push_prog(work, &prog);
+    }
+
+    /// Resumes `compile_choose_narrow` once the candidate set sits on the stack.
+    fn step_choose_narrow_after(
+        self: *ExtCompiler,
+        work: *ExprWork,
+        cn: *const ChooseNarrowState,
+        last_kind: *ValKind,
+    ) Err!void {
+        assert(cn.ch.body < self.ctx.store.nodes.items.len);
+        assert(cn.ch.bound.set_node < self.ctx.store.nodes.items.len);
+        const set_kind = last_kind.*;
         if (set_kind != .narrow_set or set_kind.narrow_set.len == 0) return error.Bail;
         const elems = set_kind.narrow_set;
-        if (elems.len > 64) return error.Bail;
+        if (elems.len > 64 or self.next_local >= 15) return error.Bail;
         const p = &self.ctx.env.pool;
         const sample = try self.ctx.gpa.alloc(Id, elems.len);
         for (elems, sample) |ev, *dst| {
-            dst.* = if (proj_field) |fnm| try extract_record_field(p, ev, fnm) else ev;
+            dst.* = if (cn.proj_field) |fnm| try extract_record_field(p, ev, fnm) else ev;
         }
-        const out_kind = hint orelse try infer_slice_val_kind(self.ctx.gpa, p, sample);
+        const out_kind = cn.hint orelse try infer_slice_val_kind(self.ctx.gpa, p, sample);
         const slot = self.next_local;
-        self.next_local += 1;
-        defer self.next_local -= 1;
         try self.emit(.{ .store_local = slot });
-        if (proj_field == null) {
-            if (try self.match_narrow_minmax(t, ch)) |want_min| {
-                if (try self.emit_narrow_minmax_select(slot, elems, out_kind, want_min)) {
-                    last_kind.* = out_kind;
-                    return;
-                }
-            }
-        }
-        var done_jmps: [64]u32 = undefined;
-        var n_done: usize = 0;
-        for (elems, sample, 0..) |ev, sv, idx| {
-            const bt = try self.ctx.bind_bound(t, ch.bound, ev);
-            if (try self.eval_static_filter(bt.with(ch.body))) |ok| {
-                if (!ok) continue;
-            }
-            try self.emit(.{ .load_local = slot });
-            try self.emit(.{ .push = @as(u64, 1) << @intCast(idx) });
-            try self.emit(.set_inter);
-            try self.emit_push_cmp(0, .ne);
-            const skip1 = try self.emit_jump(.{ .jump_if_false = 0 });
-            var skip2: ?u32 = null;
-            if ((try self.eval_static_filter(bt.with(ch.body))) == null) {
-                try self.compile_bool_expr(bt.with(ch.body));
-                skip2 = try self.emit_jump(.{ .jump_if_false = 0 });
-            }
-            try self.emit(.{ .push = try self.encode_const_for_kind(sv, out_kind) });
-            done_jmps[n_done] = try self.emit_jump(.{ .jump = 0 });
-            n_done += 1;
-            if (skip2) |s2| self.patch_jump(s2);
-            self.patch_jump(skip1);
-        }
-        try self.emit(.bail);
-        self.patch_all(done_jmps[0..n_done]);
         last_kind.* = out_kind;
+        if (cn.proj_field == null) {
+            if (try self.match_narrow_minmax(cn.t, cn.ch)) |want_min| {
+                if (try self.emit_narrow_minmax_select(slot, elems, out_kind, want_min)) return;
+            }
+        }
+        var prog = try self.new_prog();
+        for (elems, sample, 0..) |ev, sv, idx| {
+            try self.prog_choose_item(&prog, cn, slot, .{ ev, sv }, out_kind, idx);
+        }
+        try prog.op(.bail);
+        try prog.patch(2);
+        try prog.add(.{ .set_kind = out_kind });
+        try prog.free_locals(self.binds.items.len, slot);
+        try self.push_prog(work, &prog);
+        self.next_local = slot + 1;
+    }
+
+    fn prog_choose_item(
+        self: *ExtCompiler,
+        prog: *ExprProg,
+        cn: *const ChooseNarrowState,
+        slot: u4,
+        ev_sv: [2]Id,
+        out_kind: ValKind,
+        idx: usize,
+    ) Err!void {
+        assert(idx < 64);
+        assert(slot < 15);
+        const bt = try self.ctx.bind_bound(cn.t, cn.ch.bound, ev_sv[0]);
+        const static = try self.eval_static_filter(bt.with(cn.ch.body));
+        if (static) |ok| {
+            if (!ok) return;
+        }
+        try prog.local_bit_test(slot, @as(u64, 1) << @intCast(idx));
+        try prog.jump(0, .if_false);
+        if (static == null) {
+            try prog.sub(bt.with(cn.ch.body), .boolean, .boolean);
+            try prog.jump(1, .if_false);
+        }
+        try prog.op(.{ .push = try self.encode_const_for_kind(ev_sv[1], out_kind) });
+        try prog.jump(2, .always);
+        if (static == null) try prog.patch(1);
+        try prog.patch(0);
     }
 
     fn flatten_bounds(
@@ -5736,10 +5779,13 @@ pub const ExtCompiler = struct {
             assert(qs.items.len == elems.len);
             return;
         }
-        if (try self.try_compile_seq_dom_quant(t, q.is_forall, b0, inner_body, last_kind)) return;
+        if (try self.try_compile_seq_dom_quant(work, t, q.is_forall, b0, inner_body)) {
+            last_kind.* = .boolean;
+            return;
+        }
         const set_exp = try self.ctx.expand(t.with(b0.set_node));
         if (self.ctx.expr(set_exp) == .set_filter) {
-            return self.compile_filtered_const_quant(t, q.is_forall, b0, inner_body, last_kind);
+            return self.compile_filtered_const_quant(work, t, q.is_forall, b0, inner_body);
         }
         const nq = try self.ctx.gpa.create(NarrowQuantState);
         nq.* = .{ .is_forall = q.is_forall, .bound = b0, .body = inner_body };
@@ -5750,15 +5796,16 @@ pub const ExtCompiler = struct {
 
     fn try_compile_seq_dom_quant(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         is_forall: bool,
         b0: ast.Bound,
         body: Term,
-        last_kind: *ValKind,
     ) Err!bool {
         assert(b0.set_node < self.ctx.store.nodes.items.len);
         const set_t = try self.ctx.expand(t.with(b0.set_node));
         const sn = self.ctx.expr(set_t);
+        const q: BoundedQuant = .{ .is_forall = is_forall, .b0 = b0, .body = body };
         if (sn == .op and sn.op.kind == .domain) {
             const xs = self.ctx.args(sn.op.args);
             if (xs.len != 1) return false;
@@ -5767,16 +5814,8 @@ pub const ExtCompiler = struct {
             if (node.kind != .sequence) return false;
             const lid = self.tables.find_seq(pl.off) orelse return false;
             const cap = node.kind.sequence.capacity;
-            try self.emit_bounded_int_quant(
-                is_forall,
-                b0,
-                body,
-                1,
-                cap,
-                .{ .seq_len = .{ .layout = lid, .source = pl.source } },
-                null,
-            );
-            last_kind.* = .boolean;
+            const len_op: GpuOp = .{ .seq_len = .{ .layout = lid, .source = pl.source } };
+            try self.emit_bounded_int_quant(work, q, 1, cap, len_op, null);
             return true;
         }
         if (sn == .op and sn.op.kind == .dot_dot) {
@@ -5788,17 +5827,38 @@ pub const ExtCompiler = struct {
             const hi_t = set_t.with(xs[1]);
             const max_hi = (try self.infer_seq_hi_cap(hi_t)) orelse return false;
             if (max_hi < lo or max_hi - lo > 32) return false;
-            try self.emit_bounded_int_quant(is_forall, b0, body, lo, max_hi, null, hi_t);
-            last_kind.* = .boolean;
+            try self.emit_bounded_int_quant(work, q, lo, max_hi, null, hi_t);
             return true;
         }
         assert(body.node < self.ctx.store.nodes.items.len);
         return false;
     }
 
+    /// Upper bound of `Len(seq)` or `CHOOSE` over a literal set of such bounds, from an explicit
+    /// bounded stack (32 pending terms, `max_items` steps; overflow means "unknown", i.e. null).
     fn infer_seq_hi_cap(self: *ExtCompiler, hi_raw: Term) Err!?i32 {
         assert(hi_raw.node < self.ctx.store.nodes.items.len);
-        const hi_t = try self.ctx.expand(hi_raw);
+        var stack: [32]Term = undefined;
+        var sp: usize = 1;
+        stack[0] = hi_raw;
+        var cap: i32 = 0;
+        var steps: u32 = 0;
+        while (sp > 0) {
+            sp -= 1;
+            steps += 1;
+            if (steps > max_items) return null;
+            const leaf = (try self.seq_hi_cap_step(stack[sp], &stack, &sp)) orelse return null;
+            cap = @max(cap, leaf);
+        }
+        assert(sp == 0);
+        return if (cap > 0) cap else null;
+    }
+
+    /// One `infer_seq_hi_cap` node: a `Len(seq)` capacity, or 0 after queueing the candidates
+    /// of a `CHOOSE` over a set literal; null when the bound is unknown.
+    fn seq_hi_cap_step(self: *ExtCompiler, raw: Term, stack: *[32]Term, sp: *usize) Err!?i32 {
+        assert(sp.* < stack.len);
+        const hi_t = try self.ctx.expand(raw);
         const n = self.ctx.expr(hi_t);
         if (n == .apply and n.apply.module_alias == none) {
             const nm = self.ctx.str(n.apply.op_name);
@@ -5809,27 +5869,24 @@ pub const ExtCompiler = struct {
                 if (d.kind == .sequence) return @intCast(d.kind.sequence.capacity);
             }
         }
-        if (n == .choose) {
-            const s_t = try self.ctx.expand(hi_t.with(n.choose.bound.set_node));
-            const sn = self.ctx.expr(s_t);
-            if (sn == .op and sn.op.kind == .set_enum) {
-                var cap: i32 = 0;
-                for (self.ctx.args(sn.op.args)) |a| {
-                    const c = (try self.infer_seq_hi_cap(s_t.with(a))) orelse return null;
-                    if (c > cap) cap = c;
-                }
-                if (cap > 0) return cap;
-            }
+        if (n != .choose) return null;
+        const s_t = try self.ctx.expand(hi_t.with(n.choose.bound.set_node));
+        const sn = self.ctx.expr(s_t);
+        if (sn != .op or sn.op.kind != .set_enum) return null;
+        const xs = self.ctx.args(sn.op.args);
+        if (xs.len == 0 or sp.* + xs.len > stack.len) return null;
+        for (xs) |a| {
+            stack[sp.*] = s_t.with(a);
+            sp.* += 1;
         }
-        assert(self.pool.nodes.items.len > 0);
-        return null;
+        assert(sp.* <= stack.len);
+        return 0;
     }
 
     fn emit_bounded_int_quant(
         self: *ExtCompiler,
-        is_forall: bool,
-        b0: ast.Bound,
-        body: Term,
+        work: *ExprWork,
+        q: BoundedQuant,
         lo: i32,
         max_hi: i32,
         len_op: ?GpuOp,
@@ -5839,110 +5896,97 @@ pub const ExtCompiler = struct {
         assert(max_hi - lo <= 64);
         if (self.next_local >= 15) return error.Bail;
         const hi_slot = self.next_local;
-        self.next_local += 1;
-        defer self.next_local -= 1;
-        if (len_op) |op| {
-            try self.emit(op);
-        } else {
-            try self.compile_int_expr(hi_term.?);
-        }
-        try self.emit(.{ .store_local = hi_slot });
-        var exits: std.ArrayList(u32) = .empty;
-        defer exits.deinit(self.ctx.gpa);
+        if (len_op) |op| try self.emit(op);
+        var prog = try self.new_prog();
+        if (len_op == null) try prog.sub(hi_term.?, any_int_kind, any_int_kind);
+        try prog.op(.{ .store_local = hi_slot });
+        const exit_op: JumpOp = if (q.is_forall) .if_false else .if_true;
         var iv: i32 = lo;
         while (iv <= max_hi) : (iv += 1) {
-            try self.emit(.{ .push = @bitCast(@as(i64, iv)) });
-            try self.emit(.{ .load_local = hi_slot });
-            try self.emit(.{ .int_cmp = .le });
-            const skip = try self.emit_jump(.{ .jump_if_false = 0 });
+            try prog.op(.{ .push = @bitCast(@as(i64, iv)) });
+            try prog.op(.{ .load_local = hi_slot });
+            try prog.op(.{ .int_cmp = .le });
+            try prog.jump(0, .if_false);
             const val_id = try self.ctx.mk_int(iv);
-            const bt = try self.ctx.bind_bound(body, b0, val_id);
-            try self.compile_bool_expr(bt);
-            try self.emit_short_exit(is_forall, &exits);
-            self.patch_jump(skip);
+            try prog.sub(try self.ctx.bind_bound(q.body, q.b0, val_id), .boolean, .boolean);
+            try prog.jump(1, exit_op);
+            try prog.patch(0);
         }
-        try self.emit_quant_finish(is_forall, exits.items);
-        assert(exits.items.len <= 65);
+        try prog.quant_end(1, q.is_forall);
+        try prog.free_locals(self.binds.items.len, hi_slot);
+        try self.push_prog(work, &prog);
+        self.next_local = hi_slot + 1;
     }
 
     fn compile_filtered_const_quant(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         is_forall: bool,
         b0: ast.Bound,
         body: Term,
-        last_kind: *ValKind,
     ) Err!void {
         assert(b0.set_node < self.ctx.store.nodes.items.len);
         const set_t = try self.ctx.expand(t.with(b0.set_node));
         const sn = self.ctx.expr(set_t);
         if (sn != .set_filter) return error.Bail;
         const sf = sn.set_filter;
+        const q: BoundedQuant = .{ .is_forall = is_forall, .b0 = b0, .body = body };
         if (try self.resolve_bit_set(set_t.with(sf.bound.set_node))) |bitems| {
-            return self.compile_filtered_bitset_quant(
-                set_t,
-                sf,
-                is_forall,
-                b0,
-                body,
-                bitems,
-                last_kind,
-            );
+            return self.compile_filtered_bitset_quant(work, set_t, sf, q, bitems);
         }
         const csv = (try self.ctx.eval_const(set_t.with(sf.bound.set_node))) orelse
             return error.Bail;
         const elems = try self.ctx.enumerate_set(csv, 64);
-        var exits: std.ArrayList(u32) = .empty;
-        defer exits.deinit(self.ctx.gpa);
+        var prog = try self.new_prog();
+        const exit_op: JumpOp = if (is_forall) .if_false else .if_true;
         for (elems) |el| {
             const ft = try self.ctx.bind_bound(set_t, sf.bound, el);
             const bt = try self.ctx.bind_bound(body, b0, el);
-            try self.compile_bool_expr(ft.with(sf.pred));
-            const skip = try self.emit_jump(.{ .jump_if_false = 0 });
-            try self.compile_bool_expr(bt);
-            try self.emit_short_exit(is_forall, &exits);
-            self.patch_jump(skip);
+            try prog.sub(ft.with(sf.pred), .boolean, .boolean);
+            try prog.jump(0, .if_false);
+            try prog.sub(bt, .boolean, .boolean);
+            try prog.jump(1, exit_op);
+            try prog.patch(0);
         }
-        try self.emit_quant_finish(is_forall, exits.items);
-        last_kind.* = .boolean;
+        try prog.quant_end(1, is_forall);
         assert(elems.len <= 64);
+        try self.push_prog(work, &prog);
     }
 
     fn compile_filtered_bitset_quant(
         self: *ExtCompiler,
+        work: *ExprWork,
         set_t: Term,
         sf: @FieldType(ast.Expr, "set_filter"),
-        is_forall: bool,
-        b0: ast.Bound,
-        body: Term,
+        q: BoundedQuant,
         bitems: []const BitItem,
-        last_kind: *ValKind,
     ) Err!void {
         assert(bitems.len <= max_subset_elems);
-        var exits: std.ArrayList(u32) = .empty;
-        defer exits.deinit(self.ctx.gpa);
+        assert(sf.pred < self.ctx.store.nodes.items.len);
+        var prog = try self.new_prog();
+        const exit_op: JumpOp = if (q.is_forall) .if_false else .if_true;
         for (bitems) |bi| {
             const ft = try self.ctx.bind_bound(set_t, sf.bound, bi.val);
-            const bt = try self.ctx.bind_bound(body, b0, bi.val);
+            const bt = try self.ctx.bind_bound(q.body, q.b0, bi.val);
             if (try self.eval_static_filter(ft.with(sf.pred))) |ok| {
                 if (!ok) continue;
             }
             if (try self.eval_static_filter(bt)) |bok| {
-                if (is_forall and bok) continue;
-                if (!is_forall and !bok) continue;
+                if (q.is_forall and bok) continue;
+                if (!q.is_forall and !bok) continue;
             }
-            try self.emit(self.read_bit_item_op(bi));
-            const skip1 = try self.emit_jump(.{ .jump_if_false = 0 });
-            try self.compile_bool_expr(ft.with(sf.pred));
-            const skip2 = try self.emit_jump(.{ .jump_if_false = 0 });
-            try self.compile_bool_expr(bt);
-            try self.emit_short_exit(is_forall, &exits);
-            self.patch_jump(skip2);
-            self.patch_jump(skip1);
+            try prog.op(self.read_bit_item_op(bi));
+            try prog.jump(0, .if_false);
+            try prog.sub(ft.with(sf.pred), .boolean, .boolean);
+            try prog.jump(1, .if_false);
+            try prog.sub(bt, .boolean, .boolean);
+            try prog.jump(2, exit_op);
+            try prog.patch(1);
+            try prog.patch(0);
         }
-        try self.emit_quant_finish(is_forall, exits.items);
-        last_kind.* = .boolean;
-        assert(exits.items.len <= bitems.len);
+        try prog.quant_end(2, q.is_forall);
+        try self.push_prog(work, &prog);
     }
 
     fn resolve_fold_binop(self: *const ExtCompiler, op_t: Term) ?GpuOp {
@@ -5986,6 +6030,7 @@ pub const ExtCompiler = struct {
 
     fn compile_fold_fcn_on_set(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         xs: []const ast.NodeId,
         last_kind: *ValKind,
@@ -6011,25 +6056,28 @@ pub const ExtCompiler = struct {
         } else {
             return error.Bail;
         }
-        try self.compile_int_expr(t.with(xs[1]));
+        var prog = try self.new_prog();
+        try prog.sub(t.with(xs[1]), any_int_kind, any_int_kind);
         const elem_kind = try self.val_kind_of_dom(fdom.elem);
         for (elems) |el| {
             const ki = (try self.ctx.find_val(fdom.keys, el)) orelse return error.Bail;
             const eoff: u16 = f_pl.off + @as(u16, @intCast(ki)) * fdom.elem_bits;
             const ef = self.pool.scalar_field(fdom.elem, eoff, null) orelse return error.Bail;
-            var skip: ?u32 = null;
             if (filt) |sf| {
                 const ft = try self.ctx.bind_bound(set_t, sf.bound, el);
-                try self.compile_bool_expr(ft.with(sf.pred));
-                skip = try self.emit_jump(.{ .jump_if_false = 0 });
+                try prog.sub(ft.with(sf.pred), .boolean, .boolean);
+                try prog.jump(0, .if_false);
             }
-            try self.emit(.{ .read_field = .{ .field = ef, .source = f_pl.source } });
-            try self.emit_coerce_kind(elem_kind, any_int_kind);
-            try self.emit(fold_op);
-            if (skip) |sj| self.patch_jump(sj);
+            try prog.op(.{ .read_field = .{ .field = ef, .source = f_pl.source } });
+            try prog.add(.{ .set_kind = elem_kind });
+            try prog.add(.{ .coerce = any_int_kind });
+            try prog.op(fold_op);
+            if (filt != null) try prog.patch(0);
         }
+        try prog.add(.{ .set_kind = any_int_kind });
         last_kind.* = any_int_kind;
         assert(elems.len <= 64);
+        try self.push_prog(work, &prog);
     }
 
     fn compile_bitset_quant(
@@ -6117,15 +6165,6 @@ pub const ExtCompiler = struct {
         assert(offs.len == elems.len);
         return .{ .items = elems, .bit_offs = offs };
     }
-
-    const QuantFrame = struct {
-        term: Term,
-        b_idx: usize,
-        e_idx: usize,
-        items: []const Id,
-        bit_offs: ?[]const u16,
-        negate_bits: bool = false,
-    };
 
     fn compile_multi_quant(
         self: *ExtCompiler,
@@ -6281,23 +6320,27 @@ pub const ExtCompiler = struct {
         const elems = try self.ctx.gpa.alloc(Id, bitems.len);
         for (bitems, elems) |bi, *dst| dst.* = bi.val;
         try self.emit(.{ .push = 0 });
+        var prog = try self.new_prog();
         for (bitems, 0..) |bi, i| {
-            try self.emit(self.read_bit_item_op(bi));
-            const skip1 = try self.emit_jump(.{ .jump_if_false = 0 });
+            try prog.op(self.read_bit_item_op(bi));
+            try prog.jump(0, .if_false);
             const bt = try self.ctx.bind_bound(t, sf.bound, bi.val);
-            try self.compile_bool_expr(bt.with(sf.pred));
-            const skip2 = try self.emit_jump(.{ .jump_if_false = 0 });
-            try self.emit(.{ .push = @as(u64, 1) << @intCast(i) });
-            try self.emit(.set_union);
-            self.patch_jump(skip2);
-            self.patch_jump(skip1);
+            try prog.sub(bt.with(sf.pred), .boolean, .boolean);
+            try prog.jump(1, .if_false);
+            try prog.op(.{ .push = @as(u64, 1) << @intCast(i) });
+            try prog.op(.set_union);
+            try prog.patch(1);
+            try prog.patch(0);
         }
         last_kind.* = .{ .narrow_set = elems };
+        try prog.add(.{ .set_kind = last_kind.* });
         assert(bitems.len <= 64);
+        try self.push_prog(work, &prog);
     }
 
     fn compile_set_map_node(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         sm: @FieldType(ast.Expr, "set_map"),
         hint: ?ValKind,
@@ -6307,7 +6350,7 @@ pub const ExtCompiler = struct {
         if (bounds.len != 1) return error.Bail;
         assert(sm.elem < self.ctx.store.nodes.items.len);
         const items = (try self.resolve_bit_set(t.with(bounds[0].set_node))) orelse
-            return self.compile_set_map_non_bitems(t, bounds[0], sm.elem, hint, last_kind);
+            return self.compile_set_map_non_bitems(work, t, bounds[0], sm.elem, hint, last_kind);
         var any_next = self.prime_depth > 0;
         for (items) |it| if (it.source == .next) {
             any_next = true;
@@ -6340,7 +6383,13 @@ pub const ExtCompiler = struct {
             }
         }
         if (!all_const) {
-            return self.compile_set_map_bitems_dyn(t, bounds[0], sm.elem, items, hint, last_kind);
+            const sms: SetMapNarrowState = .{
+                .t = t,
+                .b0 = bounds[0],
+                .elem_node = sm.elem,
+                .hint = hint,
+            };
+            return self.compile_set_map_bitems_dyn(work, sms, items, last_kind);
         }
         try self.emit_set_map_const_bits(items, any_next, &masks, mapped_ui, univ.items.len);
         last_kind.* = .{ .narrow_set = univ.items };
@@ -6382,6 +6431,7 @@ pub const ExtCompiler = struct {
 
     fn compile_set_map_non_bitems(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         b0: ast.Bound,
         elem_node: ast.NodeId,
@@ -6392,21 +6442,24 @@ pub const ExtCompiler = struct {
         if (hint != null and hint.? == .narrow_set and hint.?.narrow_set.len > 0) {
             if (try self.resolve_const_set_elems(t.with(b0.set_node), 64)) |elems| {
                 const target = hint.?.narrow_set;
+                const want: ValKind = .{ .enum_vals = target };
                 try self.emit(.{ .push = 0 });
+                var prog = try self.new_prog();
                 for (elems) |el| {
                     const bt = try self.ctx.bind_bound(t, b0, el);
-                    const want: ValKind = .{ .enum_vals = target };
-                    const got = try self.compile_expr(bt.with(elem_node), want);
-                    try self.emit_coerce_kind(got, want);
-                    try self.emit(.{ .set_add_int = .{ .lo = 0, .hi = @intCast(target.len - 1) } });
+                    try prog.sub(bt.with(elem_node), want, want);
+                    try prog.op(.{ .set_add_int = .{ .lo = 0, .hi = @intCast(target.len - 1) } });
                 }
+                try prog.add(.{ .set_kind = hint.? });
                 last_kind.* = hint.?;
                 assert(last_kind.* == .narrow_set);
-                return;
+                return self.push_prog(work, &prog);
             }
         }
         if (try self.try_compile_seq_to_set(t, b0, elem_node, last_kind)) return;
-        return self.compile_set_map_narrow(t, b0, elem_node, hint, last_kind);
+        const sm = try self.ctx.gpa.create(SetMapNarrowState);
+        sm.* = .{ .t = t, .b0 = b0, .elem_node = elem_node, .hint = hint };
+        return self.compile_set_map_narrow(work, sm);
     }
 
     const SeqSetSrc = struct {
@@ -6688,57 +6741,65 @@ pub const ExtCompiler = struct {
 
     fn compile_set_map_bitems_dyn(
         self: *ExtCompiler,
-        t: Term,
-        b0: ast.Bound,
-        elem_node: ast.NodeId,
+        work: *ExprWork,
+        sm: SetMapNarrowState,
         items: []const BitItem,
-        hint: ?ValKind,
         last_kind: *ValKind,
     ) Err!void {
-        if (hint == null or hint.? != .narrow_set) return error.Bail;
-        const target = hint.?.narrow_set;
+        if (sm.hint == null or sm.hint.? != .narrow_set) return error.Bail;
+        const target = sm.hint.?.narrow_set;
         assert(target.len <= 64);
         if (target.len == 0) return error.Bail;
+        const want: ValKind = .{ .enum_vals = target };
         try self.emit(.{ .push = 0 });
+        var prog = try self.new_prog();
         for (items) |it| {
-            try self.emit(self.read_bit_item_op(it));
-            const skip = try self.emit_jump(.{ .jump_if_false = 0 });
-            const bt = try self.ctx.bind_bound(t, b0, it.val);
-            const want: ValKind = .{ .enum_vals = target };
-            const got = try self.compile_expr(bt.with(elem_node), want);
-            try self.emit_coerce_kind(got, want);
-            try self.emit(.{ .set_add_int = .{ .lo = 0, .hi = @intCast(target.len - 1) } });
-            self.patch_jump(skip);
+            try prog.op(self.read_bit_item_op(it));
+            try prog.jump(0, .if_false);
+            const bt = try self.ctx.bind_bound(sm.t, sm.b0, it.val);
+            try prog.sub(bt.with(sm.elem_node), want, want);
+            try prog.op(.{ .set_add_int = .{ .lo = 0, .hi = @intCast(target.len - 1) } });
+            try prog.patch(0);
         }
-        last_kind.* = hint.?;
+        try prog.add(.{ .set_kind = sm.hint.? });
+        last_kind.* = sm.hint.?;
         assert(last_kind.* == .narrow_set);
+        try self.push_prog(work, &prog);
     }
 
     fn compile_set_map_narrow(
         self: *ExtCompiler,
-        t: Term,
-        b0: ast.Bound,
-        elem_node: ast.NodeId,
-        hint: ?ValKind,
+        work: *ExprWork,
+        sm: *SetMapNarrowState,
+    ) Err!void {
+        assert(sm.elem_node < self.ctx.store.nodes.items.len);
+        assert(sm.b0.set_node < self.ctx.store.nodes.items.len);
+        var prog = try self.new_prog();
+        try prog.sub(sm.t.with(sm.b0.set_node), null, null);
+        try prog.add(.{ .set_map_narrow_after = sm });
+        try self.push_prog(work, &prog);
+    }
+
+    /// Resumes `compile_set_map_narrow` once the source narrow set sits on the stack.
+    fn step_set_map_narrow_after(
+        self: *ExtCompiler,
+        work: *ExprWork,
+        sm: *const SetMapNarrowState,
         last_kind: *ValKind,
     ) Err!void {
-        assert(elem_node < self.ctx.store.nodes.items.len);
-        const src_kind = try self.compile_expr(t.with(b0.set_node), null);
+        assert(sm.elem_node < self.ctx.store.nodes.items.len);
+        const src_kind = last_kind.*;
         if (src_kind != .narrow_set) return error.Bail;
         const elems = src_kind.narrow_set;
         if (self.next_local >= 15) return error.Bail;
         const slot = self.next_local;
-        self.next_local += 1;
-        defer self.next_local -= 1;
         try self.emit(.{ .store_local = slot });
         var univ: std.ArrayList(Id) = .empty;
         var src_masks: [64]u64 = @splat(0);
-        var all_const = true;
         for (elems, 0..) |el, idx| {
-            const bt = try self.ctx.bind_bound(t, b0, el);
-            const mv = (try self.ctx.eval_const(bt.with(elem_node))) orelse {
-                all_const = false;
-                break;
+            const bt = try self.ctx.bind_bound(sm.t, sm.b0, el);
+            const mv = (try self.ctx.eval_const(bt.with(sm.elem_node))) orelse {
+                return self.compile_set_map_narrow_dyn(work, sm, slot, elems, last_kind);
             };
             const ui: usize = if (try self.ctx.find_val(univ.items, mv)) |pos| pos else blk: {
                 if (univ.items.len >= 64) return error.Bail;
@@ -6747,9 +6808,6 @@ pub const ExtCompiler = struct {
                 break :blk pos;
             };
             src_masks[ui] |= @as(u64, 1) << @intCast(idx);
-        }
-        if (!all_const) {
-            return self.compile_set_map_narrow_dyn(t, b0, elem_node, slot, elems, hint, last_kind);
         }
         try self.emit(.{ .push = 0 });
         for (0..univ.items.len) |ui| {
@@ -6765,31 +6823,33 @@ pub const ExtCompiler = struct {
 
     fn compile_set_map_narrow_dyn(
         self: *ExtCompiler,
-        t: Term,
-        b0: ast.Bound,
-        elem_node: ast.NodeId,
+        work: *ExprWork,
+        sm: *const SetMapNarrowState,
         slot: u4,
         elems: []const Id,
-        hint: ?ValKind,
         last_kind: *ValKind,
     ) Err!void {
-        if (hint == null or hint.? != .narrow_set) return error.Bail;
-        const target = hint.?.narrow_set;
+        if (sm.hint == null or sm.hint.? != .narrow_set) return error.Bail;
+        const target = sm.hint.?.narrow_set;
         assert(target.len <= 64);
+        assert(slot < 15);
         if (target.len == 0) return error.Bail;
+        const want: ValKind = .{ .enum_vals = target };
         try self.emit(.{ .push = 0 });
+        var prog = try self.new_prog();
         for (elems, 0..) |el, idx| {
-            try self.emit_local_bit_test(slot, @as(u64, 1) << @intCast(idx));
-            const skip = try self.emit_jump(.{ .jump_if_false = 0 });
-            const bt = try self.ctx.bind_bound(t, b0, el);
-            const want: ValKind = .{ .enum_vals = target };
-            const got = try self.compile_expr(bt.with(elem_node), want);
-            try self.emit_coerce_kind(got, want);
-            try self.emit(.{ .set_add_int = .{ .lo = 0, .hi = @intCast(target.len - 1) } });
-            self.patch_jump(skip);
+            try prog.local_bit_test(slot, @as(u64, 1) << @intCast(idx));
+            try prog.jump(0, .if_false);
+            const bt = try self.ctx.bind_bound(sm.t, sm.b0, el);
+            try prog.sub(bt.with(sm.elem_node), want, want);
+            try prog.op(.{ .set_add_int = .{ .lo = 0, .hi = @intCast(target.len - 1) } });
+            try prog.patch(0);
         }
-        last_kind.* = hint.?;
-        assert(last_kind.* == .narrow_set);
+        try prog.add(.{ .set_kind = sm.hint.? });
+        try prog.free_locals(self.binds.items.len, slot);
+        last_kind.* = sm.hint.?;
+        try self.push_prog(work, &prog);
+        self.next_local = slot + 1;
     }
 
     /// Binds a plain (non-parametric, non-recursive) `LET` def as a filtered bit-set or an
@@ -7151,13 +7211,8 @@ pub const ExtCompiler = struct {
         defer work.deinit(self.ctx.gpa);
         try work.append(self.ctx.gpa, .{ .dyn_rec_idx = dr });
         var lk: ValKind = .{ .int = .{ .lo = 0, .hi = 511 } };
-        var steps: u32 = 0;
-        while (work.pop()) |task| {
-            steps += 1;
-            if (steps > max_work) return error.Bail;
-            try self.run_expr_task(&work, task, &lk);
-        }
-        assert(steps > 0);
+        try self.drive_expr_work(&work, &lk);
+        assert(work.items.len == 0);
     }
 
     fn compile_dyn_fcn_apply(
@@ -7166,47 +7221,45 @@ pub const ExtCompiler = struct {
         t: Term,
         fa: @FieldType(ast.Expr, "fcn_apply"),
         hint: ?ValKind,
-        last_kind: *ValKind,
     ) Err!void {
-        _ = work;
         const fargs = self.ctx.args(fa.args);
         if (fargs.len == 0) return error.Bail;
         const pl = (try self.resolve_place(t.with(fa.fcn))) orelse {
             if (fargs.len != 1) return error.Bail;
-            if (try self.try_compile_dyn_fcn_def(t, fa.fcn, fargs[0], hint, last_kind)) return;
-            return self.compile_enum_index_lut(t, fa.fcn, fargs[0], last_kind);
+            if (try self.try_compile_dyn_fcn_def(work, t, fa.fcn, fargs[0], hint)) return;
+            return self.compile_enum_index_lut(work, t, fa.fcn, fargs[0]);
         };
         const dnode = self.pool.nodes.items[pl.dom];
         if (fargs.len > 1) {
             if (dnode.kind != .function) return error.Bail;
-            return self.compile_dyn_tuple_fcn(t, pl, dnode.kind.function, fargs, last_kind);
+            return self.compile_dyn_tuple_fcn(work, t, pl, dnode.kind.function, fargs);
         }
+        var prog = try self.new_prog();
         if (dnode.kind == .sequence) {
             const lid = self.tables.find_seq(pl.off) orelse return error.Bail;
-            try self.compile_int_expr(t.with(fargs[0]));
-            try self.emit(.{ .seq_index = .{ .layout = lid, .source = pl.source } });
-            last_kind.* = try self.val_kind_of_dom(dnode.kind.sequence.elem);
+            try prog.sub(t.with(fargs[0]), any_int_kind, any_int_kind);
+            try prog.op(.{ .seq_index = .{ .layout = lid, .source = pl.source } });
+            try prog.add(.{ .set_kind = try self.val_kind_of_dom(dnode.kind.sequence.elem) });
             assert(lid < self.tables.sequences.items.len);
-            return;
+            return self.push_prog(work, &prog);
         }
         if (dnode.kind != .function) return error.Bail;
         const entry = self.tables.find_fcn_entry(pl.off) orelse return error.Bail;
-        const fdom = dnode.kind.function;
-        const got_k = try self.compile_expr(t.with(fargs[0]), entry.key_kind);
-        try self.emit_coerce_kind(got_k, entry.key_kind);
-        try self.emit(.{ .fcn_index = .{ .layout = entry.layout_id, .source = pl.source } });
-        last_kind.* = try self.val_kind_of_dom(fdom.elem);
+        try prog.sub(t.with(fargs[0]), entry.key_kind, entry.key_kind);
+        try prog.op(.{ .fcn_index = .{ .layout = entry.layout_id, .source = pl.source } });
+        try prog.add(.{ .set_kind = try self.val_kind_of_dom(dnode.kind.function.elem) });
         assert(entry.layout_id < self.tables.functions.items.len);
+        try self.push_prog(work, &prog);
     }
 
     /// Lowers `([x \in CONST_SET |-> body])[arg]` by dispatching over the finite constant domain.
     fn try_compile_dyn_fcn_def(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         fcn_node: ast.NodeId,
         arg_node: ast.NodeId,
         hint: ?ValKind,
-        last_kind: *ValKind,
     ) Err!bool {
         assert(fcn_node < self.ctx.store.nodes.items.len);
         assert(arg_node < self.ctx.store.nodes.items.len);
@@ -7216,54 +7269,93 @@ pub const ExtCompiler = struct {
         const bs = self.ctx.bounds(fn_e.fcn_def.bounds);
         if (bs.len != 1 or bs[0].is_tuple or bs[0].names.len != 1) return false;
         const dom_v = (try self.ctx.eval_const(ft.with(bs[0].set_node))) orelse return false;
-        const keys = self.ctx.enumerate_set(dom_v, 16) catch return false;
+        const keys = (try self.enumerate_or_bail(dom_v, 16)) orelse return false;
         if (keys.len == 0) return false;
+        var prog = try self.new_prog();
         if (try self.ctx.eval_const(t.with(arg_node))) |cv| {
             if ((try self.ctx.find_val(keys, cv)) == null) {
-                try self.emit(.bail);
-                last_kind.* = hint orelse .boolean;
-                return true;
-            }
-            const bt = try self.ctx.bind_bound(ft, bs[0], cv);
-            const bk = try self.compile_expr(bt.with(fn_e.fcn_def.body), hint);
-            if (hint) |hk| {
-                try self.emit_coerce_kind(bk, hk);
-                last_kind.* = hk;
+                try prog.op(.bail);
+                try prog.add(.{ .set_kind = hint orelse .boolean });
             } else {
-                last_kind.* = bk;
+                const bt = try self.ctx.bind_bound(ft, bs[0], cv);
+                try prog.sub(bt.with(fn_e.fcn_def.body), hint, hint);
             }
+            try self.push_prog(work, &prog);
             return true;
         }
         if (self.next_local >= 15) return false;
-        const slot = self.next_local;
+        const dd = try self.ctx.gpa.create(DynDefState);
+        dd.* = .{
+            .ft = ft,
+            .b0 = bs[0],
+            .body = fn_e.fcn_def.body,
+            .keys = keys,
+            .slot = self.next_local,
+            .res_k = hint,
+        };
+        try prog.sub(t.with(arg_node), null, null);
+        try prog.add(.{ .dyn_def_arg = dd });
+        try self.push_prog(work, &prog);
         self.next_local += 1;
-        defer self.next_local -= 1;
-        const arg_k = try self.compile_expr(t.with(arg_node), null);
-        try self.emit(.{ .store_local = slot });
-        var done_jmps: [16]u32 = undefined;
-        var n_done: usize = 0;
-        var res_k: ?ValKind = hint;
-        for (keys) |kv| {
-            const enc = self.encode_const_for_kind(kv, arg_k) catch continue;
-            try self.emit(.{ .load_local = slot });
+        return true;
+    }
+
+    fn step_dyn_def_arg(
+        self: *ExtCompiler,
+        work: *ExprWork,
+        dd: *DynDefState,
+        last_kind: *const ValKind,
+    ) Err!void {
+        assert(dd.idx == 0);
+        assert(dd.slot < 15);
+        dd.arg_k = last_kind.*;
+        try self.emit(.{ .store_local = dd.slot });
+        try work.append(self.ctx.gpa, .{ .dyn_def_item = dd });
+    }
+
+    /// Next key of `try_compile_dyn_fcn_def`: a key test plus its body as a sub-expression, or
+    /// the closing `bail` once every key that encodes under the argument's kind is done.
+    fn step_dyn_def_item(
+        self: *ExtCompiler,
+        work: *ExprWork,
+        dd: *DynDefState,
+        last_kind: *ValKind,
+    ) Err!void {
+        assert(dd.idx <= dd.keys.len);
+        assert(dd.keys.len <= 16);
+        while (dd.idx < dd.keys.len) {
+            const kv = dd.keys[dd.idx];
+            dd.idx += 1;
+            const enc = self.encode_const_for_kind(kv, dd.arg_k) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bail => continue,
+            };
+            try self.emit(.{ .load_local = dd.slot });
             try self.emit(.{ .push = enc });
             try self.emit(.eq);
-            const skip = try self.emit_jump(.{ .jump_if_false = 0 });
-            const bt = try self.ctx.bind_bound(ft, bs[0], kv);
-            const bk = try self.compile_expr(bt.with(fn_e.fcn_def.body), res_k);
-            if (res_k) |rk| {
-                try self.emit_coerce_kind(bk, rk);
-            } else {
-                res_k = bk;
-            }
-            done_jmps[n_done] = try self.emit_jump(.{ .jump = 0 });
-            n_done += 1;
-            self.patch_jump(skip);
+            dd.skip = try self.emit_jump(.{ .jump_if_false = 0 });
+            const bt = try self.ctx.bind_bound(dd.ft, dd.b0, kv);
+            try work.append(self.ctx.gpa, .{ .dyn_def_body = dd });
+            return self.push_sub_expr(work, bt.with(dd.body), dd.res_k);
         }
         try self.emit(.bail);
-        self.patch_all(done_jmps[0..n_done]);
-        last_kind.* = res_k orelse return error.Bail;
-        return true;
+        self.patch_all(dd.done.items);
+        self.next_local = dd.slot;
+        last_kind.* = dd.res_k orelse return error.Bail;
+    }
+
+    fn step_dyn_def_body(
+        self: *ExtCompiler,
+        work: *ExprWork,
+        dd: *DynDefState,
+        last_kind: *const ValKind,
+    ) Err!void {
+        assert(dd.idx > 0);
+        assert(dd.skip < self.pc());
+        if (dd.res_k) |rk| try self.emit_coerce_kind(last_kind.*, rk) else dd.res_k = last_kind.*;
+        try dd.done.append(self.ctx.gpa, try self.emit_jump(.{ .jump = 0 }));
+        self.patch_jump(dd.skip);
+        try work.append(self.ctx.gpa, .{ .dyn_def_item = dd });
     }
 
     fn match_tuple_key_const(p: *value.ValuePool, kv: Id, const_vals: []const ?Id) Err!bool {
@@ -7284,71 +7376,96 @@ pub const ExtCompiler = struct {
     /// dynamic arguments (e.g. `NetworkPath[Leader, dst]` or `NetworkPath[Leader, lease.node]`).
     fn compile_dyn_tuple_fcn(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         pl: Place,
         fdom: @FieldType(DomKind, "function"),
         fargs: []const ast.NodeId,
-        last_kind: *ValKind,
     ) Err!void {
         assert(fargs.len >= 2);
         assert(fargs.len <= 8);
         assert(pl.dom < self.pool.nodes.items.len);
-        var const_vals: [8]?Id = @splat(null);
-        var dyn_pos: [4]usize = undefined;
-        var dyn_slots: [4]u4 = undefined;
-        var dyn_kinds: [4]ValKind = undefined;
-        var n_dyn: usize = 0;
-        const save_loc = self.next_local;
-        defer self.next_local = save_loc;
+        const dt = try self.ctx.gpa.create(DynTupleState);
+        dt.* = .{ .t = t, .pl = pl, .fdom = fdom, .fargs = fargs, .save_loc = self.next_local };
+        var prog = try self.new_prog();
         for (fargs, 0..) |an, idx| {
             if (try self.ctx.eval_const(t.with(an))) |cv| {
-                const_vals[idx] = cv;
-            } else {
-                if (n_dyn >= dyn_pos.len or self.next_local >= 15) return error.Bail;
-                dyn_pos[n_dyn] = idx;
-                dyn_slots[n_dyn] = self.next_local;
-                self.next_local += 1;
-                dyn_kinds[n_dyn] = try self.compile_expr(t.with(an), null);
-                try self.emit(.{ .store_local = dyn_slots[n_dyn] });
-                n_dyn += 1;
+                dt.const_vals[idx] = cv;
+                continue;
             }
+            const slot: usize = @as(usize, dt.save_loc) + dt.n_dyn;
+            if (dt.n_dyn >= dt.dyn_pos.len or slot >= 15) return error.Bail;
+            dt.dyn_pos[dt.n_dyn] = idx;
+            dt.dyn_slots[dt.n_dyn] = @intCast(slot);
+            const bind_len = self.binds.items.len;
+            try prog.add(.{ .let_pop = .{ .bind_len = bind_len, .next_loc = @intCast(slot + 1) } });
+            try prog.sub(t.with(an), null, null);
+            try prog.add(.{ .save_kind = &dt.dyn_kinds[dt.n_dyn] });
+            try prog.op(.{ .store_local = @intCast(slot) });
+            dt.n_dyn += 1;
         }
-        if (n_dyn == 0) return error.Bail;
-        const elem_field0 = self.pool.scalar_field(fdom.elem, pl.off, null) orelse
+        if (dt.n_dyn == 0) return error.Bail;
+        try prog.add(.{ .dyn_tuple_after = dt });
+        try self.push_prog(work, &prog);
+    }
+
+    /// Resumes `compile_dyn_tuple_fcn` once every dynamic argument sits in its local slot.
+    fn step_dyn_tuple_after(
+        self: *ExtCompiler,
+        dt: *const DynTupleState,
+        last_kind: *ValKind,
+    ) Err!void {
+        assert(dt.n_dyn > 0);
+        assert(dt.n_dyn <= dt.dyn_pos.len);
+        self.next_local = dt.save_loc;
+        const fdom = dt.fdom;
+        const elem_field0 = self.pool.scalar_field(fdom.elem, dt.pl.off, null) orelse
             return error.Bail;
         var done_jmps: [64]u32 = undefined;
         var n_done: usize = 0;
         const p = &self.ctx.env.pool;
         for (fdom.keys, 0..) |kv, ki| {
-            if (!try match_tuple_key_const(p, kv, const_vals[0..fargs.len])) continue;
+            if (!try match_tuple_key_const(p, kv, dt.const_vals[0..dt.fargs.len])) continue;
             var encs: [4]u64 = undefined;
-            var ok = true;
-            for (0..n_dyn) |di| {
-                const dk = p.kid(kv, @intCast(dyn_pos[di]));
-                encs[di] = self.encode_const_for_kind(dk, dyn_kinds[di]) catch {
-                    ok = false;
-                    break;
-                };
-            }
-            if (!ok) continue;
+            if (!try self.encode_dyn_tuple_key(dt, kv, &encs)) continue;
             if (n_done >= done_jmps.len) return error.Bail;
             var skips: [4]u32 = undefined;
-            for (0..n_dyn) |di| {
-                try self.emit(.{ .load_local = dyn_slots[di] });
+            for (0..dt.n_dyn) |di| {
+                try self.emit(.{ .load_local = dt.dyn_slots[di] });
                 try self.emit(.{ .push = encs[di] });
                 try self.emit(.eq);
                 skips[di] = try self.emit_jump(.{ .jump_if_false = 0 });
             }
             var ef = elem_field0;
-            ef.offset = pl.off + @as(u16, @intCast(ki)) * fdom.elem_bits;
-            try self.emit(.{ .read_field = .{ .field = ef, .source = pl.source } });
+            ef.offset = dt.pl.off + @as(u16, @intCast(ki)) * fdom.elem_bits;
+            try self.emit(.{ .read_field = .{ .field = ef, .source = dt.pl.source } });
             done_jmps[n_done] = try self.emit_jump(.{ .jump = 0 });
             n_done += 1;
-            self.patch_all(skips[0..n_dyn]);
+            self.patch_all(skips[0..dt.n_dyn]);
         }
         try self.emit(.bail);
         self.patch_all(done_jmps[0..n_done]);
         last_kind.* = try self.val_kind_of_dom(fdom.elem);
+    }
+
+    /// Encodes the dynamic components of tuple key `kv`; false when one does not fit its kind.
+    fn encode_dyn_tuple_key(
+        self: *ExtCompiler,
+        dt: *const DynTupleState,
+        kv: Id,
+        encs: *[4]u64,
+    ) Err!bool {
+        assert(kv != none);
+        assert(dt.n_dyn <= encs.len);
+        const p = &self.ctx.env.pool;
+        for (0..dt.n_dyn) |di| {
+            const dk = p.kid(kv, @intCast(dt.dyn_pos[di]));
+            encs[di] = self.encode_const_for_kind(dk, dt.dyn_kinds[di]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bail => return false,
+            };
+        }
+        return true;
     }
 
     fn extract_const_index(p: *value.ValuePool, container: Id, key: Id) Err!Id {
@@ -7388,15 +7505,25 @@ pub const ExtCompiler = struct {
     /// (e.g. `Head(waiting)[1]` or `Head(waiting)[2]`) onto a single `lut_lookup` op.
     fn compile_enum_index_lut(
         self: *ExtCompiler,
+        work: *ExprWork,
         t: Term,
         fcn_node: ast.NodeId,
         arg_node: ast.NodeId,
-        last_kind: *ValKind,
     ) Err!void {
         assert(fcn_node < self.ctx.store.nodes.items.len);
         assert(arg_node < self.ctx.store.nodes.items.len);
         const key_v = (try self.ctx.eval_const(t.with(arg_node))) orelse return error.Bail;
-        const got = try self.compile_expr(t.with(fcn_node), null);
+        var prog = try self.new_prog();
+        try prog.sub(t.with(fcn_node), null, null);
+        try prog.add(.{ .enum_lut_after = key_v });
+        try self.push_prog(work, &prog);
+    }
+
+    /// Resumes `compile_enum_index_lut` once the enum-valued container sits on the stack.
+    fn step_enum_lut_after(self: *ExtCompiler, key_v: Id, last_kind: *ValKind) Err!void {
+        assert(key_v != none);
+        assert(self.tape_start <= self.ops.items.len);
+        const got = last_kind.*;
         if (got != .enum_vals or got.enum_vals.len == 0) return error.Bail;
         const elems = got.enum_vals;
         const outs = try self.ctx.gpa.alloc(Id, elems.len);
@@ -7416,29 +7543,6 @@ pub const ExtCompiler = struct {
     // ---------------------------------------------------------------------
     // Action Branch Splitting & Compilation
     // ---------------------------------------------------------------------
-
-    const ActionTerm = struct {
-        term: Term,
-        negated: bool = false,
-        no_weight: bool = false,
-        is_bail: bool = false,
-    };
-
-    const ActionBranch = struct {
-        terms: []const ActionTerm,
-        guard_bits: []const u16 = &.{},
-        guard_any_bits: []const []const u16 = &.{},
-        sym_binds: []const SymBinding = &.{},
-        action_id: u32,
-
-        fn with_terms(self: ActionBranch, nt: []const ActionTerm) ActionBranch {
-            assert(nt.len > 0);
-            var out = self;
-            out.terms = nt;
-            assert(out.action_id == self.action_id);
-            return out;
-        }
-    };
 
     fn compile_all_actions(self: *ExtCompiler) Err!void {
         assert(self.ctx.env.actions.items.len > 0);
@@ -8401,51 +8505,6 @@ pub const ExtCompiler = struct {
         );
     }
 
-    const WAndState = struct {
-        term: Term,
-        args: []const ast.NodeId,
-        idx: usize = 0,
-        zero_jumps: std.ArrayList(u32) = .empty,
-    };
-
-    const WIfState = struct {
-        else_term: Term,
-        else_jump: u32 = 0,
-        end_jump: u32 = 0,
-    };
-
-    const WQuantFilter = struct {
-        term: Term,
-        bound: ast.Bound,
-        pred: ast.NodeId,
-    };
-
-    const WQuantState = struct {
-        is_forall: bool,
-        bounds: []const ast.Bound,
-        body: Term,
-        items: []const Id,
-        bit_items: ?[]const BitItem = null,
-        dyn_filter: ?WQuantFilter = null,
-        idx: usize = 0,
-        skip_jump1: ?u32 = null,
-        skip_jump2: ?u32 = null,
-        zero_jumps: std.ArrayList(u32) = .empty,
-    };
-
-    const WitnessTask = union(enum) {
-        eval: Term,
-        and_step: *WAndState,
-        and_after: *WAndState,
-        add_op,
-        quant_step: *WQuantState,
-        quant_after: *WQuantState,
-        let_pop: struct { bind_len: usize, next_loc: u4 },
-        if_else: *WIfState,
-        if_end: *WIfState,
-        imp_end: u32,
-    };
-
     fn compile_weighted_guard(self: *ExtCompiler, tm: Term, mult_slot: *?u4) Err!void {
         assert(tm.node < self.ctx.store.nodes.items.len);
         const saved_ops = self.ops.items.len;
@@ -8886,41 +8945,6 @@ pub const ExtCompiler = struct {
         try self.emit(.{ .unchanged = self.var_mask(vi) });
         assert(vi < self.vars.len);
     }
-
-    const DynExceptState = struct {
-        pl: Place,
-        rhs: Term,
-        suffix: []const ast.ExceptPathElem,
-        val_node: ast.NodeId,
-        key_slot: u4,
-        key_kind: ValKind,
-        idx: usize = 0,
-        skip_jump: ?u32 = null,
-        end_jumps: std.ArrayList(u32) = .empty,
-    };
-
-    const AssignCaseState = struct {
-        pl: Place,
-        rhs: Term,
-        arms: []const ast.CaseArm,
-        other: ast.NodeId,
-        patch: bool,
-        at_pl: ?Place,
-        idx: usize = 0,
-        skip_jump: ?u32 = null,
-        end_jumps: std.ArrayList(u32) = .empty,
-    };
-
-    const AssignTask = union(enum) {
-        assign: struct { pl: Place, rhs: Term, patch: bool, at_pl: ?Place },
-        patch: u32,
-        if_after_then: struct { pl: Place, no: Term, patch: bool, at_pl: ?Place, j_false: u32 },
-        case_step: *AssignCaseState,
-        case_after_body: *AssignCaseState,
-        except_upd: struct { pl: Place, rhs: Term, upd: ast.ExceptUpdate },
-        dyn_except_step: *DynExceptState,
-        dyn_except_after: *DynExceptState,
-    };
 
     /// Compiles `place := rhs` iteratively (EXCEPT, functions, records, sequences, bitsets).
     fn assign_place(self: *ExtCompiler, root_pl: Place, root_rhs: Term, root_patch: bool) Err!void {
@@ -9792,31 +9816,6 @@ pub const ExtCompiler = struct {
     // Leading-Guard Hoisting, Fast Predicates, & Dirty-Variable inv_mask
     // ---------------------------------------------------------------------
 
-    pub const FoldMatch = struct {
-        field: ir.Field,
-        mask: u64,
-        raw: u64,
-        negate: bool = false,
-    };
-
-    pub const FoldVal = union(enum) {
-        constant: u64,
-        field: ir.Field,
-        match: FoldMatch,
-        word_mask: gpu_ir.GpuMaskTest,
-        intersection: struct { field: ir.Field, mask: u64 },
-        limit: ir.FieldLimit,
-        relation: ir.FieldRelation,
-        membership: ir.FieldMembership,
-    };
-
-    pub const GuardMerge = enum { merged, conflict, unsupported };
-
-    pub const PredTask = union(enum) {
-        slice: struct { start: u32, end: u32 },
-        emit_op: gpu_ir.GpuPredOp,
-    };
-
     pub const fold_gpu_op = fold_mod.fold_gpu_op;
     pub const fold_mask_into_guard = fold_mod.fold_mask_into_guard;
     pub const fold_val_to_mask_test = fold_mod.fold_val_to_mask_test;
@@ -10588,32 +10587,6 @@ fn build_var_infos(
 
 const sym_group_reason = "SYMMETRY group exceeds |G| <= 24 small-group JIT limit";
 
-const SymBitRange = struct {
-    written: WordVal = gpu_ir.word_zero,
-    inv: WordVal,
-    kind: WordKind,
-
-    fn mark(self: *SymBitRange, off: u16, width: u16) void {
-        assert(width > 0);
-        assert(@as(u32, off) + width <= gpu_ir.kind_bits(self.kind));
-        var pos: u16 = 0;
-        while (pos < width) : (pos += 64) {
-            const chunk: u32 = @min(@as(u16, 64), width - pos);
-            const cur = gpu_ir.word_get_field(self.kind, self.written, off + pos, chunk);
-            assert(cur == 0);
-            const ones = ir.mask64(chunk);
-            self.written = gpu_ir.word_set_field(self.kind, self.written, off + pos, chunk, ones);
-            self.inv = gpu_ir.word_set_field(self.kind, self.inv, off + pos, chunk, 0);
-        }
-    }
-};
-
-const SymWorkItem = struct {
-    dom: DomId,
-    src_off: u16,
-    dst_off: u16,
-};
-
 const SymPermBuilder = struct {
     gpa: Allocator,
     ctx: ExtCtx,
@@ -10665,35 +10638,66 @@ const SymPermBuilder = struct {
         assert(pos >= bits);
     }
 
+    /// Walks the domain tree of one state variable on an explicit stack (`max_work` steps).
+    /// Sequences hand their element tree to `lower_seq_elem_tree`, which cannot nest further.
     fn lower_domain_tree(
         self: *SymPermBuilder,
         root_dom: DomId,
-        root_src: u16,
-        root_dst: u16,
-        in_seq: bool,
+        src: u16,
+        dst: u16,
         out: *std.ArrayList(jrt.SymInstr),
         bits_track: ?*SymBitRange,
     ) Err!bool {
         assert(root_dom < self.pool.nodes.items.len);
         var work: std.ArrayList(SymWorkItem) = .empty;
         defer work.deinit(self.ctx.gpa);
-        try work.append(self.ctx.gpa, .{
-            .dom = root_dom,
-            .src_off = root_src,
-            .dst_off = root_dst,
-        });
+        try work.append(self.ctx.gpa, .{ .dom = root_dom, .src_off = src, .dst_off = dst });
         var any_changed = false;
         var steps: u32 = 0;
-        while (work.pop()) |it| {
-            steps += 1;
-            if (steps > max_work) return error.Bail;
+        while (try self.next_live_item(&work, &steps)) |it| {
             const node = self.pool.nodes.items[it.dom];
-            if (node.bits == 0) continue;
-            const changed = try self.step_dom_item(it, node, in_seq, &work, out, bits_track);
+            const changed = switch (node.kind) {
+                .sequence => |s| try self.step_seq_item(it, node, s, out, bits_track),
+                else => try self.step_dom_item(it, node, false, &work, out, bits_track),
+            };
             if (changed) any_changed = true;
         }
         assert(steps > 0);
         return any_changed;
+    }
+
+    /// Element tree of one sequence into `seq_body`; a sequence nested in it bails.
+    fn lower_seq_elem_tree(self: *SymPermBuilder, root_dom: DomId, src: u16, dst: u16) Err!bool {
+        assert(root_dom < self.pool.nodes.items.len);
+        var work: std.ArrayList(SymWorkItem) = .empty;
+        defer work.deinit(self.ctx.gpa);
+        try work.append(self.ctx.gpa, .{ .dom = root_dom, .src_off = src, .dst_off = dst });
+        var any_changed = false;
+        var steps: u32 = 0;
+        while (try self.next_live_item(&work, &steps)) |it| {
+            const node = self.pool.nodes.items[it.dom];
+            if (node.kind == .sequence) return error.Bail;
+            const changed = try self.step_dom_item(it, node, true, &work, self.seq_body, null);
+            if (changed) any_changed = true;
+        }
+        assert(steps > 0);
+        return any_changed;
+    }
+
+    /// Pops the next item whose domain has bits, bailing past `max_work` steps in total.
+    fn next_live_item(
+        self: *SymPermBuilder,
+        work: *std.ArrayList(SymWorkItem),
+        steps: *u32,
+    ) Err!?SymWorkItem {
+        assert(steps.* <= max_work);
+        assert(self.pool.nodes.items.len > 0);
+        while (work.pop()) |it| {
+            steps.* += 1;
+            if (steps.* > max_work) return error.Bail;
+            if (self.pool.nodes.items[it.dom].bits != 0) return it;
+        }
+        return null;
     }
 
     fn step_dom_item(
@@ -10763,7 +10767,7 @@ const SymPermBuilder = struct {
                 }
                 return km.changed;
             },
-            .sequence => |s| return self.step_seq_item(it, node, s, in_seq, out, bits_track),
+            .sequence => unreachable, // Both walkers route sequences away from here.
         }
     }
 
@@ -10809,22 +10813,17 @@ const SymPermBuilder = struct {
         it: SymWorkItem,
         node: DomNode,
         s: @FieldType(DomKind, "sequence"),
-        in_seq: bool,
         out: *std.ArrayList(jrt.SymInstr),
         bits_track: ?*SymBitRange,
     ) Err!bool {
         assert(node.bits > 0);
         assert(s.capacity > 0);
-        if (in_seq) return error.Bail;
         const bstart: u32 = @intCast(self.seq_body.items.len);
         const msave = self.maps.items.len;
-        const changed = try self.lower_domain_tree(
+        const changed = try self.lower_seq_elem_tree(
             s.elem,
             it.src_off + s.len_bits,
             it.dst_off + s.len_bits,
-            true,
-            self.seq_body,
-            null,
         );
         if (!changed and it.src_off == it.dst_off) {
             self.seq_body.shrinkRetainingCapacity(bstart);
@@ -10897,7 +10896,7 @@ fn compile_jit_sym_one(
         .maps = maps,
     };
     for (vars) |v| {
-        _ = try b.lower_domain_tree(v.dom, v.offset, v.offset, false, instrs, &bits_track);
+        _ = try b.lower_domain_tree(v.dom, v.offset, v.offset, instrs, &bits_track);
     }
     coalesce_sym_copies(instrs, start);
     assert(gpu_ir.word_eql(

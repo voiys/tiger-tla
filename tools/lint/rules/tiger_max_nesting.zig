@@ -376,20 +376,7 @@ test "invalid: a pinned fn may not get deeper, other fns have no pin" {
 }
 
 /// Functions deeper than `Config.max_depth` when the rule landed.
-pub const legacy_limits = [_]NestingLimit{
-    .{ .path = "src/general_bfs.zig", .fn_name = "run_commit_scatter_packed", .max_depth = 6 },
-    .{
-        .path = "src/general_bfs.zig",
-        .fn_name = "run_commit_scatter_record_states",
-        .max_depth = 6,
-    },
-    .{ .path = "src/general_ir.zig", .fn_name = "eval_bool_packed", .max_depth = 6 },
-    .{ .path = "src/general_ir.zig", .fn_name = "exec_eq_record", .max_depth = 7 },
-    .{ .path = "src/general_ir.zig", .fn_name = "mix_state_mask_fp", .max_depth = 6 },
-    .{ .path = "src/general_ir.zig", .fn_name = "run", .max_depth = 6 },
-    .{ .path = "src/gpu_lower.zig", .fn_name = "scan_term_for_domains", .max_depth = 6 },
-    .{ .path = "src/symbolic.zig", .fn_name = "expr_uses_var", .max_depth = 6 },
-};
+pub const legacy_limits = [_]NestingLimit{};
 
 const std = @import("std");
 const zlinter = @import("zlinter");

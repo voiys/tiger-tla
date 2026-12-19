@@ -361,14 +361,12 @@ test "valid: legacy_limits table is strictly sorted and above default max_lines"
 
 /// Files already over `Config.max_lines` (1000), pinned at their exact current size.
 pub const legacy_limits = [_]FileLimit{
-    .{ .path = "src/btor2.zig", .max_lines = 6401 },
-    .{ .path = "src/eval.zig", .max_lines = 12478 },
-    .{ .path = "src/general_bfs.zig", .max_lines = 16782 },
-    .{ .path = "src/general_ir.zig", .max_lines = 27542 },
-    .{ .path = "src/gpu_lower.zig", .max_lines = 10976 },
-    .{ .path = "src/gpu_msl.zig", .max_lines = 5971 },
-    .{ .path = "src/symbolic.zig", .max_lines = 10726 },
-    .{ .path = "src/value.zig", .max_lines = 8435 },
+    .{ .path = "src/btor2.zig", .max_lines = 6311 },
+    .{ .path = "src/eval.zig", .max_lines = 12299 },
+    .{ .path = "src/general_ir.zig", .max_lines = 27493 },
+    .{ .path = "src/gpu_lower.zig", .max_lines = 10975 },
+    .{ .path = "src/symbolic.zig", .max_lines = 10725 },
+    .{ .path = "src/value.zig", .max_lines = 8283 },
 };
 
 const std = @import("std");

@@ -26,6 +26,7 @@ const por = @import("por.zig");
 const mem_util = @import("mem_util.zig");
 const ir_match = @import("general_ir_match.zig");
 const packed_dom = @import("general_ir_packed_dom.zig");
+const ir_types = @import("general_ir_types.zig");
 
 const AstStore = ast.AstStore;
 const NodeId = ast.NodeId;
@@ -37,8 +38,8 @@ const ModelEnv = eval.ModelEnv;
 const invalid = intern.invalid_id;
 const none = value.none;
 
-pub const invalid_pc: u32 = std.math.maxInt(u32);
-pub const invalid_u16: u16 = std.math.maxInt(u16);
+pub const invalid_pc = ir_types.invalid_pc;
+pub const invalid_u16 = ir_types.invalid_u16;
 
 const max_code_per_unit: usize = 16384;
 const max_compile_tasks: usize = 512;
@@ -67,255 +68,26 @@ const max_inst_cache: u16 = 16;
 const max_env_thunks: u16 = 32;
 const const_fold_budget: u64 = 4096;
 
-pub const Op = enum(u8) {
-    load_const,
-    load_def_cache,
-    load_cur_var,
-    load_nxt_var,
-    eq_cur_nxt_var,
-    eq_nxt_var_except1,
-    eq_fcn_except1,
-    load_cur_var_idx1,
-    load_cur_var_idx2,
-    load_cur_var_field,
-    load_cur_var_idx1_field,
-    load_cur_var_idx2_field,
-    load_cur_slot,
-    check_cur_fcn,
-    bit_test_slot,
-    eq_cur_bitset_const,
-    in_cur_bitset,
-    check_packed_type,
-    check_packed_type_idx1,
-    load_packed_const,
-    load_schema_dom_idx1,
-    load_local,
-    store_local,
-    clear_locals,
-    jmp_if_cached,
-    load_or_call_thunk,
-    ret_thunk,
-    pop,
-    dup,
-    eq,
-    ne,
-    eqv,
-    lt,
-    le,
-    gt,
-    ge,
-    add,
-    sub,
-    mul,
-    div_floor,
-    mod_op,
-    pow_op,
-    neg,
-    dot_dot,
-    not_op,
-    to_bool,
-    check_set,
-    jmp,
-    jmp_false,
-    jmp_true,
-    jmp_false_keep,
-    jmp_true_keep,
-    imp_check,
-    case_fail,
-    in_set,
-    not_in_set,
-    in_domain,
-    subseteq,
-    set_enum_subseteq,
-    set_cup,
-    set_cap,
-    set_diff,
-    powerset,
-    big_union,
-    domain,
-    seq_cat,
-    fcn_single,
-    fcn_combine,
-    cross,
-    fcn_set,
-    call_builtin,
-    fcn_apply,
-    field_access,
-    except_step,
-    except_unwind,
-    except_var_begin,
-    except_var_step,
-    except_var_slot,
-    except_var_write,
-    except_var_end,
-    mk_tuple,
-    mk_record,
-    mk_rec_set,
-    mk_set,
-    quant_init,
-    quant_init_bitset,
-    pair_quant_init,
-    quant_next,
-    choose_init,
-    choose_next,
-    build_begin,
-    iter_push,
-    iter_push_bitset,
-    pair_iter_push,
-    iter_next,
-    build_push_filter,
-    build_push_val,
-    build_push_kv,
-    build_end,
-    choice_disj,
-    choice_iter_init,
-    choice_iter_bitset,
-    choice_powerset_init,
-    guard_check,
-    assign_nxt,
-    assign_nxt_set_add,
-    bitset_nxt_upd,
-    assign_nxt_in,
-    unchanged_var,
-    unchanged_mask,
-    emit_action,
-    fallback_ast,
-    assert_true,
-    check_in_set,
-    seq_iter_push,
-    select_idx_next,
-    sort_begin,
-    sort_step,
-    eval_enabled,
-    call_def,
-    ret_def,
-    ret_val,
-    ret_bool,
-};
+pub const Op = ir_types.Op;
+pub const Inst = ir_types.Inst;
+pub const ClauseKind = ir_types.ClauseKind;
+pub const CompiledInvClause = ir_types.CompiledInvClause;
+pub const CompiledPred = ir_types.CompiledPred;
+pub const DispatchOp = ir_types.DispatchOp;
+pub const CompiledAction = ir_types.CompiledAction;
+pub const PowersetProj = ir_types.PowersetProj;
+pub const PowersetFilter = ir_types.PowersetFilter;
+pub const DefKind = ir_types.DefKind;
+pub const CompiledDef = ir_types.CompiledDef;
+pub const DeadRange = ir_types.DeadRange;
 
-pub const Inst = packed struct(u64) {
-    op: Op,
-    flags: u8 = 0,
-    a: u16 = 0,
-    b: u16 = 0,
-    c: u16 = 0,
-};
-
-comptime {
-    assert(@sizeOf(Inst) == 8);
-    assert(@typeInfo(Op).@"enum".field_names.len <= 255);
+/// `false` for an evaluation failure; `error.OutOfMemory` is forwarded, never swallowed.
+fn false_unless_oom(err: value.Error) error{OutOfMemory}!bool {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.EvalFailed => false,
+    };
 }
-
-pub const ClauseKind = enum(u8) {
-    general,
-    forall_fcn1,
-    forall_fcn2,
-    forall_pair,
-    fcn_set1,
-    fcn_set2,
-    subset_univ,
-    forall_set_grow,
-};
-
-pub const CompiledInvClause = struct {
-    kind: ClauseKind = .general,
-    entry: u32 = invalid_pc,
-    code_len: u32 = 0,
-    single_entry: u32 = invalid_pc,
-    single_len: u32 = 0,
-    read_cur_mask: u64 = 0,
-    other_read_mask: u64 = 0,
-    target_mask: u64 = 0,
-    target_mask2: u64 = 0,
-    target_var: u16 = invalid_u16,
-    masks_closed: bool = false,
-    is_pure_total: bool = false,
-    dom1: ValueId = none,
-    dom2: ValueId = none,
-    range_set: ValueId = none,
-    range_cache_idx: u16 = invalid_u16,
-    value_only: bool = false,
-};
-
-pub const CompiledPred = struct {
-    entry: u32 = invalid_pc,
-    code_len: u32 = 0,
-    source_node: NodeId = invalid,
-    read_cur_mask: u64 = 0,
-    read_nxt_mask: u64 = 0,
-    masks_closed: bool = false,
-    is_pure_total: bool = false,
-    all_covered: bool = false,
-    clause_start: u32 = 0,
-    clause_len: u16 = 0,
-};
-
-pub const DispatchOp = enum(u8) { none, eq, ne, elem_in_var, head_field_eq };
-
-pub const CompiledAction = struct {
-    action_id: u32 = 0,
-    guard_entry: u32 = invalid_pc,
-    guard_len: u32 = 0,
-    fast_body_entry: u32 = invalid_pc,
-    fast_body_len: u32 = 0,
-    read_cur_mask: u64 = 0,
-    read_nxt_mask: u64 = 0,
-    write_mask: u64 = 0,
-    masks_closed: bool = false,
-    is_pure_total: bool = false,
-    /// Optional exact sound dispatch filter on `cur[index_var]` / `[index_key]` / `[index_key2]`.
-    index_var: u16 = invalid_u16,
-    index_op: DispatchOp = .none,
-    index_key: ValueId = none,
-    index_key2: ValueId = none,
-    index_val: ValueId = none,
-    index_head_field: StrId = invalid,
-    index_head_val: ValueId = none,
-};
-
-pub const PowersetProj = enum(u8) { none, tuple_idx, rec_field };
-
-pub const PowersetFilter = struct {
-    proj: PowersetProj = .none,
-    tuple_idx: u16 = 0,
-    field_name: StrId = invalid,
-    univ_len: u8 = 0,
-    univ_elems: [12]ValueId = @splat(none),
-    accept_bits: [64]u64 = @splat(0),
-
-    inline fn accepts(self: *const PowersetFilter, mask: u16) bool {
-        assert(self.univ_len <= 12);
-        assert(mask < 4096);
-        const w: usize = mask >> 6;
-        const b: u6 = @intCast(mask & 63);
-        return (self.accept_bits[w] & (@as(u64, 1) << b)) != 0;
-    }
-};
-
-pub const DefKind = enum(u8) { def, rec_fcn, enabled_act };
-
-pub const CompiledDef = struct {
-    kind: DefKind = .def,
-    def_id: DefId = invalid,
-    scope: u32 = invalid,
-    node: NodeId = invalid,
-    env: u32 = invalid,
-    entry: u32 = invalid_pc,
-    code_len: u32 = 0,
-    arity: u8 = 0,
-    num_locals: u16 = 0,
-    read_cur_mask: u64 = 0,
-    is_pure: bool = false,
-    is_recursive: bool = false,
-    primed: bool = false,
-    rec_fcn_name: StrId = invalid,
-    param_names: [4]StrId = @splat(invalid),
-};
-
-pub const DeadRange = struct {
-    start: u32,
-    end: u32,
-};
 
 /// Frees every non-empty slice field of `*self`; the struct owns all of its slices.
 fn free_slice_fields(self: anytype, gpa: std.mem.Allocator) void {
@@ -1628,7 +1400,7 @@ pub const PackedCode = struct {
         cval: ValueId,
         is_in_set: bool,
         mask: []packed_row.LeafId,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(mask.len > 0);
         assert(mask.len <= packed_row.max_bitset_words);
         assert(fld != invalid);
@@ -1638,9 +1410,10 @@ pub const PackedCode = struct {
         while (packed_row.BitsetUniv.next_set_bit(mask, cur_bit)) |b| {
             const fv = pool.record_field_fast(univ.elems[b], fld) orelse return false;
             const eq = if (is_in_set)
-                (packed_row.fast_set_mem(pool, fv, cval) catch return false) orelse return false
+                (packed_row.fast_set_mem(pool, fv, cval) catch |err|
+                    return false_unless_oom(err)) orelse return false
             else
-                pool.value_eq(fv, cval) catch return false;
+                pool.value_eq(fv, cval) catch |err| return false_unless_oom(err);
             if (eq) next[b >> 5] |= @as(packed_row.LeafId, 1) << @intCast(b & 31);
             cur_bit = b + 1;
         }
@@ -1674,7 +1447,7 @@ pub const PackedCode = struct {
         while (p < out.len) {
             const g = match_field_eq_guard(out, p, slot, term_op) orelse break;
             if (g.fi >= model.field_names.len or g.ci >= model.consts.len) break;
-            if (!refine_mask_field_eq(
+            if (!try refine_mask_field_eq(
                 pool,
                 univ,
                 model.field_names[g.fi],
@@ -2317,6 +2090,39 @@ pub const PackedCode = struct {
     ) error{OutOfMemory}!bool {
         assert(sc.schema.active);
         assert(dv.sp <= dv.stk.len);
+        if (inst.op != .load_or_call_thunk) return dead_step_plain(dv, sc, inst);
+        if (call_depth >= max_thunk_depth or !dead_thunk_room(dv, inst)) return false;
+        const prev = dv.locs[inst.a];
+        const res = if (prev.tag != .unknown)
+            prev
+        else
+            (try verify_thunk_slice(sc, inst.b, dv, call_depth + 1)) orelse return false;
+        dead_push_thunk_res(dv, inst, res);
+        return true;
+    }
+
+    /// Thunks force thunks at most this deep; `verify_thunk_slice` keeps one frame per level.
+    const max_thunk_depth: u8 = 2;
+
+    fn dead_thunk_room(dv: *const DeadVerify, inst: Inst) bool {
+        assert(inst.op == .load_or_call_thunk);
+        assert(dv.sp <= dv.stk.len);
+        return inst.a < dv.locs.len and dv.sp < dv.stk.len;
+    }
+
+    /// Caches a forced thunk value in its local and pushes it.
+    fn dead_push_thunk_res(dv: *DeadVerify, inst: Inst, res: AbsVal) void {
+        assert(inst.a < dv.locs.len);
+        assert(dv.sp < dv.stk.len);
+        dv.locs[inst.a] = res;
+        dv.stk[dv.sp] = res;
+        dv.sp += 1;
+    }
+
+    /// One abstract step of any instruction but `load_or_call_thunk`.
+    fn dead_step_plain(dv: *DeadVerify, sc: *const SpecCtx, inst: Inst) error{OutOfMemory}!bool {
+        assert(sc.schema.active);
+        assert(inst.op != .load_or_call_thunk);
         switch (inst.op) {
             .load_const,
             .load_local,
@@ -2344,22 +2150,27 @@ pub const PackedCode = struct {
                 dv.sp += 1;
                 return true;
             },
-            .load_or_call_thunk => {
-                if (call_depth >= 2 or inst.a >= dv.locs.len or dv.sp >= dv.stk.len) return false;
-                const prev = dv.locs[inst.a];
-                const res = if (prev.tag != .unknown)
-                    prev
-                else
-                    (try verify_thunk_slice(sc, inst.b, dv, call_depth + 1)) orelse return false;
-                dv.locs[inst.a] = res;
-                dv.stk[dv.sp] = res;
-                dv.sp += 1;
-                return true;
-            },
             else => return dead_step_logic_or_set(dv, inst),
         }
     }
 
+    /// A thunk body being verified: its own abstract machine and its position.
+    const ThunkFrame = struct { dv: DeadVerify, pc: usize, steps: u32 = 0 };
+
+    /// The forced thunk's value once `ret_thunk` balances its frame, else null.
+    fn thunk_frame_result(f: *const ThunkFrame, parent: *DeadVerify) ?AbsVal {
+        assert(f.dv.sp <= f.dv.stk.len);
+        assert(f.dv.n_req <= f.dv.req_slots.len);
+        const dv = &f.dv;
+        if (dv.sp != 1 or dv.bp != 0 or dv.lp != 0 or dv.ep != 0) return null;
+        for (dv.req_slots[0..dv.n_req]) |rs| {
+            if (!add_req_set_slot(parent, rs)) return null;
+        }
+        return dv.stk[0];
+    }
+
+    /// Verifies the thunk at `start_rel` (depth `d`) and every thunk it forces, with one
+    /// explicit frame per nesting level (bounded by `max_thunk_depth`) instead of recursion.
     fn verify_thunk_slice(
         sc: *const SpecCtx,
         start_rel: u16,
@@ -2367,22 +2178,46 @@ pub const PackedCode = struct {
         d: u8,
     ) error{OutOfMemory}!?AbsVal {
         assert(sc.schema.active);
-        assert(d <= 2);
-        var dv: DeadVerify = .{ .locs = parent.locs };
-        var pc: usize = start_rel;
-        var steps: u32 = 0;
-        while (pc < sc.body.len and steps < 64) : (steps += 1) {
-            const inst = sc.body[pc];
+        assert(d >= 1);
+        assert(d <= max_thunk_depth);
+        var frames: [max_thunk_depth]ThunkFrame = undefined;
+        frames[0] = .{ .dv = .{ .locs = parent.locs }, .pc = start_rel };
+        var n: usize = 1;
+        const base_depth: usize = d;
+        // A frame runs at most 64 instructions and only the first can force (depth <= 2):
+        // 64 steps there plus 64 for each child it forces.
+        var budget: u32 = 64 + 64 * 64;
+        while (budget > 0) : (budget -= 1) {
+            const f = &frames[n - 1];
+            if (f.pc >= sc.body.len or f.steps >= 64) return null;
+            f.steps += 1;
+            const inst = sc.body[f.pc];
             if (inst.op == .ret_thunk) {
-                if (dv.sp != 1 or dv.bp != 0 or dv.lp != 0 or dv.ep != 0) return null;
-                for (dv.req_slots[0..dv.n_req]) |rs| {
-                    if (!add_req_set_slot(parent, rs)) return null;
-                }
-                return dv.stk[0];
+                const up = if (n == 1) parent else &frames[n - 2].dv;
+                const res = thunk_frame_result(f, up) orelse return null;
+                n -= 1;
+                if (n == 0) return res;
+                dead_push_thunk_res(up, sc.body[frames[n - 1].pc], res);
+                frames[n - 1].pc += 1;
+                continue;
             }
             if (inst.op == .jmp or inst.op == .jmp_false or inst.op == .jmp_true) return null;
-            if (!try dead_step_inst(&dv, sc, inst, d)) return null;
-            pc += 1;
+            if (inst.op != .load_or_call_thunk) {
+                if (!try dead_step_plain(&f.dv, sc, inst)) return null;
+            } else {
+                if (base_depth + n - 1 >= max_thunk_depth or !dead_thunk_room(&f.dv, inst)) {
+                    return null;
+                }
+                const prev = f.dv.locs[inst.a];
+                if (prev.tag == .unknown) {
+                    assert(n < frames.len);
+                    frames[n] = .{ .dv = .{ .locs = f.dv.locs }, .pc = inst.b };
+                    n += 1;
+                    continue;
+                }
+                dead_push_thunk_res(&f.dv, inst, prev);
+            }
+            f.pc += 1;
         }
         return null;
     }
@@ -3503,8 +3338,19 @@ const MaskAnalyzer = struct {
             },
             .ident => |id| {
                 if (id.module_alias == invalid and self.bound_thunk(id.name) != null) return false;
-                const op_res = self.env.resolve_ref(id.name, id.module_alias, env, &.{}) catch
-                    return false;
+                const op_res = self.env.resolve_ref(
+                    id.name,
+                    id.module_alias,
+                    env,
+                    &.{},
+                ) catch |err| switch (err) {
+                    error.EvalFailed => return false,
+                    error.OutOfMemory => {
+                        // The analysis cannot finish without memory: its result turns opaque.
+                        self.mark_opaque();
+                        return true;
+                    },
+                };
                 if (op_res.kind == .builtin) {
                     if (!is_pure_bin_builtin_id(op_res.builtin)) return false;
                     self.push_args(args[1..], env, primed);
@@ -5043,76 +4889,114 @@ const Compiler = struct {
         return prod;
     }
 
-    /// Upper bound on the cardinality of a set-algebra tree, or null when it exceeds `cap`.
-    /// `products` additionally bounds `rec_set` / `cross` through `product_set_upper`.
-    fn set_upper_impl(
-        comptime products: bool,
-        pool: *const ValuePool,
-        root: ValueId,
-        cap: u64,
-    ) ?u64 {
-        assert(root != none);
-        assert(cap > 0);
-        var stk: [if (products) 64 else 32]ValueId = undefined;
-        var sp: usize = 1;
-        stk[0] = root;
-        var total: u64 = 0;
-        var steps: u32 = 0;
-        while (sp > 0 and steps < (if (products) 256 else 128)) : (steps += 1) {
-            sp -= 1;
-            const id = stk[sp];
-            const e = pool.get(id);
-            switch (e.tag) {
-                .cup => {
-                    if (sp + 2 > stk.len) return null;
-                    stk[sp] = e.a;
-                    stk[sp + 1] = e.b;
-                    sp += 2;
-                },
-                .diff, .cap => {
-                    if (sp + 1 > stk.len) return null;
-                    stk[sp] = e.a;
-                    sp += 1;
-                },
-                .union_set => {
-                    if (sp + e.n > stk.len) return null;
-                    for (0..e.n) |k| {
-                        stk[sp] = pool.kid(id, @intCast(k));
-                        sp += 1;
-                    }
-                },
-                .set_enum => {
-                    const u: u64 = e.n;
-                    if (u > cap or total + u > cap) return null;
-                    total += u;
-                },
-                else => {
-                    const prod = products and (e.tag == .rec_set or e.tag == .cross);
-                    const u: u64 = if (prod)
-                        product_set_upper(pool, id, cap) orelse return null
-                    else blk: {
-                        const sz = pool.known_size(id);
-                        if (sz < 0) return null;
-                        break :blk @intCast(sz);
-                    };
-                    if (u > cap or total + u > cap) return null;
-                    total += u;
-                },
-            }
+    /// Explicit-stack walk of a set-algebra tree (`cup`, `diff`, `cap`, `union_set`) that
+    /// yields its leaf sets; the sum of their sizes bounds the tree's cardinality.
+    const SetLeafWalk = struct {
+        stk: [64]ValueId = undefined,
+        sp: usize = 1,
+        /// Stack slots and pops this walk may use; exceeding either sets `overflow`.
+        cap_sp: usize,
+        max_steps: u32,
+        steps: u32 = 0,
+        overflow: bool = false,
+
+        fn init(root: ValueId, cap_sp: usize, max_steps: u32) SetLeafWalk {
+            assert(root != none);
+            assert(cap_sp <= 64);
+            var w: SetLeafWalk = .{ .cap_sp = cap_sp, .max_steps = max_steps };
+            w.stk[0] = root;
+            return w;
         }
-        return if (sp == 0) total else null;
+
+        fn push(w: *SetLeafWalk, id: ValueId) void {
+            assert(w.sp < w.cap_sp);
+            assert(w.cap_sp <= w.stk.len);
+            w.stk[w.sp] = id;
+            w.sp += 1;
+        }
+
+        /// The next leaf set, or null when the walk ends (check `overflow` then).
+        fn next(w: *SetLeafWalk, pool: *const ValuePool) ?ValueId {
+            assert(w.sp <= w.cap_sp);
+            assert(w.cap_sp <= w.stk.len);
+            while (w.sp > 0) {
+                if (w.steps >= w.max_steps) break;
+                w.steps += 1;
+                w.sp -= 1;
+                const id = w.stk[w.sp];
+                const e = pool.get(id);
+                const kids: usize = switch (e.tag) {
+                    .cup => 2,
+                    .diff, .cap => 1,
+                    .union_set => e.n,
+                    else => return id,
+                };
+                if (w.sp + kids > w.cap_sp) {
+                    w.overflow = true;
+                    return null;
+                }
+                switch (e.tag) {
+                    .cup => {
+                        w.push(e.a);
+                        w.push(e.b);
+                    },
+                    .diff, .cap => w.push(e.a),
+                    else => for (0..e.n) |k| w.push(pool.kid(id, @intCast(k))),
+                }
+            }
+            w.overflow = w.sp > 0;
+            return null;
+        }
+    };
+
+    /// Known size of a non-algebra leaf set, or null when it is unknown.
+    fn leaf_set_upper(pool: *const ValuePool, id: ValueId) ?u64 {
+        assert(id != none);
+        assert(pool.consistent());
+        const e = pool.get(id);
+        if (e.tag == .set_enum) return e.n;
+        const sz = pool.known_size(id);
+        if (sz < 0) return null;
+        return @as(u64, @intCast(sz));
     }
 
+    /// Upper bound on the cardinality of a set-algebra tree, or null when it exceeds `cap`;
+    /// also bounds `rec_set` / `cross` leaves through `product_set_upper`.
+    fn set_upper_impl(pool: *const ValuePool, root: ValueId, cap: u64) ?u64 {
+        assert(root != none);
+        assert(cap > 0);
+        var w: SetLeafWalk = .init(root, 64, 256);
+        var total: u64 = 0;
+        while (w.next(pool)) |id| {
+            const tag = pool.get(id).tag;
+            const u = (if (tag == .rec_set or tag == .cross)
+                product_set_upper(pool, id, cap)
+            else
+                leaf_set_upper(pool, id)) orelse return null;
+            if (u > cap or total + u > cap) return null;
+            total += u;
+        }
+        return if (w.overflow) null else total;
+    }
+
+    /// `set_upper_impl` without product leaves: the bound `product_set_upper` uses per factor.
     fn flat_set_upper(pool: *const ValuePool, root: ValueId, cap: u64) ?u64 {
         assert(root != none);
         assert(cap > 0);
-        return set_upper_impl(false, pool, root, cap);
+        var w: SetLeafWalk = .init(root, 32, 128);
+        var total: u64 = 0;
+        while (w.next(pool)) |id| {
+            const u = leaf_set_upper(pool, id) orelse return null;
+            if (u > cap or total + u > cap) return null;
+            total += u;
+        }
+        return if (w.overflow) null else total;
     }
 
     fn bounded_set_upper(pool: *const ValuePool, root: ValueId, cap: u64) ?u64 {
         assert(root != none);
         assert(cap > 0);
-        return set_upper_impl(true, pool, root, cap);
+        return set_upper_impl(pool, root, cap);
     }
 
     fn eval_promoted_const_set(
@@ -5285,7 +5169,7 @@ const Compiler = struct {
         assert(cl.entry != invalid_pc);
         assert(body.node != invalid);
         assert(arity == 1 or arity == 2);
-        const tgt = self.find_indexed_target(body, arity, in_names) orelse return false;
+        const tgt = (try self.find_indexed_target(body, arity, in_names)) orelse return false;
         var names = in_names;
         var dom1 = in_dom1;
         var dom2 = in_dom2;
@@ -5497,6 +5381,8 @@ const Compiler = struct {
         idx2_mask: u64 = 0,
         unindexed_mask: u64 = 0,
         uses_key_directly: bool = false,
+        /// Set when a resolution ran out of memory; `find_indexed_target` forwards it.
+        oom: bool = false,
 
         fn is_shadowed(self: *const IdxWalker, nm: StrId) bool {
             assert(nm != invalid);
@@ -5517,7 +5403,7 @@ const Compiler = struct {
             self.wsp += 1;
         }
 
-        fn matches_arg(self: *const IdxWalker, arg: NodeId, env: u32, idx: u8) bool {
+        fn matches_arg(self: *IdxWalker, arg: NodeId, env: u32, idx: u8) bool {
             assert(arg != invalid);
             assert(idx < self.arity);
             const target = self.names[idx];
@@ -5531,7 +5417,10 @@ const Compiler = struct {
                     invalid,
                     env,
                     &.{},
-                ) catch return false;
+                ) catch |err| {
+                    if (err == error.OutOfMemory) self.oom = true;
+                    return false;
+                };
                 if (res.kind == .expr and res.env == self.root_env) {
                     const re = self.c.env.node(res.node);
                     return re == .ident and re.ident.module_alias == invalid and
@@ -5780,7 +5669,7 @@ const Compiler = struct {
         body: ClauseItem,
         arity: u8,
         names: [2]StrId,
-    ) ?IndexedTarget {
+    ) error{OutOfMemory}!?IndexedTarget {
         assert(body.node != invalid);
         assert((arity == 1 or arity == 2));
         assert(body.env < self.env.cells.items.len);
@@ -5797,6 +5686,7 @@ const Compiler = struct {
                 .pop_depth => w.depth -= 1,
             }
         }
+        if (w.oom) return error.OutOfMemory;
         if (w.wsp > 0 or w.unindexed_mask == std.math.maxInt(u64)) return null;
         const bad2 = w.unindexed_mask | w.idx1_mask | w.idx2_mask;
         if (arity == 1) {
@@ -5859,7 +5749,7 @@ const Compiler = struct {
                 .is_pure_total = mi.pure_total,
             };
             if (self.env.any_shadowed_ops == 0 and mi.parallel_safe) {
-                self.extract_dispatch_index(&ca, a.node, a.env);
+                try self.extract_dispatch_index(&ca, a.node, a.env);
                 self.env.reset_scratch();
                 if (self.env.var_count() <= max_mask_vars) {
                     const c_start = self.code.items.len;
@@ -5949,7 +5839,7 @@ const Compiler = struct {
         ca: *CompiledAction,
         root: NodeId,
         root_env: u32,
-    ) void {
+    ) error{OutOfMemory}!void {
         assert(root != invalid);
         assert(root_env < self.env.cells.items.len);
         var n = root;
@@ -5974,11 +5864,11 @@ const Compiler = struct {
                     if (args.len != 2) return;
                     if (o.kind == .eq or o.kind == .ne) {
                         const dop: DispatchOp = if (o.kind == .eq) .eq else .ne;
-                        if (self.match_index_cmp(ca, dop, args[0], args[1], env) and
+                        if (try self.match_index_cmp(ca, dop, args[0], args[1], env) and
                             dop == .ne and ca.index_val == self.env.pool.empty_tuple and
                             second != invalid)
                         {
-                            self.try_refine_head_field(ca, second, second_env);
+                            try self.try_refine_head_field(ca, second, second_env);
                         }
                     } else if (o.kind == .in_set) {
                         self.match_index_in_set(ca, args[0], args[1], env);
@@ -6007,11 +5897,11 @@ const Compiler = struct {
         lhs: NodeId,
         rhs: NodeId,
         env: u32,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(lhs != invalid);
         assert(rhs != invalid);
         assert(dop == .eq or dop == .ne);
-        if (self.match_index_side(ca, dop, lhs, rhs, env)) return true;
+        if (try self.match_index_side(ca, dop, lhs, rhs, env)) return true;
         return self.match_index_side(ca, dop, rhs, lhs, env);
     }
 
@@ -6022,13 +5912,12 @@ const Compiler = struct {
         var_side: NodeId,
         val_side: NodeId,
         env: u32,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(var_side != invalid);
         assert(val_side != invalid);
         assert(env < self.env.cells.items.len);
         const vp = self.match_var_path(var_side, env) orelse return false;
-        const pval = (self.eval_promoted_const(val_side, env) catch return false) orelse
-            return false;
+        const pval = (try self.eval_promoted_const(val_side, env)) orelse return false;
         ca.index_var = vp.var_idx;
         ca.index_op = dop;
         ca.index_key = vp.key1;
@@ -6056,7 +5945,12 @@ const Compiler = struct {
         ca.index_val = pelem;
     }
 
-    fn is_head_of_path(self: *Compiler, ca: *const CompiledAction, n: NodeId, env: u32) bool {
+    fn is_head_of_path(
+        self: *Compiler,
+        ca: *const CompiledAction,
+        n: NodeId,
+        env: u32,
+    ) error{OutOfMemory}!bool {
         assert(n != invalid);
         assert(ca.index_var != invalid_u16);
         const e = self.env.node(n);
@@ -6068,13 +5962,18 @@ const Compiler = struct {
             e.apply.module_alias,
             env,
             args,
-        ) catch return false;
+        ) catch |err| return false_unless_oom(err);
         if (res.kind != .builtin or stdlib.table[res.builtin].info.id != .head) return false;
         const vp = self.match_var_path(args[0], env) orelse return false;
         return vp.var_idx == ca.index_var and vp.key1 == ca.index_key and vp.key2 == ca.index_key2;
     }
 
-    fn try_refine_head_field(self: *Compiler, ca: *CompiledAction, node: NodeId, env: u32) void {
+    fn try_refine_head_field(
+        self: *Compiler,
+        ca: *CompiledAction,
+        node: NodeId,
+        env: u32,
+    ) error{OutOfMemory}!void {
         assert(node != invalid);
         assert(ca.index_op == .ne);
         assert(ca.index_var != invalid_u16);
@@ -6086,7 +5985,7 @@ const Compiler = struct {
             for (dids) |did| {
                 const d = self.env.def_of(did);
                 if (d.params.len == 0 and !d.is_recursive and d.body != invalid and
-                    self.is_head_of_path(ca, d.body, env))
+                    try self.is_head_of_path(ca, d.body, env))
                 {
                     head_alias = d.name;
                     break;
@@ -6110,8 +6009,8 @@ const Compiler = struct {
             if (e != .op or e.op.kind != .eq) return;
             const args = self.env.node_ids(e.op.args);
             if (args.len != 2) return;
-            if (self.match_head_field_eq(ca, args[0], args[1], head_alias, env)) return;
-            _ = self.match_head_field_eq(ca, args[1], args[0], head_alias, env);
+            if (try self.match_head_field_eq(ca, args[0], args[1], head_alias, env)) return;
+            _ = try self.match_head_field_eq(ca, args[1], args[0], head_alias, env);
             return;
         }
     }
@@ -6123,7 +6022,7 @@ const Compiler = struct {
         val_side: NodeId,
         head_alias: StrId,
         env: u32,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(field_side != invalid);
         assert(val_side != invalid);
         assert(env < self.env.cells.items.len);
@@ -6134,10 +6033,9 @@ const Compiler = struct {
             rec.ident.module_alias == invalid and rec.ident.name == head_alias)
             true
         else
-            self.is_head_of_path(ca, fe.field_access.rec, env);
+            try self.is_head_of_path(ca, fe.field_access.rec, env);
         if (!rec_ok) return false;
-        const pval = (self.eval_promoted_const(val_side, env) catch return false) orelse
-            return false;
+        const pval = (try self.eval_promoted_const(val_side, env)) orelse return false;
         ca.index_op = .head_field_eq;
         ca.index_head_field = fe.field_access.field;
         ca.index_head_val = pval;
@@ -7028,7 +6926,7 @@ const Compiler = struct {
         assert(ti < self.tasks.items.len);
         assert(t.kind == .action);
         if (t.step == 0 and try self.try_inline_call(ti, true)) return;
-        if (t.step == 0 and self.is_recursive_action_call(t)) {
+        if (t.step == 0 and try self.is_recursive_action_call(t)) {
             self.aborted = true;
             return;
         }
@@ -7038,7 +6936,7 @@ const Compiler = struct {
     /// True when an action-position `.ident`/`.apply` resolves to a `RECURSIVE` operator.
     /// TLC evaluates every disjunct in a recursive operator body while any primed variable is
     /// still unassigned, so compiled actions cannot lower it to a short-circuiting guard.
-    fn is_recursive_action_call(self: *const Compiler, t: Task) bool {
+    fn is_recursive_action_call(self: *const Compiler, t: Task) error{OutOfMemory}!bool {
         assert(t.kind == .action);
         assert(t.node != invalid);
         const name, const alias, const args_r = switch (self.env.node(t.node)) {
@@ -7055,7 +6953,8 @@ const Compiler = struct {
             }
         }
         const all_args = self.env.node_ids(args_r);
-        const res = self.env.resolve_ref(name, alias, t.env, all_args) catch return false;
+        const res = self.env.resolve_ref(name, alias, t.env, all_args) catch |err|
+            return false_unless_oom(err);
         const args = all_args[res.skip..];
         if (res.kind == .local) {
             const cell = self.env.cells.items[res.cell];
@@ -7742,7 +7641,7 @@ const Compiler = struct {
         args: []const NodeId,
         t: Task,
         out: *[16]NodeId,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(args.len >= 2);
         assert(args.len <= 16);
         assert(t.node != invalid);
@@ -7758,7 +7657,7 @@ const Compiler = struct {
             if (!mi.closed or !mi.pure_total or mi.has_partial or mi.has_arith) {
                 keys[i] = 255;
             } else if (mi.write == 0 and mi.read_nxt == 0 and
-                self.expr_is_pure_guard(a, t.env, t.bind_limit))
+                try self.expr_is_pure_guard(a, t.env, t.bind_limit))
             {
                 const c = short_circuit_arg_cost(self.env, a, t.env);
                 keys[i] = if (c <= 1) 0 else if (c <= 2) 1 else c;
@@ -7787,7 +7686,7 @@ const Compiler = struct {
                 _ = self.tasks.pop();
                 var ord_buf: [16]NodeId = undefined;
                 var eff: []const NodeId = if (args.len >= 2 and args.len <= 16 and
-                    self.order_action_conj_args(args, t, &ord_buf))
+                    try self.order_action_conj_args(args, t, &ord_buf))
                     ord_buf[0..args.len]
                 else
                     args;
@@ -9082,7 +8981,8 @@ const Compiler = struct {
             }
         }
         var items: [4]ActionHoistItem = undefined;
-        const ni = self.collect_action_hoist_items(body, t.env, t.bind_limit, &forbid, &nf, &items);
+        const ni =
+            try self.collect_action_hoist_items(body, t.env, t.bind_limit, &forbid, &nf, &items);
         if (ni == 0) return false;
         self.tasks.items[ti].lazy = true;
         try self.push_action_hoist_tasks(items[0..ni]);
@@ -9129,7 +9029,7 @@ const Compiler = struct {
         forbid: *[32]StrId,
         nf: *usize,
         out: *[4]ActionHoistItem,
-    ) usize {
+    ) error{OutOfMemory}!usize {
         assert(body != invalid);
         assert(env_id < self.env.cells.items.len);
         var count: usize = 0;
@@ -9164,7 +9064,7 @@ const Compiler = struct {
         if (re != .op or (re.op.kind != .conj_list and re.op.kind != .and_op)) return 0;
         for (self.env.node_ids(re.op.args)) |ca| {
             if (count >= out.len) break;
-            if (self.is_pure_indep_guard(ca, resolved.env, forbid[0..nf.*], resolved.bl)) {
+            if (try self.is_pure_indep_guard(ca, resolved.env, forbid[0..nf.*], resolved.bl)) {
                 out[count] = .{
                     .kind = .expr,
                     .lhs = ca,
@@ -9211,7 +9111,7 @@ const Compiler = struct {
         env_id: u32,
         forbid: []const StrId,
         bind_limit: u16,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(root != invalid);
         assert(env_id < self.env.cells.items.len);
         if (!self.is_pure_indep_expr(root, env_id, forbid, bind_limit)) return false;
@@ -9654,7 +9554,7 @@ const Compiler = struct {
         assert(t.kind == .action);
         assert(t.env < self.env.cells.items.len);
         if (is_forall) {
-            if (self.expr_is_pure_guard(t.node, t.env, t.bind_limit)) {
+            if (try self.expr_is_pure_guard(t.node, t.env, t.bind_limit)) {
                 try self.compile_action_guard(ti);
                 return;
             }
@@ -9778,7 +9678,12 @@ const Compiler = struct {
         }
     };
 
-    fn expr_is_pure_guard(self: *Compiler, root: NodeId, root_env: u32, root_bind: u16) bool {
+    fn expr_is_pure_guard(
+        self: *Compiler,
+        root: NodeId,
+        root_env: u32,
+        root_bind: u16,
+    ) error{OutOfMemory}!bool {
         assert(root != invalid);
         assert(root_env < self.env.cells.items.len);
         var ps: PureState = .{};
@@ -9793,14 +9698,14 @@ const Compiler = struct {
             }
             switch (self.env.node(w.node)) {
                 .bool_lit, .int_lit, .str_lit, .at_val => {},
-                .ident => |i| if (!self.pure_push_ref(
+                .ident => |i| if (!try self.pure_push_ref(
                     &ps,
                     i.name,
                     i.module_alias,
                     &.{},
                     w,
                 )) return false,
-                .apply => |a| if (!self.pure_push_ref(
+                .apply => |a| if (!try self.pure_push_ref(
                     &ps,
                     a.op_name,
                     a.module_alias,
@@ -9860,7 +9765,7 @@ const Compiler = struct {
         alias: StrId,
         args: []const NodeId,
         w: PureWork,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(name != invalid);
         assert(ps.sp <= ps.stack.len);
         if (!ps.push_nodes(args, w)) return false;
@@ -9870,7 +9775,8 @@ const Compiler = struct {
                 return self.pure_push_bind(ps, lb, w.depth);
             }
         }
-        const res = self.env.resolve_ref(name, alias, w.env, args) catch return false;
+        const res = self.env.resolve_ref(name, alias, w.env, args) catch |err|
+            return false_unless_oom(err);
         return switch (res.kind) {
             .value, .builtin => true,
             .local => self.pure_push_local(ps, res.cell, w),
@@ -11048,7 +10954,7 @@ const Compiler = struct {
     ) error{OutOfMemory}!bool {
         assert(node != invalid);
         assert(env_id < self.env.cells.items.len);
-        if (!self.expr_is_pure_guard(node, env_id, 0)) return false;
+        if (!try self.expr_is_pure_guard(node, env_id, 0)) return false;
         const slot = self.alloc_env_thunk_slot(key, node, env_id) orelse return false;
         _ = self.tasks.pop();
         const pc = try self.emit(.{ .op = .load_or_call_thunk, .a = slot, .b = 0 }, t.node);
@@ -11442,7 +11348,8 @@ const Compiler = struct {
         };
         if (alias == invalid and self.lookup_bind(name, t.bind_limit) != null) return false;
         const all_args = self.env.node_ids(args_r);
-        const res = self.env.resolve_ref(name, alias, t.env, all_args) catch return false;
+        const res = self.env.resolve_ref(name, alias, t.env, all_args) catch |err|
+            return false_unless_oom(err);
         const args = all_args[res.skip..];
         if (res.kind == .local) {
             const cell = self.env.cells.items[res.cell];
@@ -12939,7 +12846,7 @@ const Compiler = struct {
         if (t.step == 0 and try self.try_compile_in_apply_filter(ti, args[0], args[1], is_not_in)) {
             return true;
         }
-        if (t.step == 0 and !t.primed and self.try_compile_in_small_set_lit(
+        if (t.step == 0 and !t.primed and try self.try_compile_in_small_set_lit(
             ti,
             args[1],
             is_not_in,
@@ -13964,7 +13871,12 @@ const Compiler = struct {
         }
     }
 
-    fn is_safe_small_set_elem(self: *Compiler, n0: NodeId, env0: u32, bl0: u16) bool {
+    fn is_safe_small_set_elem(
+        self: *Compiler,
+        n0: NodeId,
+        env0: u32,
+        bl0: u16,
+    ) error{OutOfMemory}!bool {
         assert(n0 != invalid);
         assert(env0 < self.env.cells.items.len);
         assert(bl0 <= self.binds.items.len);
@@ -13989,8 +13901,12 @@ const Compiler = struct {
                         }
                     }
                     if (self.resolve_var_id(id.name, id.module_alias, env_id) != null) return true;
-                    const r = self.env.resolve_ref(id.name, id.module_alias, env_id, &.{}) catch
-                        return false;
+                    const r = self.env.resolve_ref(
+                        id.name,
+                        id.module_alias,
+                        env_id,
+                        &.{},
+                    ) catch |err| return false_unless_oom(err);
                     if (r.kind == .local) return self.env.cells.items[r.cell].kind == .val;
                     if (r.kind == .value) return true;
                     if (r.kind == .sym and r.sym.kind == .constant) {
@@ -14016,7 +13932,7 @@ const Compiler = struct {
         ti: usize,
         set_node: NodeId,
         is_not_in: bool,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(ti < self.tasks.items.len);
         assert(set_node != invalid);
         const t = self.tasks.items[ti];
@@ -14032,7 +13948,7 @@ const Compiler = struct {
         const elems = self.env.node_ids(o.args);
         if (elems.len == 0 or elems.len > 4) return false;
         for (elems) |el| {
-            if (!self.is_safe_small_set_elem(el, t.env, t.bind_limit)) return false;
+            if (!try self.is_safe_small_set_elem(el, t.env, t.bind_limit)) return false;
         }
         self.tasks.items[ti] = t.child(.{
             .kind = .in_small_set_lit,
@@ -14597,7 +14513,12 @@ const Compiler = struct {
         }
     }
 
-    fn is_lazy_subseteq_rhs(self: *const Compiler, root: NodeId, env_id: u32, bl: u16) bool {
+    fn is_lazy_subseteq_rhs(
+        self: *const Compiler,
+        root: NodeId,
+        env_id: u32,
+        bl: u16,
+    ) error{OutOfMemory}!bool {
         assert(root != invalid);
         assert(env_id < self.env.cells.items.len);
         var cur = root;
@@ -14614,8 +14535,12 @@ const Compiler = struct {
                     if (id.module_alias == invalid and self.lookup_bind(id.name, bl) != null) {
                         return false;
                     }
-                    const res = self.env.resolve_ref(id.name, id.module_alias, env_id, &.{}) catch
-                        return false;
+                    const res = self.env.resolve_ref(
+                        id.name,
+                        id.module_alias,
+                        env_id,
+                        &.{},
+                    ) catch |err| return false_unless_oom(err);
                     if (res.kind != .sym) return false;
                     if (res.sym.kind == .constant) return true;
                     return res.sym.kind == .def and
@@ -14875,7 +14800,7 @@ const Compiler = struct {
                     ((vm_op == .fcn_set or vm_op == .powerset or vm_op == .cross) and t.lazy and
                         is_safe_lazy_set_node(self.env, args[k])) or
                     (vm_op == .subseteq and k == 1 and
-                        self.is_lazy_subseteq_rhs(args[k], t.env, t.bind_limit));
+                        try self.is_lazy_subseteq_rhs(args[k], t.env, t.bind_limit));
                 try self.push_child(t, .{ .kind = .expr, .node = args[k], .lazy = arg_lazy });
             }
             return;
@@ -16900,7 +16825,7 @@ const Compiler = struct {
         bind_limit: u16,
         forbid_init: []const StrId,
         out: *[4]QuantHoistGuard,
-    ) u8 {
+    ) error{OutOfMemory}!u8 {
         assert(guard_root != invalid);
         assert(root_env < self.env.cells.items.len);
         const Work = struct { node: NodeId, env: u32, bl: u16 };
@@ -16943,7 +16868,7 @@ const Compiler = struct {
                     }
                 },
                 .ident, .apply => {
-                    if (self.push_hoist_def_body(w.node, w.env, w.bl, &forbid, &nf, &work, &wp)) {
+                    if (try self.push_hoist_def_body(w, &forbid, &nf, &work, &wp)) {
                         continue;
                     }
                 },
@@ -16959,14 +16884,15 @@ const Compiler = struct {
 
     fn push_hoist_def_body(
         self: *const Compiler,
-        nid: NodeId,
-        env_id: u32,
-        bl: u16,
+        w: anytype,
         forbid: *[32]StrId,
         nf: *usize,
         work: anytype,
         wp: *usize,
-    ) bool {
+    ) error{OutOfMemory}!bool {
+        const nid: NodeId = w.node;
+        const env_id: u32 = w.env;
+        const bl: u16 = w.bl;
         assert(nid != invalid);
         assert(env_id < self.env.cells.items.len);
         if (wp.* >= work.len) return false;
@@ -16977,7 +16903,8 @@ const Compiler = struct {
         };
         if (alias != invalid or str_in_slice(forbid[0..nf.*], nm)) return false;
         if (bl != 0 and self.lookup_bind(nm, bl) != null) return false;
-        const res = self.env.resolve_ref(nm, alias, env_id, args) catch return false;
+        const res = self.env.resolve_ref(nm, alias, env_id, args) catch |err|
+            return false_unless_oom(err);
         if (res.kind != .sym or res.sym.kind != .def or res.scope == invalid) return false;
         const d = self.env.def_of(res.sym.id);
         const prms = self.env.def_params(res.sym.id);
@@ -17086,7 +17013,7 @@ const Compiler = struct {
             break :blk self.env.node_ids(o.args)[0];
         } else cur_body;
         var guards: [4]QuantHoistGuard = undefined;
-        const ng = self.collect_quant_hoist_guards(
+        const ng = try self.collect_quant_hoist_guards(
             guard_root,
             t.env,
             t.bind_limit,
@@ -17396,7 +17323,12 @@ const Compiler = struct {
         return false;
     }
 
-    fn is_bitset_var_node(self: *const Compiler, node: NodeId, env_id: u32, bind: u16) bool {
+    fn is_bitset_var_node(
+        self: *const Compiler,
+        node: NodeId,
+        env_id: u32,
+        bind: u16,
+    ) error{OutOfMemory}!bool {
         assert(node != invalid);
         assert(env_id < self.env.cells.items.len);
         const id = switch (self.env.node(node)) {
@@ -17404,8 +17336,8 @@ const Compiler = struct {
             else => return false,
         };
         if (id.module_alias == invalid and self.lookup_bind(id.name, bind) != null) return false;
-        const res = self.env.resolve_ref(id.name, id.module_alias, env_id, &.{}) catch
-            return false;
+        const res = self.env.resolve_ref(id.name, id.module_alias, env_id, &.{}) catch |err|
+            return false_unless_oom(err);
         if (res.kind != .sym or res.sym.kind != .variable) return false;
         const vi = self.env.var_index.get(res.name) orelse return false;
         return vi < max_mask_vars and self.var_subset_univ[vi] != none;
@@ -17459,7 +17391,7 @@ const Compiler = struct {
         defs_r: ast.RangeSlice,
         env_id: u32,
         bind: u16,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(env_id < self.env.cells.items.len);
         assert(self.var_subset_univ.len == max_mask_vars);
         const dids = AstStore.get_slice(DefId, &self.env.store.def_ids, defs_r);
@@ -17468,7 +17400,7 @@ const Compiler = struct {
             if (d.body == invalid or self.env.node(d.body) != .set_filter) continue;
             const sf = self.env.node(d.body).set_filter;
             if (sf.bound.set_node != invalid and
-                self.is_bitset_var_node(sf.bound.set_node, env_id, bind))
+                try self.is_bitset_var_node(sf.bound.set_node, env_id, bind))
             {
                 return true;
             }
@@ -17482,7 +17414,7 @@ const Compiler = struct {
         root_env: u32,
         root_bind: u16,
         allow_filter: bool,
-    ) bool {
+    ) error{OutOfMemory}!bool {
         assert(root != invalid);
         assert(root_env < self.env.cells.items.len);
         const Item = struct { node: NodeId, env: u32, bind: u16, depth: u8 };
@@ -17503,14 +17435,14 @@ const Compiler = struct {
                     sp += 1;
                 },
                 .let_in => |l| {
-                    if (allow_filter and self.let_has_bitset_filter(l.defs, c.env, c.bind)) {
+                    if (allow_filter and try self.let_has_bitset_filter(l.defs, c.env, c.bind)) {
                         return true;
                     }
                 },
                 .op => |o| {
                     const args = self.env.node_ids(o.args);
                     if ((o.kind == .in_set or o.kind == .not_in_set) and args.len == 2 and
-                        self.is_bitset_var_node(args[1], c.env, c.bind)) return true;
+                        try self.is_bitset_var_node(args[1], c.env, c.bind)) return true;
                     if (o.kind == .and_op or o.kind == .or_op or o.kind == .not_op) {
                         for (args) |a| if (sp < work.len) {
                             work[sp] = .{
@@ -17678,7 +17610,7 @@ const Compiler = struct {
                 if (total > max_total) return false;
             }
         }
-        if (n_vars == 0 or !self.is_bitset_unroll_body(body, t.env, t.bind_limit, is_action)) {
+        if (n_vars == 0 or !try self.is_bitset_unroll_body(body, t.env, t.bind_limit, is_action)) {
             return false;
         }
         try self.start_unroll(t, self.init_unroll_ctx(
@@ -17975,7 +17907,7 @@ const Compiler = struct {
         var hoist: NodeId = invalid;
         if (arity == 0 and !t.primed and self.choose_hoist_node == invalid) {
             const nm = self.env.str_ids(b.names)[0];
-            const cand = self.find_choose_hoist(body, nm, t.env, t.bind_limit);
+            const cand = try self.find_choose_hoist(body, nm, t.env, t.bind_limit);
             if (cand != invalid) {
                 if (self.alloc_locals(1)) |hslot| {
                     _ = try self.emit(.{ .op = .clear_locals, .a = hslot, .b = 1 }, t.node);
@@ -18004,7 +17936,7 @@ const Compiler = struct {
         elem_name: StrId,
         env_id: u32,
         bind_limit: u16,
-    ) NodeId {
+    ) error{OutOfMemory}!NodeId {
         assert(body != invalid);
         assert(elem_name != invalid);
         var stk: [16]NodeId = undefined;
@@ -18031,7 +17963,7 @@ const Compiler = struct {
                         sn == .choose or sn == .quant or sn == .let_in;
                     if (!worthy) continue;
                     if (self.node_mentions_name(side, elem_name)) continue;
-                    if (self.expr_is_pure_guard(side, env_id, bind_limit)) return side;
+                    if (try self.expr_is_pure_guard(side, env_id, bind_limit)) return side;
                 }
             }
         }
@@ -18753,7 +18685,7 @@ const Compiler = struct {
         var count: u16 = 0;
         for (slice[0..n_chk], 0..) |b, idx| {
             if (b.kind != .thunk or !self.is_let_cache_worthy(b.node, b.env, is_let)) continue;
-            if (!self.expr_is_pure_guard(b.node, b.env, b.bind_base)) continue;
+            if (!try self.expr_is_pure_guard(b.node, b.env, b.bind_base)) continue;
             self.binds.items[bbase + idx].cache_slot = 0;
             count += 1;
         }
@@ -19785,23 +19717,12 @@ pub const VmExec = struct {
         assert(pctx.schema.active);
         var rc = RunCtx.for_model(model, code, spans, env, &.{});
         rc.packed_ctx = pctx;
-        if (comptime jit_rt.supported) {
-            if (!self.disable_jit) {
-                if (pctx.pcode) |pc| {
-                    if (@intFromPtr(code.ptr) == pc.jit.buf.code_src_ptr) {
-                        if (pc.jit.buf.entry_addr(entry)) |taddr| {
-                            const jr = try jit_rt.exec_bool_packed(
-                                self,
-                                &rc,
-                                entry,
-                                &pc.jit.buf,
-                                taddr,
-                            );
-                            return outcome_to_bool(jr, false);
-                        }
-                    }
-                }
-            }
+        if (comptime jit_rt.supported) jit: {
+            const pc = (if (self.disable_jit) null else pctx.pcode) orelse break :jit;
+            if (@intFromPtr(code.ptr) != pc.jit.buf.code_src_ptr) break :jit;
+            const taddr = pc.jit.buf.entry_addr(entry) orelse break :jit;
+            const jr = try jit_rt.exec_bool_packed(self, &rc, entry, &pc.jit.buf, taddr);
+            return outcome_to_bool(jr, false);
         }
         return outcome_to_bool(try self.run(&rc, entry), false);
     }
@@ -19966,30 +19887,24 @@ pub const VmExec = struct {
 
     inline fn run(self: *VmExec, rc: *const RunCtx, entry: u32) error{OutOfMemory}!RunOutcome {
         assert(entry < rc.code.len);
-        if (comptime jit_rt.supported) {
-            if (!self.disable_jit) {
-                if (rc.packed_ctx) |pctx| {
-                    if (pctx.pcode) |pcode| {
-                        if (@intFromPtr(rc.code.ptr) == pcode.jit.buf.code_src_ptr) {
-                            if (pcode.jit.entry_addr(entry)) |addr| {
-                                return jit_rt.exec_run(self, rc, entry, &pcode.jit.buf, addr);
-                            }
-                        }
-                    } else if (pctx.live_jit) |ljit| {
-                        if (@intFromPtr(rc.code.ptr) == ljit.buf.code_src_ptr) {
-                            if (ljit.entry_addr(entry)) |addr| {
-                                return jit_rt.exec_run(self, rc, entry, &ljit.buf, addr);
-                            }
-                        }
-                    }
-                } else if (@intFromPtr(rc.code.ptr) == rc.model.jit.buf.code_src_ptr) {
-                    if (rc.model.jit.entry_addr(entry)) |addr| {
-                        return jit_rt.exec_run(self, rc, entry, &rc.model.jit.buf, addr);
-                    }
-                }
-            }
+        if (comptime jit_rt.supported) jit: {
+            const unit = self.run_jit_unit(rc) orelse break :jit;
+            if (@intFromPtr(rc.code.ptr) != unit.buf.code_src_ptr) break :jit;
+            const addr = unit.entry_addr(entry) orelse break :jit;
+            return jit_rt.exec_run(self, rc, entry, &unit.buf, addr);
         }
         return self.run_interp(rc, entry);
+    }
+
+    /// The JIT unit that may cover `rc.code`: the packed unit when there is one, else the
+    /// live unit under a packed context, else the model's own unit.
+    inline fn run_jit_unit(self: *const VmExec, rc: *const RunCtx) ?*const jit_backend.NativeJit {
+        assert(rc.code.len > 0);
+        assert(rc.code.len == rc.spans.len);
+        if (self.disable_jit) return null;
+        const pctx = rc.packed_ctx orelse return &rc.model.jit;
+        if (pctx.pcode) |pcode| return &pcode.jit;
+        return pctx.live_jit;
     }
 
     noinline fn run_interp(
@@ -20760,6 +20675,40 @@ pub const VmExec = struct {
         h.hi ^= h.lo >> 31;
     }
 
+    /// True when packed slot `si` holds a raw or shared leaf id that hashes as-is.
+    inline fn packed_slot_is_shared(pc: *const PackedExecCtx, si: usize) bool {
+        assert(si < pc.cur_slots.len);
+        assert(si < pc.schema.slot_is_raw.len);
+        return pc.schema.slot_is_raw[si] or (pc.cur_slots[si] & packed_row.local_leaf_bit) == 0;
+    }
+
+    /// Mixes the `cnt` packed slots from `start` into `h`, two shared ids per word.
+    inline fn mix_packed_slots_fp(
+        pc: *const PackedExecCtx,
+        start: usize,
+        cnt: usize,
+        h: *value.Fp128,
+    ) bool {
+        assert(start <= pc.cur_slots.len);
+        assert(cnt <= pc.cur_slots.len - start);
+        var k: usize = 0;
+        while (k < cnt) : (k += 1) {
+            const si = start + k;
+            const lid = pc.cur_slots[si];
+            if (!packed_slot_is_shared(pc, si)) {
+                if (lid == packed_row.leaf_none or pc.wbuf == null) return false;
+                mix_fp_u64(h, 0xA5A5_5A5A);
+                mix_fp_128(h, packed_row.WorkerLeafBuf.fp_of(pc.leaves, pc.wbuf, lid));
+            } else if (k + 1 < cnt and packed_slot_is_shared(pc, si + 1)) {
+                mix_fp_u64(h, @as(u64, lid) | (@as(u64, pc.cur_slots[si + 1]) << 32));
+                k += 1;
+            } else {
+                mix_fp_u64(h, lid);
+            }
+        }
+        return true;
+    }
+
     fn mix_state_mask_fp(
         pool: *ValuePool,
         cur: []const ValueId,
@@ -20778,28 +20727,7 @@ pub const VmExec = struct {
                 if (vi >= pc.schema.n_vars) return false;
                 const st: usize = pc.schema.var_slot_start[vi];
                 const cnt: usize = pc.schema.var_slot_count[vi];
-                var k: usize = 0;
-                while (k < cnt) : (k += 1) {
-                    const si = st + k;
-                    const lid = pc.cur_slots[si];
-                    if (pc.schema.slot_is_raw[si] or (lid & packed_row.local_leaf_bit) == 0) {
-                        if (k + 1 < cnt) {
-                            const lid2 = pc.cur_slots[si + 1];
-                            if (pc.schema.slot_is_raw[si + 1] or
-                                (lid2 & packed_row.local_leaf_bit) == 0)
-                            {
-                                mix_fp_u64(h, @as(u64, lid) | (@as(u64, lid2) << 32));
-                                k += 1;
-                                continue;
-                            }
-                        }
-                        mix_fp_u64(h, lid);
-                    } else {
-                        if (lid == packed_row.leaf_none or pc.wbuf == null) return false;
-                        mix_fp_u64(h, 0xA5A5_5A5A);
-                        mix_fp_128(h, packed_row.WorkerLeafBuf.fp_of(pc.leaves, pc.wbuf, lid));
-                    }
-                }
+                if (!mix_packed_slots_fp(pc, st, cnt, h)) return false;
             }
             return true;
         }
@@ -23802,14 +23730,26 @@ pub const VmExec = struct {
             return null;
         }
         const dom = pool.domain(obj) catch |err| return try self.lift(err, span);
-        self.stack[st.sp] = dom;
-        st.sp += 1;
-        return self.exec_choice_iter_init(
-            rc,
-            .{ .op = .choice_iter_init, .flags = arity, .a = slot },
-            span,
-            st,
-        );
+        return self.exec_choice_set_init(rc, slot, arity, dom, span, st);
+    }
+
+    /// Binds the first element of set `s` to `slot` and pushes a choice point for the rest.
+    inline fn exec_choice_set_init(
+        self: *VmExec,
+        rc: *const RunCtx,
+        slot: u16,
+        arity: u8,
+        s: ValueId,
+        span: NodeId,
+        st: *VmState,
+    ) error{OutOfMemory}!?RunOutcome {
+        assert(span != invalid);
+        assert(s != none);
+        if (!rc.pool.is_set(s)) {
+            self.err_node = span;
+            return .eval_failed;
+        }
+        return self.start_intv_or_set_cp(false, rc, slot, arity, s, span, st);
     }
 
     inline fn start_intv_or_set_cp(
@@ -23888,11 +23828,7 @@ pub const VmExec = struct {
         if ((inst.flags & domain_loop_flag) != 0) {
             return self.exec_choice_domain_init(rc, inst.a, arity, s, span, st);
         }
-        if (!rc.pool.is_set(s)) {
-            self.err_node = span;
-            return .eval_failed;
-        }
-        return self.start_intv_or_set_cp(false, rc, inst.a, arity, s, span, st);
+        return self.exec_choice_set_init(rc, inst.a, arity, s, span, st);
     }
 
     fn build_subset_from_mask(pool: *ValuePool, set_c: ValueId, mask: u64) value.Error!ValueId {
@@ -24634,7 +24570,7 @@ pub const VmExec = struct {
             rc.pool.mk_tuple(vals)) catch |err| return map_err(err);
         self.stack[base] = v;
         st.sp = base + 1;
-        return self.exec_except_var_write(rc, .{ .op = .except_var_write, .a = depth }, st);
+        return self.exec_except_var_write_val(rc, depth, st);
     }
 
     noinline fn exec_assign_nxt_rec(
@@ -24711,17 +24647,32 @@ pub const VmExec = struct {
         return false;
     }
 
-    fn exec_except_var_write(
+    inline fn exec_except_var_write(
         self: *VmExec,
         rc: *const RunCtx,
         inst: Inst,
         st: *VmState,
     ) error{OutOfMemory}!StepStatus {
-        if (inst.flags == 1) return self.exec_except_var_write_compound(true, rc, inst, st);
-        if (inst.flags == 2) return self.exec_except_var_write_compound(false, rc, inst, st);
-        assert(inst.a >= 1);
-        assert(inst.a <= 16);
+        assert(inst.op == .except_var_write);
         assert(st.sp >= 1);
+        return switch (inst.flags) {
+            1 => self.exec_except_var_write_compound(true, rc, inst, st),
+            2 => self.exec_except_var_write_compound(false, rc, inst, st),
+            else => self.exec_except_var_write_val(rc, inst.a, st),
+        };
+    }
+
+    /// Writes the value on top of the stack at EXCEPT path depth `depth`.
+    fn exec_except_var_write_val(
+        self: *VmExec,
+        rc: *const RunCtx,
+        depth: u16,
+        st: *VmState,
+    ) error{OutOfMemory}!StepStatus {
+        assert(depth >= 1);
+        assert(depth <= 16);
+        assert(st.sp >= 1);
+        const inst: Inst = .{ .op = .except_var_write, .a = depth };
         if (!self.except_packed) return self.exec_except_unwind(inst, rc.pool, st);
         const pctx = rc.packed_ctx.?;
         const interner = pctx.interner.?;

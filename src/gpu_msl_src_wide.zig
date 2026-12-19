@@ -1,0 +1,396 @@
+//! Static MSL template text, part 3: wide-state commit, indirect BFS, and rehash kernels.
+
+pub const k_msl_wide_commit =
+    \\struct CommitParams {
+    \\    u32 active_len;
+    \\    u32 frontier_out_cap;
+    \\    u32 table_mask;
+    \\    u32 max_probe;
+    \\    u32 use_active;
+    \\    u32 _pad0;
+    \\};
+    \\
+    \\struct CommitIndirectState {
+    \\    u32 tg_x;
+    \\    u32 tg_y;
+    \\    u32 tg_z;
+    \\    u32 active_len;
+    \\    u32 use_active;
+    \\    u32 rounds_done;
+    \\    u32 tg_size;
+    \\    u32 _pad0;
+    \\};
+    \\
+    \\static inline void commit_claim_one(
+    \\    u32 active_len, u32 use_active, constant CommitParams& params,
+    \\    const device StateWord* cand, device u32* cand_slot,
+    \\    const device u32* active_in, device atomic_uint* violation_flag,
+    \\    device ViolationRecord* violation_out, device atomic_uint* tags,
+    \\    device StateWord* slots, uint gid
+    \\) {
+    \\    if (gid >= active_len) return;
+    \\    u32 idx = (use_active != 0u) ? active_in[gid] : gid;
+    \\    StateWord st = cand[idx];
+    \\    StateWord key = canonicalize_key(st);
+    \\    u64 mix = mix_word(key);
+    \\    u32 ready = fp30_tag(mix) | 2u;
+    \\    u32 claim = (idx << 1u) | 1u;
+    \\    u32 slot = (use_active != 0u)
+    \\        ? cand_slot[idx]
+    \\        : ((u32)(mix ^ (mix >> 32)) & params.table_mask);
+    \\    u32 limit = (params.max_probe <= params.table_mask)
+    \\        ? params.max_probe : (params.table_mask + 1u);
+    \\    for (u32 p = 0u; p < limit; ++p) {
+    \\        u32 cur = atomic_load_explicit(&tags[slot], memory_order_relaxed);
+    \\        if (cur == 0u) {
+    \\            u32 exp = 0u; u32 tries = 0u;
+    \\            while (exp == 0u && tries < 65536u) {
+    \\                if (atomic_compare_exchange_weak_explicit(&tags[slot], &exp,
+    \\                        claim, memory_order_relaxed, memory_order_relaxed)) {
+    \\                    store_slot_msl(slots, slot, key);
+    \\                    cand_slot[idx] = slot;
+    \\                    return;
+    \\                }
+    \\                ++tries;
+    \\            }
+    \\            if (exp == 0u) {
+    \\                cand_slot[idx] = 0xFFFFFFFFu;
+    \\                record_violation(violation_flag, violation_out, TTLA_VIOL_TAB_FULL,
+    \\                    st, word_zero(), 0xFFFFFFFFu);
+    \\                return;
+    \\            }
+    \\            cur = exp;
+    \\        }
+    \\        if ((cur & 1u) != 0u) { cand_slot[idx] = slot; return; }
+    \\        if (cur == ready && eql_slot_msl(slots, slot, key)) {
+    \\            cand_slot[idx] = 0xFFFFFFFFu;
+    \\            return;
+    \\        }
+    \\        slot = (slot + 1u) & params.table_mask;
+    \\    }
+    \\    cand_slot[idx] = 0xFFFFFFFFu;
+    \\    record_violation(violation_flag, violation_out, TTLA_VIOL_TAB_FULL,
+    \\        st, word_zero(), 0xFFFFFFFFu);
+    \\}
+    \\
+    \\static inline void commit_finalize_one(
+    \\    u32 active_len, u32 use_active, constant CommitParams& params,
+    \\    const device StateWord* cand, device u32* cand_slot,
+    \\    const device u32* active_in, device u32* active_out,
+    \\    device atomic_uint* residual_count, device StateWord* frontier_out,
+    \\    device atomic_uint* out_count, device atomic_uint* violation_flag,
+    \\    device ViolationRecord* violation_out, device atomic_uint* tags,
+    \\    const device StateWord* slots, uint gid
+    \\) {
+    \\    bool is_winner = false;
+    \\    bool is_residual = false;
+    \\    u32 idx = 0u;
+    \\    StateWord st = word_zero();
+    \\    if (gid < active_len) {
+    \\        idx = (use_active != 0u) ? active_in[gid] : gid;
+    \\        u32 slot = cand_slot[idx];
+    \\        if (slot != 0xFFFFFFFFu) {
+    \\            st = cand[idx];
+    \\            StateWord key = canonicalize_key(st);
+    \\            u32 claim = (idx << 1u) | 1u;
+    \\            u32 cur = atomic_load_explicit(&tags[slot], memory_order_relaxed);
+    \\            if (cur == claim) {
+    \\                u64 mix = mix_word(key);
+    \\                u32 ready = fp30_tag(mix) | 2u;
+    \\                atomic_store_explicit(&tags[slot], ready, memory_order_relaxed);
+    \\                is_winner = true;
+    \\            } else if (!eql_slot_msl(slots, slot, key)) {
+    \\                cand_slot[idx] = (slot + 1u) & params.table_mask;
+    \\                is_residual = true;
+    \\            }
+    \\        }
+    \\    }
+    \\    u64 w_mask = (u64)(simd_vote::vote_t)simd_ballot(is_winner);
+    \\    u32 w_total = popcnt64(w_mask);
+    \\    if (w_total > 0u) {
+    \\        u32 w_rank = simd_prefix_exclusive_sum(is_winner ? 1u : 0u);
+    \\        u32 w_base = 0u;
+    \\        if (simd_is_first()) {
+    \\            w_base = atomic_fetch_add_explicit(out_count, w_total, memory_order_relaxed);
+    \\        }
+    \\        w_base = simd_broadcast_first(w_base);
+    \\        if (is_winner) {
+    \\            u32 dst = w_base + w_rank;
+    \\            if (dst < params.frontier_out_cap) {
+    \\                frontier_out[dst] = st;
+    \\            } else {
+    \\                record_violation(violation_flag, violation_out, TTLA_VIOL_FRONT_OVF,
+    \\                    st, word_zero(), 0xFFFFFFFFu);
+    \\            }
+    \\        }
+    \\    }
+    \\    u64 r_mask = (u64)(simd_vote::vote_t)simd_ballot(is_residual);
+    \\    u32 r_total = popcnt64(r_mask);
+    \\    if (r_total > 0u) {
+    \\        u32 r_rank = simd_prefix_exclusive_sum(is_residual ? 1u : 0u);
+    \\        u32 r_base = 0u;
+    \\        if (simd_is_first()) {
+    \\            r_base = atomic_fetch_add_explicit(
+    \\                residual_count, r_total, memory_order_relaxed);
+    \\        }
+    \\        r_base = simd_broadcast_first(r_base);
+    \\        if (is_residual) active_out[r_base + r_rank] = idx;
+    \\    }
+    \\}
+    \\
+    \\kernel void commit_claim_indirect(
+    \\    constant CommitParams& params [[buffer(0)]],
+    \\    const device StateWord* cand [[buffer(1)]],
+    \\    device u32* cand_slot [[buffer(2)]],
+    \\    const device u32* active_in [[buffer(3)]],
+    \\    device u32* active_out [[buffer(4)]],
+    \\    device atomic_uint* residual_count [[buffer(5)]],
+    \\    device StateWord* frontier_out [[buffer(6)]],
+    \\    device atomic_uint* out_count [[buffer(7)]],
+    \\    device atomic_uint* violation_flag [[buffer(8)]],
+    \\    device ViolationRecord* violation_out [[buffer(9)]],
+    \\    device atomic_uint* tags [[buffer(10)]],
+    \\    device StateWord* slots [[buffer(11)]],
+    \\    const device CommitIndirectState* ind [[buffer(12)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    (void)active_out; (void)residual_count; (void)frontier_out; (void)out_count;
+    \\    commit_claim_one(ind->active_len, ind->use_active, params, cand, cand_slot,
+    \\        active_in, violation_flag, violation_out, tags, slots, gid);
+    \\}
+    \\
+    \\kernel void commit_finalize_indirect(
+    \\    constant CommitParams& params [[buffer(0)]],
+    \\    const device StateWord* cand [[buffer(1)]],
+    \\    device u32* cand_slot [[buffer(2)]],
+    \\    const device u32* active_in [[buffer(3)]],
+    \\    device u32* active_out [[buffer(4)]],
+    \\    device atomic_uint* residual_count [[buffer(5)]],
+    \\    device StateWord* frontier_out [[buffer(6)]],
+    \\    device atomic_uint* out_count [[buffer(7)]],
+    \\    device atomic_uint* violation_flag [[buffer(8)]],
+    \\    device ViolationRecord* violation_out [[buffer(9)]],
+    \\    device atomic_uint* tags [[buffer(10)]],
+    \\    const device StateWord* slots [[buffer(11)]],
+    \\    const device CommitIndirectState* ind [[buffer(12)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    commit_finalize_one(ind->active_len, ind->use_active, params, cand, cand_slot,
+    \\        active_in, active_out, residual_count, frontier_out, out_count, violation_flag,
+    \\        violation_out, tags, slots, gid);
+    \\}
+    \\
+    \\kernel void commit_step_indirect(
+    \\    device atomic_uint* residual_count [[buffer(5)]],
+    \\    const device atomic_uint* violation_flag [[buffer(8)]],
+    \\    device CommitIndirectState* st [[buffer(12)]]
+    \\) {
+    \\    if (st->active_len == 0u) return;
+    \\    st->rounds_done += 1u;
+    \\    u32 v = atomic_load_explicit(violation_flag, memory_order_relaxed);
+    \\    u32 next_len = (v == 0u)
+    \\        ? atomic_load_explicit(residual_count, memory_order_relaxed)
+    \\        : 0u;
+    \\    atomic_store_explicit(residual_count, 0u, memory_order_relaxed);
+    \\    st->active_len = next_len;
+    \\    st->use_active = 1u;
+    \\    u32 tg = st->tg_size;
+    \\    st->tg_x = (next_len > 0u) ? ((next_len - 1u) / tg + 1u) : 0u;
+    \\}
+    \\
+    \\
+;
+
+pub const k_msl_bfs_indirect =
+    \\struct BfsIndirectState {
+    \\    u32 tg_x;
+    \\    u32 tg_y;
+    \\    u32 tg_z;
+    \\    u32 frontier_in_len;
+    \\    u32 waves_done;
+    \\    u32 peak_frontier;
+    \\    u32 tg_size;
+    \\    u32 grow_thresh;
+    \\    u32 table_grow_lo;
+    \\    u32 table_grow_hi;
+    \\    u32 distinct_lo;
+    \\    u32 distinct_hi;
+    \\};
+    \\
+    \\kernel void bfs_step_indirect(
+    \\    constant BfsParams& params [[buffer(0)]],
+    \\    const device StateWord* frontier_in [[buffer(1)]],
+    \\    device StateWord* frontier_out [[buffer(2)]],
+    \\    device atomic_uint* out_count [[buffer(3)]],
+    \\    device atomic_uint* generated_count [[buffer(4)]],
+    \\    device atomic_uint* violation_flag [[buffer(5)]],
+    \\    device ViolationRecord* violation_out [[buffer(6)]],
+    \\    device atomic_uint* visited_primary [[buffer(7)]],
+    \\    const device StateWord* visited_slots [[buffer(8)]],
+    \\    const device BfsIndirectState* ind [[buffer(9)]],
+    \\    uint gid [[thread_position_in_grid]],
+    \\    uint lid [[thread_position_in_threadgroup]],
+    \\    uint tg_size [[threads_per_threadgroup]]
+    \\) {
+    \\    threadgroup StateWord tg_stage[TTLA_TG_STAGE_CAP];
+    \\    threadgroup atomic_uint tg_count;
+    \\    threadgroup atomic_uint tg_gen;
+    \\    threadgroup u32 tg_base;
+    \\    bfs_step_impl(ind->frontier_in_len, params, frontier_in, frontier_out, out_count,
+    \\        generated_count, violation_flag, violation_out, visited_primary, visited_slots,
+    \\        tg_stage, tg_count, tg_gen, tg_base, gid, lid, tg_size);
+    \\}
+    \\
+    \\kernel void bfs_advance_indirect(
+    \\    constant BfsParams& params [[buffer(0)]],
+    \\    device atomic_uint* out_count [[buffer(3)]],
+    \\    const device atomic_uint* violation_flag [[buffer(5)]],
+    \\    device BfsIndirectState* st [[buffer(9)]]
+    \\) {
+    \\    if (st->frontier_in_len == 0u || st->tg_x == 0u) return;
+    \\    st->waves_done += 1u;
+    \\    if (st->frontier_in_len > st->peak_frontier) {
+    \\        st->peak_frontier = st->frontier_in_len;
+    \\    }
+    \\    u32 next_len = atomic_load_explicit(out_count, memory_order_relaxed);
+    \\    u32 add = (next_len < params.frontier_out_cap) ? next_len : params.frontier_out_cap;
+    \\    u64 dist = ((u64)st->distinct_hi << 32u) | (u64)st->distinct_lo;
+    \\    dist += (u64)add;
+    \\    st->distinct_lo = (u32)dist;
+    \\    st->distinct_hi = (u32)(dist >> 32u);
+    \\    u32 v = atomic_load_explicit(violation_flag, memory_order_relaxed);
+    \\    if (v != 0u) {
+    \\        st->frontier_in_len = 0u;
+    \\        st->tg_x = 0u;
+    \\        return;
+    \\    }
+    \\    st->frontier_in_len = next_len;
+    \\    if (next_len == 0u) {
+    \\        st->tg_x = 0u;
+    \\        return;
+    \\    }
+    \\    u64 tgrow = ((u64)st->table_grow_hi << 32u) | (u64)st->table_grow_lo;
+    \\    if (next_len >= st->grow_thresh || dist >= tgrow) {
+    \\        st->tg_x = 0u;
+    \\        return;
+    \\    }
+    \\    atomic_store_explicit(out_count, 0u, memory_order_relaxed);
+    \\    u32 tg = st->tg_size;
+    \\    st->tg_x = (next_len - 1u) / tg + 1u;
+    \\}
+    \\
+    \\
+;
+
+/// Parallel visited-table growth: one thread per old slot re-inserts its exact key into the
+/// zero-filled (blit) new table. Keys are unique, so claiming an empty slot is sufficient;
+/// `counters[0]` counts moved keys and `counters[1]` probe exhaustion (host verifies both).
+pub const k_msl_rehash_params =
+    \\struct RehashParams {
+    \\    u32 old_cap;
+    \\    u32 new_mask;
+    \\    u32 max_probe;
+    \\    u32 _pad0;
+    \\};
+    \\
+    \\
+;
+
+pub const k_msl_rehash_exact =
+    \\kernel void rehash_table(
+    \\    constant RehashParams& params [[buffer(0)]],
+    \\    const device u32* old_primary [[buffer(1)]],
+    \\    const device u32* old_slots [[buffer(2)]],
+    \\    device atomic_uint* new_primary [[buffer(3)]],
+    \\    device atomic_uint* new_slots [[buffer(4)]],
+    \\    device atomic_uint* counters [[buffer(5)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    (void)old_slots; (void)new_slots;
+    \\    bool moved = false;
+    \\    bool failed = false;
+    \\    if (gid < params.old_cap) {
+    \\        u32 k = old_primary[gid];
+    \\        if (k != 0xFFFFFFFFu) {
+    \\            u32 slot = hash_word((StateWord)k) & params.new_mask;
+    \\            u32 limit = (params.max_probe <= params.new_mask)
+    \\                ? params.max_probe : (params.new_mask + 1u);
+    \\            for (u32 p = 0u; p < limit; ++p) {
+    \\                u32 exp = 0xFFFFFFFFu; u32 tries = 0u;
+    \\                while (exp == 0xFFFFFFFFu && tries < 65536u) {
+    \\                    if (atomic_compare_exchange_weak_explicit(&new_primary[slot], &exp, k,
+    \\                            memory_order_relaxed, memory_order_relaxed)) {
+    \\                        moved = true;
+    \\                        break;
+    \\                    }
+    \\                    ++tries;
+    \\                }
+    \\                if (moved) break;
+    \\                if (exp == 0xFFFFFFFFu) break;
+    \\                slot = (slot + 1u) & params.new_mask;
+    \\            }
+    \\            if (!moved) failed = true;
+    \\        }
+    \\    }
+    \\
+++ k_msl_rehash_counters;
+
+pub const k_msl_rehash_counters =
+    \\    u32 m_cnt = popcnt64((u64)(simd_vote::vote_t)simd_ballot(moved));
+    \\    if (m_cnt > 0u && simd_is_first()) {
+    \\        atomic_fetch_add_explicit(&counters[0], m_cnt, memory_order_relaxed);
+    \\    }
+    \\    u32 f_cnt = popcnt64((u64)(simd_vote::vote_t)simd_ballot(failed));
+    \\    if (f_cnt > 0u && simd_is_first()) {
+    \\        atomic_fetch_add_explicit(&counters[1], f_cnt, memory_order_relaxed);
+    \\    }
+    \\}
+    \\
+    \\
+;
+
+pub const k_msl_rehash_wide =
+    \\kernel void rehash_table(
+    \\    constant RehashParams& params [[buffer(0)]],
+    \\    const device u32* old_primary [[buffer(1)]],
+    \\    const device StateWord* old_slots [[buffer(2)]],
+    \\    device atomic_uint* new_primary [[buffer(3)]],
+    \\    device StateWord* new_slots [[buffer(4)]],
+    \\    device atomic_uint* counters [[buffer(5)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    bool moved = false;
+    \\    bool failed = false;
+    \\    if (gid < params.old_cap) {
+    \\        u32 tag = old_primary[gid];
+    \\        if (tag != 0u) {
+    \\            StateWord key = load_slot_msl(old_slots, gid);
+    \\            u64 mix = mix_word(key);
+    \\            u32 ready = fp30_tag(mix) | 2u;
+    \\            if (tag != ready) {
+    \\                failed = true;
+    \\            } else {
+    \\                u32 slot = (u32)(mix ^ (mix >> 32)) & params.new_mask;
+    \\                u32 limit = (params.max_probe <= params.new_mask)
+    \\                    ? params.max_probe : (params.new_mask + 1u);
+    \\                for (u32 p = 0u; p < limit; ++p) {
+    \\                    u32 exp = 0u; u32 tries = 0u;
+    \\                    while (exp == 0u && tries < 65536u) {
+    \\                        if (atomic_compare_exchange_weak_explicit(&new_primary[slot], &exp,
+    \\                                ready, memory_order_relaxed, memory_order_relaxed)) {
+    \\                            store_slot_msl(new_slots, slot, key);
+    \\                            moved = true;
+    \\                            break;
+    \\                        }
+    \\                        ++tries;
+    \\                    }
+    \\                    if (moved) break;
+    \\                    if (exp == 0u) break;
+    \\                    slot = (slot + 1u) & params.new_mask;
+    \\                }
+    \\                if (!moved) failed = true;
+    \\            }
+    \\        }
+    \\    }
+    \\
+++ k_msl_rehash_counters;

@@ -19,6 +19,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
+const value_fmt = @import("value_fmt.zig");
 
 /// Truncates `list` to `new_len` without ReleaseSafe dead-tail `0xAA` poison memsets.
 pub inline fn truncate_list(list: anytype, new_len: usize) void {
@@ -44,6 +45,8 @@ pub const subset_enum_max: u32 = 26;
 pub const fcn_set_enum_max: u64 = 50_000_000;
 pub const product_enum_max: u64 = 50_000_000;
 pub const interval_enum_max: u64 = 50_000_000;
+/// Most nested SUBSET / k-subset levels `enum_chain` builds in one go.
+const enum_chain_max: u32 = 32;
 
 const small_int_count: u32 = @intCast(small_int_max - small_int_min + 1);
 pub const false_id: ValueId = 0;
@@ -232,68 +235,6 @@ pub const Arena = struct {
 };
 
 pub const Task = enum(u32) { deep, prep };
-
-const Tok = enum(u32) {
-    lbrace,
-    rbrace,
-    comma,
-    ltup,
-    rtup,
-    lbrack,
-    rbrack,
-    maps,
-    lparen,
-    rparen,
-    atat,
-    colon_gt,
-    arrow,
-    subset_kw,
-    seq_kw,
-    times,
-    colon,
-    ksubset_kw,
-    ksubset_mid,
-    cup_kw,
-    cap_kw,
-    diff_kw,
-    union_kw,
-    filter_kw,
-    lazy_kw,
-};
-
-const tok_text = [_][]const u8{
-    "{",
-    "}",
-    ", ",
-    "<<",
-    ">>",
-    "[",
-    "]",
-    " |-> ",
-    "(",
-    ")",
-    " @@ ",
-    " :> ",
-    " -> ",
-    "SUBSET ",
-    "Seq(",
-    " \\X ",
-    ": ",
-    "{s \\in SUBSET (",
-    ") : Cardinality(s) = ",
-    " \\cup ",
-    " \\cap ",
-    " \\ ",
-    "UNION ",
-    "{x \\in ",
-    "<lazy function>",
-};
-
-comptime {
-    assert(tok_text.len == @typeInfo(Tok).@"enum".field_names.len);
-}
-
-const FmtKind = enum(u32) { val, tok, field, int };
 
 /// Flat open-addressed hash map with O(1) epoch-stamped reset (zero `@memset` on clear).
 pub noinline fn EpochMap(comptime K: type, comptime V: type) type {
@@ -1030,6 +971,9 @@ pub const ValuePool = struct {
     worker_flags: EpochMap(ValueId, u8) = .empty,
     /// Set if a parallel worker needs to intern a new string (triggers serial level fallback).
     need_serial: bool = false,
+    /// A value the core (compare, equality, membership) needed deep but may not make deep
+    /// itself: set with an `EvalFailed` by `need_deep`, taken by a driver (`take_demand`).
+    demand: ValueId = none,
     /// Optional cap on set materialization size during speculative compilation (0 = unlimited).
     enum_cap: u32 = 0,
     /// Monotonic counter bumped on `reset_scratch` so VM caches detect stale scratch IDs.
@@ -1564,7 +1508,7 @@ pub const ValuePool = struct {
         };
     }
 
-    inline fn kid_slots(e: Entry) u32 {
+    pub inline fn kid_slots(e: Entry) u32 {
         assert(e.n <= std.math.maxInt(u32) / 2);
         return switch (e.tag) {
             .record, .fcn, .rec_set, .lazy_fcn => e.n * 2,
@@ -2877,7 +2821,7 @@ pub const ValuePool = struct {
         };
     }
 
-    inline fn is_derived(t: Tag) bool {
+    pub inline fn is_derived(t: Tag) bool {
         return t == .cup or t == .cap or t == .diff or t == .union_set or t == .filter_set;
     }
 
@@ -3058,7 +3002,10 @@ pub const ValuePool = struct {
                 if (ea.tag != .str_v) return null;
                 return find_name_pos(self.kids_slice(f)[0..e.n], ea.a);
             },
-            .fcn => return self.bsearch_kids(f, 0, e.n, arg),
+            .fcn => {
+                if (!ea.deep) try self.ensure(.deep, arg);
+                return self.bsearch_kids(f, 0, e.n, arg);
+            },
             else => unreachable,
         }
     }
@@ -3561,7 +3508,7 @@ pub const ValuePool = struct {
         assert(start <= kid_slots(self.get(owner)));
         assert(start + count <= kid_slots(self.get(owner)));
         if (count == 0) return null;
-        if (!self.get(v).deep) try self.ensure(.deep, v);
+        if (!self.task_done(.deep, v)) return self.need_deep(v);
         const kids = self.kids_slice(owner)[start..][0..count];
         const is_perm = (owner & scratch_bit) == 0;
         if (count <= 24 and (!is_perm or (v & scratch_bit) == 0)) {
@@ -3849,7 +3796,9 @@ pub const ValuePool = struct {
     // ---------------------------------------------------------------- the ensure driver
 
     /// Makes `id` deep (every reachable enumerable lazy set enumerated and cached) or prepared for
-    /// membership tests. Works bottom-up with an explicit stack of (task, id) pairs.
+    /// membership tests. Works bottom-up with an explicit stack of (task, id) pairs. The only
+    /// re-entry is a core demand (`need_deep`) raised while materializing: it is pushed as one
+    /// more (deep, value) pair and the task is retried once that value is deep.
     pub fn ensure(self: *ValuePool, task: Task, id: ValueId) Error!void {
         assert(id != none);
         if (self.task_done(task, id)) return;
@@ -3869,11 +3818,64 @@ pub const ValuePool = struct {
             }
             const pushed = try self.push_deps(t, x);
             if (pushed > 0) continue;
-            try self.finish_task(t, x);
+            self.demand = none;
+            self.finish_task(t, x) catch |err| {
+                try self.push_demand(base, self.take_demand(err) orelse return err);
+                continue;
+            };
             assert(self.task_done(t, x));
             truncate_list(&self.ens_stack, len - 2);
         }
         assert(self.task_done(task, id));
+    }
+
+    /// Pushes demand `d` above the task that raised it, to be made deep before the retry. `d`
+    /// is a part of that task's value (values form a DAG), so it never waits on the task; and
+    /// each demand deepens one more value, so a task is retried finitely often.
+    fn push_demand(self: *ValuePool, base: usize, d: ValueId) Error!void {
+        assert(d != none);
+        assert(self.ens_stack.items.len >= base + 2);
+        try self.check_demand_progress(d);
+        try self.ens_stack.append(self.gpa, @backingInt(Task.deep));
+        try self.ens_stack.append(self.gpa, d);
+    }
+
+    /// Makes demand `d` deep for a driver about to retry the core (`contains`, `mem_step`).
+    fn meet_demand(self: *ValuePool, d: ValueId) Error!void {
+        assert(d != none);
+        try self.check_demand_progress(d);
+        try self.ensure(.deep, d);
+        assert(self.task_done(.deep, d));
+    }
+
+    /// A demand for a value that is deep already would be retried forever: fail loud.
+    fn check_demand_progress(self: *ValuePool, d: ValueId) Error!void {
+        assert(d != none);
+        assert(self.empty_set != none);
+        if (!self.task_done(.deep, d)) return;
+        return self.fail("Internal error: a deep value was demanded again.", .{});
+    }
+
+    /// Records that the core needs `x` deep and fails; the enclosing driver (`ensure`,
+    /// `contains`, `mem_step`) makes `x` deep and retries instead of the core re-entering.
+    fn need_deep(self: *ValuePool, x: ValueId) Error {
+        assert(x != none);
+        assert(!self.task_done(.deep, x));
+        const err = self.fail("Internal error: a value was used before it was made deep.", .{});
+        if (err == error.EvalFailed) self.demand = x;
+        return err;
+    }
+
+    /// The pending demand when `err` is the `EvalFailed` that `need_deep` raised, else null.
+    /// Drivers clear `demand` before entering the core (whose code never catches), so a demand
+    /// taken here is fresh; a stale one left by a caller that swallowed the error is ignored.
+    fn take_demand(self: *ValuePool, err: Error) ?ValueId {
+        assert(self.empty_set != none);
+        const d = self.demand;
+        self.demand = none;
+        if (err != error.EvalFailed or d == none) return null;
+        assert(self.err_msg.items.len > 0);
+        return d;
     }
 
     inline fn task_done(self: *const ValuePool, t: Task, id: ValueId) bool {
@@ -4029,6 +4031,7 @@ pub const ValuePool = struct {
 
     /// The enumeration of a set as a `set_enum` id (fails for non-enumerable sets).
     pub fn elems(self: *ValuePool, s: ValueId) Error!ValueId {
+        assert(s != none);
         const e = self.get(s);
         if (!is_set_tag(e.tag)) return self.fail_value(
             "Attempted to enumerate the non-set value\n",
@@ -4038,6 +4041,7 @@ pub const ValuePool = struct {
         if (e.tag == .set_enum and e.b == 0) return s;
         if (!self.enumerable(s)) return self.not_enumerable(s);
         try self.ensure(.deep, s);
+        assert(self.task_done(.deep, s));
         const c = self.enum_slot(s);
         if (c == none) return self.materialize(s);
         assert(self.get(c).tag == .set_enum);
@@ -4076,7 +4080,7 @@ pub const ValuePool = struct {
     }
 
     /// The enumeration if one is cached (or the set is enumerated already), else `none`.
-    fn cached_enum(self: *const ValuePool, s: ValueId) ValueId {
+    pub fn cached_enum(self: *const ValuePool, s: ValueId) ValueId {
         assert(s != none);
         const e = self.get(s);
         assert(is_set_tag(e.tag));
@@ -4241,6 +4245,7 @@ pub const ValuePool = struct {
         e: Entry,
     ) Error!void {
         assert(e.tag == .subset or e.tag == .k_subset);
+        assert(frames.items.len > 0);
         const f = &frames.items[frames.items.len - 1];
         if (f.next == 0) {
             if (e.tag == .k_subset and e.b == 0) {
@@ -4631,11 +4636,10 @@ pub const ValuePool = struct {
         return switch (e.tag) {
             .set_enum => self.mat_set_enum(x),
             .interval => self.mat_interval(x),
-            .subset => self.mat_subset(x),
+            .subset, .k_subset => self.enum_chain(x),
             .fcn_set => self.mat_fcn_set(x),
             .rec_set, .cross => self.mat_product(x),
             .seq_set => self.not_enumerable(x),
-            .k_subset => self.mat_k_subset(x),
             .cup, .union_set => self.mat_union(x),
             .cap, .diff => self.mat_filter_binary(x),
             else => self.not_enumerable(x),
@@ -4711,9 +4715,61 @@ pub const ValuePool = struct {
         return self.mk_set_sorted(where, copy.items);
     }
 
-    /// SUBSET B in TLC's normalized order: by size, then lexicographically.
-    fn mat_subset(self: *ValuePool, x: ValueId) Error!ValueId {
-        const b = self.cached_enum(self.get(x).a);
+    /// The enumeration of a SUBSET or k-subset set `s`. `finish_task` leaves large ones (and
+    /// those over them) unmaterialized, so this walks down to the first base with a cached
+    /// enumeration (at most `enum_chain_max` levels), then builds each level from the one below.
+    /// It never re-enters `ensure`, `elems` or `materialize`.
+    fn enum_chain(self: *ValuePool, s: ValueId) Error!ValueId {
+        assert(s != none);
+        assert(is_set_tag(self.get(s).tag));
+        var chain: [enum_chain_max]ValueId = undefined;
+        var len: u32 = 0;
+        var cur = s;
+        var c: ValueId = none;
+        while (true) {
+            const e = self.get(cur);
+            if (!is_set_tag(e.tag)) return self.enum_chain_base(cur);
+            c = self.cached_enum(cur);
+            if (c != none) break;
+            if (e.tag != .subset and e.tag != .k_subset) return self.enum_chain_base(cur);
+            if (len == enum_chain_max) return self.fail(
+                "Attempted to enumerate SUBSET or k-subsets nested over {d} deep.",
+                .{enum_chain_max},
+            );
+            chain[len] = cur;
+            len += 1;
+            if (e.tag == .k_subset and e.b == 0) break;
+            cur = e.a;
+        }
+        while (len > 0) {
+            len -= 1;
+            const x = chain[len];
+            c = if (self.get(x).tag == .subset)
+                try self.mat_subset(x, c)
+            else
+                try self.mat_k_subset(x, c);
+        }
+        assert(self.get(c).tag == .set_enum);
+        return c;
+    }
+
+    /// Why `b` under a SUBSET / k-subset chain has no enumeration: TLC's error for a non-set
+    /// or non-enumerable base, a demand when it is not deep yet, else an internal error.
+    fn enum_chain_base(self: *ValuePool, b: ValueId) Error {
+        assert(b != none);
+        assert(self.empty_set != none);
+        const e = self.get(b);
+        if (!is_set_tag(e.tag)) {
+            return self.fail_value("Attempted to enumerate the non-set value\n", b, "");
+        }
+        if (!self.enumerable(b)) return self.not_enumerable(b);
+        if (!self.task_done(.deep, b)) return self.need_deep(b);
+        return self.fail("Internal error: a lazy set was used before it was enumerated.", .{});
+    }
+
+    /// SUBSET B in TLC's normalized order: by size, then lexicographically (`b` enumerates B).
+    fn mat_subset(self: *ValuePool, x: ValueId, b: ValueId) Error!ValueId {
+        assert(self.get(x).tag == .subset);
         assert(b != none);
         const n = self.get(b).n;
         const sub_cap = self.enum_limit(std.math.maxInt(u64));
@@ -4731,13 +4787,14 @@ pub const ValuePool = struct {
         return self.set_from_mat_out(where);
     }
 
-    fn mat_k_subset(self: *ValuePool, x: ValueId) Error!ValueId {
+    /// The k-subsets of B (`b` enumerates B; unused, and maybe `none`, when k = 0).
+    fn mat_k_subset(self: *ValuePool, x: ValueId, b: ValueId) Error!ValueId {
         assert(x != none);
         const e = self.get(x);
         assert(e.tag == .k_subset);
         const where = self.where_of(x);
         if (e.b == 0) return self.mk_set_sorted(where, &.{self.empty_set});
-        const b = try self.elems(e.a);
+        assert(b != none and self.get(b).tag == .set_enum);
         const n = self.get(b).n;
         if (e.b > n) return self.empty_set;
         truncate_list(&self.mat_out, 0);
@@ -5595,7 +5652,7 @@ pub const ValuePool = struct {
         const c = self.cached_enum(s);
         if (c != none) return c;
         if (e.tag == .k_subset) {
-            const mat = try self.materialize(s);
+            const mat = try self.enum_chain(s);
             if (self.is_readonly_id(s)) {
                 try self.worker_enums.put(self.gpa, s, mat);
             } else {
@@ -5755,6 +5812,27 @@ pub const ValuePool = struct {
     pub fn value_eq(self: *ValuePool, a: ValueId, b: ValueId) Error!bool {
         assert(a != none);
         assert(b != none);
+        if (try self.eq_shallow(a, b)) |eq| return eq;
+        if (!self.get(a).deep) try self.ensure(.deep, a);
+        if (!self.get(b).deep) try self.ensure(.deep, b);
+        return self.core_eq(a, b);
+    }
+
+    /// `value_eq` for the membership core: a side that is not deep yet becomes a demand on
+    /// the enclosing driver instead of a nested `ensure`.
+    fn mem_eq(self: *ValuePool, a: ValueId, b: ValueId) Error!bool {
+        assert(a != none);
+        assert(b != none);
+        if (try self.eq_shallow(a, b)) |eq| return eq;
+        if (!self.task_done(.deep, a)) return self.need_deep(a);
+        if (!self.task_done(.deep, b)) return self.need_deep(b);
+        return self.core_eq(a, b);
+    }
+
+    /// The equality answers that need neither side deep, else null.
+    inline fn eq_shallow(self: *ValuePool, a: ValueId, b: ValueId) Error!?bool {
+        assert(a != none);
+        assert(b != none);
         if (a == b) return true;
         if ((is_small_int(a) and is_small_int(b)) or (is_bool(a) and is_bool(b))) return false;
         const ra = self.read_arena(a);
@@ -5771,9 +5849,7 @@ pub const ValuePool = struct {
             ea.b == 0 and eb.b == 0 and ea.n != eb.n) return false;
         if ((ea.tag == .k_subset and ea.b > 0 and eb.tag == .subset) or
             (eb.tag == .k_subset and eb.b > 0 and ea.tag == .subset)) return false;
-        if (!ea.deep) try self.ensure(.deep, a);
-        if (!eb.deep) try self.ensure(.deep, b);
-        return self.core_eq(a, b);
+        return null;
     }
 
     fn eq_fail(self: *ValuePool, a: ValueId, b: ValueId) Error {
@@ -6295,7 +6371,15 @@ pub const ValuePool = struct {
         );
         if (!self.get(v).deep) try self.ensure(.deep, v);
         try self.ensure(.prep, s);
-        return self.core_contains(s, v);
+        var demands: u32 = 0;
+        while (true) : (demands += 1) {
+            assert(demands < arena_entries_max);
+            self.demand = none;
+            return self.core_contains(s, v) catch |err| {
+                try self.meet_demand(self.take_demand(err) orelse return err);
+                continue;
+            };
+        }
     }
 
     /// Starts a resumable membership check `v \in s` on `mem_stack`, returning its base index.
@@ -6316,11 +6400,29 @@ pub const ValuePool = struct {
 
     /// Advances the membership check anchored at `base`; pass `filter_ok` when resuming from a
     /// `.filter` yield (null on the initial call). On `.done` or error, restores `mem_stack` to
-    /// `base`.
+    /// `base`. A goal that needs a value made deep first is re-pushed, the value made deep
+    /// (each demand deepens one more value, so the retries are bounded) and the check resumed.
     pub fn mem_step(self: *ValuePool, base: usize, filter_ok: ?bool) Error!MemStep {
         assert(self.mem_stack.items.len >= base);
         assert((self.mem_stack.items.len - base) % 4 == 0);
         errdefer truncate_list(&self.mem_stack, base);
+        var resume_ok = filter_ok;
+        var demands: u32 = 0;
+        while (true) : (demands += 1) {
+            assert(demands < arena_entries_max);
+            self.demand = none;
+            return self.mem_run(base, resume_ok) catch |err| {
+                try self.meet_demand(self.take_demand(err) orelse return err);
+                resume_ok = null;
+                continue;
+            };
+        }
+    }
+
+    /// The membership core behind `mem_step` and `core_contains`: never re-enters `ensure`.
+    fn mem_run(self: *ValuePool, base: usize, filter_ok: ?bool) Error!MemStep {
+        assert(self.mem_stack.items.len >= base);
+        assert((self.mem_stack.items.len - base) % 4 == 0);
         if (filter_ok) |ok| {
             if (!ok and !try self.mem_backtrack(base)) {
                 truncate_list(&self.mem_stack, base);
@@ -6338,7 +6440,10 @@ pub const ValuePool = struct {
                 return .{ .filter = .{ .handle = s, .val = v, .dom = extra } };
             }
             const ok = switch (kind) {
-                .goal => try self.mem_goal(s, v),
+                .goal => self.mem_goal(s, v) catch |err| {
+                    if (self.demand != none) try self.mem_push(.goal, s, v, extra);
+                    return err;
+                },
                 .or_alt, .union_alt => true,
                 .not_mark => false,
                 .filter_pred => unreachable,
@@ -6367,7 +6472,7 @@ pub const ValuePool = struct {
         const base = self.mem_stack.items.len;
         defer truncate_list(&self.mem_stack, base);
         try self.mem_push(.goal, s0, v0, 0);
-        return switch (try self.mem_step(base, null)) {
+        return switch (try self.mem_run(base, null)) {
             .done => |yes| yes,
             .filter => self.fail(
                 "TLC cannot check membership in a lazily filtered set nested inside a" ++
@@ -6457,7 +6562,7 @@ pub const ValuePool = struct {
         }
         var k: u32 = 0;
         while (k < e.n) : (k += 1) {
-            if (try self.value_eq(self.kid(s, k), v)) return true;
+            if (try self.mem_eq(self.kid(s, k), v)) return true;
         }
         return false;
     }
@@ -7552,268 +7657,9 @@ pub const ValuePool = struct {
 
     // ---------------------------------------------------------------- printing
 
-    fn fmt_push(self: *ValuePool, kind: FmtKind, payload: u32) Error!void {
-        assert(self.consistent());
-        assert(self.fmt_stack.items.len % 2 == 0);
-        try self.fmt_stack.append(self.gpa, @backingInt(kind));
-        try self.fmt_stack.append(self.gpa, payload);
-    }
-
-    fn fmt_tok(self: *ValuePool, t: Tok) Error!void {
-        comptime assert(@typeInfo(Tok).@"enum".field_names.len == tok_text.len);
-        assert(self.consistent());
-        return self.fmt_push(.tok, @backingInt(t));
-    }
-
-    /// Appends `v` in TLC's print format. Lazy sets print in their lazy form; a derived set
-    /// (\cup, \cap, \, UNION) prints its elements when they have been enumerated already.
-    pub fn format_value(self: *ValuePool, v: ValueId, out: *std.ArrayList(u8)) Error!void {
-        assert(v != none);
-        const base = self.fmt_stack.items.len;
-        defer truncate_list(&self.fmt_stack, base);
-        try self.fmt_push(.val, v);
-        while (self.fmt_stack.items.len > base) {
-            const len = self.fmt_stack.items.len;
-            const kind: FmtKind = @fromBackingInt(@intCast(self.fmt_stack.items[len - 2]));
-            const p = self.fmt_stack.items[len - 1];
-            truncate_list(&self.fmt_stack, len - 2);
-            switch (kind) {
-                .tok => try out.appendSlice(self.gpa, tok_text[p]),
-                .field => try self.fmt_field(p, out),
-                .int => try out.print(self.gpa, "{d}", .{p}),
-                .val => try self.fmt_value_step(p, out),
-            }
-        }
-        assert(self.fmt_stack.items.len == base);
-    }
-
-    fn fmt_field(self: *ValuePool, s: StrId, out: *std.ArrayList(u8)) Error!void {
-        assert(s != intern.invalid_id);
-        const text = self.strings.get(s);
-        assert(text.len <= std.math.maxInt(u32));
-        if (is_ident(text)) return out.appendSlice(self.gpa, text);
-        try fmt_string(self.gpa, text, out);
-    }
-
-    pub fn is_ident(s: []const u8) bool {
-        assert(s.len <= std.math.maxInt(u32));
-        var alpha = false;
-        for (s) |c| {
-            if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
-            if (std.ascii.isAlphabetic(c)) alpha = true;
-        }
-        return alpha;
-    }
-
-    pub fn fmt_string(gpa: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u8)) Error!void {
-        assert(s.len <= std.math.maxInt(u32));
-        const start = out.items.len;
-        try out.append(gpa, '"');
-        for (s) |c| {
-            switch (c) {
-                '\\' => try out.appendSlice(gpa, "\\\\"),
-                '"' => try out.appendSlice(gpa, "\\\""),
-                '\n' => try out.appendSlice(gpa, "\\n"),
-                '\t' => try out.appendSlice(gpa, "\\t"),
-                '\r' => try out.appendSlice(gpa, "\\r"),
-                0x0c => try out.appendSlice(gpa, "\\f"),
-                else => try out.append(gpa, c),
-            }
-        }
-        try out.append(gpa, '"');
-        assert(out.items.len >= start + s.len + 2);
-    }
-
-    /// Pushes the kids of `x` from `start` (count of them) separated by `sep`, last first.
-    fn fmt_push_list(self: *ValuePool, x: ValueId, start: u32, count: u32, sep: Tok) Error!void {
-        assert(x != none);
-        assert(start + count <= kid_slots(self.get(x)));
-        var k: u32 = count;
-        while (k > 0) {
-            k -= 1;
-            try self.fmt_push(.val, self.kid(x, start + k));
-            if (k > 0) try self.fmt_tok(sep);
-        }
-    }
-
-    fn fmt_value_step(self: *ValuePool, v: ValueId, out: *std.ArrayList(u8)) Error!void {
-        assert(v != none);
-        assert(self.consistent());
-        const e = self.get(v);
-        const gpa = self.gpa;
-        switch (e.tag) {
-            .undef => try out.appendSlice(gpa, "<undefined>"),
-            .int_v => try out.print(gpa, "{d}", .{e.i}),
-            .bool_v => try out.appendSlice(gpa, if (e.i != 0) "TRUE" else "FALSE"),
-            .str_v => try fmt_string(gpa, self.strings.get(e.a), out),
-            .model_v => try out.appendSlice(gpa, self.strings.get(e.a)),
-            .tuple => {
-                try self.fmt_tok(.rtup);
-                try self.fmt_push_list(v, 0, e.n, .comma);
-                try self.fmt_tok(.ltup);
-            },
-            .record => try self.fmt_record(v),
-            .fcn => try self.fmt_fcn(v),
-            .lazy_fcn => try out.appendSlice(gpa, "<lazy function>"),
-            else => try self.fmt_set(v, out),
-        }
-    }
-
-    const PairFmt = struct { open: Tok, close: Tok, link: Tok, sep: Tok, key: FmtKind };
-
-    fn fmt_record(self: *ValuePool, v: ValueId) Error!void {
-        assert(v != none);
-        assert(self.get(v).tag == .record);
-        try self.fmt_pairs(v, .{
-            .open = .lbrack,
-            .close = .rbrack,
-            .link = .maps,
-            .sep = .comma,
-            .key = .field,
-        });
-    }
-
-    /// Queues the `key link value` pairs of `v` (kids `0..n` keys, `n..2n` values) in
-    /// reverse between the `open`/`close` tokens, separated by `sep`.
-    fn fmt_pairs(self: *ValuePool, v: ValueId, shape: PairFmt) Error!void {
-        assert(v != none);
-        const e = self.get(v);
-        assert(e.tag == .record or e.tag == .fcn or e.tag == .rec_set);
-        try self.fmt_tok(shape.close);
-        var k: u32 = e.n;
-        while (k > 0) {
-            k -= 1;
-            try self.fmt_push(.val, self.kid(v, e.n + k));
-            try self.fmt_tok(shape.link);
-            try self.fmt_push(shape.key, self.kid(v, k));
-            if (k > 0) try self.fmt_tok(shape.sep);
-        }
-        try self.fmt_tok(shape.open);
-    }
-
-    fn fmt_fcn(self: *ValuePool, v: ValueId) Error!void {
-        assert(v != none);
-        assert(self.get(v).tag == .fcn);
-        try self.fmt_pairs(v, .{
-            .open = .lparen,
-            .close = .rparen,
-            .link = .colon_gt,
-            .sep = .atat,
-            .key = .val,
-        });
-    }
-
-    fn fmt_set(self: *ValuePool, v: ValueId, out: *std.ArrayList(u8)) Error!void {
-        assert(v != none);
-        const e = self.get(v);
-        assert(is_set_tag(e.tag));
-        const gpa = self.gpa;
-        switch (e.tag) {
-            .set_enum => try self.fmt_enum(v),
-            .interval => try out.print(gpa, "{d}..{d}", .{ e.i, self.interval_hi(v) }),
-            .subset => {
-                try self.fmt_push(.val, e.a);
-                try self.fmt_tok(.subset_kw);
-            },
-            .fcn_set => {
-                if (self.known_size(e.a) == 0) return out.appendSlice(gpa, "{<<>>}");
-                if (self.known_size(v) == 0) return out.appendSlice(gpa, "{}");
-                try self.fmt_tok(.rbrack);
-                try self.fmt_push(.val, e.b);
-                try self.fmt_tok(.arrow);
-                try self.fmt_push(.val, e.a);
-                try self.fmt_tok(.lbrack);
-            },
-            .rec_set => {
-                if (self.known_size(v) == 0) return out.appendSlice(gpa, "{}");
-                try self.fmt_rec_set(v);
-            },
-            .cross => {
-                if (self.known_size(v) == 0) return out.appendSlice(gpa, "{}");
-                try self.fmt_tok(.rparen);
-                try self.fmt_push_list(v, 0, e.n, .times);
-                try self.fmt_tok(.lparen);
-            },
-            .seq_set => {
-                try self.fmt_tok(.rparen);
-                try self.fmt_push(.val, e.a);
-                try self.fmt_tok(.seq_kw);
-            },
-            .k_subset => try self.fmt_k_subset(v, out),
-            .inf_nat => try out.appendSlice(gpa, "Nat"),
-            .inf_int => try out.appendSlice(gpa, "Int"),
-            .inf_real => try out.appendSlice(gpa, "Real"),
-            .inf_string => try out.appendSlice(gpa, "STRING"),
-            .any_set => try out.appendSlice(gpa, "Any"),
-            else => try self.fmt_derived(v),
-        }
-    }
-
-    fn fmt_enum(self: *ValuePool, v: ValueId) Error!void {
-        assert(v != none);
-        const e = self.get(v);
-        assert(e.tag == .set_enum);
-        const target = if (e.b != 0 and self.cached_enum(v) != none) self.cached_enum(v) else v;
-        try self.fmt_tok(.rbrace);
-        try self.fmt_push_list(target, 0, self.get(target).n, .comma);
-        try self.fmt_tok(.lbrace);
-    }
-
-    fn fmt_rec_set(self: *ValuePool, v: ValueId) Error!void {
-        assert(v != none);
-        assert(self.get(v).tag == .rec_set);
-        try self.fmt_pairs(v, .{
-            .open = .lbrack,
-            .close = .rbrack,
-            .link = .colon,
-            .sep = .comma,
-            .key = .field,
-        });
-    }
-
-    fn fmt_k_subset(self: *ValuePool, v: ValueId, out: *std.ArrayList(u8)) Error!void {
-        assert(v != none);
-        const e = self.get(v);
-        assert(e.tag == .k_subset);
-        if (e.b == 0) return out.appendSlice(self.gpa, "{{}}");
-        if (self.known_size(v) == 0) return out.appendSlice(self.gpa, "{}");
-        try self.fmt_tok(.rbrace);
-        try self.fmt_push(.int, e.b);
-        try self.fmt_tok(.ksubset_mid);
-        try self.fmt_push(.val, e.a);
-        try self.fmt_tok(.ksubset_kw);
-    }
-
-    fn fmt_derived(self: *ValuePool, v: ValueId) Error!void {
-        assert(v != none);
-        const e = self.get(v);
-        assert(is_derived(e.tag));
-        const c = self.cached_enum(v);
-        if (c != none) return self.fmt_enum(c);
-        switch (e.tag) {
-            .cup, .cap, .diff => {
-                const t: Tok = switch (e.tag) {
-                    .cup => .cup_kw,
-                    .cap => .cap_kw,
-                    else => .diff_kw,
-                };
-                try self.fmt_push(.val, e.b);
-                try self.fmt_tok(t);
-                try self.fmt_push(.val, e.a);
-            },
-            .union_set => {
-                try self.fmt_tok(.rbrace);
-                try self.fmt_push_list(v, 0, e.n, .comma);
-                try self.fmt_tok(.lbrace);
-                try self.fmt_tok(.union_kw);
-            },
-            else => {
-                try self.fmt_tok(.rbrace);
-                try self.fmt_push(.val, e.a);
-                try self.fmt_tok(.filter_kw);
-            },
-        }
-    }
+    pub const format_value = value_fmt.format_value;
+    pub const is_ident = value_fmt.is_ident;
+    pub const fmt_string = value_fmt.fmt_string;
 
     // ---------------------------------------------------------------- promotion
 
@@ -7821,6 +7667,7 @@ pub const ValuePool = struct {
     /// structurally equal permanent values. Derived lazy sets are stored as their enumeration.
     /// Lazy functions and filtered sets cannot be stored.
     pub fn promote(self: *ValuePool, v: ValueId) Error!ValueId {
+        assert(v != none);
         return self.promote_impl(v, false);
     }
 
@@ -7828,6 +7675,7 @@ pub const ValuePool = struct {
     /// (used only for persistent evaluator environments whose `lazy_fns` are frozen; never for
     /// state rows or fingerprints).
     pub fn promote_keep_lazy(self: *ValuePool, v: ValueId) Error!ValueId {
+        assert(v != none);
         return self.promote_impl(v, true);
     }
 

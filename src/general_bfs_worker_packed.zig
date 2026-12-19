@@ -1,0 +1,579 @@
+//! Worker packed expansion, seen caches and packed batch processing.
+const std = @import("std");
+const assert = std.debug.assert;
+const value = @import("value.zig");
+const eval = @import("eval.zig");
+const intern = @import("intern.zig");
+const general_ir = @import("general_ir.zig");
+const packed_row = @import("packed_row.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
+const frontier_mod = @import("general_bfs_frontier.zig");
+const dispatch_mod = @import("general_bfs_dispatch.zig");
+const Pred = eval.Pred;
+const invalid = intern.invalid_id;
+const no_parent = fpset_mod.no_parent;
+const tag_byte = fpset_mod.tag_byte;
+const match_tag_any_level = fpset_mod.match_tag_any_level;
+const load_ctrl = fpset_mod.load_ctrl;
+const AtomicLevelSet = frontier_mod.AtomicLevelSet;
+const materialize_row_buf = dispatch_mod.materialize_row_buf;
+const PackedFpKey = dispatch_mod.PackedFpKey;
+
+const gb_checker = @import("general_bfs_checker.zig");
+const gb_common = @import("general_bfs_common.zig");
+const general_bfs = @import("general_bfs.zig");
+const gb_shared_eval = @import("general_bfs_shared_eval.zig");
+const gb_worker = @import("general_bfs_worker.zig");
+const Checker = gb_checker.Checker;
+const maybe_reset_packed_scratch_env = gb_common.maybe_reset_packed_scratch_env;
+const BfsError = general_bfs.BfsError;
+const FpSet128 = general_bfs.FpSet128;
+const SharedEval = gb_shared_eval.SharedEval;
+const GeneralWorker = gb_worker.GeneralWorker;
+
+const WorkerInternCtx = GeneralWorker.WorkerInternCtx;
+const intern_leaf_worker_cb = GeneralWorker.intern_leaf_worker_cb;
+const seen_cache_len = GeneralWorker.seen_cache_len;
+const PackedBatchItem = GeneralWorker.PackedBatchItem;
+
+pub fn eval_compiled_pred_packed(
+    self: *GeneralWorker,
+    p: Pred,
+    cp: ?general_ir.CompiledPred,
+    packed_entry: u32,
+    pctx: *general_ir.PackedExecCtx,
+) value.Error!bool {
+    return SharedEval.eval_pred_packed_with(
+        self,
+        p,
+        cp,
+        packed_entry,
+        pctx,
+        &self.mat_cur_buf,
+        &self.mat_nxt_buf,
+    );
+}
+
+pub fn any_false_packed(
+    self: *GeneralWorker,
+    preds: []const Pred,
+    compiled: []const general_ir.CompiledPred,
+    packed_entries: []const u32,
+    pred_slot_masks: []const packed_row.SlotMask,
+    pctx: *general_ir.PackedExecCtx,
+    s_slots: ?[]const packed_row.LeafId,
+    ck: ?*const Checker,
+    changed_mask: u64,
+    dirty_mask: packed_row.SlotMask,
+) value.Error!bool {
+    const rc = if (ck) |c| &c.leaf_range_cache else null;
+    const pc = if (ck) |c| &c.leaf_pred_cache else null;
+    return (try SharedEval.first_false_packed_idx(
+        self,
+        preds,
+        compiled,
+        packed_entries,
+        pred_slot_masks,
+        pctx,
+        s_slots,
+        rc,
+        pc,
+        changed_mask,
+        dirty_mask,
+    )) != null;
+}
+
+pub fn expand_actions_packed(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    cur_slots: []const packed_row.LeafId,
+) value.Error!bool {
+    assert(ck.packed_active);
+    assert(cur_slots.len == ck.packed_schema.total_slots);
+    const env = self.env;
+    const cm = &env.compiled;
+    var ictx: WorkerInternCtx = .{ .w = self, .leaves = &ck.packed_leaves };
+    const interner: packed_row.LeafInterner = .{
+        .ctx = @ptrCast(&ictx),
+        .leaves = &ck.packed_leaves,
+        .intern_fn = intern_leaf_worker_cb,
+    };
+    var pctx = ck.make_pred_pctx(cur_slots, null, &self.leaf_buf, &self.op_cache);
+    pctx.interner = interner;
+    pctx.out_packed_rows = &self.packed_rows;
+    pctx.out_packed_gpa = self.gpa;
+    return SharedEval.expand_actions_packed_core(self, .{
+        .ck = ck,
+        .cm = cm,
+        .sid = 0,
+        .cur_slots = cur_slots,
+        .interner = interner,
+        .pctx = &pctx,
+        .stutter_out = &self.stutter_count,
+    });
+}
+
+pub noinline fn expand_action_packed_fallback(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    ai: u32,
+    cur_slots: []const packed_row.LeafId,
+    interner: packed_row.LeafInterner,
+) value.Error!bool {
+    assert(ck.packed_active);
+    assert(ai < self.env.actions.items.len);
+    const cur_row = try materialize_row_buf(
+        &ck.packed_schema,
+        &ck.packed_leaves,
+        &self.leaf_buf,
+        &self.env.pool,
+        cur_slots,
+        &self.mat_cur_buf,
+    );
+    value.truncate_list(&self.rows, 0);
+    const acts_before = self.acts.items.len;
+    self.eval_fallbacks += 1;
+    try self.env.eval_next_one(ai, cur_row, &self.rows, &self.acts);
+    return SharedEval.pack_fb_rows_core(self, ck, 0, acts_before, interner);
+}
+
+pub fn ensure_seen_fp_cache(self: *GeneralWorker) BfsError!void {
+    assert(self.initialized);
+    assert(seen_cache_len & (seen_cache_len - 1) == 0);
+    if (self.seen_fp_cache.len != 0) return;
+    const buf = try self.gpa.alloc(value.Fp128, seen_cache_len);
+    @memset(buf, .zero);
+    self.seen_fp_cache = buf;
+}
+
+pub inline fn seen_cache_hit(self: *GeneralWorker, fp: value.Fp128) bool {
+    assert(self.initialized);
+    if (self.seen_disabled or self.seen_fp_cache.len == 0 or fp.is_zero()) return false;
+    self.seen_probes += 1;
+    const idx = @as(usize, @truncate(fp.lo)) & (seen_cache_len - 1);
+    const hit = self.seen_fp_cache[idx].eql(fp);
+    if (hit) self.seen_hits += 1;
+    if (self.seen_probes >= 2048) {
+        if (self.seen_hits * 7 < self.seen_probes) self.seen_disabled = true;
+        self.seen_probes = 0;
+        self.seen_hits = 0;
+    }
+    return hit;
+}
+
+pub inline fn seen_cache_put(self: *GeneralWorker, fp: value.Fp128) void {
+    assert(self.initialized);
+    if (self.seen_disabled or self.seen_fp_cache.len == 0 or fp.is_zero()) return;
+    const idx = @as(usize, @truncate(fp.lo)) & (seen_cache_len - 1);
+    self.seen_fp_cache[idx] = fp;
+}
+
+pub fn invalidate_seen_cache(self: *GeneralWorker) void {
+    assert(self.initialized);
+    assert(self.seen_fp_cache.len == 0 or self.seen_fp_cache.len == seen_cache_len);
+    if (self.seen_fp_cache.len > 0) @memset(self.seen_fp_cache, .zero);
+    self.seen_probes = 0;
+    self.seen_hits = 0;
+    self.seen_disabled = false;
+}
+
+pub inline fn compute_packed_succ_key(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    sid: u32,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    cur_acc: value.Fp128,
+) BfsError!PackedBatchItem {
+    const r = try SharedEval.compute_packed_delta_key(
+        self,
+        &ck.packed_schema,
+        &ck.packed_leaves,
+        &ck.packed_sym,
+        &self.leaf_buf,
+        &self.local_sym,
+        sid,
+        s_slots,
+        t_slots,
+        cur_acc,
+    );
+    return .{ .key = r.key, .cm = r.cm, .dmask = r.dmask };
+}
+
+pub fn process_one_batch_succ(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    afps: ?*FpSet128,
+    ls: *AtomicLevelSet,
+    sid: u32,
+    cur_slots: []const packed_row.LeafId,
+    item: PackedBatchItem,
+    k: usize,
+    succ_start: u32,
+    old_start: u32,
+) value.Error!bool {
+    const stride: usize = ck.packed_schema.total_slots;
+    assert(cur_slots.len == stride);
+    assert(k < self.acts.items.len);
+    const t_slots = self.packed_rows.items[k * stride ..][0..stride];
+    const ai: i32 = @intCast(self.acts.items[k]);
+    if (afps) |a| {
+        if (ck.record) {
+            return self.process_succ_packed_record_atomic(
+                ck,
+                a,
+                sid,
+                cur_slots,
+                t_slots,
+                item.key,
+                item.cm,
+                item.dmask,
+                ai,
+                @intCast(k),
+                succ_start,
+                old_start,
+            );
+        }
+        return self.process_succ_packed(
+            ck,
+            a,
+            sid,
+            cur_slots,
+            t_slots,
+            item.key,
+            item.cm,
+            item.dmask,
+            ai,
+            @intCast(k),
+            item.seen_cached,
+        );
+    }
+    return self.process_succ_packed_record(
+        ck,
+        ls,
+        sid,
+        cur_slots,
+        t_slots,
+        item.key,
+        item.cm,
+        item.dmask,
+        ai,
+        @intCast(k),
+        succ_start,
+        old_start,
+    );
+}
+
+pub fn prefetch_fp_lanes(
+    self: *const GeneralWorker,
+    pf_set: *const FpSet128,
+    count: usize,
+) void {
+    assert(count <= self.packed_batch.len);
+    assert(pf_set.groups.len == pf_set.group_mask + 1);
+    for (self.packed_batch[0..count]) |item| {
+        if (item.seen_cached) continue;
+        const g: usize = @intCast(item.key.fp.lo & pf_set.group_mask);
+        const grp = &pf_set.groups[g];
+        const ctrl = load_ctrl(grp, .monotonic);
+        const hits = match_tag_any_level(ctrl, tag_byte(item.key.fp));
+        if (hits != 0) {
+            const lane: usize = @intCast(@ctz(hits));
+            @prefetch(&grp.fps[lane], .{ .rw = .read, .locality = 1, .cache = .data });
+        }
+    }
+}
+
+pub fn process_parent_packed_batch(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    afps: ?*FpSet128,
+    ls: *AtomicLevelSet,
+    sid: u32,
+    cur_slots: []const packed_row.LeafId,
+    cur_acc: value.Fp128,
+    succ_start: u32,
+    old_start: u32,
+) value.Error!bool {
+    assert(ck.packed_active);
+    assert(cur_slots.len == ck.packed_schema.total_slots);
+    const stride: usize = ck.packed_schema.total_slots;
+    const total = self.acts.items.len;
+    const batch_cap: usize = self.packed_batch.len;
+    const pf_set: *const FpSet128 = afps orelse &ck.fps;
+    const fast_safety = !ck.record and afps != null and ck.pure_state_constraints_only and
+        !self.had_table_full;
+    const use_seen = fast_safety and !self.seen_disabled;
+    if (use_seen and self.seen_fp_cache.len == 0) try self.ensure_seen_fp_cache();
+    var base: usize = 0;
+    while (base < total) : (base += batch_cap) {
+        const count = @min(batch_cap, total - base);
+        var n_pf: usize = 0;
+        for (0..count) |j| {
+            const t_slots = self.packed_rows.items[(base + j) * stride ..][0..stride];
+            var item = try self.compute_packed_succ_key(ck, sid, cur_slots, t_slots, cur_acc);
+            const is_dup = fast_safety and
+                (item.cm == 0 or (use_seen and self.seen_cache_hit(item.key.fp)));
+            if (is_dup) {
+                item.seen_cached = true;
+            } else if (count > 1) {
+                const g: usize = @intCast(item.key.fp.lo & pf_set.group_mask);
+                @prefetch(&pf_set.groups[g], .{ .rw = .read, .locality = 0, .cache = .data });
+                n_pf += 1;
+            }
+            self.packed_batch[j] = item;
+        }
+        if (n_pf >= 2) self.prefetch_fp_lanes(pf_set, count);
+        for (0..count) |j| {
+            const ok = try self.process_one_batch_succ(
+                ck,
+                afps,
+                ls,
+                sid,
+                cur_slots,
+                self.packed_batch[j],
+                base + j,
+                succ_start,
+                old_start,
+            );
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+pub fn process_parent_packed(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    afps: ?*FpSet128,
+    ls: *AtomicLevelSet,
+    sid: u32,
+    deadlock: bool,
+) value.Error!bool {
+    assert(ck.packed_active);
+    assert(sid < ck.count());
+    self.leaf_buf.next_parent();
+    var clean_ok = false;
+    defer {
+        self.leaf_buf.clear_ephem();
+        self.local_sym.clear_ephem();
+        self.reset_temp_stage();
+        if (clean_ok) {
+            maybe_reset_packed_scratch_env(self.env);
+        } else {
+            self.env.reset_scratch();
+        }
+    }
+    const cur_slots = ck.read_packed_row(sid, &self.cur_slots_buf);
+    value.truncate_list(&self.packed_rows, 0);
+    value.truncate_list(&self.acts, 0);
+    self.stutter_count = 0;
+    const exp_ok = self.expand_actions_packed(ck, cur_slots) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return false,
+    };
+    if (!exp_ok) return false;
+    if (self.acts.items.len + self.stutter_count == 0 and deadlock) return false;
+    const succ_start: u32 = @intCast(self.packed_succs.items.len);
+    const old_start: u32 = @intCast(self.packed_old_edges.items.len);
+    const cur_acc: value.Fp128 = if (ck.packed_sym.active) .zero else ck.state_acc(sid);
+    if (!try self.process_parent_packed_batch(
+        ck,
+        afps,
+        ls,
+        sid,
+        cur_slots,
+        cur_acc,
+        succ_start,
+        old_start,
+    )) return false;
+    const slen: u32 = @as(u32, @intCast(self.packed_succs.items.len)) - succ_start;
+    const olen: u32 = @as(u32, @intCast(self.packed_old_edges.items.len)) - old_start;
+    if (olen > 64 or slen > 64) self.had_high_deg = true;
+    try self.parents.append(self.gpa, .{
+        .sid = sid,
+        .gen_count = @as(u32, @intCast(self.acts.items.len)) + self.stutter_count +
+            self.env.cdot_extra_generated,
+        .succ_start = succ_start,
+        .succ_len = slen,
+        .old_start = old_start,
+        .old_len = olen,
+    });
+    clean_ok = true;
+    return true;
+}
+
+pub fn parent_has_old_edge(self: *const GeneralWorker, old_start: u32, old_id: u32) bool {
+    assert(old_start <= self.packed_old_edges.items.len);
+    const existing = self.packed_old_edges.items[old_start..];
+    if (existing.len > 64) return false;
+    for (existing) |oe| {
+        if (oe.to == old_id) return true;
+    }
+    return false;
+}
+
+pub fn parent_has_staged_fp(self: *const GeneralWorker, succ_start: u32, fp: value.Fp128) bool {
+    assert(succ_start <= self.packed_succs.items.len);
+    const existing = self.packed_succs.items[succ_start..];
+    if (existing.len > 64) return false;
+    for (existing) |ps| {
+        if (ps.fp.eql(fp)) return true;
+    }
+    return false;
+}
+
+pub fn stage_packed_edge_only(
+    self: *GeneralWorker,
+    ordinal: u32,
+    ai: i32,
+    succ_start: u32,
+    fp_slot: u32,
+    key: PackedFpKey,
+) BfsError!bool {
+    assert(self.initialized);
+    assert(succ_start <= self.packed_succs.items.len);
+    if (self.parent_has_staged_fp(succ_start, key.fp)) return true;
+    try self.packed_succs.append(self.gpa, .{
+        .ordinal = ordinal,
+        .ai = ai,
+        .old_id = no_parent,
+        .fp_slot = fp_slot,
+        .row_start = invalid,
+        .has_local_leaf = false,
+        .fp = key.fp,
+        .acc = key.acc,
+    });
+    return true;
+}
+
+pub inline fn finish_atomic_succ_packed(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    comptime record: bool,
+    afps: *FpSet128,
+    sid: u32,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    key: PackedFpKey,
+    cm: u64,
+    dmask: packed_row.SlotMask,
+    ai: i32,
+    ordinal: u32,
+    succ_start: u32,
+    old_start: u32,
+) value.Error!bool {
+    const res = afps.atomic_insert_level(key.fp, sid, &self.local_atomic_ins);
+    const unseen = res == .inserted or res == .table_full;
+    if (res == .table_full) self.had_table_full = true;
+    if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, unseen)) {
+        return false;
+    }
+    if (!record and res != .table_full and ck.pure_state_constraints_only) {
+        self.seen_cache_put(key.fp);
+    }
+    return switch (res) {
+        .old_level => |old_id| blk: {
+            if (record and !self.parent_has_old_edge(old_start, old_id)) {
+                try self.packed_old_edges.append(self.gpa, .{ .to = old_id, .ai = ai });
+            }
+            break :blk true;
+        },
+        .cur_level => |cl| if (!cl.need_stage)
+            (if (record)
+                self.stage_packed_edge_only(ordinal, ai, succ_start, cl.slot, key)
+            else
+                true)
+        else
+            self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, cl.slot, key),
+        .inserted => |slot| self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, slot, key),
+        .table_full => self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, no_parent, key),
+    };
+}
+
+pub fn process_succ_packed_record_atomic(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    afps: *FpSet128,
+    sid: u32,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    key: PackedFpKey,
+    cm: u64,
+    dmask: packed_row.SlotMask,
+    ai: i32,
+    ordinal: u32,
+    succ_start: u32,
+    old_start: u32,
+) value.Error!bool {
+    assert(ck.record and !ck.packed_sym.active);
+    assert(afps.ids.len == afps.capacity());
+    assert(s_slots.len == ck.packed_schema.total_slots);
+    assert(t_slots.len == s_slots.len);
+    const in_model = (try self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask)) orelse
+        return false;
+    if (!in_model) return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true);
+    return self.finish_atomic_succ_packed(
+        ck,
+        true,
+        afps,
+        sid,
+        s_slots,
+        t_slots,
+        key,
+        cm,
+        dmask,
+        ai,
+        ordinal,
+        succ_start,
+        old_start,
+    );
+}
+
+pub fn process_succ_packed_record(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    ls: *AtomicLevelSet,
+    sid: u32,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    key: PackedFpKey,
+    cm: u64,
+    dmask: packed_row.SlotMask,
+    ai: i32,
+    ordinal: u32,
+    succ_start: u32,
+    old_start: u32,
+) value.Error!bool {
+    assert(ck.record and ls.active);
+    assert(!ck.packed_sym.active);
+    assert(s_slots.len == ck.packed_schema.total_slots);
+    assert(t_slots.len == s_slots.len);
+    const in_model = (try self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask)) orelse
+        return false;
+    if (!in_model) return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true);
+    if (ck.fps.get(key.fp)) |old_id| {
+        if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, false)) {
+            return false;
+        }
+        if (!self.parent_has_old_edge(old_start, old_id)) {
+            try self.packed_old_edges.append(self.gpa, .{ .to = old_id, .ai = ai });
+        }
+        return true;
+    }
+    const lh = ls.lookup(key.fp, sid);
+    if (lh.hit) {
+        if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, false)) {
+            return false;
+        }
+        if (!lh.need_stage) {
+            return self.stage_packed_edge_only(ordinal, ai, succ_start, no_parent, key);
+        }
+        return self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, no_parent, key);
+    }
+    if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true)) return false;
+    if (!ls.insert_ok(key.fp, sid)) {
+        return self.stage_packed_edge_only(ordinal, ai, succ_start, no_parent, key);
+    }
+    return self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, no_parent, key);
+}

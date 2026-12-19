@@ -4332,7 +4332,7 @@ const Lowerer = struct {
         stack[0] = root;
         var steps: u32 = 0;
         while (sp > 0) : (steps += 1) {
-            assert(steps < 512);
+            if (steps >= 512) return false;
             sp -= 1;
             const id = stack[sp];
             switch (self.vals.items[id]) {
@@ -4342,7 +4342,7 @@ const Lowerer = struct {
                     }
                 },
                 .set_const, .set_interval => {
-                    if (!try self.extract_const_domain(id, out)) return false;
+                    if (!try self.extract_const_leaf(id, out)) return false;
                 },
                 .set_enum => |r| {
                     if (!try self.collect_enum_set_universe(r, out)) return false;
@@ -4440,7 +4440,7 @@ const Lowerer = struct {
         defer out_stack.deinit(self.gpa);
         var steps: u32 = 0;
         while (sp > 0) : (steps += 1) {
-            assert(steps < 512);
+            if (steps >= 512) return error.Unsupported;
             const top = &stack[sp - 1];
             if (top.stage == 0) {
                 switch (self.vals.items[top.id]) {
@@ -4533,7 +4533,7 @@ const Lowerer = struct {
             .set_const, .set_interval => {
                 var elems: std.ArrayList(ValueId) = .empty;
                 defer elems.deinit(self.gpa);
-                if (!try self.extract_const_domain(id, &elems)) return error.Unsupported;
+                if (!try self.extract_const_leaf(id, &elems)) return error.Unsupported;
                 for (elems.items) |kv| {
                     if (try self.find_in_sorted_keys(univ, kv)) |idx| {
                         bits_out[idx] = smt.lit_true;
@@ -5434,6 +5434,8 @@ const Lowerer = struct {
         return .pushed;
     }
 
+    /// Constant elements of `dom_id`. A `set_bin` goes through the iterative worklists of
+    /// `collect_fin_universe` and `materialize_over_universe`; every other kind is a leaf.
     fn extract_const_domain(
         self: *Lowerer,
         dom_id: SymValId,
@@ -5441,6 +5443,29 @@ const Lowerer = struct {
     ) SymError!bool {
         assert(dom_id < self.vals.items.len);
         assert(self.env.frozen);
+        if (self.vals.items[dom_id] != .set_bin) return self.extract_const_leaf(dom_id, out);
+        var univ: std.ArrayList(ValueId) = .empty;
+        defer univ.deinit(self.gpa);
+        var bits: [max_fcn_dom]smt.Lit = undefined;
+        if (!try self.materialize_set_bits(dom_id, &univ, &bits)) return false;
+        for (univ.items, 0..) |uk, i| {
+            if (bits[i] == smt.lit_true) {
+                try out.append(self.gpa, uk);
+            } else if (bits[i] != smt.lit_false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Constant elements of a non-`set_bin` domain; calls nothing that can reach back here.
+    fn extract_const_leaf(
+        self: *Lowerer,
+        dom_id: SymValId,
+        out: *std.ArrayList(ValueId),
+    ) SymError!bool {
+        assert(dom_id < self.vals.items.len);
+        assert(self.vals.items[dom_id] != .set_bin);
         switch (self.vals.items[dom_id]) {
             .set_const => |sv| return collect_small_set(self.gpa, self.env, sv, max_fcn_dom, out),
             .set_interval => |iv| {
@@ -5469,29 +5494,6 @@ const Lowerer = struct {
                 }
                 const sv = self.env.pool.mk_set(raw[0..r.len]) catch return error.EvalFailed;
                 return collect_small_set(self.gpa, self.env, sv, max_fcn_dom, out);
-            },
-            .set_bin => {
-                var raw: std.ArrayList(ValueId) = .empty;
-                defer raw.deinit(self.gpa);
-                if (!try self.collect_fin_universe(dom_id, &raw)) return false;
-                var univ: std.ArrayList(ValueId) = .empty;
-                defer univ.deinit(self.gpa);
-                if (!try self.canonicalize_universe(raw.items, &univ)) return false;
-                var bits: [max_fcn_dom]smt.Lit = undefined;
-                const ok = try self.materialize_over_universe(
-                    dom_id,
-                    univ.items,
-                    bits[0..univ.items.len],
-                );
-                if (ok != smt.lit_true) return false;
-                for (univ.items, 0..) |uk, i| {
-                    if (bits[i] == smt.lit_true) {
-                        try out.append(self.gpa, uk);
-                    } else if (bits[i] != smt.lit_false) {
-                        return false;
-                    }
-                }
-                return true;
             },
             else => return false,
         }
@@ -8498,11 +8500,8 @@ const Lowerer = struct {
                 .int_lit, .bool_lit, .str_lit => {},
                 .ident => |id| if (id.module_alias == invalid) {
                     if (id.name == vname) return true;
-                    if (bind_id != invalid) {
-                        if (self.lookup_bind(bind_id, id.name)) |lb| {
-                            if (lb.kind != .val) return true;
-                        }
-                    }
+                    const lb = if (bind_id != invalid) self.lookup_bind(bind_id, id.name) else null;
+                    if (lb != null and lb.?.kind != .val) return true;
                 },
                 .op => |o| for (self.env.node_ids(o.args)) |a| {
                     if (sp >= stack.len) return true;
