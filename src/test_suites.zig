@@ -386,12 +386,13 @@ const jit_mods = [_][]const u8{
     "gpu_jit_lower_sym",
     "gpu_jit_x64",
     "gpu_jit_a64",
+    "wasm_asm",
     "gpu_jit_tests_ops",
     "gpu_jit_tests_e2e",
     "gpu_jit_tests_x64",
     "aot",
     "aot_tests",
-};
+} ++ split_mods("gpu_jit_wasm", " _ops _rules _writes");
 
 const core_mods = parser_mods ++ eval_mods ++ bfs_mods ++ gpu_mods ++ jit_mods ++
     [_][]const u8{

@@ -629,6 +629,20 @@ pub const Model = opaque {
         return @ptrCast(sh);
     }
 
+    pub fn prepareWasmJit(self: *Model, check_deadlock: bool) Error!?pipeline.WasmJitCompiled {
+        const h = self.impl();
+        if (h.active.swap(true, .acq_rel)) return error.Busy;
+        defer h.active.store(false, .release);
+        return h.prepared.prepare_wasm_jit(h.budget.allocator(), check_deadlock);
+    }
+
+    pub fn attachWasmJit(self: *Model, slots: []const u32) Error!bool {
+        const h = self.impl();
+        if (h.active.swap(true, .acq_rel)) return error.Busy;
+        defer h.active.store(false, .release);
+        return h.prepared.attach_wasm_jit(h.budget.allocator(), slots);
+    }
+
     pub fn deinit(self: *Model) void {
         const h = self.impl();
         assert(!h.active.load(.acquire));

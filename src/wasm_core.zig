@@ -9,6 +9,10 @@ const std = @import("std");
 const assert = std.debug.assert;
 const api = @import("tiger_tla");
 
+comptime {
+    _ = @import("wasm_jit_exports.zig");
+}
+
 pub const std_options_debug_io: std.Io = .failing;
 
 const allocator = if (builtin.target.cpu.arch == .wasm32)
@@ -324,6 +328,50 @@ export fn wasm_model_free_v1(handle_u32: u32) void {
     const model: *api.Model = @ptrFromInt(@as(usize, handle_u32));
     model.deinit();
     assert(handle_u32 != 0);
+}
+
+/// Compiles a prepared model's `gpu_ir` to a dynamic WebAssembly module.
+/// Writes module byte length and export count to `out_len`/`out_n_fns`, returning the
+/// linear-memory byte pointer (owned by the model) or `0` on decline/error.
+export fn wasm_model_jit_compile_v1(
+    handle: u32,
+    check_deadlock: u32,
+    out_len: *u32,
+    out_n_fns: *u32,
+) u32 {
+    assert(api.abi_version == 1);
+    out_len.* = 0;
+    out_n_fns.* = 0;
+    if (handle == 0) return 0;
+    const model: *api.Model = @ptrFromInt(@as(usize, handle));
+    // C-ABI boundary: `0` signals decline/error; `maxInt(u32)` in `out_n_fns` marks `error.Busy`.
+    const info = (model.prepareWasmJit(check_deadlock != 0) catch |err| switch (err) {
+        error.Busy => {
+            out_n_fns.* = std.math.maxInt(u32);
+            return 0;
+        },
+        else => return 0,
+    }) orelse return 0;
+    const addr = @intFromPtr(info.bytes.ptr);
+    if (addr == 0 or addr > std.math.maxInt(u32) or info.bytes.len > std.math.maxInt(u32)) {
+        return 0;
+    }
+    out_len.* = @intCast(info.bytes.len);
+    out_n_fns.* = info.n_exports;
+    assert(out_len.* > 0);
+    assert(out_n_fns.* > 0);
+    return @intCast(addr);
+}
+
+/// Attaches instantiated dynamic WASM table slots to a prepared model (`1` = ok, `0` = fail).
+export fn wasm_model_attach_jit_v1(handle: u32, slots_ptr: u32, n_slots: u32) u32 {
+    assert(api.abi_version == 1);
+    if (handle == 0 or slots_ptr == 0 or n_slots == 0) return 0;
+    if (slots_ptr % @alignOf(u32) != 0) return 0;
+    const model: *api.Model = @ptrFromInt(@as(usize, handle));
+    const ptr: [*]const u32 = @ptrFromInt(@as(usize, slots_ptr));
+    const ok = model.attachWasmJit(ptr[0..n_slots]) catch return 0;
+    return @intFromBool(ok);
 }
 
 fn parse_session_opts(req_ptr: ?[*]const u8, req_len: usize) union(enum) {

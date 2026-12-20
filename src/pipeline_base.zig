@@ -7,8 +7,12 @@ const build_options = @import("build_options");
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const aot = @import("aot.zig");
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const rt_types = @import("gpu_jit_rt_types.zig");
+const internal = @import("internal.zig");
 const intern = @import("intern.zig");
 const live_lower = @import("pipeline_live_lower.zig");
 const liveness = @import("liveness.zig");
@@ -24,6 +28,187 @@ const EnabledMap = live_lower.EnabledMap;
 /// Native JIT accelerators require executable memory and are gated off in portable/WASM builds.
 pub const allow_jit = builtin.target.cpu.arch != .wasm32 and
     builtin.target.os.tag != .freestanding and build_options.enable_jit;
+
+pub const is_wasm_or_freestanding = builtin.target.cpu.arch == .wasm32 or
+    builtin.target.os.tag == .freestanding;
+
+pub const WasmJitCompiled = struct {
+    bytes: []const u8,
+    n_exports: u32,
+};
+
+fn alloc_pred_slots(
+    gpa: Allocator,
+    slots: []const u32,
+    start: usize,
+    count: u32,
+) OomError![]const rt_types.PredFn {
+    assert(start <= slots.len);
+    assert(count <= slots.len - start);
+    if (count == 0) return &.{};
+    const out = try gpa.alloc(rt_types.PredFn, count);
+    for (out, 0..) |*dst, i| dst.* = @ptrFromInt(@as(usize, slots[start + i]));
+    return out;
+}
+
+/// Cached dynamic WebAssembly JIT artifact for a `PreparedModel`.
+/// Zero runtime overhead on native builds; populated only via `prepare`.
+pub const WasmJitCache = struct {
+    prog: ?gpu_ir.GpuProgram = null,
+    sym: ?rt_types.JitSym = null,
+    wasm_bytes: []u8 = &.{},
+    n_exports: u32 = 0,
+    n_inv: u32 = 0,
+    has_cons: bool = false,
+    has_dom: bool = false,
+    n_impl: u32 = 0,
+    n_impl_init: u32 = 0,
+    jp: ?rt_types.JitProg = null,
+    attached: bool = false,
+    compiled_for_deadlock: bool = false,
+    tried: bool = false,
+    declined: bool = false,
+
+    pub fn deinit(self: *WasmJitCache, gpa: Allocator) void {
+        assert(!self.attached or self.jp != null);
+        assert(self.wasm_bytes.len == 0 or self.prog != null);
+        if (self.jp) |*jp| {
+            jp.deinit(gpa);
+            self.jp = null;
+        }
+        if (self.sym) |*s| {
+            s.deinit(gpa);
+            self.sym = null;
+        }
+        if (self.wasm_bytes.len > 0) {
+            gpa.free(self.wasm_bytes);
+            self.wasm_bytes = &.{};
+        }
+        if (self.prog) |*p| {
+            p.deinit(gpa);
+            self.prog = null;
+        }
+        self.* = .{};
+    }
+
+    pub fn compiled_info(self: *const WasmJitCache) ?WasmJitCompiled {
+        assert(!self.declined or self.wasm_bytes.len == 0);
+        if (self.declined or self.wasm_bytes.len == 0 or self.n_exports == 0) return null;
+        assert(self.prog != null);
+        return .{ .bytes = self.wasm_bytes, .n_exports = self.n_exports };
+    }
+
+    pub fn prepare(
+        self: *WasmJitCache,
+        gpa: Allocator,
+        env: *eval.ModelEnv,
+        check_deadlock: bool,
+    ) OomError!?WasmJitCompiled {
+        assert(env.frozen);
+        if (self.tried and self.compiled_for_deadlock == check_deadlock) {
+            return self.compiled_info();
+        }
+        if (self.tried) self.deinit(gpa);
+        self.tried = true;
+        self.compiled_for_deadlock = check_deadlock;
+        if (env.live_props.items.len > 0) {
+            self.declined = true;
+            return null;
+        }
+        var lowered = (try aot.lower_for_wasm_jit(gpa, env, check_deadlock)) orelse {
+            self.declined = true;
+            return null;
+        };
+        if (lowered.sym == null) {
+            if (lowered.prog.symmetry) |sym| {
+                lowered.sym = rt_types.JitSym.from_gpu_sym(
+                    gpa,
+                    lowered.prog.total_bits,
+                    sym,
+                ) catch |err| {
+                    lowered.deinit(gpa);
+                    switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Unsupported => {
+                            self.declined = true;
+                            return null;
+                        },
+                    }
+                };
+            }
+        }
+        const sym_ptr: ?*const rt_types.JitSym = if (lowered.sym) |*s| s else null;
+        const art = (internal.gpu_jit_wasm.compile_to_wasm(gpa, &lowered.prog, sym_ptr) catch |e| {
+            lowered.deinit(gpa);
+            return e;
+        }) orelse {
+            lowered.deinit(gpa);
+            self.declined = true;
+            return null;
+        };
+        self.prog = lowered.prog;
+        self.sym = lowered.sym;
+        self.wasm_bytes = art.bytes;
+        self.n_exports = art.n_exports;
+        self.n_inv = art.n_inv;
+        self.has_cons = art.has_cons;
+        self.has_dom = art.has_dom;
+        self.n_impl = art.n_impl;
+        self.n_impl_init = art.n_impl_init;
+        assert(self.n_exports == 1 + self.n_inv + @intFromBool(self.has_cons) +
+            @intFromBool(self.has_dom) + self.n_impl + self.n_impl_init);
+        return self.compiled_info();
+    }
+
+    pub fn attach(self: *WasmJitCache, gpa: Allocator, slots: []const u32) OomError!bool {
+        if (self.declined or self.prog == null or slots.len != self.n_exports or slots.len == 0) {
+            return false;
+        }
+        for (slots) |s| if (s == 0) return false;
+        if (self.jp) |*old_jp| {
+            assert(self.sym == null);
+            self.sym = old_jp.sym;
+            old_jp.sym = null;
+            old_jp.deinit(gpa);
+            self.jp = null;
+            self.attached = false;
+        }
+        const inv_fns = try alloc_pred_slots(gpa, slots, 1, self.n_inv);
+        errdefer if (inv_fns.len > 0) gpa.free(inv_fns);
+        var idx: usize = 1 + self.n_inv;
+        const cons_fn: ?rt_types.PredFn = if (self.has_cons) blk: {
+            const p: rt_types.PredFn = @ptrFromInt(@as(usize, slots[idx]));
+            idx += 1;
+            break :blk p;
+        } else null;
+        const dom_fn: ?rt_types.PredFn = if (self.has_dom) blk: {
+            const p: rt_types.PredFn = @ptrFromInt(@as(usize, slots[idx]));
+            idx += 1;
+            break :blk p;
+        } else null;
+        const impl_fns = try alloc_pred_slots(gpa, slots, idx, self.n_impl);
+        errdefer if (impl_fns.len > 0) gpa.free(impl_fns);
+        idx += self.n_impl;
+        const impl_init_fns = try alloc_pred_slots(gpa, slots, idx, self.n_impl_init);
+        assert(idx + self.n_impl_init == slots.len);
+        const sym_val = self.sym;
+        self.sym = null;
+        self.jp = .{
+            .prog = &self.prog.?,
+            .lanes = gpu_ir.kind_lanes(self.prog.?.word_kind),
+            .expand_fn = @ptrFromInt(@as(usize, slots[0])),
+            .inv_fns = inv_fns,
+            .cons_fn = cons_fn,
+            .dom_fn = dom_fn,
+            .impl_fns = impl_fns,
+            .impl_init_fns = impl_init_fns,
+            .sym = sym_val,
+            .is_wasm_jit = true,
+        };
+        self.attached = true;
+        return true;
+    }
+};
 
 /// A check result plus what only the compare tier can report.
 pub const Outcome = struct {

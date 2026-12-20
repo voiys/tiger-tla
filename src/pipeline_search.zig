@@ -22,6 +22,7 @@ const pipe_init_prune = @import("pipeline_init_prune.zig");
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
 const allow_jit = pipe_base.allow_jit;
+const is_wasm_or_freestanding = pipe_base.is_wasm_or_freestanding;
 const Outcome = pipe_base.Outcome;
 const OomError = pipe_base.OomError;
 const JitStep = pipe_base.JitStep;
@@ -45,11 +46,16 @@ const try_init_pruned_general = pipe_init_prune.try_init_pruned_general;
 
 pub fn search(run: Run) OomError!Outcome {
     assert(run.env.frozen);
+    return search_with_wasm_jit(run, null);
+}
+
+pub fn search_with_wasm_jit(run: Run, wasm_jit: ?*pipe_base.WasmJitCache) OomError!Outcome {
+    assert(run.env.frozen);
     assert(run.opts.record_graph ==
         (run.env.live_props.items.len > 0 or run.opts.wants_exact_graph()));
     switch (run.opts.tier_mode) {
         .force_general => return .{ .result = try general(run) },
-        .auto => return .{ .result = try search_auto(run) },
+        .auto => return .{ .result = try search_auto_wasm(run, wasm_jit) },
         .force_bitpack => return .{ .result = try search_forced_jit(run) },
         .compare_tiers => return compare(run),
     }
@@ -109,13 +115,59 @@ fn jit_step(run: *Run) OomError!JitStep {
     }
 }
 
-fn search_auto(run: Run) OomError!types.CheckResult {
+fn wasm_jit_step(run: *Run, wj: *pipe_base.WasmJitCache) OomError!JitStep {
+    assert(run.env.frozen);
+    assert(wj.attached);
+    assert(!wj.declined);
+    assert(wj.jp != null);
+    assert(wj.prog != null);
+    if (!run.assumptions_verified) {
+        if (try assumption_failure(run.gpa, run.env)) |af| return .{ .done = af };
+        run.assumptions_verified = true;
+    }
+    var jit_opts = run.opts;
+    jit_opts.tier_mode = .auto;
+    jit_opts.por = false;
+    jit_opts.workers = 1;
+    const sym_ptr = if (wj.jp.?.sym) |*s| s else null;
+    const r_opt = try aot.run_prepared_jit(
+        run.gpa,
+        run.env,
+        &wj.prog.?,
+        sym_ptr,
+        &wj.jp.?,
+        jit_opts,
+    );
+    if (r_opt) |r| {
+        var res = r;
+        res.used_jit = true;
+        return .{ .done = res };
+    }
+    return .{ .declined = "the dynamic WASM JIT module bailed" };
+}
+
+fn search_auto_wasm(run: Run, wasm_jit: ?*pipe_base.WasmJitCache) OomError!types.CheckResult {
     assert(run.opts.tier_mode == .auto);
     assert(run.env.frozen);
     if (run.opts.max_states > 0 or run.opts.cancel_flag != null) return general(run);
     if (run.opts.por) return search_auto_por(run);
     var cur = run;
     var jit_decline: ?[]const u8 = null;
+    if (comptime is_wasm_or_freestanding) {
+        if (wasm_jit) |wj| {
+            if (wj.attached and !wj.declined and wj.jp != null and wj.prog != null and
+                wj.compiled_for_deadlock == cur.opts.check_deadlock and
+                aot.options_decline(cur.opts) == null and
+                !cur.opts.record_graph and cur.env.live_props.items.len == 0 and
+                cur.stage2_out == null)
+            {
+                switch (try wasm_jit_step(&cur, wj)) {
+                    .done => |r| return r,
+                    .declined => |why| jit_decline = why,
+                }
+            }
+        }
+    }
     if (comptime allow_jit) {
         switch (try jit_step(&cur)) {
             .done => |r| return r,

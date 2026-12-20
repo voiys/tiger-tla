@@ -50,8 +50,17 @@ const Model = pipe_base.Model;
 const apply_tlc_config_with_time = pipe_base.apply_tlc_config_with_time;
 const set_tlc_config = pipe_base.set_tlc_config;
 const constant_only = pipe_base.constant_only;
+
+const cache_build_version = build_options.version;
+pub const WasmJitCompiled = pipe_base.WasmJitCompiled;
+
+/// Public capability flags for callers inspecting compile-time SDK/CLI profiles.
+pub const supports_bitpack: bool = allow_jit;
+pub const supports_threads: bool = builtin.target.cpu.arch != .wasm32 and
+    builtin.target.os.tag != .freestanding and build_options.enable_threads;
+pub const supports_jit: bool = allow_jit;
+
 const Run = pipe_lowered.Run;
-const search = pipe_search.search;
 const run_uncached_model = pipe_exec.run_uncached_model;
 const run_cached_miss = pipe_exec.run_cached_miss;
 const cfg_size_max = pipe_load.cfg_size_max;
@@ -60,14 +69,6 @@ const prepare_model_from_file = pipe_load.prepare_model_from_file;
 const parse_cfg = pipe_load.parse_cfg;
 const synthesize_enabled = pipe_load.synthesize_enabled;
 const init_env = pipe_load.init_env;
-
-const cache_build_version = build_options.version;
-
-/// Public capability flags for callers inspecting compile-time SDK/CLI profiles.
-pub const supports_bitpack: bool = allow_jit;
-pub const supports_threads: bool = builtin.target.cpu.arch != .wasm32 and
-    builtin.target.os.tag != .freestanding and build_options.enable_threads;
-pub const supports_jit: bool = allow_jit;
 
 const lower_steps_max: u32 = live_lower.lower_steps_max;
 const walk_steps_max: u32 = 1 << 24;
@@ -254,6 +255,7 @@ pub const PrepareDiag = struct {
 pub const PreparedModel = struct {
     model: *Model,
     snapshot: eval.ModelEnv.ReuseSnapshot,
+    wasm_jit: pipe_base.WasmJitCache = .{},
 
     pub fn create_from_workspace(
         gpa: Allocator,
@@ -292,9 +294,45 @@ pub const PreparedModel = struct {
         assert(self.model.env_ready);
         assert(self.model.env.frozen);
         assert(self.model.store.nodes.items.len == self.model.store.locs.items.len);
+        self.wasm_jit.deinit(gpa);
         self.snapshot.deinit(gpa);
         self.model.destroy(gpa);
         gpa.destroy(self);
+    }
+
+    pub fn prepare_wasm_jit(
+        self: *PreparedModel,
+        gpa: Allocator,
+        check_deadlock: bool,
+    ) OomError!?WasmJitCompiled {
+        assert(self.model.env_ready);
+        assert(self.model.env.frozen);
+        if (self.wasm_jit.tried and self.wasm_jit.compiled_for_deadlock == check_deadlock) {
+            return self.wasm_jit.compiled_info();
+        }
+        self.model.env.restore_reuse_snapshot(&self.snapshot);
+        set_tlc_config(&self.model.env, .{ .workers = 1, .check_deadlock = check_deadlock });
+        var keep_pool = false;
+        defer if (!keep_pool) self.model.env.restore_reuse_snapshot(&self.snapshot);
+        const out = try self.wasm_jit.prepare(gpa, &self.model.env, check_deadlock);
+        if (out != null and self.wasm_jit.prog != null and
+            self.wasm_jit.prog.?.host_regions.len > 0)
+        {
+            errdefer self.wasm_jit.deinit(gpa);
+            var new_snap = try self.model.env.capture_reuse_snapshot(gpa);
+            new_snap.ctx_rng = self.snapshot.ctx_rng;
+            new_snap.ctx_config = self.snapshot.ctx_config;
+            self.snapshot.deinit(gpa);
+            self.snapshot = new_snap;
+            keep_pool = true;
+        }
+        return out;
+    }
+
+    pub fn attach_wasm_jit(self: *PreparedModel, gpa: Allocator, slots: []const u32) OomError!bool {
+        assert(self.model.env_ready);
+        assert(self.model.env.frozen);
+        return self.wasm_jit.attach(gpa, slots);
     }
 
     pub fn check_prepared(
@@ -325,7 +363,7 @@ pub const PreparedModel = struct {
             .enabled = &self.model.enabled,
             .opts = check,
         };
-        return (try search(run)).result;
+        return (try pipe_search.search_with_wasm_jit(run, &self.wasm_jit)).result;
     }
 
     pub fn validate_trace_prepared(

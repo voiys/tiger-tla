@@ -1,0 +1,757 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
+import { loadTigerTla, TigerTla } from "./tiger-tla-core.mjs";
+
+const log = (msg) => process.stdout.write(`${msg}\n`);
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, "../..");
+const wasmPath = path.join(repoRoot, "zig-out/bin/tiger-tla-core.wasm");
+const wasmBytes = fs.readFileSync(wasmPath);
+
+const baseMod = new WebAssembly.Module(wasmBytes);
+assert.equal(WebAssembly.Module.imports(baseMod).length, 0, "wasm-core must have 0 imports");
+
+const rawInst = await WebAssembly.instantiate(baseMod, {});
+const rawExports = rawInst.exports;
+assert.ok(rawExports.__indirect_function_table instanceof WebAssembly.Table);
+const tiger = new TigerTla(rawInst);
+assert.equal(tiger.abiVersion, 1);
+
+const FORCED_GENERAL = { maxBytes: 256 * 1024 * 1024 };
+
+function readExample(relDir, tlaName, cfgName = null) {
+  const dir = path.join(repoRoot, "examples", relDir);
+  const rootName = tlaName.replace(/\.tla$/, "");
+  const source = fs.readFileSync(path.join(dir, tlaName), "utf8");
+  const config = cfgName ? fs.readFileSync(path.join(dir, cfgName), "utf8") : null;
+  const modules = [];
+  for (const entry of fs.readdirSync(dir)) {
+    if (!entry.endsWith(".tla") || entry === tlaName) continue;
+    modules.push({
+      name: entry.replace(/\.tla$/, ""),
+      source: fs.readFileSync(path.join(dir, entry), "utf8"),
+    });
+  }
+  return { root: { name: rootName, source }, modules, config };
+}
+
+function inlineSpec(name, body, config) {
+  return {
+    root: { name, source: `---- MODULE ${name} ----\n${body}\n====\n` },
+    config,
+  };
+}
+
+function finalStateBlock(traceText) {
+  if (!traceText) return null;
+  const parts = traceText.trim().split(/\n(?=State \d+:)/);
+  return parts[parts.length - 1].trim();
+}
+
+function runCheck(ws, opts = {}) {
+  const m = tiger.prepare(ws);
+  try {
+    const t0 = performance.now();
+    const res = m.check(opts);
+    return { res, ms: Math.round((performance.now() - t0) * 10) / 10 };
+  } finally {
+    m.close();
+  }
+}
+
+function assertParity(label, ws, opts = {}, expect = {}) {
+  const { res: jit, ms: jitMs } = runCheck(ws, opts);
+  const { res: gen, ms: genMs } = runCheck(ws, { ...opts, ...FORCED_GENERAL });
+  assert.equal(jit.status, gen.status, `${label}: status mismatch`);
+  assert.equal(jit.distinct, gen.distinct, `${label}: distinct mismatch`);
+  assert.equal(jit.generated, gen.generated, `${label}: generated mismatch`);
+  assert.equal(jit.init_distinct, gen.init_distinct, `${label}: init_distinct mismatch`);
+  assert.equal(jit.init_generated, gen.init_generated, `${label}: init_generated mismatch`);
+  assert.equal(jit.depth, gen.depth, `${label}: depth mismatch`);
+  assert.equal(jit.violated_name, gen.violated_name, `${label}: violated_name mismatch`);
+  assert.equal(
+    Boolean(jit.trace_text),
+    Boolean(gen.trace_text),
+    `${label}: trace presence mismatch`,
+  );
+  if (jit.trace_text && gen.trace_text) {
+    const jitStates = jit.trace_text.trim().split(/\n(?=State \d+:)/);
+    const genStates = gen.trace_text.trim().split(/\n(?=State \d+:)/);
+    assert.equal(jitStates.length, genStates.length, `${label}: trace length mismatch`);
+    assert.equal(
+      finalStateBlock(jit.trace_text),
+      finalStateBlock(gen.trace_text),
+      `${label}: final trace state mismatch`,
+    );
+  }
+  if (expect.usedBitpack !== undefined) {
+    assert.equal(
+      jit.used_bitpack,
+      expect.usedBitpack,
+      `${label}: expected used_bitpack=${expect.usedBitpack}, got ${jit.used_bitpack}`,
+    );
+  }
+  assert.equal(gen.used_bitpack, false, `${label}: forced general must not report used_bitpack`);
+  if (expect.status !== undefined) {
+    assert.equal(jit.status, expect.status, `${label}: unexpected status ${jit.status}`);
+  }
+  log(
+    `  PASS ${label}: status=${jit.status} distinct=${jit.distinct} gen=${jit.generated} ` +
+      `depth=${jit.depth} jit=${jit.used_bitpack} (${jitMs}ms vs gen ${genMs}ms)`,
+  );
+  return { jit, gen };
+}
+
+log("=== 1. Real specs from examples/ ===");
+const exampleCases = [
+  {
+    label: "TwoPhase(3)",
+    ws: readExample("tlaplus-examples/transaction_commit", "TwoPhase.tla", "TwoPhase.cfg"),
+    expect: { status: "ok" },
+  },
+  {
+    label: "Philosophers(5)",
+    ws: readExample("fast-suite/Philosophers", "Philosophers.tla", "Philosophers.cfg"),
+    opts: { checkDeadlock: false },
+    expect: { status: "ok" },
+  },
+  {
+    label: "Queue(3,4)",
+    ws: readExample("fast-suite/Queue", "Queue.tla", "Queue.cfg"),
+    opts: { checkDeadlock: false },
+    expect: { status: "ok" },
+  },
+  {
+    label: "Store",
+    ws: readExample("fast-suite/Store", "Store.tla", "Store.cfg"),
+    opts: { checkDeadlock: false },
+    expect: { status: "invariant" },
+  },
+  {
+    label: "Commit(4)",
+    ws: {
+      ...readExample("fast-suite/Commit", "Commit.tla"),
+      config: [
+        "SPECIFICATION Spec",
+        "CONSTANT Participants = {p1, p2, p3, p4}",
+        "INVARIANTS TypeOK Consistent",
+        "CHECK_DEADLOCK FALSE",
+      ].join("\n"),
+    },
+    opts: { checkDeadlock: false },
+    expect: { status: "ok" },
+  },
+  {
+    label: "GameOfLife(3)",
+    ws: {
+      ...readExample("fast-suite/GameOfLife", "GameOfLife.tla"),
+      config: "CONSTANT N = 3\nINVARIANT TypeOK\nSPECIFICATION Spec\n",
+    },
+    expect: { status: "ok" },
+  },
+  {
+    label: "DeadlockGate(5)",
+    ws: {
+      ...readExample("bench-gates", "DeadlockGate.tla"),
+      config: "CONSTANT Max = 5\nINVARIANT TypeOK\nSPECIFICATION Spec\nCHECK_DEADLOCK TRUE\n",
+    },
+    expect: { status: "deadlock" },
+  },
+  {
+    label: "MCLamportMutex(3)",
+    ws: readExample("tlaplus-examples/lamport_mutex", "MCLamportMutex.tla", "MCLamportMutex.cfg"),
+    expect: { status: "ok" },
+  },
+  {
+    label: "Pipeline36 (liveness decline)",
+    ws: readExample("fast-suite/Pipeline36", "Pipeline36.tla", "Pipeline36.cfg"),
+    expect: { usedBitpack: false },
+  },
+];
+
+let jitHits = 0;
+let declines = 0;
+for (const tc of exampleCases) {
+  const { jit } = assertParity(tc.label, tc.ws, tc.opts ?? {}, tc.expect ?? {});
+  if (jit.used_bitpack) jitHits++;
+  else declines++;
+}
+assert.ok(jitHits >= 4, `expected at least 4 example specs to hit WASM-JIT, got ${jitHits}`);
+assert.ok(declines >= 1, `expected at least 1 example spec to decline, got ${declines}`);
+
+log("\n=== 2. Edge cases: i32 overflow, div/mod, loops, seq, EXCEPT, host_eval ===");
+const edgeCases = [
+  {
+    label: "i32 add overflow",
+    ws: inlineSpec(
+      "OvAdd",
+      [
+        "EXTENDS Integers",
+        "VARIABLE x",
+        "Init == x = 2147483646",
+        "Next == x > 0 /\\ x' = x + 2",
+        "Inv == x > 0",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+  },
+  {
+    label: "i32 sub overflow",
+    ws: inlineSpec(
+      "OvSub",
+      [
+        "EXTENDS Integers",
+        "VARIABLE x",
+        "Init == x = -2147483647",
+        "Next == x < 0 /\\ x' = x - 2",
+        "Inv == x < 0",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+  },
+  {
+    label: "i32 mul overflow",
+    ws: inlineSpec(
+      "OvMul",
+      [
+        "EXTENDS Integers",
+        "VARIABLE x",
+        "Init == x = 50000",
+        "Next == x = 50000 /\\ x' = x * 50000",
+        "Inv == x > 0",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+  },
+  {
+    label: "i32 neg overflow",
+    ws: inlineSpec(
+      "OvNeg",
+      [
+        "EXTENDS Integers",
+        "VARIABLE x",
+        "Init == x = (-2147483647) - 1",
+        "Next == x < 0 /\\ x' = -x",
+        "Inv == x # 0",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+  },
+  {
+    label: "div/mod Euclidean negative dividend",
+    ws: inlineSpec(
+      "DivModNeg",
+      [
+        "EXTENDS Integers",
+        "VARIABLES a, q, r",
+        "TypeOK == a \\in -7..7 /\\ q \\in -4..4 /\\ r \\in -4..4",
+        "Init == a = -7 /\\ q = 0 /\\ r = 0",
+        "Next == a < 7 /\\ a' = a + 1 /\\ q' = a \\div 3 /\\ r' = a % 3",
+        "Inv == (q = 0 /\\ r = 0) \\/ (q = (a - 1) \\div 3 /\\ r = (a - 1) % 3)",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+    expect: { status: "ok", usedBitpack: true },
+  },
+  {
+    label: "div by zero bail",
+    ws: inlineSpec(
+      "DivZero",
+      [
+        "EXTENDS Integers",
+        "VARIABLES x, d",
+        "Init == x = 0 /\\ d \\in {0, 2}",
+        "Next == x = 0 /\\ x' = 6 \\div d /\\ UNCHANGED d",
+        "Inv == x >= 0",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+    expect: { status: "runtime_error" },
+  },
+  {
+    label: "mod negative divisor bail",
+    ws: inlineSpec(
+      "ModNegDiv",
+      [
+        "EXTENDS Integers",
+        "VARIABLES x, d",
+        "Init == x = 0 /\\ d \\in {-2, 3}",
+        "Next == x = 0 /\\ x' = 5 % d /\\ UNCHANGED d",
+        "Inv == x >= 0",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+    expect: { status: "runtime_error" },
+  },
+  {
+    label: "loops all/any/emit + empty range + inner LET + guard",
+    ws: inlineSpec(
+      "LoopsEdge",
+      [
+        "EXTENDS Integers, FiniteSets",
+        "VARIABLES s, x",
+        "TypeOK == s \\subseteq {1, 2, 3} /\\ x \\in 0..4",
+        "Init == s = {1, 3} /\\ x = 0",
+        "EmitLoop == \\E v \\in 1..4 : LET y == v + 1 IN y <= 4 /\\ x' = y /\\ UNCHANGED s",
+        "EmptyLoop == \\E v \\in 1..0 : x' = v /\\ UNCHANGED s",
+        "SetBitEmit == \\E k \\in s : x' = k /\\ s' = s \\ {k}",
+        "IdxEmit == \\E w \\in {10, 20, 30} : x' = w \\div 10 /\\ UNCHANGED s",
+        "Next == EmitLoop \\/ EmptyLoop \\/ SetBitEmit \\/ IdxEmit",
+        "AllInv == \\A a \\in 1..0 : FALSE",
+        "AnyInv == (x = 0) \\/ (\\E k \\in s : k > 0) \\/ (s = {})",
+        "NestedLet == \\A i \\in 1..3 : LET outer == i * 2 IN (\\A j \\in 1..0 : FALSE) /\\ outer = i * 2",
+        "OuterLocalEmptyLoop == LET a == x IN (\\E j \\in 1..0 : j = 99) \\/ a >= 0",
+        "Inv == TypeOK /\\ AllInv /\\ AnyInv /\\ NestedLet /\\ OuterLocalEmptyLoop",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+    expect: { status: "ok", usedBitpack: true },
+  },
+  {
+    label: "emit loop guard + local restore across iterations",
+    ws: inlineSpec(
+      "EmitRestore",
+      [
+        "EXTENDS Integers",
+        "VARIABLES a, b",
+        "Init == a = 0 /\\ b = 0",
+        "Next == \\E v \\in 1..5 :",
+        "  LET t == v * 2 IN",
+        "    /\\ v # 3",
+        "    /\\ IF v \\in {2, 4} THEN a' = t /\\ b' = a ELSE a' = a /\\ b' = t",
+        "Inv == a \\in 0..10 /\\ b \\in 0..10",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+    expect: { status: "ok", usedBitpack: true },
+  },
+  {
+    label: "bit_rules + delta_rules + fast membership pred",
+    ws: inlineSpec(
+      "RulesFast",
+      [
+        "EXTENDS Integers",
+        "VARIABLES flag, cnt",
+        "Init == flag = FALSE /\\ cnt = 0",
+        "Flip == flag' = ~flag /\\ UNCHANGED cnt",
+        "Inc == cnt < 4 /\\ cnt' = cnt + 1 /\\ UNCHANGED flag",
+        "Next == Flip \\/ Inc",
+        "MemInv == cnt \\in {0, 1, 2, 3, 4}",
+        "FlagInv == flag \\in BOOLEAN",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANTS MemInv FlagInv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+    expect: { status: "ok", usedBitpack: true },
+  },
+  {
+    label: "seq Append/Tail/Head/Len + EXCEPT",
+    ws: inlineSpec(
+      "SeqExcept",
+      [
+        "EXTENDS Naturals, Sequences",
+        "VARIABLES q, m",
+        "TypeOK == q \\in Seq(1..3) /\\ Len(q) <= 3 /\\ m \\in [1..3 -> 0..3]",
+        "Init == q = <<>> /\\ m = [i \\in 1..3 |-> 0]",
+        "Push == Len(q) < 3 /\\ q' = Append(q, Len(q) + 1) /\\ m' = [m EXCEPT ![Len(q) + 1] = IF @ < 3 THEN @ + 1 ELSE @]",
+        "Pop == q # <<>> /\\ m' = [m EXCEPT ![Head(q)] = 0] /\\ q' = Tail(q)",
+        "Next == Push \\/ Pop",
+        "Inv == TypeOK /\\ Len(q) <= 3 /\\ m[1] \\in 0..3 /\\ m[2] \\in 0..3 /\\ m[3] \\in 0..3",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+    expect: { status: "ok", usedBitpack: true },
+  },
+  {
+    label: "EXCEPT out-of-domain bail",
+    ws: inlineSpec(
+      "ExceptOod",
+      [
+        "EXTENDS Naturals",
+        "VARIABLES m, x",
+        "Init == m = [i \\in 1..2 |-> i] /\\ x = 0",
+        "Next == x = 0 /\\ x' = 1 /\\ m' = [m EXCEPT ![3] = 9]",
+        "Inv == x \\in 0..1",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+  },
+  {
+    label: "mixed host_eval fallback + invariant violation trace",
+    ws: inlineSpec(
+      "HostEvalTrace",
+      [
+        "EXTENDS Naturals",
+        "VARIABLES x, tag",
+        "Init == x = 0 /\\ tag = \"a\"",
+        "Step == x < 4 /\\ x' = x + 1 /\\ tag' = IF x = 2 THEN \"b\" ELSE tag",
+        "Next == Step",
+        "Inv == ~(x = 3 /\\ tag = \"b\")",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+    expect: { status: "invariant" },
+  },
+  {
+    label: "decline spec (unbounded string concat)",
+    ws: inlineSpec(
+      "StrDecline",
+      [
+        "EXTENDS Naturals, Sequences",
+        "VARIABLE s",
+        "Init == s = \"x\"",
+        "Next == Len(s) < 4 /\\ s' = s \\o \"y\"",
+        "Inv == Len(s) <= 4",
+      ].join("\n"),
+      "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    ),
+    opts: { checkDeadlock: false },
+    expect: { status: "ok", usedBitpack: false },
+  },
+];
+
+for (const tc of edgeCases) {
+  assertParity(tc.label, tc.ws, tc.opts ?? {}, tc.expect ?? {});
+}
+
+log("\n=== 3. Deadlock toggle on the SAME Model handle ===");
+{
+  const ws = inlineSpec(
+    "DeadlockToggle",
+    [
+      "EXTENDS Naturals",
+      "VARIABLE x",
+      "TypeOK == x \\in 0..3",
+      "Init == x = 0",
+      "Next == x < 3 /\\ x' = x + 1",
+      "Inv == TypeOK",
+    ].join("\n"),
+    "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+  );
+  const m = tiger.prepare(ws);
+  try {
+    const r1 = m.check({ checkDeadlock: true });
+    assert.equal(r1.status, "deadlock");
+    assert.equal(r1.distinct, 4);
+
+    const r2 = m.check({ checkDeadlock: false });
+    assert.equal(r2.status, "ok");
+    assert.equal(r2.distinct, 4);
+    assert.equal(r2.used_bitpack, true);
+
+    const r3 = m.check({ checkDeadlock: true });
+    assert.equal(r3.status, "deadlock");
+    assert.equal(r3.distinct, 4);
+
+    const r4 = m.check({ checkDeadlock: false });
+    assert.equal(r4.status, "ok");
+    assert.equal(r4.distinct, 4);
+    assert.equal(r4.used_bitpack, true);
+    log(
+      `  PASS deadlock toggle (true->false->true->false): ` +
+        `r1=${r1.status}(jit=${r1.used_bitpack}) ` +
+        `r2=${r2.status}(jit=${r2.used_bitpack}) ` +
+        `r3=${r3.status}(jit=${r3.used_bitpack}) ` +
+        `r4=${r4.status}(jit=${r4.used_bitpack})`,
+    );
+  } finally {
+    m.close();
+  }
+}
+
+log("\n=== 4. CSP / WebAssembly.Module throw fallback ===");
+{
+  const ws = readExample("fast-suite/Philosophers", "Philosophers.tla", "Philosophers.cfg");
+  const expected = runCheck(ws, { checkDeadlock: false }).res;
+  const origModule = WebAssembly.Module;
+  WebAssembly.Module = class {
+    constructor() {
+      throw new Error("CSP blocked dynamic WebAssembly compilation");
+    }
+  };
+  let fallback;
+  try {
+    fallback = runCheck(ws, { checkDeadlock: false }).res;
+  } finally {
+    WebAssembly.Module = origModule;
+  }
+  assert.equal(fallback.used_bitpack, false, "CSP fallback must not report used_bitpack");
+  assert.equal(fallback.status, expected.status);
+  assert.equal(fallback.distinct, expected.distinct);
+  assert.equal(fallback.generated, expected.generated);
+  assert.equal(fallback.depth, expected.depth);
+  log(`  PASS CSP fallback: status=${fallback.status} distinct=${fallback.distinct} jit=false`);
+}
+
+log("\n=== 5. Table slot reuse leak test (50 prepare -> check -> close cycles) ===");
+{
+  const ws = inlineSpec(
+    "SlotReuse",
+    [
+      "EXTENDS Naturals",
+      "VARIABLE x",
+      "TypeOK == x \\in 0..10",
+      "Init == x = 0",
+      "Next == x < 10 /\\ x' = x + 1",
+      "Inv == TypeOK",
+    ].join("\n"),
+    "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+  );
+  let afterFirst = 0;
+  let afterLast = 0;
+  let jitCount = 0;
+  for (let i = 0; i < 50; i++) {
+    const m = tiger.prepare(ws);
+    try {
+      const r = m.check({ checkDeadlock: false });
+      assert.equal(r.status, "ok");
+      assert.equal(r.distinct, 11);
+      if (r.used_bitpack) jitCount++;
+    } finally {
+      m.close();
+    }
+    const len = rawExports.__indirect_function_table.length;
+    if (i === 0) afterFirst = len;
+    afterLast = len;
+  }
+  assert.equal(jitCount, 50, `expected all 50 cycles to hit JIT, got ${jitCount}`);
+  assert.equal(
+    afterLast,
+    afterFirst,
+    `__indirect_function_table grew from ${afterFirst} to ${afterLast} over 50 cycles`,
+  );
+  log(
+    `  PASS 50 cycles: jit=${jitCount}/50, table.length afterFirst=${afterFirst} after50=${afterLast}`,
+  );
+}
+
+log("\n=== 6. One-shot tiger.check(workspace) valid + rejected JSON ===");
+{
+  const fresh = await loadTigerTla(baseMod);
+  const validWs = inlineSpec(
+    "OneShotOk",
+    [
+      "EXTENDS Naturals",
+      "VARIABLE x",
+      "TypeOK == x \\in 0..5",
+      "Init == x = 0",
+      "Next == x < 5 /\\ x' = x + 1",
+      "Inv == TypeOK",
+    ].join("\n"),
+    "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+  );
+  const okJit = fresh.check(validWs, { checkDeadlock: false });
+  const okGen = fresh.check(validWs, { checkDeadlock: false, ...FORCED_GENERAL });
+  assert.equal(okJit.status, "ok");
+  assert.equal(okJit.distinct, 6);
+  assert.equal(okJit.generated, okGen.generated);
+  assert.equal(okJit.depth, okGen.depth);
+  assert.equal(okJit.used_bitpack, true);
+  assert.equal(okGen.used_bitpack, false);
+
+  const badWs = inlineSpec(
+    "OneShotBad",
+    "VARIABLE x\nInit == x = (((((\n",
+    "INIT Init\n",
+  );
+  const badJit = fresh.check(badWs);
+  const badGen = fresh.check(badWs, FORCED_GENERAL);
+  assert.equal(badJit.status, "parse_error");
+  assert.equal(badJit.status, badGen.status);
+  assert.equal(badJit.exit_code, badGen.exit_code);
+  assert.equal(badJit.message, badGen.message);
+  log(
+    `  PASS one-shot: valid=${okJit.status}(jit=${okJit.used_bitpack}), ` +
+      `invalid=${badJit.status}(exit=${badJit.exit_code})`,
+  );
+}
+
+log("\n=== 7. Regression tests (HostInv, SymBasic, TraceSession busy/isolation, AssumeDeadlock) ===");
+{
+  // 1) HostInv: jit_host_eval must receive param_cur (not stale ctx.cur) in predicates.
+  const hostInvOkWs = inlineSpec(
+    "HostInvOk",
+    [
+      "EXTENDS Naturals",
+      "VARIABLE x",
+      "TypeOK == x \\in 0..5",
+      "ChooseX == CHOOSE y \\in 0..5 : y = x",
+      "Init == x = 0",
+      "Next == x < 5 /\\ x' = x + 1",
+      "Inv == ChooseX = x",
+    ].join("\n"),
+    "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n",
+  );
+  assertParity(
+    "HostInvOk",
+    hostInvOkWs,
+    { checkDeadlock: false },
+    { status: "ok", usedBitpack: true },
+  );
+  const hostInvWs = inlineSpec(
+    "HostInv",
+    [
+      "EXTENDS Naturals",
+      "VARIABLE x",
+      "TypeOK == x \\in 0..5",
+      "ChooseX == CHOOSE y \\in 0..5 : y = x",
+      "Init == x = 0",
+      "Next == x < 5 /\\ x' = x + 1",
+      "Inv == ChooseX < 3",
+    ].join("\n"),
+    "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n",
+  );
+  const { jit: hi } = assertParity(
+    "HostInv",
+    hostInvWs,
+    { checkDeadlock: false },
+    { status: "invariant" },
+  );
+  assert.equal(hi.violated_name, "Inv");
+
+  // 2) SymBasic: WasmJitCache.prepare must materialize prog.symmetry into JitSym.
+  const symWs = inlineSpec(
+    "SymBasic",
+    [
+      "EXTENDS Naturals, TLC",
+      "CONSTANT Procs",
+      "VARIABLE busy",
+      "Perms == Permutations(Procs)",
+      "Init == busy = [p \\in Procs |-> FALSE]",
+      "Next == \\E p \\in Procs : ~busy[p] /\\ busy' = [busy EXCEPT ![p] = TRUE]",
+      "Inv == busy \\in [Procs -> BOOLEAN]",
+    ].join("\n"),
+    [
+      "INIT Init",
+      "NEXT Next",
+      "INVARIANT Inv",
+      "CONSTANT Procs = {p1, p2, p3}",
+      "SYMMETRY Perms",
+      "CHECK_DEADLOCK FALSE",
+    ].join("\n"),
+  );
+  const { jit: symRes } = assertParity(
+    "SymBasic",
+    symWs,
+    { checkDeadlock: false },
+    { status: "ok", usedBitpack: true },
+  );
+  assert.equal(symRes.distinct, 4);
+  assert.equal(symRes.generated, 7);
+
+  // 3) TraceSession busy + cross-model table-slot isolation.
+  const wsA = inlineSpec(
+    "BusyModelA",
+    [
+      "EXTENDS Naturals",
+      "VARIABLE x",
+      "Init == x = 0",
+      "Next == x' = (x + 1) % 6",
+      "Inv == x \\in 0..5",
+    ].join("\n"),
+    "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+  );
+  const wsB = inlineSpec(
+    "BusyModelB",
+    [
+      "EXTENDS Naturals",
+      "VARIABLE y",
+      "Init == y = 0",
+      "Next == y' = (y + 1) % 21",
+      "Inv == y \\in 0..20",
+    ].join("\n"),
+    "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+  );
+  const mA = tiger.prepare(wsA);
+  let mB = null;
+  let sess = null;
+  try {
+    const rA1 = mA.check({ checkDeadlock: true });
+    assert.equal(rA1.status, "ok");
+    assert.equal(rA1.distinct, 6);
+    assert.equal(rA1.used_bitpack, true);
+
+    sess = mA.startTraceSession();
+    assert.throws(
+      () => mA.check({ checkDeadlock: false }),
+      (err) => err && err.code === -4,
+      "busy model check with toggled checkDeadlock must throw RC_BUSY (-4)",
+    );
+    sess.close();
+    sess = null;
+
+    mB = tiger.prepare(wsB);
+    const rB = mB.check({ checkDeadlock: true });
+    assert.equal(rB.status, "ok");
+    assert.equal(rB.distinct, 21);
+    assert.equal(rB.used_bitpack, true);
+
+    const rA2 = mA.check({ checkDeadlock: true });
+    assert.equal(rA2.status, "ok");
+    assert.equal(rA2.distinct, 6);
+    assert.equal(rA2.used_bitpack, true);
+    log("  PASS TraceSession busy + cross-model table-slot isolation: mA.distinct=6, mB.distinct=21");
+  } finally {
+    if (sess) sess.close();
+    if (mB) mB.close();
+    mA.close();
+  }
+
+  // 4) AssumeDeadlock: ASSUME TLCGet("config").deadlock must match general across toggles.
+  const assumeWs = inlineSpec(
+    "AssumeDeadlock",
+    [
+      "EXTENDS Naturals, TLC",
+      "VARIABLE x",
+      "ASSUME TLCGet(\"config\").deadlock = TRUE",
+      "Init == x = 0",
+      "Next == x' = (x + 1) % 3",
+      "Inv == x \\in 0..2",
+    ].join("\n"),
+    "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+  );
+  assertParity(
+    "AssumeDeadlock(false)",
+    assumeWs,
+    { checkDeadlock: false },
+    { status: "assumption", usedBitpack: false },
+  );
+  assertParity(
+    "AssumeDeadlock(true)",
+    assumeWs,
+    { checkDeadlock: true },
+    { status: "ok", usedBitpack: true },
+  );
+  const mAssume = tiger.prepare(assumeWs);
+  try {
+    const t1 = mAssume.check({ checkDeadlock: true });
+    assert.equal(t1.status, "ok");
+    assert.equal(t1.used_bitpack, true);
+    const f1 = mAssume.check({ checkDeadlock: false });
+    assert.equal(f1.status, "assumption");
+    assert.equal(f1.used_bitpack, false);
+    const t2 = mAssume.check({ checkDeadlock: true });
+    assert.equal(t2.status, "ok");
+    assert.equal(t2.used_bitpack, true);
+    log("  PASS AssumeDeadlock same-handle toggle (true->false->true)");
+  } finally {
+    mAssume.close();
+  }
+}
+
+log("\nALL wasm_jit_test.mjs CHECKS PASSED!");

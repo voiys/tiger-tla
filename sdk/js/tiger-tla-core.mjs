@@ -69,6 +69,51 @@ function readAndFreeDesc(exports, descPtr) {
   }
 }
 
+const JIT_ENV_NAMES = [
+  "jit_emit_cand_1",
+  "jit_emit_cand_2",
+  "jit_emit_cand_4",
+  "jit_emit_cand_8",
+  "jit_emit_cand_fast_1",
+  "jit_emit_cand_fast_2",
+  "jit_emit_cand_fast_4",
+  "jit_emit_cand_fast_8",
+  "jit_int_in_slice",
+  "jit_lut_lookup",
+  "jit_int_div_floor",
+  "jit_int_mod",
+  "jit_patch_bit_set_dyn",
+  "jit_seq_index",
+  "jit_fcn_index",
+  "jit_seq_tail",
+  "jit_seq_copy",
+  "jit_seq_append",
+  "jit_except_update",
+  "jit_host_eval",
+];
+
+function buildJitEnv(exports) {
+  if (
+    typeof exports.wasm_model_jit_compile_v1 !== "function" ||
+    typeof exports.wasm_model_attach_jit_v1 !== "function" ||
+    !(exports.__indirect_function_table instanceof WebAssembly.Table)
+  ) {
+    return null;
+  }
+  const env = { memory: exports.memory };
+  for (const name of JIT_ENV_NAMES) {
+    if (typeof exports[name] !== "function") return null;
+    env[name] = exports[name];
+  }
+  return env;
+}
+
+function canUseJit(opts = {}) {
+  const maxBytes = opts.maxBytes ?? opts.max_bytes ?? 0;
+  const maxStates = opts.maxStates ?? opts.max_states ?? 0;
+  return !maxBytes && !maxStates;
+}
+
 function normalizeCheckOpts(opts = {}) {
   return {
     check_deadlock: opts.checkDeadlock ?? opts.check_deadlock ?? true,
@@ -171,10 +216,15 @@ export class TraceSession {
 export class Model {
   #exports;
   #handle;
+  #tla;
+  #jitSlots = null;
+  #jitInst = null;
+  #jitDoneFor = undefined;
 
-  constructor(exports, handle) {
+  constructor(exports, handle, tla = null) {
     this.#exports = exports;
     this.#handle = handle;
+    this.#tla = tla;
   }
 
   get closed() {
@@ -207,8 +257,76 @@ export class Model {
     }
   }
 
+  #releaseJitSlots() {
+    if (this.#jitSlots && this.#tla) {
+      this.#tla._releaseSlots(this.#jitSlots);
+    }
+    this.#jitSlots = null;
+    this.#jitInst = null;
+  }
+
+  #ensureJit(checkDeadlock) {
+    const want = Boolean(checkDeadlock);
+    if (!this.#tla?._jitEnv || this.#jitDoneFor === want) return;
+    const exports = this.#exports;
+    const outPtr = exports.wasm_alloc(8);
+    if (outPtr === 0) return;
+    let bytes;
+    let nFns;
+    try {
+      const ptr =
+        exports.wasm_model_jit_compile_v1(this.#handle, want ? 1 : 0, outPtr, outPtr + 4) >>> 0;
+      const view = new Uint32Array(exports.memory.buffer, outPtr, 2);
+      const len = view[0] >>> 0;
+      nFns = view[1] >>> 0;
+      if (ptr === 0 && nFns === 0xffffffff) return;
+      if (this.#jitSlots !== null) this.#releaseJitSlots();
+      if (ptr === 0 || len === 0 || nFns === 0) {
+        this.#jitDoneFor = want;
+        return;
+      }
+      bytes = new Uint8Array(exports.memory.buffer, ptr, len).slice();
+    } finally {
+      exports.wasm_free(outPtr, 8);
+    }
+    try {
+      const mod = new WebAssembly.Module(bytes);
+      const inst = new WebAssembly.Instance(mod, { env: this.#tla._jitEnv });
+      const slots = this.#tla._allocSlots(nFns);
+      let attached = false;
+      try {
+        const table = exports.__indirect_function_table;
+        for (let i = 0; i < nFns; i++) {
+          table.set(slots[i], inst.exports[`f${i}`]);
+        }
+        const buf = exports.wasm_alloc(nFns * 4);
+        if (buf === 0) return;
+        try {
+          new Uint32Array(exports.memory.buffer, buf, nFns).set(slots);
+          attached = exports.wasm_model_attach_jit_v1(this.#handle, buf, nFns) === 1;
+        } finally {
+          exports.wasm_free(buf, nFns * 4);
+        }
+      } finally {
+        if (!attached) this.#tla._releaseSlots(slots);
+      }
+      if (attached) {
+        this.#jitSlots = slots;
+        this.#jitInst = inst;
+      }
+    } catch {
+      // Dynamic WASM compilation blocked (e.g. strict CSP): fall back cleanly to interpreter.
+    }
+    this.#jitDoneFor = want;
+  }
+
   check(options = {}) {
-    return this.#run({ version: 1, op: "check", ...normalizeCheckOpts(options) }, "Model.check");
+    const norm = normalizeCheckOpts(options);
+    if (canUseJit(options)) {
+      this.#requireOpen("Model.check");
+      this.#ensureJit(norm.check_deadlock);
+    }
+    return this.#run({ version: 1, op: "check", ...norm }, "Model.check");
   }
 
   validateTrace(ndjson, options = {}) {
@@ -240,6 +358,7 @@ export class Model {
 
   close() {
     if (this.#handle !== 0) {
+      this.#releaseJitSlots();
       const handle = this.#handle;
       this.#handle = 0;
       this.#exports.wasm_model_free_v1(handle);
@@ -260,6 +379,36 @@ export class TigerTla {
       throw new TigerTlaError(RC_UNSUPPORTED, "Expected tiger-tla-core.wasm ABI v1");
     }
     this.#exports = exports;
+    this._jitEnv = buildJitEnv(exports);
+    this._freeSlots = [];
+  }
+
+  _allocSlots(count) {
+    const table = this.#exports.__indirect_function_table;
+    const slots = [];
+    while (slots.length < count && this._freeSlots.length > 0) {
+      slots.push(this._freeSlots.pop());
+    }
+    const rem = count - slots.length;
+    if (rem > 0) {
+      let base;
+      try {
+        base = table.grow(rem);
+      } catch (err) {
+        while (slots.length > 0) this._freeSlots.push(slots.pop());
+        throw err;
+      }
+      for (let i = 0; i < rem; i++) slots.push(base + i);
+    }
+    return slots;
+  }
+
+  _releaseSlots(slots) {
+    const table = this.#exports.__indirect_function_table;
+    for (const slot of slots) {
+      table.set(slot, null);
+      this._freeSlots.push(slot);
+    }
   }
 
   get abiVersion() {
@@ -285,6 +434,16 @@ export class TigerTla {
   }
 
   check(workspace, options = {}) {
+    if (this._jitEnv && canUseJit(options)) {
+      const prep = this.tryPrepare(workspace);
+      if (prep.ok) {
+        try {
+          return prep.model.check(options);
+        } finally {
+          prep.model.close();
+        }
+      }
+    }
     return this.#runOneShot(
       { version: 1, op: "check", ...normalizeWorkspace(workspace), ...normalizeCheckOpts(options) },
       "TigerTla.check",
@@ -319,7 +478,7 @@ export class TigerTla {
       const rc = this.#exports.wasm_prepare_v1(req.ptr, req.len, handlePtr, descPtr);
       if (rc === RC_OK) {
         const handle = new Uint32Array(this.#exports.memory.buffer, handlePtr, 1)[0];
-        return { ok: true, model: new Model(this.#exports, handle) };
+        return { ok: true, model: new Model(this.#exports, handle, this) };
       }
       if (rc === RC_REJECTED) {
         return { ok: false, diagnostic: readAndFreeDesc(this.#exports, descPtr) };

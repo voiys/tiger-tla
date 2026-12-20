@@ -424,6 +424,7 @@ pub fn restore_reuse_snapshot(self: *ModelEnv, snap: *const ReuseSnapshot) void 
     value.truncate_list(&self.goals, 0);
     value.truncate_list(&self.scratch_list, 0);
     self.ctx.reset_for_reuse(snap.ctx_rng, snap.ctx_config);
+    self.assumptions_checked = false;
     self.reads_cur = 0;
     self.reads_nxt = 0;
     self.impure_calls = 0;

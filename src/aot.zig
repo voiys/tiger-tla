@@ -1,15 +1,6 @@
-//! Native-JIT parallel BFS runtime: the frontier, visited-table, and worker-pool engine.
-//!
-//! `try_run_jit` lowers a spec through `gpu_ir.lower_env`, compiles the transition relation,
-//! invariants, and visited-set insert to native machine code (`gpu_jit_a64` / `gpu_jit_x64`),
-//! and drives it with a multi-threaded level-synchronous BFS. This module owns the C-ABI
-//! structs shared with that code (`Shared`, `Worker`), the status and violation codes, the
-//! mmap-backed open-addressing table with streaming rehash growth, and the persistent worker
-//! pool. Every run starts from an empty visited set and frontier.
-//!
-//! Anything the JIT cannot reproduce exactly (unsupported constructs or options, liveness,
-//! a bail of the compiled code, or any violation, whose TLC-exact trace the default engine
-//! renders) declines with a reason, and the caller runs the default engine from scratch.
+//! Native-JIT parallel BFS runtime: frontier, visited table, and worker pool (`Shared`/`Worker`).
+//! Lowers via `gpu_ir.lower_env`, compiles to native/WASM code, and runs level-synchronous BFS;
+//! declines cleanly with a reason when unsupported or when a violation needs a TLC-exact trace.
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
@@ -20,10 +11,108 @@ const gpu_jit_rt = @import("gpu_jit_rt.zig");
 const gpu_jit_x64 = @import("gpu_jit_x64.zig");
 const gpu_lower = @import("gpu_lower.zig");
 const host_rt = @import("gpu_host_rt.zig");
+const simulate = @import("simulate.zig");
 const SpinBarrier = @import("spin_barrier.zig").SpinBarrier;
 const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
+const is_wasm_or_freestanding = builtin.target.cpu.arch == .wasm32 or
+    builtin.target.os.tag == .freestanding;
+
+pub const LoweredWasm = struct {
+    prog: gpu_ir.GpuProgram,
+    sym: ?gpu_jit_rt.JitSym = null,
+    pub fn deinit(self: *LoweredWasm, gpa: Allocator) void {
+        if (self.sym) |*s| s.deinit(gpa);
+        self.prog.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+const LowerOutcome = union(enum) { ok: LoweredWasm, declined: []const u8 };
+fn lower_checked_jit(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    opts: types.CheckOptions,
+) Error!LowerOutcome {
+    assert(env.frozen);
+    if (jit_pre_decline(env, opts)) |why| return .{ .declined = why };
+    var diag: gpu_ir.LowerDiag = .{};
+    var ext_sym: ?gpu_jit_rt.JitSym = null;
+    defer if (ext_sym) |*s| s.deinit(gpa);
+    const prev_echo = env.ctx.echo;
+    env.ctx.echo = false;
+    defer env.ctx.echo = prev_echo;
+    const no_lower = "the spec does not lower to the bit-packed transition IR";
+    var prog = gpu_ir.lower_env(gpa, env, opts, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.GpuUnsupported => blk: {
+            if (env.symmetry == null or env.view != null) {
+                return .{ .declined = if (diag.reason.len > 0) diag.reason else no_lower };
+            }
+            diag = .{};
+            const low_sym = gpu_lower.try_lower_extended_with_sym;
+            break :blk low_sym(gpa, env, opts, &diag, &ext_sym) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.GpuUnsupported => {
+                    return .{ .declined = if (diag.reason.len > 0) diag.reason else no_lower };
+                },
+            };
+        },
+    };
+    var keep = false;
+    defer if (!keep) prog.deinit(gpa);
+    if (prog.has_liveness) return .{ .declined = "temporal properties need the default engine" };
+    if (!prog.exact_generated) {
+        return .{ .declined = "bit-packed lowering has non-exact generated state count" };
+    }
+    if (jit_budget_decline(env, &prog)) |why| return .{ .declined = why };
+    const sym_out = ext_sym;
+    ext_sym = null;
+    keep = true;
+    return .{ .ok = .{ .prog = prog, .sym = sym_out } };
+}
+
+/// Lowers `env` for dynamic WASM JIT compilation; returns `null` on ASSUME failure or decline.
+pub fn lower_for_wasm_jit(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    check_deadlock: bool,
+) Error!?LoweredWasm {
+    assert(env.frozen);
+    const opts: types.CheckOptions = .{ .workers = 1, .check_deadlock = check_deadlock };
+    if (!env.assumptions_checked) {
+        if (try simulate.check_assumptions_failure(gpa, env)) |af_in| {
+            var af = af_in;
+            af.deinit(gpa);
+            return null;
+        }
+        env.assumptions_checked = false;
+    }
+    return switch (try lower_checked_jit(gpa, env, opts)) {
+        .ok => |lw| lw,
+        .declined => null,
+    };
+}
+
+/// Runs a pre-lowered program with an attached `JitProg`; returns `null` if the JIT bails.
+pub fn run_prepared_jit(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    prog: *const gpu_ir.GpuProgram,
+    sym: ?*const gpu_jit_rt.JitSym,
+    jp: *const gpu_jit_rt.JitProg,
+    opts: types.CheckOptions,
+) Error!?types.CheckResult {
+    _ = sym;
+    assert(env.frozen);
+    assert(jp.prog == prog);
+    const lib = jp.make_library();
+    return switch (try run_jit_program(gpa, env, &lib, prog, opts, jp)) {
+        .checked => |r| r,
+        .declined => null,
+    };
+}
 
 pub const workers_max: u32 = 256;
 
@@ -45,37 +134,11 @@ pub const viol_invariant: u32 = 1;
 pub const viol_deadlock: u32 = 2;
 pub const viol_implied: u32 = 6;
 
-pub const Outcome = union(enum) {
-    checked: types.CheckResult,
-    declined: []const u8,
-};
+pub const Outcome = union(enum) { checked: types.CheckResult, declined: []const u8 };
 
 pub const Error = error{OutOfMemory};
 
-fn lower_for_jit(
-    gpa: Allocator,
-    env: *eval.ModelEnv,
-    opts: types.CheckOptions,
-    diag: *gpu_ir.LowerDiag,
-    ext_sym: *?gpu_jit_rt.JitSym,
-) gpu_ir.LowerError!gpu_ir.GpuProgram {
-    assert(env.frozen);
-    assert(ext_sym.* == null);
-    if (gpu_ir.lower_env(gpa, env, opts, diag)) |prog| {
-        return prog;
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.GpuUnsupported => {
-            if (env.symmetry == null or env.view != null) return error.GpuUnsupported;
-            diag.* = .{};
-            return gpu_lower.try_lower_extended_with_sym(gpa, env, opts, diag, ext_sym);
-        },
-    }
-}
-
-/// Default-mode sub-10ms native JIT auto-tier over `gpu_ir.GpuProgram` (x86_64 & aarch64).
-/// Returns `.declined` with a static reason on decline, violation, or bail so the caller falls
-/// back cleanly to `bitpack` / `general_bfs` while preserving loud diagnostics for `--perf-report`.
+/// Default-mode JIT auto-tier over `gpu_ir.GpuProgram`; declines on bail/violation/unsupported.
 pub fn try_run_jit(
     gpa: Allocator,
     env: *eval.ModelEnv,
@@ -87,103 +150,72 @@ pub fn try_run_jit(
     }
     assert(env.frozen);
     assert(opts.workers >= 1);
-    if (jit_pre_decline(env, opts)) |why| return .{ .declined = why };
-    var diag: gpu_ir.LowerDiag = .{};
-    var ext_sym: ?gpu_jit_rt.JitSym = null;
-    defer if (ext_sym) |*s| s.deinit(gpa);
-    const prev_echo = env.ctx.echo;
-    env.ctx.echo = false;
-    defer env.ctx.echo = prev_echo;
-    var prog = lower_for_jit(gpa, env, opts, &diag, &ext_sym) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.GpuUnsupported => return .{ .declined = if (diag.reason.len > 0)
-            diag.reason
-        else
-            "the spec does not lower to the bit-packed transition IR" },
+    var lw = switch (try lower_checked_jit(gpa, env, opts)) {
+        .ok => |x| x,
+        .declined => |why| return .{ .declined = why },
     };
-    defer prog.deinit(gpa);
-    if (prog.has_liveness) return .{ .declined = "temporal properties need the default engine" };
-    if (!prog.exact_generated) {
-        return .{ .declined = "bit-packed lowering has non-exact generated state count" };
-    }
-    if (jit_budget_decline(env, &prog)) |why| return .{ .declined = why };
+    defer lw.prog.deinit(gpa);
+    defer if (lw.sym) |*s| s.deinit(gpa);
     const Jit = if (gpu_jit_a64.supported) gpu_jit_a64 else gpu_jit_x64;
-    if (Jit.program_decline_reason(&prog)) |why| return .{ .declined = why };
-    const sym_ref: ?*const gpu_jit_rt.JitSym = if (ext_sym) |*s| s else null;
-    var jp = Jit.compile_with_sym(gpa, &prog, sym_ref) catch |err| switch (err) {
+    if (Jit.program_decline_reason(&lw.prog)) |why| return .{ .declined = why };
+    const sym_ref: ?*const gpu_jit_rt.JitSym = if (lw.sym) |*s| s else null;
+    var jp = Jit.compile_with_sym(gpa, &lw.prog, sym_ref) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Unsupported => return .{
-            .declined = if (comptime gpu_jit_a64.supported)
-                "aarch64 JIT: unsupported IR op or codegen limit"
-            else
-                "x86_64 JIT: unsupported IR op or codegen limit",
-        },
+        error.Unsupported => return .{ .declined = if (comptime gpu_jit_a64.supported)
+            "aarch64 JIT: unsupported IR op or codegen limit"
+        else
+            "x86_64 JIT: unsupported IR op or codegen limit" },
     };
     defer if (comptime gpu_jit_a64.supported)
         gpu_jit_a64.deinit_prog(&jp, gpa)
     else
         jp.deinit(gpa);
-    if (ext_sym) |s| {
+    if (lw.sym) |s| {
         assert(jp.sym == null);
         jp.sym = s;
-        ext_sym = null;
+        lw.sym = null;
     }
     const lib = jp.make_library();
-    return try run_jit_program(gpa, env, &lib, &prog, opts, &jp);
+    return try run_jit_program(gpa, env, &lib, &lw.prog, opts, &jp);
 }
 
 fn jit_budget_decline(env: *const eval.ModelEnv, prog: *const gpu_ir.GpuProgram) ?[]const u8 {
     assert(env.frozen);
     assert(prog.vars.len > 0);
-    if (prog.host_regions.len > 0) {
-        if (env.actions.items.len >= gpu_lower.max_host_root_actions or
+    const high_host = prog.host_regions.len > 0 and
+        (env.actions.items.len >= gpu_lower.max_host_root_actions or
             prog.host_regions.len > gpu_lower.max_host_regions or
-            prog.actions.len > 256 or prog.ops.len > 32_768)
-        {
-            return "JIT lowering budget exceeded (high-action host-runtime spec)";
-        }
-    }
-    if (prog.actions.len > gpu_lower.max_total_branches or
-        prog.ops.len > gpu_lower.max_total_ops)
-    {
+            prog.actions.len > 256 or prog.ops.len > 32_768);
+    if (high_host) return "JIT lowering budget exceeded (high-action host-runtime spec)";
+    if (prog.actions.len > gpu_lower.max_total_branches or prog.ops.len > gpu_lower.max_total_ops)
         return "JIT lowering budget exceeded (IR graph size)";
-    }
     return null;
 }
-
 fn jit_pre_decline(env: *const eval.ModelEnv, opts: types.CheckOptions) ?[]const u8 {
     assert(env.frozen);
     assert(opts.workers >= 1);
     if (opts.record_graph) return "state-graph recording needs the default engine";
-    if (opts.force_zero_fp or opts.fp_spill_threshold > 0 or opts.exact_keys) {
+    if (opts.force_zero_fp or opts.fp_spill_threshold > 0 or opts.exact_keys)
         return "exact-key, spill, or zero-fp mode needs the default engine";
-    }
     if (env.any_shadowed_ops != 0) return "shadowed standard-library operators need default engine";
-    if (options_decline(opts)) |why| return why;
-    return env_decline(env);
+    return options_decline(opts) orelse env_decline(env);
 }
-
 /// Options whose semantics the AOT tier does not reproduce.
 pub fn options_decline(opts: types.CheckOptions) ?[]const u8 {
     assert(opts.workers >= 1);
     assert(opts.dump_traces.len <= 64);
     if (opts.simulate) return "-simulate is not compiled ahead of time";
-    if (opts.dump_path != null or opts.dump_traces.len > 0 or opts.capture_graph_max > 0) {
+    if (opts.dump_path != null or opts.dump_traces.len > 0 or opts.capture_graph_max > 0)
         return "state-graph and trace dumps need the default engine";
-    }
     if (opts.load_trace_path != null) return "-loadTrace needs the default engine";
-    if (opts.por or opts.symbolic or opts.auto_symmetry or opts.prove) {
+    if (opts.por or opts.symbolic or opts.auto_symmetry or opts.prove)
         return "--por/--symbolic/--auto-symmetry/--prove need the default engine";
-    }
     if (opts.dfid_depth > 0 or opts.store_dir != null or opts.recover_dir != null or
         opts.checkpoint_dir != null or opts.checkpoint_mins > 0 or opts.checkpoint_levels > 0)
-    {
         return "-dfid/-store/-checkpoint/-recover need the default engine";
-    }
     if (opts.tier_mode != .auto) return "--tier forces a default-engine tier";
-    if (opts.continue_on_error or opts.apply_view or opts.use_cache or opts.max_set_size > 0) {
+    if (opts.continue_on_error or opts.apply_view or opts.use_cache or opts.max_set_size > 0)
         return "-continue/-view/--cache/-maxSetSize need the default engine";
-    }
     return null;
 }
 
@@ -191,27 +223,19 @@ fn env_decline(env: *const eval.ModelEnv) ?[]const u8 {
     assert(env.frozen);
     assert(env.cfg.invariants.items.len < std.math.maxInt(u32));
     const invalid = @import("intern.zig").invalid_id;
-    if (env.cfg.spec_name == invalid and env.cfg.init_name == invalid) {
+    if (env.cfg.spec_name == invalid and env.cfg.init_name == invalid)
         return "constant-only models need the default engine";
-    }
     if (env.var_count() == 0) return "a spec without variables needs the default engine";
-    if (env.live_props.items.len != 0) {
-        return "temporal properties need the default engine";
-    }
+    if (env.live_props.items.len != 0) return "temporal properties need the default engine";
     if (env.action_constraints.items.len != 0 or env.postconditions.items.len != 0 or
         env.cfg.postconditions.items.len != 0)
-    {
         return "ACTION_CONSTRAINT/POSTCONDITION need the default engine";
-    }
-    if (env.view != null) {
-        return if (env.symmetry != null)
-            "SYMMETRY + VIEW need the default engine"
-        else
-            "VIEW needs the default engine";
-    }
-    if (env.possible.items.len != 0 or env.rl_reward != null) {
+    if (env.view != null) return if (env.symmetry != null)
+        "SYMMETRY + VIEW need the default engine"
+    else
+        "VIEW needs the default engine";
+    if (env.possible.items.len != 0 or env.rl_reward != null)
         return "POSSIBLE/RL_REWARD need the default engine";
-    }
     return null;
 }
 
@@ -222,13 +246,13 @@ const SeedFn = *const fn (sh: *Shared, w: *Worker, states: [*]const u64, n: u64)
 const RehashFn = *const fn (sh: *Shared, old: [*]const u64, lo: u64, hi: u64) callconv(.c) c_int;
 
 pub const HostEvalFn = *const fn (
-    host_ctx: ?*anyopaque,
-    worker_id: u32,
-    region_id: u32,
-    cur: [*]const u64,
-    os: ?[*]u64,
-    oa: ?[*]u64,
-    out_val: ?*u64,
+    ?*anyopaque,
+    u32,
+    u32,
+    [*]const u64,
+    ?[*]u64,
+    ?[*]u64,
+    ?*u64,
 ) callconv(.c) c_int;
 
 /// The C ABI shared with the JIT runtime kernels (`gpu_jit_rt`) and the generated code.
@@ -294,10 +318,7 @@ const Stats = struct {
     outdegree: types.OutdegreeStats = .{},
 };
 
-const RunEnd = union(enum) {
-    ok,
-    declined: []const u8,
-};
+const RunEnd = union(enum) { ok, declined: []const u8 };
 
 fn run_jit_program(
     gpa: Allocator,
@@ -309,7 +330,10 @@ fn run_jit_program(
 ) Error!Outcome {
     assert(prog.init_states.len <= gpu_ir.max_init_states);
     assert(lib.lanes == gpu_ir.kind_lanes(prog.word_kind));
-    const workers = @min(@max(opts.workers, 1), workers_max);
+    const workers: u32 = if (comptime is_wasm_or_freestanding)
+        1
+    else
+        @min(@max(opts.workers, 1), workers_max);
     const deadlock = opts.check_deadlock and prog.check_deadlock;
     var hrt: ?host_rt.HostRuntime = if (prog.host_regions.len > 0)
         try host_rt.HostRuntime.init(gpa, env, prog, workers)
@@ -330,6 +354,7 @@ fn run_jit_program(
         .declined => |why| return .{ .declined = why },
     }
     const subtier: types.SubTier = if (prog.host_regions.len > 0) .jit_host_rt else .jit_pure;
+    const peak_bytes = @as(u64, eng.tab.len) * @sizeOf(u64);
     return .{ .checked = .{
         .status = .ok,
         .generated = stats.generated,
@@ -339,11 +364,7 @@ fn run_jit_program(
         .init_distinct = stats.init_distinct,
         .outdegree = stats.outdegree,
         .used_bitpack = true,
-        .perf = .{
-            .subtier = subtier,
-            .table_grows = eng.grows,
-            .peak_table_bytes = @as(u64, eng.tab.len) * @sizeOf(u64),
-        },
+        .perf = .{ .subtier = subtier, .table_grows = eng.grows, .peak_table_bytes = peak_bytes },
     } };
 }
 
@@ -371,7 +392,7 @@ pub const Engine = struct {
     pool: Pool,
     job: Job = .work,
     old_tab: []u64 = &.{},
-    rehash_cursor: std.atomic.Value(u64) = .init(0),
+    rehash_cursor: std.atomic.Value(u32) = .init(0),
     rehash_failed: std.atomic.Value(u32) = .init(0),
     grows: u32 = 0,
 
@@ -392,12 +413,12 @@ pub const Engine = struct {
             .lib = lib,
             .lanes = lib.lanes,
             .shared = undefined,
-            .tab = try table_alloc(n_slots * lib.lanes),
+            .tab = try table_alloc(gpa, n_slots * lib.lanes),
             .ws = &.{},
             .outs = &.{},
             .pool = undefined,
         };
-        errdefer table_free(self.tab);
+        errdefer table_free(gpa, self.tab);
         self.shared = .{
             .tab = self.tab.ptr,
             .tab_mask = n_slots - 1,
@@ -432,7 +453,7 @@ pub const Engine = struct {
         if (self.front_buf.len > 0) self.gpa.free(self.front_buf);
         self.gpa.free(self.outs);
         self.gpa.free(self.ws);
-        table_free(self.tab);
+        table_free(self.gpa, self.tab);
         self.* = undefined;
     }
 
@@ -638,8 +659,7 @@ pub const Engine = struct {
         return null;
     }
 
-    /// The states of this round no worker expanded: each early-stopped worker's chunk rest plus
-    /// the unclaimed tail.
+    /// Returns the unexpanded states of this round (early-stopped rests plus unclaimed tail).
     fn leftovers(self: *Engine, rest: []const u64) Error![]u64 {
         const lanes = self.lanes;
         const n: u64 = rest.len / lanes;
@@ -649,23 +669,23 @@ pub const Engine = struct {
             if (w.status != status_done) count += w.left_hi - w.left_lo;
         }
         if (count == 0) return &.{};
-        const out = try self.gpa.alloc(u64, count * lanes);
+        const out = try self.gpa.alloc(u64, @intCast(count * lanes));
         var at: usize = 0;
         for (self.ws) |w| {
             if (w.status == status_done) continue;
-            const len = (w.left_hi - w.left_lo) * lanes;
-            @memcpy(out[at..][0..len], rest[w.left_lo * lanes ..][0..len]);
+            const len: usize = @intCast((w.left_hi - w.left_lo) * lanes);
+            const lo: usize = @intCast(w.left_lo * lanes);
+            @memcpy(out[at..][0..len], rest[lo..][0..len]);
             at += len;
         }
-        const tail_lo = @min(self.cursor, n) * lanes;
+        const tail_lo: usize = @intCast(@min(self.cursor, n) * lanes);
         @memcpy(out[at..][0 .. rest.len - tail_lo], rest[tail_lo..]);
         at += rest.len - tail_lo;
         assert(at == out.len);
         return out;
     }
 
-    /// Grows the visited set (4x below 16 MiB, 2x at/above 16 MiB) and stream-rehashes entries,
-    /// releasing finished 2 MiB chunks of `old_tab` on Linux when `old_tab >= 8 MiB`.
+    /// Grows the table (4x <16 MiB, 2x >=16 MiB) and stream-rehashes (madvise DONTNEED on Linux).
     pub fn grow(self: *Engine) Error!void {
         const old = self.tab;
         const old_bytes: u64 = @as(u64, old.len) * @sizeOf(u64);
@@ -674,7 +694,7 @@ pub const Engine = struct {
         assert(new_slots <= 1 << 40);
         const parallel = self.ws.len > 1 and old.len / self.lanes >= 32768;
         if (parallel) try self.pool.ensure_spawned();
-        const fresh = try table_alloc(new_slots * self.lanes);
+        const fresh = try table_alloc(self.gpa, new_slots * self.lanes);
         self.tab = fresh;
         self.shared.tab = fresh.ptr;
         self.shared.tab_mask = new_slots - 1;
@@ -691,7 +711,7 @@ pub const Engine = struct {
             self.run_job(0);
         }
         self.old_tab = &.{};
-        table_free(old);
+        table_free(self.gpa, old);
         self.grows += 1;
         assert(self.rehash_failed.load(.monotonic) == 0);
     }
@@ -722,7 +742,7 @@ pub const Engine = struct {
         }
         const slot_bytes: u64 = @as(u64, self.lanes) * @sizeOf(u64);
         const chunk_slots: u64 = rehash_chunk_bytes / slot_bytes;
-        const n_chunks: u64 = old_bytes / rehash_chunk_bytes;
+        const n_chunks: u32 = @intCast(old_bytes / rehash_chunk_bytes);
         assert(chunk_slots * n_chunks == slots_old);
         while (true) {
             const c = if (self.shared.single_worker != 0) blk: {
@@ -801,27 +821,24 @@ pub fn outdegree_stats(
         if (p95 == null and scanned >= rank) p95 = @intCast(degree);
     }
     assert(scanned == expanded);
-    return .{
-        .min = min.?,
-        .avg = @intCast((deg_sum * 2 + expanded) / (2 * expanded)),
-        .p95 = p95.?,
-        .max = max,
-    };
+    const avg: u32 = @intCast((deg_sum * 2 + expanded) / (2 * expanded));
+    return .{ .min = min.?, .avg = avg, .p95 = p95.?, .max = max };
 }
 
-/// Zero-filled anonymous mapping: an all-zero slot is empty (see the C claim-word encoding),
-/// so a fresh table needs no initialization pass and pages fault in on first touch.
-fn table_alloc(len: u64) Error![]u64 {
+/// Zero-filled table mapping (all-zero = empty slot, no init pass needed on mmap).
+fn table_alloc(gpa: Allocator, len: u64) Error![]u64 {
     assert(len > 0);
+    if (comptime is_wasm_or_freestanding) {
+        if (len > std.math.maxInt(usize) / @sizeOf(u64)) return error.OutOfMemory;
+        const buf = try gpa.alloc(u64, @intCast(len));
+        @memset(buf, 0);
+        return buf;
+    }
     assert(len <= std.math.maxInt(usize) / 8);
-    const mem = std.posix.mmap(
-        null,
-        len * 8,
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-        -1,
-        0,
-    ) catch return error.OutOfMemory;
+    const mem = std.posix.mmap(null, len * 8, .{ .READ = true, .WRITE = true }, .{
+        .TYPE = .PRIVATE,
+        .ANONYMOUS = true,
+    }, -1, 0) catch return error.OutOfMemory;
     if (comptime builtin.os.tag == .linux) {
         if (len * 8 >= 2 * 1024 * 1024) {
             _ = std.os.linux.madvise(mem.ptr, len * 8, std.os.linux.MADV.HUGEPAGE);
@@ -831,8 +848,9 @@ fn table_alloc(len: u64) Error![]u64 {
     return words[0..len];
 }
 
-fn table_free(tab: []u64) void {
+fn table_free(gpa: Allocator, tab: []u64) void {
     assert(tab.len > 0);
+    if (comptime is_wasm_or_freestanding) return gpa.free(tab);
     const bytes: []align(std.heap.page_size_min) u8 = @alignCast(std.mem.sliceAsBytes(tab));
     assert(bytes.len == tab.len * 8);
     std.posix.munmap(bytes);
@@ -859,10 +877,7 @@ pub fn next_out_cap(cur_cap: u64, min_states: u64, lanes: usize) u64 {
     assert(min_states > 0);
     if (cur_cap == 0) return min_states;
     const cur_bytes = cur_cap * lanes * @sizeOf(u64);
-    const grown = if (cur_bytes < out_double_max_bytes)
-        cur_cap * 2
-    else
-        cur_cap + cur_cap / 2;
+    const grown = if (cur_bytes < out_double_max_bytes) cur_cap * 2 else cur_cap + cur_cap / 2;
     return @max(min_states, grown);
 }
 
@@ -894,7 +909,16 @@ pub fn table_slots(workers: u32, n_init: usize) u64 {
 const worker_stack_size: usize = 8 * 1024 * 1024;
 
 /// `workers - 1` persistent threads plus the calling thread; one job per `run`.
-const Pool = struct {
+const Pool = if (is_wasm_or_freestanding) struct {
+    fn init(_: *@This(), _: *Engine, workers: u32) Error!void {
+        assert(workers == 1);
+    }
+    fn ensure_spawned(_: *@This()) Error!void {}
+    fn deinit(_: *@This()) void {}
+    fn run(_: *@This(), _: Job) Error!void {
+        unreachable;
+    }
+} else struct {
     eng: *Engine,
     threads: []std.Thread,
     start: SpinBarrier,

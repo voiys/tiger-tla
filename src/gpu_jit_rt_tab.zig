@@ -1,7 +1,10 @@
 //! Lock-free visited table insertion, prefetch ring draining, and candidate emission kernels.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const is_wasm_or_freestanding = builtin.target.cpu.arch == .wasm32 or
+    builtin.target.os.tag == .freestanding;
 const aot = @import("aot.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const ir = @import("bitpack_ir.zig");
@@ -34,6 +37,10 @@ pub fn tab_insert_lanes(
 ) c_int {
     assert(std.math.isPowerOfTwo(sh.tab_mask + 1));
     assert((k[L - 1] & topk) == 0);
+    if (comptime is_wasm_or_freestanding) {
+        assert(single_worker);
+        return tab_insert(L, false, false, sh, {}, k, {}, h);
+    }
     if (single_worker) return tab_insert(L, false, false, sh, {}, k, {}, h);
     return tab_insert(L, true, false, sh, {}, k, {}, h);
 }
@@ -135,7 +142,7 @@ fn tab_insert(
     assert(std.math.isPowerOfTwo(mask + 1));
     var p: u64 = 0;
     while (p <= mask) : (p += 1) {
-        const e = sh.tab + slot * L;
+        const e = sh.tab + @as(usize, @intCast(slot)) * L;
         var ctl = if (atomic) @atomicLoad(u64, &e[L - 1], .acquire) else e[L - 1];
         if (ctl == emptyk) {
             if (checked and !dom_ok) {
@@ -259,7 +266,7 @@ fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
         const k: *const [L]u64 = if (has_sym) ctx.pend_key[idx * L ..][0..L] else st;
         const h = ctx.pend_h[idx];
         const r = if (defer_dom)
-            (if (single)
+            (if (is_wasm_or_freestanding or single)
                 tab_insert(L, false, true, sh, ctx, k, st, h)
             else
                 tab_insert(L, true, true, sh, ctx, k, st, h))
@@ -286,7 +293,7 @@ fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
                 }
                 if (vi >= 0) return record_viol(L, ctx, aot.viol_invariant, vi, st);
             }
-            const dst = w.out + w.out_len * L;
+            const dst = w.out + @as(usize, @intCast(w.out_len)) * L;
             inline for (0..L) |i| dst[i] = st[i];
             w.out_len += 1;
         }
@@ -431,7 +438,7 @@ pub fn cand_lanes(
     const sid = ctx.cur_st_slot;
     ctx.pend_sid[idx] = @intCast(sid);
     ctx.st_rem[sid] += 1;
-    const slot_ptr = ctx.sh.tab + (h & ctx.sh.tab_mask) * L;
+    const slot_ptr = ctx.sh.tab + @as(usize, @intCast(h & ctx.sh.tab_mask)) * L;
     // Use non-temporal prefetch for >L3 tables (>= 8 MiB) so random probes don't evict hot lines.
     if (ctx.sh.tab_mask >= (1 << 20)) {
         @prefetch(slot_ptr, .{ .rw = .read, .locality = 0, .cache = .data });

@@ -86,7 +86,7 @@ pub fn eval_fast_pred(prog: *const GpuProgram, fp: GpuFastPred, state: WordVal) 
             const raw = gpu_ir.word_get_field(kind, state, tbl.offset, tbl.width);
             const bit = @as(u64, 1) << @as(u6, @truncate(raw));
             const words = prog.reject_bits[tbl.rejects.start..][0..tbl.rejects.len];
-            break :blk (words[raw / 64] & bit) == 0;
+            break :blk (words[@intCast(raw / 64)] & bit) == 0;
         },
     };
 }
