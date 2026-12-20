@@ -305,8 +305,7 @@ ${table(
   [
     ["`TLA_LIBRARY`", "Additional module search directories, separated by `:` (`;` on Windows). Added to the `-DTLA-Library=` directories."],
     ["`TZ`", "Time zone of the `Starting...` and `Finished` timestamps in text output."],
-    ["`CC`", "The C compiler `--aot` runs. Default: `cc`."],
-    ["`XDG_CACHE_HOME`", "Parent of the `--aot` module cache, `$XDG_CACHE_HOME/ttla/aot`."],
+    ["`XDG_CACHE_HOME`", "Parent of the `--gpu` Metal archive cache, `$XDG_CACHE_HOME/ttla/metal`."],
   ],
 )}
 

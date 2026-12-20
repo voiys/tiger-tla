@@ -138,26 +138,6 @@ export const CLI_FLAGS: ReadonlyArray<CliFlagDef> = [
     example: "ttla --dump-gpu-kernel msl Spec.tla",
   },
   {
-    flag: "--aot",
-    category: "core",
-    summary:
-      "Compile the spec to native code before checking it: ttla generates C, compiles it with the system C compiler (`cc -O3`) and caches the module by BLAKE3 hash. Falls back to the default engine when it declines. Needs a C compiler.",
-    example: "ttla --aot Spec.tla",
-  },
-  {
-    flag: "--aot-cache-dir",
-    arg: "DIR",
-    category: "core",
-    summary: "Cache directory for `--aot` modules. Default: `$XDG_CACHE_HOME/ttla/aot`. Implies `--aot`.",
-    example: "ttla --aot-cache-dir .ci/aot Spec.tla",
-  },
-  {
-    flag: "--no-aot-cache",
-    category: "core",
-    summary: "Recompile the `--aot` module and ignore the cached one. Implies `--aot`.",
-    example: "ttla --no-aot-cache Spec.tla",
-  },
-  {
     flag: "--unicode",
     category: "core",
     summary: "Accept Unicode TLA+ operators such as `∧`, `∨`, `∈`, `∀` and `∃`. They are normalized in memory before checking; the file is not changed.",

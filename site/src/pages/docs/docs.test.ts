@@ -39,7 +39,13 @@ describe("cli builder", () => {
   });
 
   test("every builder flag is a real flag in src/main.zig usage", async () => {
-    const usage = await Bun.file(new URL("../../../../src/main.zig", import.meta.url)).text();
+    const usage = (
+      await Promise.all([
+        Bun.file(new URL("../../../../src/main.zig", import.meta.url)).text(),
+        Bun.file(new URL("../../../../src/cli_conform.zig", import.meta.url)).text(),
+        Bun.file(new URL("../../../../src/cli_trace.zig", import.meta.url)).text(),
+      ])
+    ).join("\n");
     for (const option of BUILDER_OPTIONS) {
       const flag = option.flag.replace(/=$/, "");
       expect(usage.includes(`"${flag}"`) || usage.includes(` ${flag}`) || usage.includes(`${flag}=`)).toBe(true);

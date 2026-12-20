@@ -301,12 +301,12 @@ describe("facts guard: no fact typed outside src/facts.ts", () => {
     for (const n of NEEDLES) expect({ needle: n.text, ok: !/^\d{1,3}$/.test(n.text) }).toEqual({ needle: n.text, ok: true });
     for (const text of STALE) expect(NEEDLES.some((n) => n.text === text)).toBe(true);
     const find = (text: string): Needle | undefined => NEEDLES.find((n) => n.text === text);
-    // Boundaries: 83.7 is not 183.7; 0.14.0 is not 10.14.0 or 0.14.00.
+    // Boundaries: 83.7 is not 183.7; 0.15.0 is not 10.15.0 or 0.15.00.
     expect(find("83.7")?.pattern.test("183.7 s")).toBe(false);
     expect(find("83.7")?.pattern.test("used 83.7 s")).toBe(true);
-    expect(find("0.14.0")?.pattern.test("v10.14.0")).toBe(false);
-    expect(find("0.14.0")?.pattern.test("0.14.00")).toBe(false);
-    expect(find("0.14.0")?.pattern.test("ttla v0.14.0")).toBe(true);
+    expect(find("0.15.0")?.pattern.test("v10.15.0")).toBe(false);
+    expect(find("0.15.0")?.pattern.test("0.15.00")).toBe(false);
+    expect(find("0.15.0")?.pattern.test("ttla v0.15.0")).toBe(true);
     expect(find("2,379.1")?.pattern.test("2,379.1 s")).toBe(true);
     expect(find("2379.1")?.pattern.test("cpu 2379.1")).toBe(true);
     expect(find("158/158")).toBeDefined();

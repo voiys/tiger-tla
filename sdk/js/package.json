@@ -1,6 +1,6 @@
 {
   "name": "@tiger-tla/core",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "Zero-dependency, zero-import WebAssembly TLA+ model checker and online DST TraceSession oracle",
   "license": "MIT",
   "publishConfig": {

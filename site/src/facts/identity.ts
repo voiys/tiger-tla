@@ -7,7 +7,7 @@
  */
 
 /** `pub const version` in ../src/main.zig:15 and `.version` in ../build.zig.zon:3 (checked 2026-12-15). */
-export const VERSION = "0.14.0";
+export const VERSION = "0.15.0";
 /** github.com/voiys/tiger-tla (`gh api repos/voiys/tiger-tla`, checked 2026-12-15). */
 export const REPO_SLUG = "voiys/tiger-tla";
 export const REPO_URL = `https://github.com/${REPO_SLUG}`;

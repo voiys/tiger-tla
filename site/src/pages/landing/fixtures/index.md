@@ -1,6 +1,6 @@
 # The fastest TLA+ model checker. One binary, no Java.
 
-Version 0.14.0 · MIT license
+Version 0.15.0 · MIT license
 
 One item left, two shoppers, and both get charged. **ttla** finds bugs like that. You write down the steps your app can take and a rule that must never break, in a small language called TLA+. ttla tries the steps in every order and shows you the shortest one that breaks the rule.
 

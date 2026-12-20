@@ -74,9 +74,8 @@ So one code path writes all traces and error text. That is the part that must ma
 
 \`--tier compare\` runs both tiers and fails if they disagree. Two implementations of the same semantics check each other.
 
-Two more engines run only when you ask for them:
+One more engine runs only when you ask for it:
 
-- \`--aot\` writes C for the spec, compiles it with the system C compiler (\`cc -O3\`) and caches the result. It falls back to the default engine when it declines. It needs a C compiler on the machine.
 - \`--gpu\` runs the search on an Apple Silicon GPU through Metal. It does no liveness checking, and it falls back to the CPU for a spec it cannot run.
 `,
     },
@@ -149,7 +148,7 @@ ${table(
   ],
 )}
 
-"No dependencies" is about the build. At run time, \`--aot\` calls a C compiler, \`--symbolic=ic3\` calls a solver you install, and the macOS binary links Apple's system frameworks.
+"No dependencies" is about the build. At run time, \`--symbolic=ic3\` calls a solver you install, and the macOS binary links Apple's system frameworks.
 `,
     },
     {

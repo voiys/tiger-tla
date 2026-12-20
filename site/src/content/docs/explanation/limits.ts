@@ -78,8 +78,7 @@ export const limits = defineDoc({
 - Specs are compiled to machine code on ${fmt.jitPlatforms()}. On Windows and Intel Macs they are interpreted.
 - The Linux builds are statically linked. The macOS builds link Apple's system frameworks.
 - \`--gpu\` runs on Apple Silicon only.
-- \`--aot\` needs a C compiler on the machine.
-- A run with \`--gpu\` or \`--aot\` can finish without a line that says which engine ran.
+- A run with \`--gpu\` can finish without a line that says which engine ran.
 - The PowerShell installer installs the x86_64 Windows build only.
 - \`npx tiger-tla\` covers the same operating systems and processors as the native release builds. It needs Node ${FACTS.sdk.nodeMin} or later and downloads the release archive on its first run.
 - The GitHub Action's own default installs an older release. Set \`version\` in the step, as every snippet in these docs does.
