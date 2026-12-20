@@ -203,6 +203,7 @@ pub fn try_compile_fcn_rec_field(
     };
     const rf = found orelse return error.Bail;
     const sf = self.pool.scalar_field(rf.dom, pl.off + rf.rel_off, null) orelse return false;
+    if (sf.width == 0 and (pl.source != .current or self.prime_depth > 0)) return error.Bail;
     const reg = try self.tables.register_fcn_layout(
         self.ctx.gpa,
         &self.ctx.env.pool,

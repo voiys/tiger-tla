@@ -585,34 +585,9 @@ fn baselineFile(ctx: *const Ctx, o: Opts, target: []const u8) ![]const u8 {
     return std.fs.path.join(ctx.a, &.{ ctx.root, "bench", "baselines", file });
 }
 
-/// The parsed baseline lockfile. A missing file is fatal unless optional (e.g. dueling
-/// against `--base`); any malformed document is fatal, never a silent green gate.
-fn loadBaseline(
-    ctx: *const Ctx,
-    path: []const u8,
-    explicit: bool,
-    require_default: bool,
-) !?Json {
-    if (try proc.fileSize(ctx, path) == null) {
-        if (explicit) return proc.fatal(ctx, "--baseline file not found: {s}", .{path});
-        if (require_default) {
-            return proc.fatal(
-                ctx,
-                "baseline file not found: {s} (pass --update-baseline to create " ++
-                    "or --no-baseline to skip baseline locks)",
-                .{path},
-            );
-        }
-        return null;
-    }
-    const doc = try proc.parseJsonFile(ctx, path);
-    try proc.requireBaselineShape(ctx, path, doc);
-    return doc;
-}
-
 fn maybeLoadBaseline(ctx: *const Ctx, o: Opts, path: []const u8) !?Json {
     if (o.update_baseline or o.no_baseline) return null;
-    return loadBaseline(ctx, path, o.baseline != null, o.base == null);
+    return proc.loadBaseline(ctx, path, o.baseline != null, o.base == null);
 }
 
 fn defaultRounds(o: Opts, has_base: bool) u32 {
@@ -661,28 +636,14 @@ pub fn run(ctx: *const Ctx, o: Opts) !u8 {
     return runRing(&ev, baseline_path, assembled.cases);
 }
 
-test "loadBaseline fails loud on missing required paths and malformed documents" {
+test "maybeLoadBaseline skips only when update_baseline or no_baseline is set" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     const ctx = proc.testCtx(arena.allocator(), &env);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fmt.allocPrint(ctx.a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    const missing = try std.fs.path.join(ctx.a, &.{ dir, "none.json" });
-    const bad = try std.fs.path.join(ctx.a, &.{ dir, "bad.json" });
-    const good = try std.fs.path.join(ctx.a, &.{ dir, "good.json" });
-    try tmp.dir.writeFile(ctx.io, .{ .sub_path = "bad.json", .data = "{\"cases\": []}" });
-    try tmp.dir.writeFile(ctx.io, .{ .sub_path = "good.json", .data = "{\"cases\": {}}" });
-    try std.testing.expect(try loadBaseline(&ctx, missing, false, false) == null);
-    try std.testing.expectError(error.Fatal, loadBaseline(&ctx, missing, false, true));
-    try std.testing.expectError(error.Fatal, loadBaseline(&ctx, missing, true, false));
-    try std.testing.expectError(error.Fatal, loadBaseline(&ctx, bad, false, true));
-    try std.testing.expect(try maybeLoadBaseline(&ctx, .{ .no_baseline = true }, missing) == null);
-    try std.testing.expectError(error.Fatal, maybeLoadBaseline(&ctx, .{}, missing));
-    const doc = (try loadBaseline(&ctx, good, true, true)).?;
-    try std.testing.expect(doc.object.get("cases").? == .object);
+    try std.testing.expect(try maybeLoadBaseline(&ctx, .{ .no_baseline = true }, "none") == null);
+    try std.testing.expectError(error.Fatal, maybeLoadBaseline(&ctx, .{}, "none"));
 }
 
 fn testRes(cpu_ms: f64) Res {

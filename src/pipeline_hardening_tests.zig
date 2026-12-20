@@ -662,3 +662,34 @@ test "A4 B-A4-3/B-A4-4: seq-to-set and FoldFunctionOnSet respect binder scope an
     try expect_text(b3, cfg, .{ .workers = 1 }, .{ .status = .invariant });
     try expect_text(b4, cfg, .{ .workers = 1 }, .{ .status = .invariant });
 }
+
+test "H9: unassigned card, rec-fcn eq, and 0-width primed reads match TLC" {
+    const ct = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const ci = ct ++ "INVARIANT Inv\n";
+    const hd = "---- MODULE H9 ----\nEXTENDS Integers, FiniteSets\n";
+    const c_m = hd ++ "VARIABLES x, S\nTypeOK == x \\in 0..1 /\\ S \\in SUBSET {0}\n" ++
+        "Init == x = 0 /\\ S = {}\nNext == Cardinality({y \\in ";
+    const r_m = hd ++ "VARIABLE x\nTypeOK == x \\in 0..1\nInit == x = 0\n" ++
+        "Next == UNCHANGED x\nInv == [i \\in {\"a\"} |-> x] ";
+    const z_m = hd ++ "VARIABLES x, f\nTypeOK == x \\in 1..2 /\\ f \\in ";
+    const sfx = " : y = 0}) = 0 /\\ x' = 1 /\\ S' = {}\n====\n";
+    const z1 = z_m ++ "[{<<1,1>>,<<2,1>>}->{1}]\nInit == x = 1 /\\ " ++
+        "f = [t \\in {<<1,1>>,<<2,1>>} |-> 1]\nNext == x' = f'[x,1] /\\ f' = f\n====\n";
+    const z2 = z_m ++ "[1..2->[a:{1},b:0..1]]\nInit == x = 1 /\\ " ++
+        "f = [i \\in 1..2 |-> [a |-> 1, b |-> 0]]\nNext == x' = f'[x].a /\\ f' = f\n====\n";
+    const z3 = z_m ++ "[1..2->{1}]\nInit == x = 1 /\\ f = [i \\in 1..2 |-> 1]\n" ++
+        "Next == (~(f' # f)) /\\ x' = 2 /\\ f' = [i \\in 1..2 |-> 1]\n====\n";
+    const cases = [_]struct { tla: []const u8, cfg: []const u8, want: Status }{
+        .{ .tla = c_m ++ "S'" ++ sfx, .cfg = ct, .want = .runtime_error },
+        .{ .tla = c_m ++ "S" ++ sfx, .cfg = ct, .want = .ok },
+        .{ .tla = r_m ++ "# [a |-> x]\n====\n", .cfg = ci, .want = .invariant },
+        .{ .tla = r_m ++ "= [a |-> x]\n====\n", .cfg = ci, .want = .ok },
+        .{ .tla = z1, .cfg = ct, .want = .runtime_error },
+        .{ .tla = z2, .cfg = ct, .want = .runtime_error },
+        .{ .tla = z3, .cfg = ct, .want = .runtime_error },
+    };
+    inline for ([_]types.TierMode{ .auto, .force_general }) |tm| {
+        const o: types.CheckOptions = .{ .workers = 1, .check_deadlock = false, .tier_mode = tm };
+        inline for (cases) |c| try expect_text(c.tla, c.cfg, o, .{ .status = c.want });
+    }
+}

@@ -409,6 +409,11 @@ pub fn emit_word_chunks_eq(
 ) Err!void {
     assert(@as(u32, l_off) + total_bits <= self.total_bits);
     assert(@as(u32, r_off) + total_bits <= self.total_bits);
+    if (total_bits == 0 and
+        (l_src != .current or r_src != .current or self.prime_depth > 0))
+    {
+        return error.Bail;
+    }
     if (total_bits == 0 or (l_off == r_off and l_src == r_src)) {
         try self.emit(.{ .push = @intFromBool(!neg) });
         return;
@@ -501,7 +506,8 @@ pub fn collect_point_eq_pairs(
     const rk = rkeys.?;
     const l_is_rec = try self.is_record_term(lhs_root, lhs_p);
     const r_is_rec = try self.is_record_term(rhs_root, rhs_p);
-    var mismatch = lk.len != rk.len or l_is_rec != r_is_rec;
+    if (l_is_rec != r_is_rec) return error.Bail;
+    var mismatch = lk.len != rk.len;
     if (!mismatch) {
         for (lk) |k| if ((try self.ctx.find_val(rk, k)) == null) {
             mismatch = true;

@@ -296,6 +296,9 @@ pub fn step_dyn_tuple_after(
     const fdom = dt.fdom;
     const elem_field0 = self.pool.scalar_field(fdom.elem, dt.pl.off, null) orelse
         return error.Bail;
+    if (elem_field0.width == 0 and (dt.pl.source != .current or self.prime_depth > 0)) {
+        return error.Bail;
+    }
     var done_jmps: [64]u32 = undefined;
     var n_done: usize = 0;
     const p = &self.ctx.env.pool;

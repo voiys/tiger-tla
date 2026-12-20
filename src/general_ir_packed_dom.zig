@@ -617,7 +617,7 @@ pub fn try_fold_bitset(
             .consumed = cons,
         },
         .quant_init, .iter_push => blk: {
-            if ((nx.op == .quant_init and is_nxt and !sc.out.allow_nxt_bitset) or
+            if ((is_nxt and !sc.out.allow_nxt_bitset) or
                 (nx.flags & domain_loop_flag) != 0) break :blk null;
             const op: Op = if (nx.op == .quant_init) .quant_init_bitset else .iter_push_bitset;
             break :blk .{
