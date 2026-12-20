@@ -75,8 +75,8 @@ fn parse_build_cfg(b: *std.Build) BuildCfg {
     const wasm_optimize = b.option(
         std.lang.Optimize,
         "wasm-optimize",
-        "Optimization mode for WASM artifacts (default: small)",
-    ) orelse .small;
+        "Optimization mode for WASM artifacts (default: fast)",
+    ) orelse .fast;
     const test_filter = b.option(
         []const u8,
         "test-filter",
@@ -660,6 +660,7 @@ fn add_wasm_targets(b: *std.Build, wasm_optimize: std.lang.Optimize) void {
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
+        .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
     });
     const wasm_engine_mod = make_engine_mod(b, wasm_target, wasm_optimize, false, false, false);
     const wasm_pub_mod = b.createModule(.{
