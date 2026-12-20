@@ -20,13 +20,14 @@ const WordKind = gpu_ir.WordKind;
 const WordVal = gpu_ir.WordVal;
 const host_lower = @import("gpu_host_lower.zig");
 const ir = @import("bitpack_ir.zig");
+const init_mod = @import("gpu_lower_init.zig");
 const jitsym_mod = @import("gpu_lower_jitsym.zig");
 const compile_jit_sym = jitsym_mod.compile_jit_sym;
 const sym_group_reason = jitsym_mod.sym_group_reason;
 const jrt = @import("gpu_jit_rt.zig");
 const layout_mod = @import("gpu_lower_layout.zig");
 const LayoutTables = layout_mod.LayoutTables;
-const pack_val_into_word = layout_mod.pack_val_into_word;
+const pack_val_into_word_buf = layout_mod.pack_val_into_word_buf;
 const scan_term_for_domains = layout_mod.scan_term_for_domains;
 const lower = @import("gpu_lower.zig");
 const ExtCompiler = lower.ExtCompiler;
@@ -245,12 +246,8 @@ fn compile_extended_body(
         .perms = sym_perms,
     };
     try sym_stage.run(out_sym, &extras, diag);
-
-    const init_states = pack_all_inits(scratch, ctx, &pool, vars, word_kind) catch |err| {
-        if (err == error.Bail) diag.reason = "initial states did not pack into inferred domain";
-        return err;
-    };
     return finish_extended_program(
+        gpa,
         scratch,
         ctx,
         &pool,
@@ -259,7 +256,6 @@ fn compile_extended_body(
         word_kind,
         total_bits,
         state_mask,
-        init_states,
         extras,
         opts,
         diag,
@@ -318,14 +314,27 @@ const SymStage = struct {
     }
 };
 
-fn pack_all_inits(
-    scratch: Allocator,
-    ctx: ExtCtx,
-    pool: *const DomPool,
-    vars: []const VarLayoutInfo,
-    word_kind: WordKind,
-) Err![]const WordVal {
+fn pack_all_inits(ic: init_mod.InitCtx, diag: *LowerDiag) Err![]const WordVal {
+    assert(ic.vars.len == ic.ctx.env.var_count());
+    const out = pack_all_inits_inner(ic) catch |err| {
+        if (err == error.Bail) diag.reason = "initial states did not pack into inferred domain";
+        return err;
+    };
+    assert(out.len > 0);
+    return out;
+}
+
+fn pack_all_inits_inner(ic: init_mod.InitCtx) Err![]const WordVal {
+    const scratch = ic.scratch;
+    const ctx = ic.ctx;
+    const pool = ic.pool;
+    const vars = ic.vars;
+    const word_kind = ic.word_kind;
     assert(vars.len == ctx.env.var_count());
+    if (try init_mod.try_synthesize_inits(ic)) |synth| {
+        assert(synth.len > 0);
+        return synth;
+    }
     var rows: std.ArrayList(Id) = .empty;
     defer rows.deinit(ctx.env.gpa);
     const prev_budget = ctx.env.step_budget;
@@ -342,11 +351,23 @@ fn pack_all_inits(
     const n_init = rows.items.len / nvars;
     if (n_init > gpu_ir.max_init_states) return error.Bail;
     const out = try scratch.alloc(WordVal, n_init);
+    var pack_work: std.ArrayList(layout_mod.PackTask) = .empty;
+    defer pack_work.deinit(scratch);
     for (0..n_init) |ri| {
         var w = gpu_ir.word_zero;
         for (vars, 0..) |v, vi| {
             const val_id = rows.items[ri * nvars + vi];
-            try pack_val_into_word(ctx, pool, word_kind, v.dom, v.offset, val_id, &w);
+            try pack_val_into_word_buf(
+                ctx,
+                pool,
+                word_kind,
+                v.dom,
+                v.offset,
+                val_id,
+                &w,
+                scratch,
+                &pack_work,
+            );
         }
         out[ri] = w;
     }
@@ -360,7 +381,36 @@ fn set_bail_diag(comp: *const ExtCompiler, diag: *LowerDiag, fallback: []const u
     diag.reason = comp.decline_reason orelse fallback;
 }
 
+fn compile_program_preds(
+    comp: *ExtCompiler,
+    invs: *std.ArrayList(gpu_ir.GpuInvariant),
+    imp_inits: *std.ArrayList(ir.Range),
+    imp_acts: *std.ArrayList(ir.Range),
+    diag: *LowerDiag,
+) Err!?ir.Range {
+    assert(comp.vars.len > 0);
+    assert(invs.items.len == 0);
+    comp.compile_pred_list(comp.ctx.env.invariants.items, invs, null) catch |err| {
+        if (err == error.Bail) set_bail_diag(comp, diag, "an invariant did not lower to GPU IR");
+        return err;
+    };
+    comp.compile_pred_list(comp.ctx.env.implied_inits.items, null, imp_inits) catch |err| {
+        if (err == error.Bail) set_bail_diag(comp, diag, "an implied init did not lower");
+        return err;
+    };
+    comp.compile_pred_list(comp.ctx.env.implied_actions.items, null, imp_acts) catch |err| {
+        if (err == error.Bail) set_bail_diag(comp, diag, "an implied action did not lower");
+        return err;
+    };
+    const constraints = comp.compile_constraints() catch |err| {
+        if (err == error.Bail) set_bail_diag(comp, diag, "a CONSTRAINT did not lower to GPU IR");
+        return err;
+    };
+    return constraints;
+}
+
 fn finish_extended_program(
+    gpa: Allocator,
     scratch: Allocator,
     ctx: ExtCtx,
     pool: *DomPool,
@@ -369,13 +419,12 @@ fn finish_extended_program(
     word_kind: WordKind,
     total_bits: u32,
     state_mask: WordVal,
-    init_states: []const WordVal,
     extras: ProgramExtras,
     opts: types.CheckOptions,
     diag: *LowerDiag,
 ) Err!GpuProgram {
     assert(total_bits < gpu_ir.kind_bits(word_kind));
-    assert(init_states.len > 0);
+    assert(vars.len > 0);
     var comp: ExtCompiler = .{
         .ctx = ctx,
         .pool = pool,
@@ -390,30 +439,26 @@ fn finish_extended_program(
         return err;
     };
     var invs: std.ArrayList(gpu_ir.GpuInvariant) = .empty;
-    comp.compile_pred_list(ctx.env.invariants.items, &invs, null) catch |err| {
-        if (err == error.Bail) set_bail_diag(&comp, diag, "an invariant did not lower to GPU IR");
-        return err;
-    };
     var imp_inits: std.ArrayList(ir.Range) = .empty;
-    comp.compile_pred_list(ctx.env.implied_inits.items, null, &imp_inits) catch |err| {
-        if (err == error.Bail) set_bail_diag(&comp, diag, "an implied init did not lower");
-        return err;
-    };
     var imp_acts: std.ArrayList(ir.Range) = .empty;
-    comp.compile_pred_list(ctx.env.implied_actions.items, null, &imp_acts) catch |err| {
-        if (err == error.Bail) set_bail_diag(&comp, diag, "an implied action did not lower");
-        return err;
-    };
-    const constraints = comp.compile_constraints() catch |err| {
-        if (err == error.Bail) set_bail_diag(&comp, diag, "a CONSTRAINT did not lower to GPU IR");
-        return err;
-    };
+    const constraints = try compile_program_preds(&comp, &invs, &imp_inits, &imp_acts, diag);
     if (comp.ops.items.len > max_total_ops) {
         diag.reason = "JIT lowering budget exceeded (IR op count)";
         return error.Bail;
     }
     try comp.compute_action_inv_masks(invs.items);
     try rules.fold_bit_and_delta_rules(&comp, invs.items);
+    const init_states = try pack_all_inits(.{
+        .gpa = gpa,
+        .scratch = scratch,
+        .ctx = ctx,
+        .pool = pool,
+        .vars = vars,
+        .tables = tables,
+        .word_kind = word_kind,
+        .total_bits = total_bits,
+        .state_mask = state_mask,
+    }, diag);
     return assemble_extended_program(
         scratch,
         ctx,

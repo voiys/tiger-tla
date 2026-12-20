@@ -114,8 +114,8 @@ pub fn parse_seq_slice_arg(self: *ExtCompiler, pl: Place, raw: Term) Err!?SeqSli
         return .{ .src_pl = s.pl, .src_id = s.id };
     }
     const n = self.ctx.expr(t);
-    if (n == .apply and n.apply.module_alias == none and
-        std.mem.eql(u8, self.ctx.str(n.apply.op_name), "SubSeq"))
+    if (n == .apply and n.apply.args.len == 3 and
+        try self.ctx.is_builtin_named(t, n.apply, "SubSeq"))
     {
         const xs = self.ctx.args(n.apply.args);
         if (xs.len != 3) return null;
@@ -295,8 +295,7 @@ pub fn try_assign_subseq_tail(
 ) Err!bool {
     const hi_t = try self.ctx.expand(hi_raw);
     const hi_n = self.ctx.expr(hi_t);
-    if (hi_n != .apply or hi_n.apply.module_alias != none) return false;
-    if (!std.mem.eql(u8, self.ctx.str(hi_n.apply.op_name), "Len")) return false;
+    if (hi_n != .apply or !try self.ctx.is_builtin_named(hi_t, hi_n.apply, "Len")) return false;
     const la = self.ctx.args(hi_n.apply.args);
     if (la.len != 1) return false;
     const lpl = (try self.resolve_place(hi_t.with(la[0]))) orelse return false;
@@ -453,13 +452,12 @@ pub fn try_assign_seq_apply(
     ap: @FieldType(ast.Expr, "apply"),
     patch: bool,
 ) Err!bool {
-    const nm = self.ctx.str(ap.op_name);
     const xs = self.ctx.args(ap.args);
-    if (std.mem.eql(u8, nm, "SubSeq") and xs.len == 3) {
+    if (xs.len == 3 and try self.ctx.is_builtin_named(rhs, ap, "SubSeq")) {
         try assign_seq_subseq(self, pl, dst_id, rhs, xs, patch);
         return true;
     }
-    if (std.mem.eql(u8, nm, "Tail") and xs.len == 1) {
+    if (xs.len == 1 and try self.ctx.is_builtin_named(rhs, ap, "Tail")) {
         const s = (try self.resolve_matching_seq(rhs.with(xs[0]), pl)) orelse
             return error.Bail;
         try self.emit(.{ .seq_tail = .{
@@ -469,7 +467,7 @@ pub fn try_assign_seq_apply(
         } });
         return true;
     }
-    if (std.mem.eql(u8, nm, "Append") and xs.len == 2) {
+    if (xs.len == 2 and try self.ctx.is_builtin_named(rhs, ap, "Append")) {
         const s = (try self.resolve_matching_seq(rhs.with(xs[0]), pl)) orelse
             return error.Bail;
         const ek = try self.val_kind_of_dom(self.pool.nodes.items[pl.dom].kind.sequence.elem);
@@ -529,7 +527,9 @@ pub fn assign_seq_fcn_def(
     assert(dst_id < self.tables.sequences.items.len);
     assert(pl.dom < self.pool.nodes.items.len);
     const bs = self.ctx.bounds(fd.bounds);
-    if (bs.len != 1 or bs[0].is_tuple or bs[0].names.len != 1) return error.Bail;
+    if (bs.len != 1 or bs[0].is_tuple or bs[0].names.len != 1 or bs[0].set_node == none) {
+        return error.Bail;
+    }
     const dom_v = (try self.ctx.eval_const(rhs.with(bs[0].set_node))) orelse return error.Bail;
     const seq_len = (try DomPool.fcn_set_seq_len(self.ctx, dom_v)) orelse return error.Bail;
     const sq = self.tables.sequences.items[dst_id];

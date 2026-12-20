@@ -17,29 +17,20 @@ const gb_pool = @import("general_bfs_pool.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");
 const general_bfs = @import("general_bfs.zig");
-const Checker = gb_checker.Checker;
-const PackedPendingSucc = gb_common.PackedPendingSucc;
-const PoolTask = gb_common.PoolTask;
-const parallel_commit_min_staged = gb_common.parallel_commit_min_staged;
-const parallel_frontier_min_default = gb_common.parallel_frontier_min_default;
-const BfsError = general_bfs.BfsError;
-const GeneralWorkerPool = gb_pool.GeneralWorkerPool;
-const Failure = gb_sym_util.Failure;
-const GeneralWorker = gb_worker.GeneralWorker;
 
 pub fn prepare_parallel_packed_pool(
-    self: *Checker,
+    self: *gb_checker.Checker,
     batch_end: u32,
     level_end: u32,
     deadlock: bool,
-) BfsError!*GeneralWorkerPool {
+) general_bfs.BfsError!*gb_pool.GeneralWorkerPool {
     assert(self.packed_active);
     assert(!self.fast_fps_active);
     assert(batch_end > self.head);
     assert(batch_end <= level_end);
     const wcount: u32 = @min(self.opts.workers, max_general_workers);
     if (self.worker_pool == null) {
-        self.worker_pool = try GeneralWorkerPool.create(self.gpa, self, wcount);
+        self.worker_pool = try gb_pool.GeneralWorkerPool.create(self.gpa, self, wcount);
     }
     const pool = self.worker_pool.?;
     const batch_len = batch_end - self.head;
@@ -73,12 +64,12 @@ pub fn prepare_parallel_packed_pool(
 }
 
 pub fn run_parallel_level_packed(
-    self: *Checker,
+    self: *gb_checker.Checker,
     batch_end: u32,
     level_end: u32,
     lvl: u32,
     deadlock: bool,
-) BfsError!?Failure {
+) general_bfs.BfsError!?gb_sym_util.Failure {
     assert(self.packed_active);
     assert(batch_end > self.head);
     assert(batch_end <= level_end);
@@ -105,7 +96,10 @@ pub fn run_parallel_level_packed(
     return self.commit_parallel_packed_level(pool, batch_end, level_end, lvl, deadlock);
 }
 
-pub fn mark_used_worker_leaves(self: *const Checker, w: *GeneralWorker) BfsError!bool {
+pub fn mark_used_worker_leaves(
+    self: *const gb_checker.Checker,
+    w: *gb_worker.GeneralWorker,
+) general_bfs.BfsError!bool {
     assert(self.packed_active);
     const n_new = w.leaf_buf.vals.items.len;
     assert(n_new > 0);
@@ -132,7 +126,10 @@ pub fn mark_used_worker_leaves(self: *const Checker, w: *GeneralWorker) BfsError
     return any_used;
 }
 
-pub fn merge_worker_leaves(self: *Checker, pool: *GeneralWorkerPool) BfsError!bool {
+pub fn merge_worker_leaves(
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
+) general_bfs.BfsError!bool {
     assert(self.packed_active);
     assert(pool.workers.len <= max_general_workers);
     for (pool.workers) |*w| {
@@ -189,13 +186,13 @@ pub fn merge_worker_leaves(self: *Checker, pool: *GeneralWorkerPool) BfsError!bo
 }
 
 pub fn commit_parallel_packed_level(
-    self: *Checker,
-    pool: *GeneralWorkerPool,
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
     batch_end: u32,
     level_end: u32,
     lvl: u32,
     deadlock: bool,
-) BfsError!?Failure {
+) general_bfs.BfsError!?gb_sym_util.Failure {
     assert(self.packed_active);
     assert(batch_end > self.head);
     assert(batch_end <= level_end);
@@ -246,12 +243,12 @@ pub fn commit_parallel_packed_level(
 }
 
 pub fn finish_parallel_fail_sid_packed(
-    self: *Checker,
+    self: *gb_checker.Checker,
     fail_sid: u32,
     level_end: u32,
     lvl: u32,
     deadlock: bool,
-) BfsError!?Failure {
+) general_bfs.BfsError!?gb_sym_util.Failure {
     assert(self.packed_active);
     assert(fail_sid < level_end);
     assert(self.head <= fail_sid);
@@ -273,7 +270,7 @@ pub fn finish_parallel_fail_sid_packed(
     return null;
 }
 
-pub inline fn prefetch_packed_slot(self: *const Checker, pf_slot: u32) void {
+pub inline fn prefetch_packed_slot(self: *const gb_checker.Checker, pf_slot: u32) void {
     assert(self.packed_active);
     assert(self.fps.owner_sids.len == self.fps.capacity());
     if (pf_slot == no_parent) return;
@@ -286,15 +283,15 @@ pub inline fn prefetch_packed_slot(self: *const Checker, pf_slot: u32) void {
 }
 
 pub inline fn commit_one_packed_succ(
-    self: *Checker,
+    self: *gb_checker.Checker,
     front: *Frontier,
-    w: *const GeneralWorker,
+    w: *const gb_worker.GeneralWorker,
     sid: u32,
-    ps: PackedPendingSucc,
+    ps: gb_common.PackedPendingSucc,
     stride: usize,
     lvl: u32,
     atomic_grew: *bool,
-) BfsError!bool {
+) general_bfs.BfsError!bool {
     assert(self.packed_active);
     assert(sid < self.head);
     const won = if (ps.fp_slot != no_parent)
@@ -328,7 +325,10 @@ pub inline fn commit_one_packed_succ(
     return true;
 }
 
-pub fn can_parallel_commit_packed(self: *const Checker, pool: *const GeneralWorkerPool) bool {
+pub fn can_parallel_commit_packed(
+    self: *const gb_checker.Checker,
+    pool: *const gb_pool.GeneralWorkerPool,
+) bool {
     assert(self.packed_active);
     assert(!self.record);
     if (self.trace_log != null or pool.num_chunks < 2) return false;
@@ -337,16 +337,17 @@ pub fn can_parallel_commit_packed(self: *const Checker, pool: *const GeneralWork
         if (w.had_table_full) return false;
         staged_total += w.packed_succs.items.len;
     }
-    const min_staged: usize = if (self.parallel_min_frontier == parallel_frontier_min_default)
-        parallel_commit_min_staged
+    const default_min = gb_common.parallel_frontier_min_default;
+    const min_staged: usize = if (self.parallel_min_frontier == default_min)
+        gb_common.parallel_commit_min_staged
     else
         256;
     return staged_total >= min_staged;
 }
 
 pub fn can_parallel_commit_packed_record(
-    self: *const Checker,
-    pool: *const GeneralWorkerPool,
+    self: *const gb_checker.Checker,
+    pool: *const gb_pool.GeneralWorkerPool,
 ) bool {
     assert(self.packed_active);
     assert(self.record);
@@ -363,54 +364,83 @@ pub fn can_parallel_commit_packed_record(
         if (w.had_table_full or w.had_high_deg) return false;
         total_work += w.packed_succs.items.len + w.packed_old_edges.items.len;
     }
-    const min_work: usize = if (self.parallel_min_frontier == parallel_frontier_min_default)
-        parallel_commit_min_staged
+    const default_min = gb_common.parallel_frontier_min_default;
+    const min_work: usize = if (self.parallel_min_frontier == default_min)
+        gb_common.parallel_commit_min_staged
     else
         256;
     return total_work >= min_work;
 }
 
-pub fn scatter_packed_record_states(
-    self: *Checker,
-    pool: *GeneralWorkerPool,
-    total_won: u32,
+pub const RecordStateScatter = struct {
+    parent: []u32,
+    level: []u32,
+    act: []i32,
+    commit_lvl: u32,
+};
+
+pub fn reserve_record_state_scatter(
+    self: *gb_checker.Checker,
+    won: u32,
     lvl: u32,
-) BfsError!void {
+) general_bfs.BfsError!RecordStateScatter {
     assert(self.packed_active);
-    assert(self.record);
-    assert(total_won > 0);
+    assert(won > 0);
     assert(self.packed_all.count == self.count());
     if (self.packed_leaves.count() > 0) {
         try self.packed_all.ensure_width(self.gpa, @intCast(self.packed_leaves.count() - 1));
     }
-    const old_states = self.count();
-    const old_accs = self.record_next_accs.items.len;
     const old_parent = self.parent.items.len;
     const old_level = self.level.items.len;
     const old_act = self.act.items.len;
-    try self.packed_all.reserve_rows(self.gpa, total_won);
+    try self.parent.resize(self.gpa, old_parent + won);
+    errdefer self.parent.shrinkRetainingCapacity(old_parent);
+    try self.level.resize(self.gpa, old_level + won);
+    errdefer self.level.shrinkRetainingCapacity(old_level);
+    try self.act.resize(self.gpa, old_act + won);
+    errdefer self.act.shrinkRetainingCapacity(old_act);
+    try self.packed_all.reserve_rows(self.gpa, won);
+    self.total_distinct += won;
+    self.depth = @max(self.depth, lvl + 1);
+    return .{
+        .parent = self.parent.items[old_parent..],
+        .level = self.level.items[old_level..],
+        .act = self.act.items[old_act..],
+        .commit_lvl = lvl + 1,
+    };
+}
+
+pub fn scatter_packed_record_states(
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
+    total_won: u32,
+    lvl: u32,
+) general_bfs.BfsError!void {
+    assert(self.packed_active);
+    assert(self.record);
+    assert(total_won > 0);
+    assert(self.packed_all.count == self.count());
+    const old_states = self.count();
+    const old_accs = self.record_next_accs.items.len;
     try self.record_next_accs.resize(self.gpa, old_accs + total_won);
-    try self.parent.resize(self.gpa, old_parent + total_won);
-    try self.level.resize(self.gpa, old_level + total_won);
-    try self.act.resize(self.gpa, old_act + total_won);
+    errdefer self.record_next_accs.shrinkRetainingCapacity(old_accs);
+    const dst = try reserve_record_state_scatter(self, total_won, lvl);
     pool.commit_packed_all = &self.packed_all;
     pool.commit_state_base = old_states;
-    pool.commit_lvl = lvl + 1;
+    pool.commit_lvl = dst.commit_lvl;
     pool.commit_next_accs = self.record_next_accs.items[old_accs..];
-    pool.commit_parent = self.parent.items[old_parent..];
-    pool.commit_level = self.level.items[old_level..];
-    pool.commit_act = self.act.items[old_act..];
+    pool.commit_parent = dst.parent;
+    pool.commit_level = dst.level;
+    pool.commit_act = dst.act;
     self.fps.size += total_won;
-    self.total_distinct += total_won;
-    self.depth = @max(self.depth, lvl + 1);
     pool.dispatch(.commit_scatter_record_states);
 }
 
 pub fn dispatch_and_sum_commit_chunks(
-    self: *Checker,
-    pool: *GeneralWorkerPool,
-    task: PoolTask,
-) BfsError!struct { won: u32, edges: usize } {
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
+    task: gb_common.PoolTask,
+) general_bfs.BfsError!struct { won: u32, edges: usize } {
     pool.oom_flag.store(false, .monotonic);
     pool.dispatch(task);
     if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
@@ -433,10 +463,10 @@ pub fn dispatch_and_sum_commit_chunks(
 }
 
 pub fn commit_chunks_packed_record_parallel(
-    self: *Checker,
-    pool: *GeneralWorkerPool,
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
     lvl: u32,
-) BfsError!void {
+) general_bfs.BfsError!void {
     assert(self.packed_active);
     assert(self.record);
     assert(pool.atomic_fps != null);
@@ -464,7 +494,10 @@ pub fn commit_chunks_packed_record_parallel(
     }
 }
 
-pub fn merge_worker_outdegrees(self: *Checker, pool: *const GeneralWorkerPool) BfsError!void {
+pub fn merge_worker_outdegrees(
+    self: *gb_checker.Checker,
+    pool: *const gb_pool.GeneralWorkerPool,
+) general_bfs.BfsError!void {
     assert(pool.workers.len <= max_general_workers);
     var max_len = self.outdeg.items.len;
     for (pool.workers) |*w| {
@@ -488,10 +521,10 @@ pub fn merge_worker_outdegrees(self: *Checker, pool: *const GeneralWorkerPool) B
 }
 
 pub fn commit_chunks_packed_parallel(
-    self: *Checker,
-    pool: *GeneralWorkerPool,
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
     lvl: u32,
-) BfsError!void {
+) general_bfs.BfsError!void {
     assert(self.packed_active);
     assert(!self.record);
     assert(pool.num_chunks == pool.chunks.items.len);
@@ -521,11 +554,11 @@ pub fn commit_chunks_packed_parallel(
 }
 
 pub fn commit_chunks_packed(
-    self: *Checker,
-    pool: *GeneralWorkerPool,
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
     fail_sid: u32,
     lvl: u32,
-) BfsError!void {
+) general_bfs.BfsError!void {
     assert(self.packed_active);
     assert(pool.num_chunks == pool.chunks.items.len);
     const front = &(self.frontier.?);
@@ -575,9 +608,9 @@ pub fn commit_chunks_packed(
 }
 
 pub inline fn remap_packed_row(
-    self: *Checker,
-    w: *const GeneralWorker,
-    ps: PackedPendingSucc,
+    self: *gb_checker.Checker,
+    w: *const gb_worker.GeneralWorker,
+    ps: gb_common.PackedPendingSucc,
     stride: usize,
     buf: *[packed_row.max_flat_slots]packed_row.LeafId,
 ) []const packed_row.LeafId {
@@ -598,12 +631,12 @@ pub inline fn remap_packed_row(
 }
 
 pub inline fn append_edge_fast(
-    self: *Checker,
+    self: *gb_checker.Checker,
     sid: u32,
     dst: u32,
     ai: i32,
     fast: bool,
-) BfsError!void {
+) general_bfs.BfsError!void {
     assert(sid < self.count());
     assert(dst < self.count());
     if (fast) {

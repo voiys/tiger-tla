@@ -23,6 +23,8 @@ pub const usage =
     \\  --timeout SECONDS     per-run timeout (default 120)
     \\  --allow-non-safe      permit non-ReleaseSafe candidates
     \\  --update-baseline     rewrite the baseline lockfile
+    \\  --no-baseline         skip baseline structural/timing/RSS locks
+    \\  --allow-new-cases     allow cases absent from a loaded baseline
     \\  --wasm PATH           check the WASM byte + zero-import budget
     \\  --json-out PATH       write the JSON report
     \\  --max-rss-mb MB       hard peak RSS ceiling
@@ -70,6 +72,8 @@ pub const Opts = struct {
     timeout: f64 = 120.0,
     allow_non_safe: bool = false,
     update_baseline: bool = false,
+    no_baseline: bool = false,
+    allow_new_cases: bool = false,
     wasm: ?[]const u8 = null,
     json_out: ?[]const u8 = null,
     max_rss_mb: ?f64 = null,
@@ -119,6 +123,8 @@ const Switch = enum {
     structural_only,
     allow_non_safe,
     update_baseline,
+    no_baseline,
+    allow_new_cases,
     perf_stat,
     help,
 };
@@ -129,6 +135,8 @@ const switches = [_]struct { flag: []const u8, id: Switch }{
     .{ .flag = "--structural-only", .id = .structural_only },
     .{ .flag = "--allow-non-safe", .id = .allow_non_safe },
     .{ .flag = "--update-baseline", .id = .update_baseline },
+    .{ .flag = "--no-baseline", .id = .no_baseline },
+    .{ .flag = "--allow-new-cases", .id = .allow_new_cases },
     .{ .flag = "--perf-stat", .id = .perf_stat },
     .{ .flag = "--help", .id = .help },
     .{ .flag = "-h", .id = .help },
@@ -141,6 +149,8 @@ fn setSwitch(o: *Opts, id: Switch) void {
         .structural_only => o.structural_only = true,
         .allow_non_safe => o.allow_non_safe = true,
         .update_baseline => o.update_baseline = true,
+        .no_baseline => o.no_baseline = true,
+        .allow_new_cases => o.allow_new_cases = true,
         .perf_stat => o.perf_stat = true,
         .help => o.help = true,
     }
@@ -280,6 +290,18 @@ test "defaults match the Python gate" {
     try std.testing.expectEqual(@as(f64, 120.0), o.timeout);
     try std.testing.expectEqualStrings("00:01:00", o.max_runtime);
     try std.testing.expect(o.rounds == null and o.bin == null and !o.allow_fetch);
+    try std.testing.expect(!o.no_baseline and !o.allow_new_cases);
+}
+
+test "no-baseline and allow-new-cases switches parse and reject explicit args" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var why: []const u8 = "";
+    const o = try parse(arena.allocator(), &.{ "--no-baseline", "--allow-new-cases" }, &why);
+    try std.testing.expect(o.no_baseline);
+    try std.testing.expect(o.allow_new_cases);
+    try expectUsage(&.{"--no-baseline=yes"}, "ignored explicit argument");
+    try expectUsage(&.{"--allow-new-cases=yes"}, "ignored explicit argument");
 }
 
 test "every option form parses, including --opt=value and --diff-baseline" {

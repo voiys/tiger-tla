@@ -7,6 +7,7 @@ const ast_kids = @import("ast_kids.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const lower = @import("gpu_lower.zig");
 const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const none = ast.invalid_id;
@@ -454,4 +455,243 @@ pub fn scan_unconfigured_type_ok(ctx: ExtCtx, pool: *DomPool, vars: []VarLayoutI
     for (vars, 0..) |*v, i| {
         if (v.dom != before_dom[i] or v.seq_cap != before_cap[i]) v.speculative = true;
     }
+}
+
+const max_init_filter_steps: u32 = 4096;
+
+/// Iterative AST pre-check for bit-space `Init` filters. Rejects primes/`UNCHANGED`,
+/// unbounded binders, unexpanded definitions, and any state variable not in `covered_vars`.
+pub fn init_filter_ast_ok(ctx: ExtCtx, tm: Term, covered_vars: u64) Err!bool {
+    assert(tm.node < ctx.store.nodes.items.len);
+    assert(tm.env < ctx.env.cells.items.len);
+    const saved_cells = ctx.env.cells.items.len;
+    defer ctx.env.cells.shrinkRetainingCapacity(saved_cells);
+    var work: std.ArrayList(Term) = .empty;
+    defer work.deinit(ctx.gpa);
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen.deinit(ctx.gpa);
+    try work.append(ctx.gpa, tm);
+    var steps: u32 = 0;
+    while (work.pop()) |raw| {
+        steps += 1;
+        if (steps > max_init_filter_steps) return false;
+        const gop = try seen.getOrPut(ctx.gpa, (@as(u64, raw.node) << 32) | raw.env);
+        if (gop.found_existing) continue;
+        if (!try init_filter_step(ctx, raw, covered_vars, &work)) return false;
+    }
+    assert(steps > 0);
+    return true;
+}
+
+fn init_filter_step(
+    ctx: ExtCtx,
+    raw: Term,
+    covered: u64,
+    work: *std.ArrayList(Term),
+) Err!bool {
+    assert(raw.node < ctx.store.nodes.items.len);
+    assert(raw.env < ctx.env.cells.items.len);
+    const rn = ctx.expr(raw);
+    if (rn == .label) {
+        try work.append(ctx.gpa, raw.with(rn.label.body));
+        return true;
+    }
+    if (rn == .apply) {
+        for (ctx.args(rn.apply.args)) |a| try work.append(ctx.gpa, raw.with(a));
+    }
+    const cur = ctx.expand_shallow(raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return false,
+    };
+    if (cur.node != raw.node or cur.env != raw.env) {
+        try work.append(ctx.gpa, cur);
+        return true;
+    }
+    return init_filter_visit(ctx, cur, ctx.expr(cur), covered, work);
+}
+
+fn init_filter_visit(
+    ctx: ExtCtx,
+    cur: Term,
+    n: ast.Expr,
+    covered: u64,
+    work: *std.ArrayList(Term),
+) Err!bool {
+    assert(cur.node < ctx.store.nodes.items.len);
+    assert(cur.env < ctx.env.cells.items.len);
+    switch (n) {
+        .bool_lit, .int_lit, .str_lit, .at_val => return true,
+        .temporal_quant, .subexpr => return false,
+        .op => |o| {
+            if (o.kind == .prime or o.kind == .unchanged) return false;
+            for (ctx.args(o.args)) |a| try work.append(ctx.gpa, cur.with(a));
+            return true;
+        },
+        .ident => |id| return init_check_ident(ctx, cur, id, covered),
+        .apply => |ap| return init_check_apply_unexpanded(ctx, cur, ap),
+        .quant => |q| return init_push_bounds(ctx, cur, ctx.bounds(q.bounds), none, q.body, work),
+        .set_map => |sm| {
+            return init_push_bounds(ctx, cur, ctx.bounds(sm.bounds), none, sm.elem, work);
+        },
+        .fcn_def => |fd| {
+            return init_push_bounds(ctx, cur, ctx.bounds(fd.bounds), fd.rec_name, fd.body, work);
+        },
+        .choose => |ch| return init_push_bounds(ctx, cur, &.{ch.bound}, none, ch.body, work),
+        .set_filter => |sf| return init_push_bounds(ctx, cur, &.{sf.bound}, none, sf.pred, work),
+        .let_in => |li| return init_push_let(ctx, cur, li, work),
+        .lambda => |lm| return init_push_lambda(ctx, cur, lm, work),
+        .apply_expr => |ae| {
+            try work.append(ctx.gpa, cur.with(ae.callee));
+            for (ctx.args(ae.args)) |a| try work.append(ctx.gpa, cur.with(a));
+            return true;
+        },
+        .fcn_apply, .field_access, .if_expr, .case_expr, .record, .record_set, .except => {
+            try push_term_kids(ctx, cur.node, cur.env, work);
+            return true;
+        },
+        .label => unreachable,
+    }
+}
+
+fn init_bind_val_cell(ctx: ExtCtx, env: u32, name: ast.StrId) Err!?u32 {
+    assert(env < ctx.env.cells.items.len);
+    assert(name < ctx.env.strings.count());
+    return ctx.emit_cell(env, name, .val, value.none, 0) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return null,
+    };
+}
+
+fn init_push_bounds(
+    ctx: ExtCtx,
+    cur: Term,
+    bs: []const ast.Bound,
+    rec_name: ast.StrId,
+    body: ast.NodeId,
+    work: *std.ArrayList(Term),
+) Err!bool {
+    assert(cur.env < ctx.env.cells.items.len);
+    assert(body < ctx.store.nodes.items.len);
+    var env = cur.env;
+    for (bs) |b| {
+        if (b.set_node == none) return false;
+        try work.append(ctx.gpa, .{ .node = b.set_node, .env = cur.env });
+        const names = ast.AstStore.get_slice(ast.StrId, &ctx.store.str_ids, b.names);
+        for (names) |nm| env = (try init_bind_val_cell(ctx, env, nm)) orelse return false;
+    }
+    if (rec_name != none) env = (try init_bind_val_cell(ctx, env, rec_name)) orelse return false;
+    try work.append(ctx.gpa, .{ .node = body, .env = env });
+    return true;
+}
+
+fn init_push_let(
+    ctx: ExtCtx,
+    cur: Term,
+    li: @FieldType(ast.Expr, "let_in"),
+    work: *std.ArrayList(Term),
+) Err!bool {
+    assert(cur.env < ctx.env.cells.items.len);
+    assert(li.body < ctx.store.nodes.items.len);
+    const le = ctx.let_scope(cur.env, li) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return false,
+    };
+    try work.append(ctx.gpa, .{ .node = li.body, .env = le });
+    for (ctx.defs(li.defs)) |did| {
+        const d = ctx.store.defs.items[did];
+        if (d.body == none) continue;
+        var de = le;
+        const ps = ast.AstStore.get_slice(ast.Param, &ctx.store.params, d.params);
+        for (ps) |p| de = (try init_bind_val_cell(ctx, de, p.name)) orelse return false;
+        try work.append(ctx.gpa, .{ .node = d.body, .env = de });
+    }
+    return true;
+}
+
+fn init_push_lambda(
+    ctx: ExtCtx,
+    cur: Term,
+    lm: @FieldType(ast.Expr, "lambda"),
+    work: *std.ArrayList(Term),
+) Err!bool {
+    assert(cur.env < ctx.env.cells.items.len);
+    assert(lm.body < ctx.store.nodes.items.len);
+    var env = cur.env;
+    const ps = ast.AstStore.get_slice(ast.Param, &ctx.store.params, lm.params);
+    for (ps) |p| env = (try init_bind_val_cell(ctx, env, p.name)) orelse return false;
+    try work.append(ctx.gpa, .{ .node = lm.body, .env = env });
+    return true;
+}
+
+fn init_override_is_val_or_builtin(ctx: ExtCtx, def_id: ast.DefId, scope: u32) Err!bool {
+    assert(def_id < ctx.store.defs.items.len);
+    assert(scope < ctx.env.scopes.items.len);
+    const td = ctx.resolve_override_def(def_id, scope) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return false,
+    };
+    if (td != null) return false;
+    const ov = ctx.env.def_over.get(def_id) orelse return false;
+    return ov.val != value.none or ov.builtin != none;
+}
+
+fn init_check_ident(
+    ctx: ExtCtx,
+    cur: Term,
+    id: @FieldType(ast.Expr, "ident"),
+    covered: u64,
+) Err!bool {
+    assert(cur.env < ctx.env.cells.items.len);
+    assert(id.name < ctx.env.strings.count());
+    const r = ctx.env.resolve_ref(
+        id.name,
+        id.module_alias,
+        cur.env,
+        &.{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return false,
+    };
+    return switch (r.kind) {
+        .local => ctx.env.cells.items[r.cell].kind == .val,
+        .value, .builtin => true,
+        .sym => switch (r.sym.kind) {
+            .variable => blk: {
+                if (id.module_alias != none) break :blk false;
+                const vi = ctx.env.var_index.get(id.name) orelse break :blk false;
+                break :blk vi < 64 and (covered & (@as(u64, 1) << @intCast(vi))) != 0;
+            },
+            .constant, .builtin => true,
+            .def => init_override_is_val_or_builtin(ctx, r.sym.id, r.scope),
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn init_check_apply_unexpanded(
+    ctx: ExtCtx,
+    cur: Term,
+    ap: @FieldType(ast.Expr, "apply"),
+) Err!bool {
+    assert(cur.env < ctx.env.cells.items.len);
+    assert(ap.op_name < ctx.env.strings.count());
+    const r = ctx.env.resolve_ref(
+        ap.op_name,
+        ap.module_alias,
+        cur.env,
+        ctx.args(ap.args),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return false,
+    };
+    return switch (r.kind) {
+        .builtin, .value => true,
+        .sym => switch (r.sym.kind) {
+            .builtin => true,
+            .def => init_override_is_val_or_builtin(ctx, r.sym.id, r.scope),
+            else => false,
+        },
+        else => false,
+    };
 }

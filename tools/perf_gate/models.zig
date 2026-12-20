@@ -16,7 +16,7 @@ const arena_prefix = "specifications/";
 const git_sha_shown: usize = 12;
 const no_runtime = "99:99:99";
 
-/// 11 diverse Arena canary models spanning every engine tier and hotspot.
+/// 14 diverse Arena canary models spanning every engine tier and hotspot.
 pub const arena_canary_ids = [_][]const u8{
     "CheckpointCoordination/MCCheckpointCoordination",
     "SlushProtocol/SlushMedium",
@@ -29,6 +29,9 @@ pub const arena_canary_ids = [_][]const u8{
     "lamport_mutex/MCLamportMutex",
     "transaction_commit/PaxosCommit",
     "LeastCircularSubstring/MCLeastCircularSubstringMedium",
+    "Bakery-Boulangerie/MCBakery",
+    "GameOfLife/GameOfLife",
+    "CoffeeCan/CoffeeCan1000Beans",
 };
 
 const SubtierRank = struct { name: []const u8, rank: i64 };

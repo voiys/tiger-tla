@@ -2,9 +2,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ExprWork = std.ArrayList(ExprTask);
+const ExprWork = std.ArrayList(lower_types.ExprTask);
 const ast = @import("ast.zig");
 const none = ast.invalid_id;
+const expr_mentions_any = @import("general_ir_match.zig").expr_mentions_any;
 const gpu_ir = @import("gpu_ir.zig");
 const GpuOp = gpu_ir.GpuOp;
 const layout_mod = @import("gpu_lower_layout.zig");
@@ -16,31 +17,20 @@ const ExtCompiler = lower.ExtCompiler;
 const max_items = lower.max_items;
 const max_subset_elems = lower.max_subset_elems;
 const lower_types = @import("gpu_lower_types.zig");
-const BitItem = lower_types.BitItem;
-const BoundedQuant = lower_types.BoundedQuant;
-const ChooseNarrowState = lower_types.ChooseNarrowState;
-const ChooseState = lower_types.ChooseState;
-const Err = lower_types.Err;
-const ExprProg = lower_types.ExprProg;
-const ExprTask = lower_types.ExprTask;
-const JumpOp = lower_types.JumpOp;
-const NarrowQuantState = lower_types.NarrowQuantState;
-const QuantState = lower_types.QuantState;
-const Term = lower_types.Term;
-const ValKind = lower_types.ValKind;
 const value = @import("value.zig");
 const Id = value.ValueId;
 
 pub fn compile_choose_node(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     ch: @FieldType(ast.Expr, "choose"),
     proj_field: ?ast.StrId,
-    hint: ?ValKind,
-    last_kind: *ValKind,
-) Err!void {
+    hint: ?lower_types.ValKind,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(ch.body < self.ctx.store.nodes.items.len);
+    if (ch.bound.set_node == none) return error.Bail;
     const items = (try self.resolve_bit_set(t.with(ch.bound.set_node))) orelse {
         return self.compile_choose_narrow(work, t, ch, proj_field, hint);
     };
@@ -51,7 +41,7 @@ pub fn compile_choose_node(
         dst.* = if (proj_field) |fnm| try extract_record_field(p, it.val, fnm) else it.val;
     }
     const out_kind = hint orelse try infer_slice_val_kind(self.ctx.gpa, p, sample);
-    const cs = try self.ctx.gpa.create(ChooseState);
+    const cs = try self.ctx.gpa.create(lower_types.ChooseState);
     cs.* = .{
         .items = items,
         .bound = ch.bound,
@@ -66,19 +56,25 @@ pub fn compile_choose_node(
 
 pub fn match_narrow_minmax(
     self: *ExtCompiler,
-    t: Term,
+    t: lower_types.Term,
     ch: @FieldType(ast.Expr, "choose"),
-) Err!?bool {
+) lower_types.Err!?bool {
     assert(ch.body < self.ctx.store.nodes.items.len);
     assert(ch.bound.set_node < self.ctx.store.nodes.items.len);
     if (ch.bound.is_tuple) return null;
     const xns = ast.AstStore.get_slice(ast.StrId, &self.ctx.store.str_ids, ch.bound.names);
     if (xns.len != 1) return null;
-    const body_t = try self.ctx.expand(t.with(ch.body));
+    const body_t = try self.ctx.strip_labels(t.with(ch.body));
+    assert(body_t.env == t.env);
     const bn = self.ctx.expr(body_t);
     if (bn != .quant or !bn.quant.is_forall) return null;
     const qbs = self.ctx.bounds(bn.quant.bounds);
     if (qbs.len != 1 or qbs[0].is_tuple or qbs[0].names.len != 1) return null;
+    if (qbs[0].set_node == none) return null;
+    const yns = ast.AstStore.get_slice(ast.StrId, &self.ctx.store.str_ids, qbs[0].names);
+    if (xns[0] == yns[0] or expr_mentions_any(self.ctx.env, qbs[0].set_node, &.{xns[0]})) {
+        return null;
+    }
     const set_t = try self.ctx.expand(t.with(ch.bound.set_node));
     const qset_t = try self.ctx.expand(body_t.with(qbs[0].set_node));
     if (set_t.node != qset_t.node or set_t.env != qset_t.env) return null;
@@ -86,13 +82,12 @@ pub fn match_narrow_minmax(
     if (qbn != .op or (qbn.op.kind != .le and qbn.op.kind != .ge)) return null;
     const cxs = self.ctx.args(qbn.op.args);
     if (cxs.len != 2) return null;
-    const yns = ast.AstStore.get_slice(ast.StrId, &self.ctx.store.str_ids, qbs[0].names);
     const l0 = self.ctx.expr(body_t.with(cxs[0]));
     const r0 = self.ctx.expr(body_t.with(cxs[1]));
-    const x_lhs = l0 == .ident and l0.ident.name == xns[0] and
-        r0 == .ident and r0.ident.name == yns[0];
-    const x_rhs = r0 == .ident and r0.ident.name == xns[0] and
-        l0 == .ident and l0.ident.name == yns[0];
+    const x_lhs = l0 == .ident and l0.ident.module_alias == none and l0.ident.name == xns[0] and
+        r0 == .ident and r0.ident.module_alias == none and r0.ident.name == yns[0];
+    const x_rhs = r0 == .ident and r0.ident.module_alias == none and r0.ident.name == xns[0] and
+        l0 == .ident and l0.ident.module_alias == none and l0.ident.name == yns[0];
     if (!x_lhs and !x_rhs) return null;
     return (qbn.op.kind == .le and x_lhs) or (qbn.op.kind == .ge and x_rhs);
 }
@@ -101,9 +96,9 @@ pub fn emit_narrow_minmax_select(
     self: *ExtCompiler,
     slot: u4,
     elems: []const Id,
-    out_kind: ValKind,
+    out_kind: lower_types.ValKind,
     want_min: bool,
-) Err!bool {
+) lower_types.Err!bool {
     assert(elems.len > 0);
     assert(elems.len <= 64);
     assert(slot < 16);
@@ -146,15 +141,15 @@ pub fn emit_narrow_minmax_select(
 pub fn compile_choose_narrow(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     ch: @FieldType(ast.Expr, "choose"),
     proj_field: ?ast.StrId,
-    hint: ?ValKind,
-) Err!void {
+    hint: ?lower_types.ValKind,
+) lower_types.Err!void {
     assert(ch.body < self.ctx.store.nodes.items.len);
     assert(ch.bound.set_node < self.ctx.store.nodes.items.len);
     if (self.next_local >= 15) return error.Bail;
-    const cn = try self.ctx.gpa.create(ChooseNarrowState);
+    const cn = try self.ctx.gpa.create(lower_types.ChooseNarrowState);
     cn.* = .{ .t = t, .ch = ch, .proj_field = proj_field, .hint = hint };
     var prog = try self.new_prog();
     try prog.sub(t.with(ch.bound.set_node), null, null);
@@ -166,9 +161,9 @@ pub fn compile_choose_narrow(
 pub fn step_choose_narrow_after(
     self: *ExtCompiler,
     work: *ExprWork,
-    cn: *const ChooseNarrowState,
-    last_kind: *ValKind,
-) Err!void {
+    cn: *const lower_types.ChooseNarrowState,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(cn.ch.body < self.ctx.store.nodes.items.len);
     assert(cn.ch.bound.set_node < self.ctx.store.nodes.items.len);
     const set_kind = last_kind.*;
@@ -203,13 +198,13 @@ pub fn step_choose_narrow_after(
 
 pub fn prog_choose_item(
     self: *ExtCompiler,
-    prog: *ExprProg,
-    cn: *const ChooseNarrowState,
+    prog: *lower_types.ExprProg,
+    cn: *const lower_types.ChooseNarrowState,
     slot: u4,
     ev_sv: [2]Id,
-    out_kind: ValKind,
+    out_kind: lower_types.ValKind,
     idx: usize,
-) Err!void {
+) lower_types.Err!void {
     assert(idx < 64);
     assert(slot < 15);
     const bt = try self.ctx.bind_bound(cn.t, cn.ch.bound, ev_sv[0]);
@@ -233,7 +228,7 @@ pub fn flatten_bounds(
     self: *ExtCompiler,
     raw: []const ast.Bound,
     max_bounds: usize,
-) Err![]const ast.Bound {
+) lower_types.Err![]const ast.Bound {
     assert(raw.len > 0);
     assert(max_bounds > 0);
     var total: usize = 0;
@@ -265,13 +260,14 @@ pub fn flatten_bounds(
 pub fn compile_quant_node(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     q: @FieldType(ast.Expr, "quant"),
-    last_kind: *ValKind,
-) Err!void {
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     const raw_bounds = self.ctx.bounds(q.bounds);
     const bounds = try self.flatten_bounds(raw_bounds, 8);
     assert(bounds.len > 0);
+    for (bounds) |b| if (b.set_node == ast.invalid_id) return error.Bail;
     if (bounds.len > 1) {
         return self.compile_multi_quant(work, t, q.is_forall, bounds, q.body, last_kind);
     }
@@ -289,7 +285,7 @@ pub fn compile_quant_node(
         );
     }
     if (try self.resolve_diff_quant_set(t.with(b0.set_node))) |dq| {
-        const qs = try self.ctx.gpa.create(QuantState);
+        const qs = try self.ctx.gpa.create(lower_types.QuantState);
         qs.* = .{
             .is_forall = q.is_forall,
             .items = dq.items,
@@ -304,7 +300,7 @@ pub fn compile_quant_node(
         return;
     }
     if (try self.resolve_const_set_elems(t.with(b0.set_node), max_items)) |elems| {
-        const qs = try self.ctx.gpa.create(QuantState);
+        const qs = try self.ctx.gpa.create(lower_types.QuantState);
         qs.* = .{
             .is_forall = q.is_forall,
             .items = elems,
@@ -325,7 +321,7 @@ pub fn compile_quant_node(
     if (self.ctx.expr(set_exp) == .set_filter) {
         return self.compile_filtered_const_quant(work, t, q.is_forall, b0, inner_body);
     }
-    const nq = try self.ctx.gpa.create(NarrowQuantState);
+    const nq = try self.ctx.gpa.create(lower_types.NarrowQuantState);
     nq.* = .{ .is_forall = q.is_forall, .bound = b0, .body = inner_body };
     try work.append(self.ctx.gpa, .{ .narrow_quant_after = nq });
     try work.append(self.ctx.gpa, .{ .eval = .{ .term = set_exp, .hint = null } });
@@ -335,15 +331,15 @@ pub fn compile_quant_node(
 pub fn try_compile_seq_dom_quant(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     is_forall: bool,
     b0: ast.Bound,
-    body: Term,
-) Err!bool {
+    body: lower_types.Term,
+) lower_types.Err!bool {
     assert(b0.set_node < self.ctx.store.nodes.items.len);
     const set_t = try self.ctx.expand(t.with(b0.set_node));
     const sn = self.ctx.expr(set_t);
-    const q: BoundedQuant = .{ .is_forall = is_forall, .b0 = b0, .body = body };
+    const q: lower_types.BoundedQuant = .{ .is_forall = is_forall, .b0 = b0, .body = body };
     if (sn == .op and sn.op.kind == .domain) {
         const xs = self.ctx.args(sn.op.args);
         if (xs.len != 1) return false;
@@ -374,9 +370,9 @@ pub fn try_compile_seq_dom_quant(
 
 /// Upper bound of `Len(seq)` or `CHOOSE` over a literal set of such bounds, from an explicit
 /// bounded stack (32 pending terms, `max_items` steps; overflow means "unknown", i.e. null).
-pub fn infer_seq_hi_cap(self: *ExtCompiler, hi_raw: Term) Err!?i32 {
+pub fn infer_seq_hi_cap(self: *ExtCompiler, hi_raw: lower_types.Term) lower_types.Err!?i32 {
     assert(hi_raw.node < self.ctx.store.nodes.items.len);
-    var stack: [32]Term = undefined;
+    var stack: [32]lower_types.Term = undefined;
     var sp: usize = 1;
     stack[0] = hi_raw;
     var cap: i32 = 0;
@@ -394,20 +390,24 @@ pub fn infer_seq_hi_cap(self: *ExtCompiler, hi_raw: Term) Err!?i32 {
 
 /// One `infer_seq_hi_cap` node: a `Len(seq)` capacity, or 0 after queueing the candidates
 /// of a `CHOOSE` over a set literal; null when the bound is unknown.
-pub fn seq_hi_cap_step(self: *ExtCompiler, raw: Term, stack: *[32]Term, sp: *usize) Err!?i32 {
+pub fn seq_hi_cap_step(
+    self: *ExtCompiler,
+    raw: lower_types.Term,
+    stack: *[32]lower_types.Term,
+    sp: *usize,
+) lower_types.Err!?i32 {
     assert(sp.* < stack.len);
     const hi_t = try self.ctx.expand(raw);
     const n = self.ctx.expr(hi_t);
-    if (n == .apply and n.apply.module_alias == none) {
-        const nm = self.ctx.str(n.apply.op_name);
+    if (n == .apply and n.apply.args.len == 1 and
+        try self.ctx.is_builtin_named(hi_t, n.apply, "Len"))
+    {
         const xs = self.ctx.args(n.apply.args);
-        if (std.mem.eql(u8, nm, "Len") and xs.len == 1) {
-            const pl = (try self.resolve_place(hi_t.with(xs[0]))) orelse return null;
-            const d = self.pool.nodes.items[pl.dom];
-            if (d.kind == .sequence) return @intCast(d.kind.sequence.capacity);
-        }
+        const pl = (try self.resolve_place(hi_t.with(xs[0]))) orelse return null;
+        const d = self.pool.nodes.items[pl.dom];
+        if (d.kind == .sequence) return @intCast(d.kind.sequence.capacity);
     }
-    if (n != .choose) return null;
+    if (n != .choose or n.choose.bound.set_node == none) return null;
     const s_t = try self.ctx.expand(hi_t.with(n.choose.bound.set_node));
     const sn = self.ctx.expr(s_t);
     if (sn != .op or sn.op.kind != .set_enum) return null;
@@ -424,12 +424,12 @@ pub fn seq_hi_cap_step(self: *ExtCompiler, raw: Term, stack: *[32]Term, sp: *usi
 pub fn emit_bounded_int_quant(
     self: *ExtCompiler,
     work: *ExprWork,
-    q: BoundedQuant,
+    q: lower_types.BoundedQuant,
     lo: i32,
     max_hi: i32,
     len_op: ?GpuOp,
-    hi_term: ?Term,
-) Err!void {
+    hi_term: ?lower_types.Term,
+) lower_types.Err!void {
     assert(max_hi >= lo);
     assert(max_hi - lo <= 64);
     if (self.next_local >= 15) return error.Bail;
@@ -438,7 +438,7 @@ pub fn emit_bounded_int_quant(
     var prog = try self.new_prog();
     if (len_op == null) try prog.sub(hi_term.?, any_int_kind, any_int_kind);
     try prog.op(.{ .store_local = hi_slot });
-    const exit_op: JumpOp = if (q.is_forall) .if_false else .if_true;
+    const exit_op: lower_types.JumpOp = if (q.is_forall) .if_false else .if_true;
     var iv: i32 = lo;
     while (iv <= max_hi) : (iv += 1) {
         try prog.op(.{ .push = @bitCast(@as(i64, iv)) });
@@ -459,17 +459,18 @@ pub fn emit_bounded_int_quant(
 pub fn compile_filtered_const_quant(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     is_forall: bool,
     b0: ast.Bound,
-    body: Term,
-) Err!void {
+    body: lower_types.Term,
+) lower_types.Err!void {
     assert(b0.set_node < self.ctx.store.nodes.items.len);
     const set_t = try self.ctx.expand(t.with(b0.set_node));
     const sn = self.ctx.expr(set_t);
     if (sn != .set_filter) return error.Bail;
     const sf = sn.set_filter;
-    const q: BoundedQuant = .{ .is_forall = is_forall, .b0 = b0, .body = body };
+    if (sf.bound.set_node == none) return error.Bail;
+    const q: lower_types.BoundedQuant = .{ .is_forall = is_forall, .b0 = b0, .body = body };
     if (try self.resolve_bit_set(set_t.with(sf.bound.set_node))) |bitems| {
         return self.compile_filtered_bitset_quant(work, set_t, sf, q, bitems);
     }
@@ -477,7 +478,7 @@ pub fn compile_filtered_const_quant(
         return error.Bail;
     const elems = try self.ctx.enumerate_set(csv, 64);
     var prog = try self.new_prog();
-    const exit_op: JumpOp = if (is_forall) .if_false else .if_true;
+    const exit_op: lower_types.JumpOp = if (is_forall) .if_false else .if_true;
     for (elems) |el| {
         const ft = try self.ctx.bind_bound(set_t, sf.bound, el);
         const bt = try self.ctx.bind_bound(body, b0, el);
@@ -495,15 +496,17 @@ pub fn compile_filtered_const_quant(
 pub fn compile_filtered_bitset_quant(
     self: *ExtCompiler,
     work: *ExprWork,
-    set_t: Term,
+    set_t: lower_types.Term,
     sf: @FieldType(ast.Expr, "set_filter"),
-    q: BoundedQuant,
-    bitems: []const BitItem,
-) Err!void {
+    q: lower_types.BoundedQuant,
+    bitems: []const lower_types.BitItem,
+) lower_types.Err!void {
     assert(bitems.len <= max_subset_elems);
     assert(sf.pred < self.ctx.store.nodes.items.len);
+    if (self.prime_depth > 0) return error.Bail;
+    for (bitems) |bi| if (bi.source != .current) return error.Bail;
     var prog = try self.new_prog();
-    const exit_op: JumpOp = if (q.is_forall) .if_false else .if_true;
+    const exit_op: lower_types.JumpOp = if (q.is_forall) .if_false else .if_true;
     for (bitems) |bi| {
         const ft = try self.ctx.bind_bound(set_t, sf.bound, bi.val);
         const bt = try self.ctx.bind_bound(q.body, q.b0, bi.val);
@@ -527,18 +530,14 @@ pub fn compile_filtered_bitset_quant(
     try self.push_prog(work, &prog);
 }
 
-pub fn resolve_fold_binop(self: *const ExtCompiler, op_t: Term) ?GpuOp {
+pub fn resolve_fold_binop(self: *const ExtCompiler, op_t: lower_types.Term) ?GpuOp {
     assert(op_t.node < self.ctx.store.nodes.items.len);
     const op_n = self.ctx.expr(op_t);
     switch (op_n) {
-        .op => |o| return switch (o.kind) {
-            .add => .int_add,
-            .mul => .int_mul,
-            else => null,
-        },
         .lambda => |lam| {
             const prms = ast.AstStore.get_slice(ast.Param, &self.ctx.store.params, lam.params);
-            if (prms.len != 2) return null;
+            if (prms.len != 2 or prms[0].arity != 0 or prms[1].arity != 0) return null;
+            if (prms[0].name == prms[1].name) return null;
             const bn = self.ctx.store.node(lam.body);
             if (bn != .op) return null;
             const bargs = self.ctx.args(bn.op.args);
@@ -546,6 +545,7 @@ pub fn resolve_fold_binop(self: *const ExtCompiler, op_t: Term) ?GpuOp {
             const a0 = self.ctx.store.node(bargs[0]);
             const a1 = self.ctx.store.node(bargs[1]);
             if (a0 != .ident or a1 != .ident) return null;
+            if (a0.ident.module_alias != none or a1.ident.module_alias != none) return null;
             const match = (a0.ident.name == prms[0].name and a1.ident.name == prms[1].name) or
                 (a0.ident.name == prms[1].name and a1.ident.name == prms[0].name);
             if (!match) return null;
@@ -569,10 +569,10 @@ pub fn resolve_fold_binop(self: *const ExtCompiler, op_t: Term) ?GpuOp {
 pub fn compile_fold_fcn_on_set(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     xs: []const ast.NodeId,
-    last_kind: *ValKind,
-) Err!void {
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(xs.len == 4);
     const op_t = try self.ctx.expand(t.with(xs[0]));
     const fold_op = self.resolve_fold_binop(op_t) orelse return error.Bail;
@@ -587,11 +587,17 @@ pub fn compile_fold_fcn_on_set(
     if (try self.ctx.eval_const(set_t)) |sv| {
         elems = try self.ctx.enumerate_set(sv, 64);
     } else if (sn == .set_filter) {
+        if (sn.set_filter.bound.set_node == none) return error.Bail;
         const csv = (try self.ctx.eval_const(set_t.with(sn.set_filter.bound.set_node))) orelse
             return error.Bail;
         elems = try self.ctx.enumerate_set(csv, 64);
         filt = sn.set_filter;
     } else {
+        return error.Bail;
+    }
+    if ((elems.len == 0 or filt != null or fdom.elem_bits == 0) and
+        (f_pl.source != .current or self.prime_depth > 0))
+    {
         return error.Bail;
     }
     var prog = try self.new_prog();
@@ -601,6 +607,9 @@ pub fn compile_fold_fcn_on_set(
         const ki = (try self.ctx.find_val(fdom.keys, el)) orelse return error.Bail;
         const eoff: u16 = f_pl.off + @as(u16, @intCast(ki)) * fdom.elem_bits;
         const ef = self.pool.scalar_field(fdom.elem, eoff, null) orelse return error.Bail;
+        if (ef.width == 0 and (f_pl.source != .current or self.prime_depth > 0)) {
+            return error.Bail;
+        }
         if (filt) |sf| {
             const ft = try self.ctx.bind_bound(set_t, sf.bound, el);
             try prog.sub(ft.with(sf.pred), .boolean, .boolean);

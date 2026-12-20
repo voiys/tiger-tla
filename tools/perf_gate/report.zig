@@ -99,6 +99,7 @@ pub const Summary = struct {
     median_rss_mb: f64,
     max_rss_mb: f64,
     geomean: f64,
+    timed_cases: ?usize = null,
 };
 
 pub const ColdRes = struct {
@@ -386,13 +387,27 @@ pub fn printVerdict(ctx: *const Ctx, f: *const Findings) !u8 {
     return 0;
 }
 
-pub fn printSummary(ctx: *const Ctx, sm: Summary) !void {
-    try proc.out(
-        ctx,
+pub fn formatSummary(a: Allocator, sm: Summary) ![]u8 {
+    if (sm.timed_cases) |timed| {
+        if (timed == 0) {
+            return std.fmt.allocPrint(
+                a,
+                "Summary: cases={d} cpu={d:.2}s wall={d:.2}s med_rss={d:.1}MB max_rss={d:.1}MB " ++
+                    "geomean=n/a (0 timed)\n",
+                .{ sm.cases, sm.total_cpu_s, sm.total_wall_s, sm.median_rss_mb, sm.max_rss_mb },
+            );
+        }
+    }
+    return std.fmt.allocPrint(
+        a,
         "Summary: cases={d} cpu={d:.2}s wall={d:.2}s med_rss={d:.1}MB max_rss={d:.1}MB " ++
             "geomean={d:.3}x\n",
         .{ sm.cases, sm.total_cpu_s, sm.total_wall_s, sm.median_rss_mb, sm.max_rss_mb, sm.geomean },
     );
+}
+
+pub fn printSummary(ctx: *const Ctx, sm: Summary) !void {
+    try proc.out(ctx, "{s}", .{try formatSummary(ctx.a, sm)});
 }
 
 // ---------------------------------------------------------------------------
@@ -633,4 +648,27 @@ test "resFromJson fails loud on malformed case fields instead of coercing them" 
     const r = try resFromJson(&ctx, "case", ok);
     try std.testing.expectEqual(@as(?i64, 4), r.distinct);
     try std.testing.expect(r.generated == null);
+}
+
+test "formatSummary prints n/a when zero cases are timed" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base: Summary = .{
+        .cases = 3,
+        .total_cpu_s = 1.0,
+        .total_wall_s = 1.2,
+        .median_rss_mb = 12.0,
+        .max_rss_mb = 20.0,
+        .geomean = 1.0,
+    };
+    var untimed = base;
+    untimed.timed_cases = 0;
+    const text0 = try formatSummary(a, untimed);
+    try std.testing.expect(std.mem.indexOf(u8, text0, "geomean=n/a (0 timed)") != null);
+    var timed = base;
+    timed.timed_cases = 2;
+    timed.geomean = 1.05;
+    const text1 = try formatSummary(a, timed);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "geomean=1.050x") != null);
 }

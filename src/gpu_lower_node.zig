@@ -57,6 +57,7 @@ pub fn compile_node(
     }
     if (try self.resolve_place(t)) |pl| {
         const field = self.pool.scalar_field(pl.dom, pl.off, null) orelse return error.Bail;
+        if (field.width == 0 and pl.source != .current) return error.Bail;
         try self.emit(.{ .read_field = .{ .field = field, .source = pl.source } });
         last_kind.* = try self.val_kind_of_dom(pl.dom);
         return;
@@ -431,12 +432,14 @@ pub fn resolve_place_at(self: *ExtCompiler, raw: Term, primed: bool) Err!?Place 
     return pl;
 }
 
-pub fn resolve_static_domain(self: *ExtCompiler, raw: Term) Err!?[]const Id {
+pub fn resolve_static_domain(self: *ExtCompiler, raw: Term, check_vals: bool) Err!?[]const Id {
     assert(raw.node < self.ctx.store.nodes.items.len);
+    if (check_vals and self.prime_depth > 0) return null;
     var cur = raw;
     for (0..16) |_| {
         cur = try self.ctx.expand(cur);
         if (try self.resolve_place(cur)) |pl| {
+            if (check_vals and pl.source != .current) return null;
             const dnode = self.pool.nodes.items[pl.dom];
             if (dnode.kind == .function) return dnode.kind.function.keys;
             if (dnode.kind == .record) {
@@ -451,6 +454,17 @@ pub fn resolve_static_domain(self: *ExtCompiler, raw: Term) Err!?[]const Id {
         }
         const n = self.ctx.expr(cur);
         if (n == .except) {
+            const ups = self.ctx.ex_upds(n.except.updates);
+            for (ups) |up| {
+                if (!try self.ctx.term_is_total(cur.with(up.value), 8)) return null;
+                const path = self.ctx.ex_paths(up.path);
+                if (path.len != 1) return null;
+                if (!path[0].is_field and
+                    !try self.ctx.term_is_total(cur.with(path[0].key_node), 8))
+                {
+                    return null;
+                }
+            }
             cur = cur.with(n.except.base);
             continue;
         }
@@ -458,12 +472,22 @@ pub fn resolve_static_domain(self: *ExtCompiler, raw: Term) Err!?[]const Id {
             const bs = self.ctx.bounds(n.fcn_def.bounds);
             if (bs.len != 1 or bs[0].set_node == none) return null;
             const dv = (try self.ctx.eval_const(cur.with(bs[0].set_node))) orelse return null;
-            return try self.ctx.enumerate_set(dv, max_items);
+            const keys = try self.ctx.enumerate_set(dv, max_items);
+            if (check_vals) {
+                for (keys) |k| {
+                    const bt = try self.ctx.bind_bound(cur, bs[0], k);
+                    if (!try self.ctx.term_is_total(bt.with(n.fcn_def.body), 8)) return null;
+                }
+            }
+            return keys;
         }
         if (n == .record) {
             const fns = self.ctx.field_nodes(n.record);
             const out = try self.ctx.gpa.alloc(Id, fns.len);
             for (fns, out) |fn_n, *dst| {
+                if (check_vals and !try self.ctx.term_is_total(cur.with(fn_n.node), 8)) {
+                    return null;
+                }
                 dst.* = self.ctx.env.pool.mk_str(fn_n.name) catch |err|
                     return map_eval_err(err);
             }
@@ -487,7 +511,7 @@ pub fn resolve_const_set_elems(self: *ExtCompiler, raw: Term, limit: u32) Err!?[
     if (n == .op and n.op.kind == .domain) {
         const xs = self.ctx.args(n.op.args);
         if (xs.len == 1) {
-            if (try self.resolve_static_domain(t.with(xs[0]))) |keys| {
+            if (try self.resolve_static_domain(t.with(xs[0]), true)) |keys| {
                 if (keys.len <= limit) return keys;
             }
         }

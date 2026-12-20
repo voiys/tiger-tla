@@ -279,6 +279,20 @@ pub fn start_witness_let(
     assert(self.next_local >= save_loc);
 }
 
+fn validate_eager_bound(self: *ExtCompiler, outer: Term, b: ast.Bound) Err!void {
+    assert(outer.env < self.ctx.env.cells.items.len);
+    assert(b.names.len > 0);
+    if (b.set_node == ast.invalid_id) return error.Bail;
+    const st = outer.with(b.set_node);
+    if (try self.resolve_bit_set(st)) |bitems| {
+        if (self.prime_depth > 0) return error.Bail;
+        for (bitems) |bi| if (bi.source != .current) return error.Bail;
+        return;
+    }
+    const sv = (try self.ctx.eval_const(st)) orelse return error.Bail;
+    _ = try self.ctx.enumerate_set(sv, max_items);
+}
+
 pub fn start_witness_quant(
     self: *ExtCompiler,
     work: *WitnessWork,
@@ -288,7 +302,8 @@ pub fn start_witness_quant(
     const raw_bounds = self.ctx.bounds(q.bounds);
     const bounds = try self.flatten_bounds(raw_bounds, 8);
     assert(bounds.len > 0);
-    try self.push_witness_quant_bounds(work, t, q.is_forall, bounds, q.body);
+    for (bounds[1..]) |b| try validate_eager_bound(self, t, b);
+    try self.push_witness_quant_bounds(work, t, t, q.is_forall, bounds, q.body);
     assert(work.items.len > 0);
 }
 
@@ -296,6 +311,7 @@ pub fn push_witness_quant_bounds(
     self: *ExtCompiler,
     work: *WitnessWork,
     t: Term,
+    outer: Term,
     is_forall: bool,
     bounds: []const ast.Bound,
     body_node: ast.NodeId,
@@ -303,20 +319,26 @@ pub fn push_witness_quant_bounds(
     assert(bounds.len > 0);
     assert(body_node < self.ctx.store.nodes.items.len);
     const b0 = bounds[0];
+    if (b0.set_node == ast.invalid_id) return error.Bail;
     var items: []const Id = &.{};
     var bit_items: ?[]const BitItem = null;
     var dyn_filter: ?WQuantFilter = null;
-    if (try self.resolve_bit_set(t.with(b0.set_node))) |bitems| {
+    if (try self.resolve_bit_set(outer.with(b0.set_node))) |bitems| {
+        if (self.prime_depth > 0) return error.Bail;
+        for (bitems) |bi| if (bi.source != .current) return error.Bail;
         items = try self.bit_item_vals(bitems);
         bit_items = bitems;
-    } else if (try self.ctx.eval_const(t.with(b0.set_node))) |sv| {
+    } else if (try self.ctx.eval_const(outer.with(b0.set_node))) |sv| {
         items = try self.ctx.enumerate_set(sv, max_items);
     } else {
-        const set_t = try self.ctx.expand(t.with(b0.set_node));
+        const set_t = try self.ctx.expand(outer.with(b0.set_node));
         const sn = self.ctx.expr(set_t);
         if (sn != .set_filter) return error.Bail;
         const sf = sn.set_filter;
+        if (sf.bound.set_node == ast.invalid_id) return error.Bail;
         if (try self.resolve_bit_set(set_t.with(sf.bound.set_node))) |bitems| {
+            if (self.prime_depth > 0) return error.Bail;
+            for (bitems) |bi| if (bi.source != .current) return error.Bail;
             items = try self.bit_item_vals(bitems);
             bit_items = bitems;
         } else if (try self.ctx.eval_const(set_t.with(sf.bound.set_node))) |sv| {
@@ -330,6 +352,7 @@ pub fn push_witness_quant_bounds(
         .is_forall = is_forall,
         .bounds = bounds,
         .body = t.with(body_node),
+        .outer = outer,
         .items = items,
         .bit_items = bit_items,
         .dyn_filter = dyn_filter,
@@ -380,6 +403,7 @@ pub fn step_witness_quant(
             try self.push_witness_quant_bounds(
                 work,
                 bt,
+                qs.outer,
                 qs.is_forall,
                 qs.bounds[1..],
                 qs.body.node,

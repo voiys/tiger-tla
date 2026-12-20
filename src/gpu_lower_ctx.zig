@@ -19,6 +19,7 @@ const Err = lower_types.Err;
 const Place = lower_types.Place;
 const Term = lower_types.Term;
 const max_work = lower_types.max_work;
+const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 const Id = value.ValueId;
 
@@ -228,38 +229,73 @@ pub const ExtCtx = struct {
         }
     }
 
+    pub fn strip_labels(self: ExtCtx, root: Term) Err!Term {
+        assert(root.node < self.store.nodes.items.len);
+        assert(root.env < self.env.cells.items.len);
+        var cur = root;
+        for (0..64) |_| {
+            const n = self.expr(cur);
+            if (n != .label) return cur;
+            cur = cur.with(n.label.body);
+        }
+        return error.Bail;
+    }
+
     pub fn expand(self: ExtCtx, root: Term) Err!Term {
         assert(root.node < self.store.nodes.items.len);
         assert(root.env < self.env.cells.items.len);
         var cur = root;
         for (0..64) |_| {
             const nxt: ?Term = switch (self.expr(cur)) {
-                .ident => |id| try self.expand_name(cur, id.name, id.module_alias, .{}),
-                .apply => |ap| try self.expand_name(cur, ap.op_name, ap.module_alias, ap.args),
-                .label => |lb| cur.with(lb.body),
                 .fcn_apply => |fa| try self.expand_fcn_apply(cur, fa),
                 .field_access => |fa| try self.expand_record_proj(cur, fa),
-                else => return cur,
+                else => try self.step_shallow(cur),
             };
             cur = nxt orelse return cur;
         }
         return error.Bail;
     }
 
-    fn expand_shallow(self: ExtCtx, root: Term) Err!Term {
+    /// True when `ap` resolves to the unoverridden stdlib builtin `expected`.
+    pub fn is_builtin_named(
+        self: ExtCtx,
+        t: Term,
+        ap: @FieldType(ast.Expr, "apply"),
+        expected: []const u8,
+    ) Err!bool {
+        assert(t.env < self.env.cells.items.len);
+        assert(ap.op_name < self.env.strings.count());
+        assert(expected.len > 0);
+        if (ap.module_alias != none) return false;
+        if (!std.mem.eql(u8, self.str(ap.op_name), expected)) return false;
+        const a = self.args(ap.args);
+        const r0 = self.env.resolve_ref(ap.op_name, ap.module_alias, t.env, a) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return false,
+            };
+        const r = if (r0.kind == .builtin) self.env.builtin_res(r0) else r0;
+        if (r.kind != .builtin or self.env.builtin_over.contains(r.builtin)) return false;
+        return std.mem.eql(u8, stdlib.table[r.builtin].name, expected);
+    }
+
+    pub fn expand_shallow(self: ExtCtx, root: Term) Err!Term {
         assert(root.node < self.store.nodes.items.len);
         assert(root.env < self.env.cells.items.len);
         var cur = root;
-        for (0..64) |_| {
-            const nxt: ?Term = switch (self.expr(cur)) {
-                .ident => |id| try self.expand_name(cur, id.name, id.module_alias, .{}),
-                .apply => |ap| try self.expand_name(cur, ap.op_name, ap.module_alias, ap.args),
-                .label => |lb| cur.with(lb.body),
-                else => return cur,
-            };
-            cur = nxt orelse return cur;
-        }
+        for (0..64) |_| cur = (try self.step_shallow(cur)) orelse return cur;
         return error.Bail;
+    }
+
+    fn step_shallow(self: ExtCtx, cur: Term) Err!?Term {
+        assert(cur.node < self.store.nodes.items.len);
+        assert(cur.env < self.env.cells.items.len);
+        return switch (self.expr(cur)) {
+            .ident => |id| try self.expand_name(cur, id.name, id.module_alias, .{}),
+            .apply => |ap| try self.expand_name(cur, ap.op_name, ap.module_alias, ap.args),
+            .label => |lb| cur.with(lb.body),
+            else => null,
+        };
     }
 
     const TotalItem = struct { t: Term, depth: u8 };
@@ -267,7 +303,7 @@ pub const ExtCtx = struct {
     /// True when evaluating `root` cannot fail at runtime, so projecting away `root` from an
     /// enclosing tuple or record constructor preserves TLC evaluation errors. Explicit worklist,
     /// at most `max_items` nodes; past that it answers the conservative false.
-    fn term_is_total(self: ExtCtx, root: Term, depth: u8) Err!bool {
+    pub fn term_is_total(self: ExtCtx, root: Term, depth: u8) Err!bool {
         assert(root.node < self.store.nodes.items.len);
         assert(root.env < self.env.cells.items.len);
         var work: std.ArrayList(TotalItem) = .empty;
@@ -304,6 +340,19 @@ pub const ExtCtx = struct {
                 return true;
             },
             .op => |o| if (try self.op_is_total(t, o, it.depth, work)) |ok| return ok,
+            .fcn_apply => |fa| if (try self.fcn_apply_is_total(t, fa, it.depth, work)) return true,
+            .field_access => |fa| {
+                const rec_t = self.expand_shallow(t.with(fa.rec)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Bail => return false,
+                };
+                const rn = self.expr(rec_t);
+                if (rn == .record and
+                    try self.record_fields_total(rec_t, rn.record, fa.field, it.depth, work))
+                {
+                    return true;
+                }
+            },
             else => {},
         }
         const cv = self.eval_const(t) catch |err| switch (err) {
@@ -337,12 +386,63 @@ pub const ExtCtx = struct {
             for (xs) |x| try work.append(self.gpa, .{ .t = t.with(x), .depth = depth - 1 });
             return true;
         }
-        if (o.kind != .prime or xs.len != 1) return null;
-        const inner = self.expand_shallow(t.with(xs[0])) catch |err| switch (err) {
+        if (o.kind == .prime) return false;
+        return null;
+    }
+
+    fn record_fields_total(
+        self: ExtCtx,
+        rec_t: Term,
+        fields: ast.RangeSlice,
+        want: ast.StrId,
+        depth: u8,
+        work: *std.ArrayList(TotalItem),
+    ) Err!bool {
+        assert(depth > 0);
+        assert(want < self.env.strings.count());
+        const fs = ast.AstStore.get_slice(ast.FieldNode, &self.store.field_nodes, fields);
+        var found = false;
+        for (fs) |f| {
+            if (f.name == want) found = true;
+            try work.append(self.gpa, .{ .t = rec_t.with(f.node), .depth = depth - 1 });
+        }
+        return found;
+    }
+
+    fn fcn_apply_is_total(
+        self: ExtCtx,
+        t: Term,
+        fa: @FieldType(ast.Expr, "fcn_apply"),
+        depth: u8,
+        work: *std.ArrayList(TotalItem),
+    ) Err!bool {
+        assert(depth > 0);
+        assert(t.env < self.env.cells.items.len);
+        const fargs = self.args(fa.args);
+        if (fargs.len != 1) return false;
+        const arg_v = (self.eval_const(t.with(fargs[0])) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return false,
+        }) orelse return false;
+        const fcn_t = self.expand_shallow(t.with(fa.fcn)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Bail => return false,
         };
-        return self.variable_of(inner) != null;
+        const fe = self.expr(fcn_t);
+        if (fe == .op and fe.op.kind == .tuple and self.env.pool.tag(arg_v) == .int_v) {
+            const k = self.env.pool.int_of(arg_v);
+            const elems = self.args(fe.op.args);
+            if (k < 1 or @as(u64, @intCast(k)) > elems.len) return false;
+            for (elems) |el| {
+                try work.append(self.gpa, .{ .t = fcn_t.with(el), .depth = depth - 1 });
+            }
+            return true;
+        }
+        if (fe == .record and self.env.pool.tag(arg_v) == .str_v) {
+            const name = self.env.pool.get(arg_v).a;
+            return self.record_fields_total(fcn_t, fe.record, name, depth, work);
+        }
+        return false;
     }
 
     fn expand_record_proj(

@@ -117,6 +117,7 @@ pub const FpSet128 = struct {
     _pad_atomic: [std.atomic.cache_line]u8 = undefined,
     atomic_size: std.atomic.Value(u32) = .init(0),
     _pad_atomic_tail: [std.atomic.cache_line]u8 = undefined,
+    compact_bytes: u64 = 0,
 
     pub const ProbeIter = struct {
         set: *const FpSet128,
@@ -191,6 +192,7 @@ pub const FpSet128 = struct {
         self.owner_sids = &.{};
         self.size = 0;
         self.group_mask = 0;
+        self.compact_bytes = 0;
     }
 
     pub fn capacity(self: *const FpSet128) usize {
@@ -204,7 +206,8 @@ pub const FpSet128 = struct {
         assert(self.ids.len == 0 or self.ids.len == self.groups.len * group_width);
         return @as(u64, self.groups.len) * @sizeOf(FpGroup) +
             @as(u64, self.ids.len) * @sizeOf(u32) +
-            @as(u64, self.owner_sids.len) * @sizeOf(std.atomic.Value(u32));
+            @as(u64, self.owner_sids.len) * @sizeOf(std.atomic.Value(u32)) +
+            self.compact_bytes;
     }
 
     pub fn max_load(self: *const FpSet128) usize {

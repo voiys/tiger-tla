@@ -27,6 +27,34 @@ const use_online_safety_mon = pipe_live_report.use_online_safety_mon;
 const report_safety_hit = pipe_live_report.report_safety_hit;
 const check_temporal_graph = pipe_live_rows.check_temporal_graph;
 
+const InitAtomCache = struct {
+    inner: liveness.SafetyEval,
+    last_state: u32,
+    seen: u64 = 0,
+    vals: u64 = 0,
+
+    fn safety_eval(self: *InitAtomCache) liveness.SafetyEval {
+        assert(self.inner.eval_atom_fn != eval_atom);
+        assert(self.last_state < std.math.maxInt(u32));
+        return .{ .ctx = self, .eval_atom_fn = eval_atom };
+    }
+
+    fn eval_atom(raw: *const anyopaque, state_id: u32, atom_id: u32) liveness.EvalError!bool {
+        const self: *InitAtomCache = @ptrCast(@alignCast(@constCast(raw)));
+        assert(self.last_state == state_id);
+        assert(atom_id < liveness.invalid_id);
+        if (atom_id < 64) {
+            const bit = @as(u64, 1) << @intCast(atom_id);
+            if ((self.seen & bit) != 0) return (self.vals & bit) != 0;
+            const v = try self.inner.eval_atom(state_id, atom_id);
+            self.seen |= bit;
+            if (v) self.vals |= bit;
+            return v;
+        }
+        return self.inner.eval_atom(state_id, atom_id);
+    }
+};
+
 pub const LiveHooksCtx = struct {
     run: Run,
     low: *Lowered,
@@ -45,7 +73,7 @@ pub const LiveHooksCtx = struct {
     pub fn hooks(self: *LiveHooksCtx) general_bfs.TemporalHooks {
         assert(self.run.env.frozen);
         assert(self.low.lw.pool == &self.low.pool);
-        const check_init = self.low.safety_mon != null or self.low.norm.branch_count() > 0;
+        const check_init = self.low.safety_mon != null or self.has_init_tableau_preds();
         const use_on_step = use_online_safety_mon(self.run, self.low);
         const has_periodic = self.low.norm.branch_count() > 0 or
             (self.low.safety_mon != null and !use_on_step);
@@ -101,6 +129,39 @@ pub const LiveHooksCtx = struct {
         return try self.convert_hit(hit);
     }
 
+    fn has_init_tableau_preds(self: *const LiveHooksCtx) bool {
+        assert(self.run.env.frozen);
+        assert(self.low.lw.pool == &self.low.pool);
+        for (self.low.norm.groups.items) |*grp| {
+            for (grp.tableau.init.items) |pi| {
+                if (grp.tableau.preds_of(pi).len > 0) return true;
+            }
+        }
+        return false;
+    }
+
+    fn make_atom_ctx(
+        self: *LiveHooksCtx,
+        row: []const ValueId,
+        all_rows: []const ValueId,
+        n: u32,
+        err_text: *std.ArrayList(u8),
+    ) SafetyAtomCtx {
+        assert(self.run.env.frozen);
+        assert(row.len == n);
+        return .{
+            .env = self.run.env,
+            .atoms = self.low.lw.atoms.items,
+            .all_rows = all_rows,
+            .extra_row = row,
+            .n = n,
+            .err_text = err_text,
+            .gpa = self.run.gpa,
+            .live_ir = &self.low.live_ir,
+            .vm = &self.vm,
+        };
+    }
+
     fn on_init(
         raw: *anyopaque,
         state_id: u32,
@@ -111,20 +172,16 @@ pub const LiveHooksCtx = struct {
         const self: *LiveHooksCtx = @ptrCast(@alignCast(raw));
         assert(self.run.env.frozen);
         assert(row.len == n);
+        if (state_id >= 512 and !self.low.live_ir.jit_tried and
+            self.low.live_ir.model.code.len > 0)
+        {
+            try self.low.live_ir.ensure_jit(self.run.gpa, &self.run.env.pool, null);
+        }
         var err_text: std.ArrayList(u8) = .empty;
         defer err_text.deinit(self.run.gpa);
-        const actx: SafetyAtomCtx = .{
-            .env = self.run.env,
-            .atoms = self.low.lw.atoms.items,
-            .all_rows = all_rows,
-            .extra_row = row,
-            .n = n,
-            .err_text = &err_text,
-            .gpa = self.run.gpa,
-            .live_ir = &self.low.live_ir,
-            .vm = &self.vm,
-        };
-        const ev = actx.safety_eval();
+        const actx = self.make_atom_ctx(row, all_rows, n, &err_text);
+        var cache: InitAtomCache = .{ .inner = actx.safety_eval(), .last_state = state_id };
+        const ev = cache.safety_eval();
         if (self.low.safety_mon) |*mon| {
             const hit = mon.on_init(state_id, ev) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -198,17 +255,7 @@ pub const LiveHooksCtx = struct {
         }
         var err_text: std.ArrayList(u8) = .empty;
         defer err_text.deinit(self.run.gpa);
-        const actx: SafetyAtomCtx = .{
-            .env = self.run.env,
-            .atoms = self.low.lw.atoms.items,
-            .all_rows = all_rows,
-            .extra_row = dst_row,
-            .n = n,
-            .err_text = &err_text,
-            .gpa = self.run.gpa,
-            .live_ir = &self.low.live_ir,
-            .vm = &self.vm,
-        };
+        const actx = self.make_atom_ctx(dst_row, all_rows, n, &err_text);
         const ev = actx.safety_eval();
         const hit = self.low.safety_mon.?.on_step(src_id, dst_id, act, ev) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;

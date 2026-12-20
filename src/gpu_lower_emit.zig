@@ -446,7 +446,7 @@ pub fn resolve_bit_set(self: *ExtCompiler, root: Term) Err!?[]const BitItem {
         };
         const n = self.ctx.expr(t);
         if (n == .set_filter) {
-            if (depth >= layers.len) return null;
+            if (depth >= layers.len or n.set_filter.bound.set_node == none) return null;
             layers[depth] = .{ .filter = .{
                 .term = t,
                 .bound = n.set_filter.bound,
@@ -468,6 +468,7 @@ pub fn resolve_bit_set(self: *ExtCompiler, root: Term) Err!?[]const BitItem {
         if (try self.resolve_place(t)) |pl| {
             const bnode = self.pool.nodes.items[pl.dom];
             if (bnode.kind != .subset) return null;
+            if (bnode.kind.subset.len == 0 and pl.source != .current) return null;
             base = try self.place_bit_items(pl, bnode.kind.subset);
             break;
         }
@@ -511,6 +512,11 @@ pub fn apply_bit_set_layers(
     assert(layers.len <= 16);
     assert(base.len <= max_subset_elems);
     var items = base;
+    var has_next = self.prime_depth > 0;
+    for (base) |bi| if (bi.source != .current) {
+        has_next = true;
+        break;
+    };
     var k = layers.len;
     while (k > 0) {
         k -= 1;
@@ -534,6 +540,7 @@ pub fn apply_bit_set_layers(
         }
         items = out.items;
     }
+    if (items.len == 0 and has_next) return null;
     return items;
 }
 

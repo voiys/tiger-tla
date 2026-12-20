@@ -53,6 +53,7 @@ const State = struct {
     f: Findings,
     results: std.ArrayList(report.Named) = .empty,
     ratios: std.ArrayList(f64) = .empty,
+    compared_cases: usize = 0,
 };
 
 fn pyBool(b: bool) []const u8 {
@@ -340,6 +341,30 @@ fn printCaseLine(
     );
 }
 
+fn compareAgainstBase(
+    ev: *const Env,
+    st: *State,
+    c: models.Case,
+    base: ?Res,
+    cand: *Res,
+) !void {
+    if (base) |b| {
+        st.compared_cases += 1;
+        try compare.compareStructural(&st.f, c.name, b, cand.*, .{
+            .workers = ev.o.workers,
+            .allow_non_safe = ev.o.allow_non_safe,
+        });
+        if (!ev.o.structural_only) try checkTiming(ev, st, c, b, cand);
+        return;
+    }
+    if (ev.baseline != null and !ev.o.allow_new_cases) {
+        try st.f.fail(
+            "{s}: missing from baseline (run --update-baseline or pass --allow-new-cases)",
+            .{c.name},
+        );
+    }
+}
+
 fn runCase(ev: *const Env, st: *State, idx: usize, total: usize, c: models.Case) !void {
     var base: ?Res = null;
     var cand: Res = undefined;
@@ -353,13 +378,7 @@ fn runCase(ev: *const Env, st: *State, idx: usize, total: usize, c: models.Case)
     }
     try attachPmu(ev, c, &cand);
     const ok = try checkParity(ev, st, c, cand);
-    if (base) |b| {
-        try compare.compareStructural(&st.f, c.name, b, cand, .{
-            .workers = ev.o.workers,
-            .allow_non_safe = ev.o.allow_non_safe,
-        });
-        if (!ev.o.structural_only) try checkTiming(ev, st, c, b, &cand);
-    }
+    try compareAgainstBase(ev, st, c, base, &cand);
     try st.results.append(ev.ctx.a, .{ .name = c.name, .res = cand });
     try printCaseLine(ev, idx, total, c.name, cand, ok);
 }
@@ -426,7 +445,12 @@ fn wasmChecks(ev: *const Env, st: *State) !?report.WasmRes {
     return res;
 }
 
-fn suiteSummary(a: Allocator, results: []const report.Named, geo: f64) !report.Summary {
+fn suiteSummary(
+    a: Allocator,
+    results: []const report.Named,
+    geo: f64,
+    timed_cases: usize,
+) !report.Summary {
     var cpu_ms: f64 = 0.0;
     var wall_ms: f64 = 0.0;
     var rss_max: f64 = 0.0;
@@ -444,6 +468,7 @@ fn suiteSummary(a: Allocator, results: []const report.Named, geo: f64) !report.S
         .median_rss_mb = proc.roundTo(try report.median(a, rss), 2),
         .max_rss_mb = proc.roundTo(rss_max, 2),
         .geomean = geo,
+        .timed_cases = timed_cases,
     };
 }
 
@@ -478,10 +503,34 @@ fn buildReport(
     });
 }
 
+fn hasTimedFloorCase(results: []const report.Named) bool {
+    for (results) |n| {
+        if (n.res.cpu_ms >= timing_floor_ms) return true;
+    }
+    return false;
+}
+
+fn checkComparisonCoverage(ev: *const Env, st: *State) !void {
+    if (ev.o.structural_only or ev.o.update_baseline or ev.o.no_baseline) return;
+    if (ev.baseline == null or st.ratios.items.len > 0 or st.results.items.len == 0) return;
+    if (st.compared_cases == 0) {
+        try st.f.fail(
+            "0/{d} cases compared against baseline (refusing silent pass)",
+            .{st.results.items.len},
+        );
+    } else if (hasTimedFloorCase(st.results.items)) {
+        try st.f.fail(
+            "0/{d} timed cases produced a timing ratio against baseline",
+            .{st.results.items.len},
+        );
+    }
+}
+
 fn finish(ev: *const Env, st: *State, baseline_path: []const u8) !u8 {
     const a = ev.ctx.a;
     const geo = report.geomean(st.ratios.items);
     const n = st.ratios.items.len;
+    try checkComparisonCoverage(ev, st);
     if (!ev.o.structural_only and n > 0) {
         if (geo > 1.06) {
             try st.f.fail("suite geomean regressed {d:.3}x across {d} models", .{ geo, n });
@@ -491,7 +540,7 @@ fn finish(ev: *const Env, st: *State, baseline_path: []const u8) !u8 {
     }
     const cold = try coldChecks(ev, st);
     const wasm = try wasmChecks(ev, st);
-    const sum = try suiteSummary(a, st.results.items, geo);
+    const sum = try suiteSummary(a, st.results.items, geo, n);
     const text = try buildReport(ev, st, sum, cold, wasm);
     if (ev.o.update_baseline) {
         try proc.writeFile(ev.ctx, baseline_path, text);
@@ -536,16 +585,34 @@ fn baselineFile(ctx: *const Ctx, o: Opts, target: []const u8) ![]const u8 {
     return std.fs.path.join(ctx.a, &.{ ctx.root, "bench", "baselines", file });
 }
 
-/// The parsed baseline lockfile. A missing default file means "no baseline"; a missing
-/// explicit `--baseline` or any malformed document is fatal, never a silent green gate.
-fn loadBaseline(ctx: *const Ctx, path: []const u8, explicit: bool) !?Json {
+/// The parsed baseline lockfile. A missing file is fatal unless optional (e.g. dueling
+/// against `--base`); any malformed document is fatal, never a silent green gate.
+fn loadBaseline(
+    ctx: *const Ctx,
+    path: []const u8,
+    explicit: bool,
+    require_default: bool,
+) !?Json {
     if (try proc.fileSize(ctx, path) == null) {
         if (explicit) return proc.fatal(ctx, "--baseline file not found: {s}", .{path});
+        if (require_default) {
+            return proc.fatal(
+                ctx,
+                "baseline file not found: {s} (pass --update-baseline to create " ++
+                    "or --no-baseline to skip baseline locks)",
+                .{path},
+            );
+        }
         return null;
     }
     const doc = try proc.parseJsonFile(ctx, path);
     try proc.requireBaselineShape(ctx, path, doc);
     return doc;
+}
+
+fn maybeLoadBaseline(ctx: *const Ctx, o: Opts, path: []const u8) !?Json {
+    if (o.update_baseline or o.no_baseline) return null;
+    return loadBaseline(ctx, path, o.baseline != null, o.base == null);
 }
 
 fn defaultRounds(o: Opts, has_base: bool) u32 {
@@ -585,7 +652,7 @@ pub fn run(ctx: *const Ctx, o: Opts) !u8 {
     };
     if (o.tier == .scale) return scale.run(ctx, cand_bin, holdout, o.timeout);
     const baseline_path = try baselineFile(ctx, o, meta.target);
-    if (!o.update_baseline) ev.baseline = try loadBaseline(ctx, baseline_path, o.baseline != null);
+    ev.baseline = try maybeLoadBaseline(ctx, o, baseline_path);
     const assembled = try assemble(ctx, o);
     if (assembled.cases.len == 0) {
         return proc.fatal(ctx, "no cases assembled for selected tier.", .{});
@@ -594,7 +661,7 @@ pub fn run(ctx: *const Ctx, o: Opts) !u8 {
     return runRing(&ev, baseline_path, assembled.cases);
 }
 
-test "loadBaseline fails loud on a missing explicit path and malformed documents" {
+test "loadBaseline fails loud on missing required paths and malformed documents" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var env: std.process.Environ.Map = .init(std.testing.allocator);
@@ -608,9 +675,95 @@ test "loadBaseline fails loud on a missing explicit path and malformed documents
     const good = try std.fs.path.join(ctx.a, &.{ dir, "good.json" });
     try tmp.dir.writeFile(ctx.io, .{ .sub_path = "bad.json", .data = "{\"cases\": []}" });
     try tmp.dir.writeFile(ctx.io, .{ .sub_path = "good.json", .data = "{\"cases\": {}}" });
-    try std.testing.expect(try loadBaseline(&ctx, missing, false) == null);
-    try std.testing.expectError(error.Fatal, loadBaseline(&ctx, missing, true));
-    try std.testing.expectError(error.Fatal, loadBaseline(&ctx, bad, false));
-    const doc = (try loadBaseline(&ctx, good, true)).?;
+    try std.testing.expect(try loadBaseline(&ctx, missing, false, false) == null);
+    try std.testing.expectError(error.Fatal, loadBaseline(&ctx, missing, false, true));
+    try std.testing.expectError(error.Fatal, loadBaseline(&ctx, missing, true, false));
+    try std.testing.expectError(error.Fatal, loadBaseline(&ctx, bad, false, true));
+    try std.testing.expect(try maybeLoadBaseline(&ctx, .{ .no_baseline = true }, missing) == null);
+    try std.testing.expectError(error.Fatal, maybeLoadBaseline(&ctx, .{}, missing));
+    const doc = (try loadBaseline(&ctx, good, true, true)).?;
     try std.testing.expect(doc.object.get("cases").? == .object);
+}
+
+fn testRes(cpu_ms: f64) Res {
+    return .{
+        .rc = 0,
+        .timed_out = false,
+        .status = "ok",
+        .distinct = 1,
+        .generated = 1,
+        .depth = 0,
+        .wall_ms = cpu_ms,
+        .cpu_ms = cpu_ms,
+        .rss_mb = 10.0,
+        .perf = .null,
+        .tail = "",
+    };
+}
+
+fn testEnv(ctx: *const Ctx, doc: Json, o: Opts) Env {
+    return .{
+        .ctx = ctx,
+        .o = o,
+        .cand_bin = "ttla",
+        .base_bin = null,
+        .meta = .{ .target = "t", .build_mode = "safe" },
+        .extra_args = &.{},
+        .rounds = 1,
+        .holdout = "h",
+        .baseline = doc,
+        .pmu_ok = false,
+    };
+}
+
+test "compareAgainstBase fails missing baseline case unless allow_new_cases is set" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    const ctx = proc.testCtx(arena.allocator(), &env);
+    const doc = try std.json.parseFromSliceLeaky(Json, ctx.a, "{\"cases\": {}}", .{});
+    const case: models.Case = .{ .name = "arena/NewModel", .spec = "s.tla", .cfg = null };
+    var cand = testRes(50.0);
+    const ev_strict = testEnv(&ctx, doc, .{});
+    var st_strict: State = .{ .f = Findings.init(ctx.a) };
+    try compareAgainstBase(&ev_strict, &st_strict, case, null, &cand);
+    try std.testing.expectEqual(@as(usize, 1), st_strict.f.fails.items.len);
+    const msg = st_strict.f.fails.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, msg, "missing from baseline") != null);
+
+    const ev_allow = testEnv(&ctx, doc, .{ .allow_new_cases = true });
+    var st_allow: State = .{ .f = Findings.init(ctx.a) };
+    try compareAgainstBase(&ev_allow, &st_allow, case, null, &cand);
+    try std.testing.expectEqual(@as(usize, 0), st_allow.f.fails.items.len);
+}
+
+test "checkComparisonCoverage fails loud on zero compared or zero timed ratios" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    const ctx = proc.testCtx(arena.allocator(), &env);
+    const doc = try std.json.parseFromSliceLeaky(Json, ctx.a, "{\"cases\": {}}", .{});
+    const ev = testEnv(&ctx, doc, .{});
+    const res = testRes(50.0);
+    var st0: State = .{ .f = Findings.init(ctx.a) };
+    try st0.results.append(ctx.a, .{ .name = "arena/A", .res = res });
+    try checkComparisonCoverage(&ev, &st0);
+    try std.testing.expectEqual(@as(usize, 1), st0.f.fails.items.len);
+    const msg0 = st0.f.fails.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, msg0, "0/1 cases compared") != null);
+
+    var st1: State = .{ .f = Findings.init(ctx.a), .compared_cases = 1 };
+    try st1.results.append(ctx.a, .{ .name = "arena/A", .res = res });
+    try checkComparisonCoverage(&ev, &st1);
+    try std.testing.expectEqual(@as(usize, 1), st1.f.fails.items.len);
+    const msg1 = st1.f.fails.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, msg1, "0/1 timed cases") != null);
+
+    const ev_skip = testEnv(&ctx, doc, .{ .no_baseline = true });
+    var st2: State = .{ .f = Findings.init(ctx.a) };
+    try st2.results.append(ctx.a, .{ .name = "arena/A", .res = res });
+    try checkComparisonCoverage(&ev_skip, &st2);
+    try std.testing.expectEqual(@as(usize, 0), st2.f.fails.items.len);
 }

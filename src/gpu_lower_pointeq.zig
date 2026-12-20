@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ExprWork = std.ArrayList(ExprTask);
+const ExprWork = std.ArrayList(lower_types.ExprTask);
 const ast = @import("ast.zig");
 const none = ast.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
@@ -20,23 +20,15 @@ const lower = @import("gpu_lower.zig");
 const ExtCompiler = lower.ExtCompiler;
 const max_items = lower.max_items;
 const lower_types = @import("gpu_lower_types.zig");
-const DomId = lower_types.DomId;
-const Err = lower_types.Err;
-const ExprTask = lower_types.ExprTask;
-const NarrowQuantState = lower_types.NarrowQuantState;
-const Place = lower_types.Place;
-const PointEqState = lower_types.PointEqState;
-const Term = lower_types.Term;
-const ValKind = lower_types.ValKind;
 const value = @import("value.zig");
 const Id = value.ValueId;
 
 pub fn step_point_eq(
     self: *ExtCompiler,
     work: *ExprWork,
-    st: *PointEqState,
-    last_kind: *ValKind,
-) Err!void {
+    st: *lower_types.PointEqState,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(st.idx <= st.pairs.len);
     assert(self.tape_start <= self.ops.items.len);
     if (st.idx == st.pairs.len) {
@@ -62,6 +54,7 @@ pub fn step_point_eq(
     } });
     if (pair.lhs_pl) |lpl| {
         if (self.pool.scalar_field(lpl.dom, lpl.off, null)) |lf| {
+            if (lf.width == 0 and lpl.source != .current) return error.Bail;
             try self.emit(.{ .read_field = .{ .field = lf, .source = lpl.source } });
             last_kind.* = try self.val_kind_of_dom(lpl.dom);
             return;
@@ -80,16 +73,17 @@ pub fn step_point_eq(
 pub fn step_point_eq_rhs(
     self: *ExtCompiler,
     work: *ExprWork,
-    rhs: Term,
+    rhs: lower_types.Term,
     rhs_prime: bool,
-    rhs_pl: ?Place,
-    rhs_at: ?Place,
-    last_kind: *ValKind,
-) Err!void {
+    rhs_pl: ?lower_types.Place,
+    rhs_at: ?lower_types.Place,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(rhs.node < self.ctx.store.nodes.items.len);
     const h = last_kind.*;
     if (rhs_pl) |rpl| {
         const rf = self.pool.scalar_field(rpl.dom, rpl.off, null) orelse return error.Bail;
+        if (rf.width == 0 and rpl.source != .current) return error.Bail;
         try self.emit(.{ .read_field = .{ .field = rf, .source = rpl.source } });
         const rk = try self.val_kind_of_dom(rpl.dom);
         try self.emit_eq_kinds(h, rk, false, last_kind);
@@ -114,8 +108,8 @@ pub fn step_point_eq_rhs(
 pub fn emit_member_in_narrow_test(
     self: *ExtCompiler,
     univ: []const Id,
-    last_kind: *ValKind,
-) Err!void {
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(univ.len > 0);
     assert(univ.len <= 64);
     assert(self.tape_start <= self.ops.items.len);
@@ -148,9 +142,9 @@ pub fn emit_member_in_narrow_test(
 pub fn step_member_in_narrow(
     self: *ExtCompiler,
     work: *ExprWork,
-    elem_t: Term,
-    last_kind: *ValKind,
-) Err!void {
+    elem_t: lower_types.Term,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(elem_t.node < self.ctx.store.nodes.items.len);
     if (last_kind.* != .narrow_set) return error.Bail;
     const univ = last_kind.narrow_set;
@@ -180,9 +174,9 @@ pub fn step_member_in_narrow(
 pub fn step_narrow_quant_after(
     self: *ExtCompiler,
     work: *ExprWork,
-    nq: *NarrowQuantState,
-    last_kind: *ValKind,
-) Err!void {
+    nq: *lower_types.NarrowQuantState,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(nq.body.node < self.ctx.store.nodes.items.len);
     if (last_kind.* != .narrow_set) return error.Bail;
     if (self.next_local >= 15) return error.Bail;
@@ -197,9 +191,9 @@ pub fn step_narrow_quant_after(
 pub fn step_narrow_quant_item(
     self: *ExtCompiler,
     work: *ExprWork,
-    nq: *NarrowQuantState,
-    last_kind: *ValKind,
-) Err!void {
+    nq: *lower_types.NarrowQuantState,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(nq.idx <= nq.items.len);
     if (nq.idx == nq.items.len) {
         self.next_local -= 1;
@@ -220,9 +214,9 @@ pub fn step_narrow_quant_item(
 pub fn step_narrow_quant_body_after(
     self: *ExtCompiler,
     work: *ExprWork,
-    nq: *NarrowQuantState,
-    last_kind: *ValKind,
-) Err!void {
+    nq: *lower_types.NarrowQuantState,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(nq.idx <= nq.items.len);
     try self.quant_body_after(nq.is_forall, &nq.exits, &nq.skip_jump, last_kind);
     try work.append(self.ctx.gpa, .{ .narrow_quant_step = nq });
@@ -232,11 +226,11 @@ pub fn step_narrow_quant_body_after(
 pub fn compile_in_set(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     neg: bool,
     xs: []const ast.NodeId,
-    last_kind: *ValKind,
-) Err!void {
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(xs.len == 2);
     const elem_t = try self.ctx.expand(t.with(xs[0]));
     const set_t = try self.ctx.expand(t.with(xs[1]));
@@ -248,6 +242,7 @@ pub fn compile_in_set(
             if (try self.find_bit_item(items, ev)) |it| {
                 try self.emit(self.read_bit_item_op(it));
             } else {
+                if (self.prime_depth > 0 or bitems_have_next(items)) return error.Bail;
                 try self.emit(.{ .push = 0 });
             }
             last_kind.* = .boolean;
@@ -279,7 +274,11 @@ pub fn compile_in_set(
 
 /// True iff every value representable by `root_dom` is guaranteed to belong to `root_set`.
 /// Uses an explicit bounded worklist (zero recursion) over `(DomId, ValueId)` pairs.
-pub fn dom_contained_in_const_set(self: *ExtCompiler, root_dom: DomId, root_set: Id) Err!bool {
+pub fn dom_contained_in_const_set(
+    self: *ExtCompiler,
+    root_dom: lower_types.DomId,
+    root_set: Id,
+) lower_types.Err!bool {
     assert(root_dom < self.pool.nodes.items.len);
     assert(root_set != none);
     var stack: [64]DomSetPair = undefined;
@@ -301,7 +300,7 @@ pub fn step_dom_contained(
     cur: DomSetPair,
     stack: *[64]DomSetPair,
     sp: *usize,
-) Err!bool {
+) lower_types.Err!bool {
     assert(cur.dom < self.pool.nodes.items.len);
     assert(cur.set_v != none);
     assert(sp.* <= stack.len);
@@ -360,7 +359,7 @@ pub fn step_dom_contained(
     }
 }
 
-pub fn val_in_const_set(self: *ExtCompiler, val: Id, root_set: Id) Err!bool {
+pub fn val_in_const_set(self: *ExtCompiler, val: Id, root_set: Id) lower_types.Err!bool {
     assert(val != none);
     assert(root_set != none);
     const p = &self.ctx.env.pool;
@@ -394,7 +393,11 @@ pub fn val_in_const_set(self: *ExtCompiler, val: Id, root_set: Id) Err!bool {
     return false;
 }
 
-pub fn scalar_dom_contained(self: *ExtCompiler, dom: DomId, set_v: Id) Err!bool {
+pub fn scalar_dom_contained(
+    self: *ExtCompiler,
+    dom: lower_types.DomId,
+    set_v: Id,
+) lower_types.Err!bool {
     assert(dom < self.pool.nodes.items.len);
     assert(set_v != none);
     const p = &self.ctx.env.pool;
@@ -427,10 +430,10 @@ pub fn scalar_dom_contained(self: *ExtCompiler, dom: DomId, set_v: Id) Err!bool 
 
 pub fn try_compile_place_in_const_set(
     self: *ExtCompiler,
-    pl: Place,
+    pl: lower_types.Place,
     sv: Id,
-    last_kind: *ValKind,
-) Err!bool {
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!bool {
     assert(pl.dom < self.pool.nodes.items.len);
     assert(sv != none);
     const dnode = self.pool.nodes.items[pl.dom];
@@ -450,10 +453,10 @@ pub fn try_compile_place_in_const_set(
 pub fn step_set_bin(
     self: *ExtCompiler,
     work: *ExprWork,
-    rhs: Term,
+    rhs: lower_types.Term,
     op: GpuOp,
-    last_kind: *ValKind,
-) Err!void {
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(rhs.node < self.ctx.store.nodes.items.len);
     if (last_kind.* != .narrow_set) return error.Bail;
     if (try self.ctx.eval_const(rhs)) |rv| {
@@ -483,17 +486,24 @@ pub fn step_set_bin(
     assert(work.items.len >= 3);
 }
 
+fn bitems_have_next(items: []const lower_types.BitItem) bool {
+    for (items) |bi| if (bi.source != .current) return true;
+    return false;
+}
+
 pub fn try_compile_const_subseteq_bitset(
     self: *ExtCompiler,
-    lhs: Term,
-    rhs: Term,
-    last_kind: *ValKind,
-) Err!bool {
+    lhs: lower_types.Term,
+    rhs: lower_types.Term,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!bool {
     assert(lhs.node < self.ctx.store.nodes.items.len);
     const lv = (try self.ctx.eval_const(lhs)) orelse return false;
     const bitems = (try self.resolve_bit_set(rhs)) orelse return false;
+    const any_next = self.prime_depth > 0 or bitems_have_next(bitems);
     const elems = try self.ctx.enumerate_set(lv, max_items);
     if (elems.len == 0) {
+        if (any_next) return error.Bail;
         try self.emit(.{ .push = 1 });
         last_kind.* = .boolean;
         return true;
@@ -501,12 +511,13 @@ pub fn try_compile_const_subseteq_bitset(
     var first = true;
     for (elems) |el| {
         const bi = (try self.find_bit_item(bitems, el)) orelse {
+            if (any_next) return error.Bail;
             if (!first) try self.emit(.drop);
             try self.emit(.{ .push = 0 });
             last_kind.* = .boolean;
             return true;
         };
-        try self.emit(self.read_bit_op(bi.bit_off));
+        try self.emit(self.read_bit_item_op(bi));
         if (!first) try self.emit(.set_inter);
         first = false;
     }
@@ -518,10 +529,10 @@ pub fn try_compile_const_subseteq_bitset(
 pub fn try_compile_in_seq_domain(
     self: *ExtCompiler,
     work: *ExprWork,
-    elem_t: Term,
-    set_t: Term,
-    last_kind: *ValKind,
-) Err!bool {
+    elem_t: lower_types.Term,
+    set_t: lower_types.Term,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!bool {
     assert(elem_t.node < self.ctx.store.nodes.items.len);
     assert(set_t.node < self.ctx.store.nodes.items.len);
     const sn = self.ctx.expr(set_t);
@@ -576,22 +587,25 @@ pub fn compile_in_set_filter(
     self: *ExtCompiler,
     work: *ExprWork,
     ev: Id,
-    set_t: Term,
-    last_kind: *ValKind,
-) Err!bool {
+    set_t: lower_types.Term,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!bool {
     assert(ev != none);
     const sn = self.ctx.expr(set_t);
     if (sn != .set_filter) return false;
     const sf = sn.set_filter;
+    if (sf.bound.set_node == none) return false;
     const base_t = set_t.with(sf.bound.set_node);
     const bitems = (try self.resolve_bit_set(base_t)) orelse return false;
+    const any_next = self.prime_depth > 0 or bitems_have_next(bitems);
     const it = (try self.find_bit_item(bitems, ev)) orelse {
+        if (any_next) return error.Bail;
         try self.emit(.{ .push = 0 });
         last_kind.* = .boolean;
         return true;
     };
     const bit = it.bit_off;
-    try self.emit(self.read_bit_op(bit));
+    try self.emit(self.read_bit_item_op(it));
     var prog = try self.new_prog();
     try prog.lbls.l[0].append(self.ctx.gpa, try self.emit_jump(.{ .jump_if_false = 0 }));
     const bt = try self.ctx.bind_bound(set_t, sf.bound, ev);
@@ -607,9 +621,9 @@ pub fn compile_in_set_filter(
 pub fn finish_member_in_set(
     self: *ExtCompiler,
     work: *ExprWork,
-    set_t: Term,
-    last_kind: *ValKind,
-) Err!void {
+    set_t: lower_types.Term,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(set_t.node < self.ctx.store.nodes.items.len);
     assert(set_t.env < self.ctx.env.cells.items.len);
     _ = work;

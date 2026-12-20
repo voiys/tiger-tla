@@ -37,6 +37,7 @@ pub fn emit_op(C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: u32) Error!
             try emit_set_elem_op(C, self, t, op, dom, h);
         },
         .read_bit, .read_next_bit, .read_field => try lower_read.emit_read_op(C, self, t, op, h),
+        .pop_count => |m| try lower_read.emit_pop_count(C, self, t, m, h),
         .test_mask_any, .test_mask_all, .test_mask_none => {
             try lower_read.emit_mask_test(C, self, t, op, h);
         },

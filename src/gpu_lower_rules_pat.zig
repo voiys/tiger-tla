@@ -121,15 +121,16 @@ fn pat_bind_bound(
     self: *ExtCompiler,
     cur: *std.ArrayList(Term),
     next_list: *std.ArrayList(Term),
+    outer: Term,
     b: ast.Bound,
 ) Err!void {
     assert(b.set_node != none);
     assert(cur.items.len <= 256);
     next_list.clearRetainingCapacity();
+    const sv = (try self.ctx.eval_const(outer.with(b.set_node))) orelse return error.Bail;
+    const elems = try self.ctx.enumerate_set(sv, 64);
     const names = ast.AstStore.get_slice(ast.StrId, &self.ctx.store.str_ids, b.names);
     for (cur.items) |base| {
-        const sv = (try self.ctx.eval_const(base.with(b.set_node))) orelse return error.Bail;
-        const elems = try self.ctx.enumerate_set(sv, 64);
         if (b.is_tuple) {
             for (elems) |el| {
                 if (next_list.items.len >= 256) return error.Bail;
@@ -157,7 +158,7 @@ fn pat_expand_quant(
     try cur.append(self.ctx.gpa, t.with(q.body));
     for (bounds) |b| {
         if (b.set_node == none) return error.Bail;
-        try pat_bind_bound(self, &cur, &next_list, b);
+        try pat_bind_bound(self, &cur, &next_list, t, b);
     }
     return try self.ctx.gpa.dupe(Term, cur.items);
 }

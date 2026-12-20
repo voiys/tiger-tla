@@ -254,18 +254,24 @@ test "gpu_jit_a64: host_eval C-ABI callbacks, null-host bail, and decline reason
     const bail_res = try test_run_jit_bfs(gpa, &prog, false, null, null);
     try testing.expectEqual(aot.status_bail, bail_res.status);
 
-    // Decline reasons: empty actions, VIEW, pop_grid, pop_count.
+    // Decline reasons: empty actions, VIEW, pop_rule, bool_pop_grid.
     var empty_p = test_base_prog(.w64, 4, .{ 0xF, 0, 0, 0, 0, 0, 0, 0 });
     try testing.expect(program_decline_reason(&empty_p) != null);
     var view_p = prog;
     view_p.view = .{ .mask = .{ 3, 0, 0, 0, 0, 0, 0, 0 } };
     try testing.expect(program_decline_reason(&view_p) != null);
-    const bad_ops = [_]GpuOp{.{ .pop_count = .{ 3, 0, 0, 0, 0, 0, 0, 0 } }};
-    const bad_acts = [_]gpu_ir.GpuAction{.{ .ops = .{ .start = 0, .len = 1 }, .action_id = 0 }};
-    var pop_p = test_base_prog(.w64, 4, .{ 0xF, 0, 0, 0, 0, 0, 0, 0 });
-    pop_p.ops = &bad_ops;
-    pop_p.actions = &bad_acts;
-    try testing.expect(program_decline_reason(&pop_p) != null);
+    const z = gpu_ir.word_zero;
+    const bad_ops = [_]GpuOp{
+        .{ .pop_rule = .{ .self_bit = 0, .nbr_mask = z, .alive_lut = 0, .dead_lut = 0 } },
+        .{ .bool_pop_grid = .{} },
+    };
+    for (0..bad_ops.len) |i| {
+        const rng: ir.Range = .{ .start = @intCast(i), .len = 1 };
+        var bp = test_base_prog(.w64, 4, .{ 0xF, 0, 0, 0, 0, 0, 0, 0 });
+        bp.ops = &bad_ops;
+        bp.actions = &.{.{ .ops = rng, .action_id = 0 }};
+        try testing.expect(program_decline_reason(&bp) != null);
+    }
 }
 
 test "gpu_jit_a64: end-to-end aot.try_run_jit parity vs gpu_sim (multi-action, host, violations)" {
@@ -655,4 +661,37 @@ test "gpu_jit_a64: native sym_fn matches canonicalize_lanes across composite fie
     try testing.expectEqual(@as(u32, 0), sf(&bad_enum, &out_bad, sym.maps.ptr));
     const bad_len = [4]u64{ @as(u64, 3) << 8, 0, 0, 0 };
     try testing.expectEqual(@as(u32, 0), sf(&bad_len, &out_bad, sym.maps.ptr));
+}
+
+test "gpu_jit_a64: pop_count matches word_popcount on w32, w64, w256" {
+    if (comptime !supported) return error.SkipZigTest;
+    const testing = std.testing;
+    const f = std.math.maxInt(u64);
+    const hi: u64 = @as(u64, 1) << 63;
+    const all: WordVal = .{ f, f, f, f, 0, 0, 0, 0 };
+    const cases = [_]struct { k: gpu_ir.WordKind, b: u32, cur: WordVal, m: WordVal }{
+        .{ .k = .w32, .b = 31, .cur = all, .m = gpu_ir.word_zero },
+        .{ .k = .w32, .b = 31, .cur = all, .m = .{ 0xFFFF_FFFF_0000_0000, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .k = .w32, .b = 31, .cur = all, .m = all },
+        .{ .k = .w64, .b = 63, .cur = all, .m = gpu_ir.word_zero },
+        .{ .k = .w64, .b = 63, .cur = all, .m = .{ hi, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .k = .w64, .b = 63, .cur = all, .m = all },
+        .{ .k = .w256, .b = 255, .cur = all, .m = .{ 0, 0, 0, hi, 0, 0, 0, 0 } },
+        .{ .k = .w256, .b = 255, .cur = all, .m = .{ f, 0, hi | 3, hi, 0, 0, 0, 0 } },
+        .{ .k = .w256, .b = 255, .cur = all, .m = all },
+    };
+    for (cases) |tc| {
+        const want = gpu_ir.word_popcount(tc.k, tc.cur, tc.m);
+        const ops = [_]GpuOp{
+            .{ .pop_count = tc.m }, .{ .push = want }, .eq, .{ .pop_count = tc.m }, .drop,
+        };
+        var p = test_base_prog(tc.k, tc.b, .{ 1, 0, 0, 0, 0, 0, 0, 0 });
+        p.ops = &ops;
+        p.actions = &.{.{ .ops = .{ .start = 3, .len = 2 }, .action_id = 0 }};
+        p.invariants = &.{.{ .name = "P", .ops = .{ .start = 0, .len = 3 } }};
+        try testing.expectEqual(@as(?[]const u8, null), program_decline_reason(&p));
+        const r = try th.test_eval_pred(testing.allocator, &p, &tc.cur, null);
+        try testing.expectEqual(@as(c_int, 0), r.status);
+        try testing.expectEqual(@as(u32, 1), r.ok);
+    }
 }

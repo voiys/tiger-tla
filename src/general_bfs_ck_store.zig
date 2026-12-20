@@ -14,6 +14,7 @@ const none = value.none;
 const no_parent = fpset_mod.no_parent;
 
 const gb_checker = @import("general_bfs_checker.zig");
+const gb_compact_rec = @import("general_bfs_compact_rec.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const general_bfs = @import("general_bfs.zig");
@@ -558,10 +559,19 @@ pub fn run_initial_phase(self: *Checker) BfsError!?Failure {
     if (self.opts.recover_dir) |rdir| {
         if (try self.load_checkpoint(rdir)) |f| return f;
     } else {
-        if (try self.initial()) |f| return f;
-        if (self.env.init_preds.items.len == 0) return try self.finish_ok();
-        if (self.frontier) |*front| front.end = self.count();
-        try self.try_init_packed();
+        switch (try gb_compact_rec.try_run_compact_record(self)) {
+            .not_applicable => {
+                if (try self.initial()) |f| return f;
+                if (self.env.init_preds.items.len == 0) return try self.finish_ok();
+                if (self.frontier) |*front| front.end = self.count();
+                try self.try_init_packed();
+                if (self.packed_active and self.frontier == null) {
+                    gb_compact_rec.release_scratch_arena(self);
+                }
+            },
+            .finished => |f| return f,
+            .delegated => return null,
+        }
     }
     if (self.should_stop_search()) return try self.finish_ok();
     if (self.env.actions.items.len == 0) {

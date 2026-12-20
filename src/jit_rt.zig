@@ -281,6 +281,32 @@ inline fn reset_prepared_action_ctx(batch: *PackedActionBatch, ctx: *JitCtx) voi
     ctx.rc_ptr = rc_addr;
 }
 
+const batch_ctx_fields = .{
+    "cur_ptr",        "op_cache_ptr",   "nxt_slots_ptr",  "global_leaf_vals",
+    "type_cache_ptr", "curr_entries",   "curr_ids",       "curr_len",
+    "nxt_copied",     "stride",         "n_vars",         "action_id",
+    "p2l_len",        "enabled_mode",   "p2l_ptr",        "out_rows_ptr",
+    "acts_ptr",       "var_starts_ptr", "var_counts_ptr", "jit_ptr",
+    "code_base",      "pc_to_off_ptr",  "bs_descs_ptr",   "stutter_ok",
+    "stutter_count",  "batch_active",   "dense_bits_ptr",
+};
+
+const SavedBatchCtx = [batch_ctx_fields.len]u64;
+
+inline fn save_batch_ctx(ctx: *const JitCtx) SavedBatchCtx {
+    assert(ctx.vm_ptr != 0);
+    assert(ctx.stack_base != 0);
+    var saved: SavedBatchCtx = undefined;
+    inline for (batch_ctx_fields, 0..) |name, i| saved[i] = @as(u64, @field(ctx, name));
+    return saved;
+}
+
+inline fn restore_batch_ctx(ctx: *JitCtx, saved: SavedBatchCtx) void {
+    assert(ctx.vm_ptr != 0);
+    assert(ctx.stack_base != 0);
+    inline for (batch_ctx_fields, 0..) |name, i| @field(ctx, name) = @intCast(saved[i]);
+}
+
 pub inline fn exec_run(
     vm: *VmExec,
     rc: *const RunCtx,
@@ -289,8 +315,11 @@ pub inline fn exec_run(
     target_addr: usize,
 ) error{OutOfMemory}!RunOutcome {
     assert(entry < rc.code.len);
+    assert(target_addr != 0);
     const ctx = &vm.jit_ctx;
     if (ctx.vm_ptr == 0) init_static_ctx(vm, ctx);
+    const saved = save_batch_ctx(ctx);
+    defer restore_batch_ctx(ctx, saved);
     vm.err_node = intern.invalid_id;
     init_run_arenas(ctx, rc.pool);
     ctx.sp_ptr = ctx.stack_base;
@@ -347,6 +376,8 @@ pub inline fn exec_bool_packed(
     assert(rc.acts == null);
     const ctx = &vm.jit_ctx;
     if (ctx.vm_ptr == 0) init_static_ctx(vm, ctx);
+    const saved = save_batch_ctx(ctx);
+    defer restore_batch_ctx(ctx, saved);
     vm.err_node = intern.invalid_id;
     init_run_arenas(ctx, rc.pool);
     const pctx = rc.packed_ctx.?;

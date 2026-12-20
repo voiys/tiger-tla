@@ -266,7 +266,11 @@ pub fn elems(self: *ValuePool, s: ValueId) Error!ValueId {
         s,
         "",
     );
-    if (e.tag == .set_enum and e.b == 0) return s;
+    if (e.tag == .set_enum and e.b == 0) {
+        if (!self.task_done(.deep, s)) try self.ensure(.deep, s);
+        assert(self.task_done(.deep, s));
+        return s;
+    }
     if (!self.enumerable(s)) return self.not_enumerable(s);
     try self.ensure(.deep, s);
     assert(self.task_done(.deep, s));
@@ -312,7 +316,9 @@ pub fn cached_enum(self: *const ValuePool, s: ValueId) ValueId {
     assert(s != none);
     const e = self.get(s);
     assert(is_set_tag(e.tag));
-    if (e.tag == .set_enum and e.b == 0) return s;
+    if (e.tag == .set_enum and e.b == 0) {
+        return if (self.task_done(.deep, s)) s else none;
+    }
     return self.enum_slot(s);
 }
 

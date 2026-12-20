@@ -2,9 +2,11 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ExprWork = std.ArrayList(ExprTask);
+const ExprWork = std.ArrayList(lower_types.ExprTask);
 const ast = @import("ast.zig");
 const none = ast.invalid_id;
+const ctx_mod = @import("gpu_lower_ctx.zig");
+const ExtCtx = ctx_mod.ExtCtx;
 const dompool_mod = @import("gpu_lower_dompool.zig");
 const map_eval_err = dompool_mod.map_eval_err;
 const layout_mod = @import("gpu_lower_layout.zig");
@@ -12,32 +14,24 @@ const any_int_kind = layout_mod.any_int_kind;
 const infer_slice_val_kind = layout_mod.infer_slice_val_kind;
 const lower = @import("gpu_lower.zig");
 const ExtCompiler = lower.ExtCompiler;
+const max_items = lower.max_items;
 const lower_types = @import("gpu_lower_types.zig");
-const DomKind = lower_types.DomKind;
-const DynDefState = lower_types.DynDefState;
-const DynRecState = lower_types.DynRecState;
-const DynTupleState = lower_types.DynTupleState;
-const Err = lower_types.Err;
-const ExprTask = lower_types.ExprTask;
-const Place = lower_types.Place;
-const Term = lower_types.Term;
-const ValKind = lower_types.ValKind;
 const value = @import("value.zig");
 const Id = value.ValueId;
 
 pub fn make_dyn_rec_state(
     self: *ExtCompiler,
-    t: Term,
+    t: lower_types.Term,
     fields_r: ast.RangeSlice,
     target_elems: []const Id,
     target_base_off: u16,
     is_wide_bitset: bool,
     patch_bit_after: bool,
-) Err!*DynRecState {
+) lower_types.Err!*lower_types.DynRecState {
     const fns = self.ctx.field_nodes(fields_r);
     assert(fns.len > 0);
     assert(target_elems.len > 0);
-    const dr = try self.ctx.gpa.create(DynRecState);
+    const dr = try self.ctx.gpa.create(lower_types.DynRecState);
     dr.* = .{
         .term = t,
         .field_nodes = fns,
@@ -54,10 +48,10 @@ pub fn make_dyn_rec_state(
 pub fn compile_dyn_record(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     fields_r: ast.RangeSlice,
-    hint: ?ValKind,
-) Err!void {
+    hint: ?lower_types.ValKind,
+) lower_types.Err!void {
     if (hint == null or hint.? != .enum_vals) return error.Bail;
     const dr = try self.make_dyn_rec_state(t, fields_r, hint.?.enum_vals, 0, false, false);
     assert(dr.field_nodes.len > 0);
@@ -67,11 +61,11 @@ pub fn compile_dyn_record(
 
 pub fn compile_dyn_record_wide(
     self: *ExtCompiler,
-    t: Term,
+    t: lower_types.Term,
     fields_r: ast.RangeSlice,
     target_elems: []const Id,
     target_base_off: u16,
-) Err!void {
+) lower_types.Err!void {
     const dr = try self.make_dyn_rec_state(
         t,
         fields_r,
@@ -84,7 +78,7 @@ pub fn compile_dyn_record_wide(
     var work: ExprWork = .empty;
     defer work.deinit(self.ctx.gpa);
     try work.append(self.ctx.gpa, .{ .dyn_rec_idx = dr });
-    var lk: ValKind = .{ .int = .{ .lo = 0, .hi = 511 } };
+    var lk: lower_types.ValKind = .{ .int = .{ .lo = 0, .hi = 511 } };
     try self.drive_expr_work(&work, &lk);
     assert(work.items.len == 0);
 }
@@ -92,14 +86,15 @@ pub fn compile_dyn_record_wide(
 pub fn compile_dyn_fcn_apply(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     fa: @FieldType(ast.Expr, "fcn_apply"),
-    hint: ?ValKind,
-) Err!void {
+    hint: ?lower_types.ValKind,
+) lower_types.Err!void {
     const fargs = self.ctx.args(fa.args);
     if (fargs.len == 0) return error.Bail;
     const pl = (try self.resolve_place(t.with(fa.fcn))) orelse {
         if (fargs.len != 1) return error.Bail;
+        if (try try_compile_dyn_lit_proj(self, work, t, fa.fcn, fargs[0], hint)) return;
         if (try self.try_compile_dyn_fcn_def(work, t, fa.fcn, fargs[0], hint)) return;
         return self.compile_enum_index_lut(work, t, fa.fcn, fargs[0]);
     };
@@ -130,18 +125,20 @@ pub fn compile_dyn_fcn_apply(
 pub fn try_compile_dyn_fcn_def(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     fcn_node: ast.NodeId,
     arg_node: ast.NodeId,
-    hint: ?ValKind,
-) Err!bool {
+    hint: ?lower_types.ValKind,
+) lower_types.Err!bool {
     assert(fcn_node < self.ctx.store.nodes.items.len);
     assert(arg_node < self.ctx.store.nodes.items.len);
     const ft = try self.ctx.expand(t.with(fcn_node));
     const fn_e = self.ctx.expr(ft);
     if (fn_e != .fcn_def) return false;
     const bs = self.ctx.bounds(fn_e.fcn_def.bounds);
-    if (bs.len != 1 or bs[0].is_tuple or bs[0].names.len != 1) return false;
+    if (bs.len != 1 or bs[0].is_tuple or bs[0].names.len != 1 or bs[0].set_node == none) {
+        return false;
+    }
     const dom_v = (try self.ctx.eval_const(ft.with(bs[0].set_node))) orelse return false;
     const keys = (try self.enumerate_or_bail(dom_v, 16)) orelse return false;
     if (keys.len == 0) return false;
@@ -158,7 +155,7 @@ pub fn try_compile_dyn_fcn_def(
         return true;
     }
     if (self.next_local >= 15) return false;
-    const dd = try self.ctx.gpa.create(DynDefState);
+    const dd = try self.ctx.gpa.create(lower_types.DynDefState);
     dd.* = .{
         .ft = ft,
         .b0 = bs[0],
@@ -177,9 +174,9 @@ pub fn try_compile_dyn_fcn_def(
 pub fn step_dyn_def_arg(
     self: *ExtCompiler,
     work: *ExprWork,
-    dd: *DynDefState,
-    last_kind: *const ValKind,
-) Err!void {
+    dd: *lower_types.DynDefState,
+    last_kind: *const lower_types.ValKind,
+) lower_types.Err!void {
     assert(dd.idx == 0);
     assert(dd.slot < 15);
     dd.arg_k = last_kind.*;
@@ -192,9 +189,9 @@ pub fn step_dyn_def_arg(
 pub fn step_dyn_def_item(
     self: *ExtCompiler,
     work: *ExprWork,
-    dd: *DynDefState,
-    last_kind: *ValKind,
-) Err!void {
+    dd: *lower_types.DynDefState,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(dd.idx <= dd.keys.len);
     assert(dd.keys.len <= 16);
     while (dd.idx < dd.keys.len) {
@@ -221,9 +218,9 @@ pub fn step_dyn_def_item(
 pub fn step_dyn_def_body(
     self: *ExtCompiler,
     work: *ExprWork,
-    dd: *DynDefState,
-    last_kind: *const ValKind,
-) Err!void {
+    dd: *lower_types.DynDefState,
+    last_kind: *const lower_types.ValKind,
+) lower_types.Err!void {
     assert(dd.idx > 0);
     assert(dd.skip < self.pc());
     if (dd.res_k) |rk| try self.emit_coerce_kind(last_kind.*, rk) else dd.res_k = last_kind.*;
@@ -232,7 +229,11 @@ pub fn step_dyn_def_body(
     try work.append(self.ctx.gpa, .{ .dyn_def_item = dd });
 }
 
-pub fn match_tuple_key_const(p: *value.ValuePool, kv: Id, const_vals: []const ?Id) Err!bool {
+pub fn match_tuple_key_const(
+    p: *value.ValuePool,
+    kv: Id,
+    const_vals: []const ?Id,
+) lower_types.Err!bool {
     assert(const_vals.len >= 2);
     assert(const_vals.len <= 8);
     assert(kv != none);
@@ -251,15 +252,15 @@ pub fn match_tuple_key_const(p: *value.ValuePool, kv: Id, const_vals: []const ?I
 pub fn compile_dyn_tuple_fcn(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
-    pl: Place,
-    fdom: @FieldType(DomKind, "function"),
+    t: lower_types.Term,
+    pl: lower_types.Place,
+    fdom: @FieldType(lower_types.DomKind, "function"),
     fargs: []const ast.NodeId,
-) Err!void {
+) lower_types.Err!void {
     assert(fargs.len >= 2);
     assert(fargs.len <= 8);
     assert(pl.dom < self.pool.nodes.items.len);
-    const dt = try self.ctx.gpa.create(DynTupleState);
+    const dt = try self.ctx.gpa.create(lower_types.DynTupleState);
     dt.* = .{ .t = t, .pl = pl, .fdom = fdom, .fargs = fargs, .save_loc = self.next_local };
     var prog = try self.new_prog();
     for (fargs, 0..) |an, idx| {
@@ -286,9 +287,9 @@ pub fn compile_dyn_tuple_fcn(
 /// Resumes `compile_dyn_tuple_fcn` once every dynamic argument sits in its local slot.
 pub fn step_dyn_tuple_after(
     self: *ExtCompiler,
-    dt: *const DynTupleState,
-    last_kind: *ValKind,
-) Err!void {
+    dt: *const lower_types.DynTupleState,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(dt.n_dyn > 0);
     assert(dt.n_dyn <= dt.dyn_pos.len);
     self.next_local = dt.save_loc;
@@ -325,10 +326,10 @@ pub fn step_dyn_tuple_after(
 /// Encodes the dynamic components of tuple key `kv`; false when one does not fit its kind.
 pub fn encode_dyn_tuple_key(
     self: *ExtCompiler,
-    dt: *const DynTupleState,
+    dt: *const lower_types.DynTupleState,
     kv: Id,
     encs: *[4]u64,
-) Err!bool {
+) lower_types.Err!bool {
     assert(kv != none);
     assert(dt.n_dyn <= encs.len);
     const p = &self.ctx.env.pool;
@@ -342,7 +343,7 @@ pub fn encode_dyn_tuple_key(
     return true;
 }
 
-pub fn extract_const_index(p: *value.ValuePool, container: Id, key: Id) Err!Id {
+pub fn extract_const_index(p: *value.ValuePool, container: Id, key: Id) lower_types.Err!Id {
     assert(container != none);
     assert(key != none);
     const e = p.get(container);
@@ -380,10 +381,10 @@ pub fn extract_const_index(p: *value.ValuePool, container: Id, key: Id) Err!Id {
 pub fn compile_enum_index_lut(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
+    t: lower_types.Term,
     fcn_node: ast.NodeId,
     arg_node: ast.NodeId,
-) Err!void {
+) lower_types.Err!void {
     assert(fcn_node < self.ctx.store.nodes.items.len);
     assert(arg_node < self.ctx.store.nodes.items.len);
     const key_v = (try self.ctx.eval_const(t.with(arg_node))) orelse return error.Bail;
@@ -394,7 +395,11 @@ pub fn compile_enum_index_lut(
 }
 
 /// Resumes `compile_enum_index_lut` once the enum-valued container sits on the stack.
-pub fn step_enum_lut_after(self: *ExtCompiler, key_v: Id, last_kind: *ValKind) Err!void {
+pub fn step_enum_lut_after(
+    self: *ExtCompiler,
+    key_v: Id,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(key_v != none);
     assert(self.tape_start <= self.ops.items.len);
     const got = last_kind.*;
@@ -412,4 +417,228 @@ pub fn step_enum_lut_after(self: *ExtCompiler, key_v: Id, last_kind: *ValKind) E
     }
     try self.emit(.{ .lut_lookup = .{ .start = start, .len = @intCast(elems.len) } });
     last_kind.* = out_kind;
+}
+
+/// Lowers `<<e_0, ..., e_{n-1}>>[k]` (int `k` in `1..n`) and `[f_0 |-> e_0, ...]["f_k"]`
+/// without dropping errors in non-total siblings: evaluates each non-total sibling and drops
+/// its value, then evaluates and keeps the selected element. Out-of-bounds or missing keys
+/// return false so existing bail paths preserve TLC runtime errors.
+fn try_compile_dyn_lit_proj(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    t: lower_types.Term,
+    fcn_node: ast.NodeId,
+    arg_node: ast.NodeId,
+    hint: ?lower_types.ValKind,
+) lower_types.Err!bool {
+    assert(fcn_node < self.ctx.store.nodes.items.len);
+    assert(arg_node < self.ctx.store.nodes.items.len);
+    const arg_v = (try self.ctx.eval_const(t.with(arg_node))) orelse return false;
+    const ft = try self.ctx.expand(t.with(fcn_node));
+    const fe = self.ctx.expr(ft);
+    const p = &self.ctx.env.pool;
+    if (fe == .op and fe.op.kind == .tuple and p.tag(arg_v) == .int_v) {
+        const k = p.int_of(arg_v);
+        const elems = self.ctx.args(fe.op.args);
+        if (k < 1 or @as(u64, @intCast(k)) > elems.len) return false;
+        const idx: usize = @intCast(k - 1);
+        var prog = try self.new_prog();
+        for (elems, 0..) |el, i| {
+            if (i != idx) try emit_nontotal_sibling(self, &prog, ft.with(el));
+        }
+        try prog.sub(ft.with(elems[idx]), hint, null);
+        try self.push_prog(work, &prog);
+        return true;
+    }
+    if (fe == .record and p.tag(arg_v) == .str_v) {
+        const want = p.get(arg_v).a;
+        const fs = self.ctx.field_nodes(fe.record);
+        var idx: ?usize = null;
+        for (fs, 0..) |f, i| {
+            if (f.name == want) idx = i;
+        }
+        const sel = idx orelse return false;
+        var prog = try self.new_prog();
+        for (fs, 0..) |f, i| {
+            if (i != sel) try emit_nontotal_sibling(self, &prog, ft.with(f.node));
+        }
+        try prog.sub(ft.with(fs[sel].node), hint, null);
+        try self.push_prog(work, &prog);
+        return true;
+    }
+    return false;
+}
+
+fn emit_drop_sub(
+    self: *const ExtCompiler,
+    prog: *lower_types.ExprProg,
+    term: lower_types.Term,
+) lower_types.Err!void {
+    assert(term.node < self.ctx.store.nodes.items.len);
+    assert(term.env < self.ctx.env.cells.items.len);
+    try prog.sub(term, null, null);
+    try prog.op(.drop);
+}
+
+fn push_lit_children(
+    ctx: ExtCtx,
+    work: *std.ArrayList(lower_types.Term),
+    t: lower_types.Term,
+    n: ast.Expr,
+) lower_types.Err!bool {
+    assert(t.node < ctx.store.nodes.items.len);
+    assert(t.env < ctx.env.cells.items.len);
+    if (n == .record) {
+        const fs = ctx.field_nodes(n.record);
+        var i = fs.len;
+        while (i > 0) {
+            i -= 1;
+            try work.append(ctx.gpa, t.with(fs[i].node));
+        }
+        return true;
+    }
+    if (n == .op) {
+        const xs = ctx.args(n.op.args);
+        if (n.op.kind == .tuple or (n.op.kind == .set_enum and xs.len <= 1)) {
+            var i = xs.len;
+            while (i > 0) {
+                i -= 1;
+                try work.append(ctx.gpa, t.with(xs[i]));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn emit_nontotal_sibling(
+    self: *ExtCompiler,
+    prog: *lower_types.ExprProg,
+    root: lower_types.Term,
+) lower_types.Err!void {
+    assert(root.node < self.ctx.store.nodes.items.len);
+    assert(root.env < self.ctx.env.cells.items.len);
+    var work: std.ArrayList(lower_types.Term) = .empty;
+    defer work.deinit(self.ctx.gpa);
+    try work.append(self.ctx.gpa, root);
+    var steps: u32 = 0;
+    while (work.pop()) |it| {
+        steps += 1;
+        if (steps > max_items) return error.Bail;
+        if (try is_total_in_state(self, it)) continue;
+        const t = self.ctx.expand_shallow(it) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => {
+                try emit_drop_sub(self, prog, it);
+                continue;
+            },
+        };
+        if (try push_lit_children(self.ctx, &work, t, self.ctx.expr(t))) continue;
+        try emit_drop_sub(self, prog, t);
+    }
+}
+
+/// True when `root` cannot fail in the current state: either syntactically total via
+/// `ExtCtx.term_is_total`, a non-speculative current-state place, or a total single-arg
+/// application of a non-speculative current-state function whose key domain fits `keys`.
+fn is_total_in_state(self: *ExtCompiler, root: lower_types.Term) lower_types.Err!bool {
+    assert(root.node < self.ctx.store.nodes.items.len);
+    assert(root.env < self.ctx.env.cells.items.len);
+    if (try self.ctx.term_is_total(root, 8)) return true;
+    if ((try trusted_current_place(self, root)) != null) return true;
+    const t = self.ctx.expand_shallow(root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return false,
+    };
+    const n = self.ctx.expr(t);
+    if (n != .fcn_apply) return false;
+    const fargs = self.ctx.args(n.fcn_apply.args);
+    if (fargs.len != 1) return false;
+    const fpl = (try trusted_current_place(self, t.with(n.fcn_apply.fcn))) orelse return false;
+    const fnode = self.pool.nodes.items[fpl.dom];
+    if (fnode.kind != .function) return false;
+    const apl = (try trusted_current_place(self, t.with(fargs[0]))) orelse return false;
+    return dom_in_keys(self, apl.dom, fnode.kind.function.keys);
+}
+
+fn trusted_current_place(
+    self: *ExtCompiler,
+    root: lower_types.Term,
+) lower_types.Err!?lower_types.Place {
+    assert(root.node < self.ctx.store.nodes.items.len);
+    assert(root.env < self.ctx.env.cells.items.len);
+    if (self.prime_depth != 0) return null;
+    var cur = root;
+    for (0..32) |_| {
+        cur = self.ctx.expand(cur) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return null,
+        };
+        switch (self.ctx.expr(cur)) {
+            .fcn_apply => |fa| cur = cur.with(fa.fcn),
+            .field_access => |fa| cur = cur.with(fa.rec),
+            .ident => |id| {
+                if (id.module_alias != none) return null;
+                if (self.lookup_sym(id.name)) |sb| {
+                    if (sb.kind != .term_alias) return null;
+                    cur = sb.kind.term_alias;
+                    continue;
+                }
+                const vi = self.ctx.variable_of(cur) orelse return null;
+                if (self.vars[vi].dom == none or self.vars[vi].speculative) return null;
+                const pl = self.resolve_place(root) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Bail => return null,
+                };
+                if (pl) |p| assert(p.source == .current);
+                return pl;
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
+fn dom_in_keys(
+    self: *const ExtCompiler,
+    dom_id: lower_types.DomId,
+    keys: []const Id,
+) lower_types.Err!bool {
+    assert(dom_id < self.pool.nodes.items.len);
+    assert(self.pool.nodes.items.len > 0);
+    const p = &self.ctx.env.pool;
+    switch (self.pool.nodes.items[dom_id].kind) {
+        .boolean => {
+            var seen_f = false;
+            var seen_t = false;
+            for (keys) |kv| {
+                if (p.tag(kv) != .bool_v) continue;
+                if (p.get(kv).i != 0) seen_t = true else seen_f = true;
+            }
+            return seen_f and seen_t;
+        },
+        .enumeration => |xs| {
+            if (keys.len > max_items) return false;
+            for (xs) |x| {
+                if ((try self.ctx.find_val(keys, x)) == null) return false;
+            }
+            return true;
+        },
+        .integer => |r| {
+            const span: i64 = @as(i64, r.hi) - @as(i64, r.lo) + 1;
+            if (span <= 0 or span > 64) return false;
+            var seen: u64 = 0;
+            for (keys) |kv| {
+                if (p.tag(kv) != .int_v) continue;
+                const iv = p.int_of(kv);
+                if (iv >= r.lo and iv <= r.hi) seen |= @as(u64, 1) << @intCast(iv - r.lo);
+            }
+            const want: u64 = if (span == 64)
+                std.math.maxInt(u64)
+            else
+                (@as(u64, 1) << @intCast(span)) - 1;
+            return seen == want;
+        },
+        else => return false,
+    }
 }

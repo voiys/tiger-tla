@@ -407,3 +407,292 @@ test "gpu_lower: quantifier over empty-exit set filter lowers without tripping q
     defer prog.deinit(gpa);
     try testing.expect(prog.action_count() >= 1);
 }
+
+test "gpu_lower: nested set-diff quantifier lowers pure with exact semantics" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var diag: LowerDiag = .{};
+    const tla =
+        \\---- MODULE NestedSetDiffQuant ----
+        \\EXTENDS Naturals
+        \\VARIABLES s, x
+        \\D == 1..3
+        \\Init == s = [i \in D |-> IF i = 1 THEN {2} ELSE {}] /\ x = 1
+        \\Next == \E i \in D :
+        \\  /\ x' = i
+        \\  /\ s' = [s EXCEPT ![i] = IF i \in @ THEN @ \ {i} ELSE @ \cup {i}]
+        \\TypeOK == s \in [D -> SUBSET D] /\ x \in D
+        \\InvOk ==
+        \\  /\ \A i \in D : \A j \in (D \ s[i]) \ {i} : j \notin s[i] /\ j /= i
+        \\  /\ \A i \in D, j \in (D \ s[1]) \ {1} : j \in D
+        \\  /\ \A i \in D : \A j \in ((D \ s[i]) \ {i}) \ D : FALSE
+        \\InvBad == \A i \in D : \A j \in (D \ s[i]) \ {i} : j = 1
+        \\====
+    ;
+    const cfg_ok = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT InvOk\n";
+    var env_ok: gpu_ir.LoadedEnv = undefined;
+    try env_ok.load_buffers(gpa, io, tla, cfg_ok);
+    defer env_ok.deinit(gpa);
+    var prog_ok = try try_lower_extended(gpa, &env_ok.env, .{}, &diag);
+    defer prog_ok.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), prog_ok.host_regions.len);
+    const res_ok = try gpu_sim.run_sim(gpa, &prog_ok, .{});
+    try testing.expectEqual(gpu_sim.GpuViolationKind.none, res_ok.violation);
+
+    const cfg_bad = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT InvBad\n";
+    var env_bad: gpu_ir.LoadedEnv = undefined;
+    try env_bad.load_buffers(gpa, io, tla, cfg_bad);
+    defer env_bad.deinit(gpa);
+    var prog_bad = try try_lower_extended(gpa, &env_bad.env, .{}, &diag);
+    defer prog_bad.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), prog_bad.host_regions.len);
+    const res_bad = try gpu_sim.run_sim(gpa, &prog_bad, .{});
+    try testing.expectEqual(gpu_sim.GpuViolationKind.invariant, res_bad.violation);
+}
+
+fn word_lt(kind: gpu_ir.WordKind, a: gpu_ir.WordVal, b: gpu_ir.WordVal) bool {
+    std.debug.assert(gpu_ir.kind_bits(kind) >= 32);
+    std.debug.assert(!gpu_ir.word_eql(kind, a, gpu_ir.word_empty(kind)));
+    return gpu_ir.word_less_than(kind, a, b);
+}
+
+fn pack_eval_inits_sorted(
+    gpa: std.mem.Allocator,
+    sc: std.mem.Allocator,
+    ctx: lower.ExtCtx,
+    pool: *const DomPool,
+    vars: []const VarLayoutInfo,
+    wk: gpu_ir.WordKind,
+) ![]gpu_ir.WordVal {
+    const layout_mod = @import("gpu_lower_layout.zig");
+    const id_t = @import("value.zig").ValueId;
+    std.debug.assert(vars.len > 0);
+    std.debug.assert(vars.len == ctx.env.var_count());
+    var rows: std.ArrayList(id_t) = .empty;
+    defer rows.deinit(gpa);
+    try ctx.env.eval_init(&rows);
+    const n_init = rows.items.len / vars.len;
+    const out = try sc.alloc(gpu_ir.WordVal, n_init);
+    var pwork: std.ArrayList(layout_mod.PackTask) = .empty;
+    defer pwork.deinit(sc);
+    for (0..n_init) |ri| {
+        var w = gpu_ir.word_zero;
+        for (vars, 0..) |v, vi| {
+            const vid = rows.items[ri * vars.len + vi];
+            try layout_mod.pack_val_into_word_buf(
+                ctx,
+                pool,
+                wk,
+                v.dom,
+                v.offset,
+                vid,
+                &w,
+                sc,
+                &pwork,
+            );
+        }
+        out[ri] = w;
+    }
+    std.mem.sort(gpu_ir.WordVal, out, wk, word_lt);
+    return out;
+}
+
+fn check_synth_matches_eval(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    tla: []const u8,
+    cfg: []const u8,
+    expect_synth: bool,
+) !void {
+    const testing = std.testing;
+    const init_mod = @import("gpu_lower_init.zig");
+    const ir = @import("bitpack_ir.zig");
+    std.debug.assert(tla.len > 0);
+    std.debug.assert(cfg.len > 0);
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, tla, cfg);
+    defer loaded.deinit(gpa);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const sc = arena.allocator();
+    const ctx: lower.ExtCtx = .{ .gpa = sc, .env = &loaded.env, .store = loaded.env.store };
+    var pool: DomPool = .{ .gpa = sc };
+    const vars = try sc.alloc(VarLayoutInfo, loaded.env.var_count());
+    @memset(vars, .{});
+    for (loaded.env.invariants.items) |inv| {
+        const tm: lower.Term = .{ .node = inv.node, .env = inv.env };
+        try lower.scan_term_for_domains(ctx, &pool, vars, tm, true);
+    }
+    try pool.compute_bits();
+    var total_bits: u32 = 0;
+    for (vars) |*v| {
+        v.offset = @intCast(total_bits);
+        v.width = pool.nodes.items[v.dom].bits;
+        total_bits += v.width;
+    }
+    const wk = try ir.WordKind.from_bits(total_bits);
+    var tables: lower.LayoutTables = .{};
+    for (vars) |v| try tables.register_var(sc, &pool, &loaded.env.pool, v.dom, v.offset);
+    const synth = try init_mod.try_synthesize_inits(.{
+        .gpa = gpa,
+        .scratch = sc,
+        .ctx = ctx,
+        .pool = &pool,
+        .vars = vars,
+        .tables = &tables,
+        .word_kind = wk,
+        .total_bits = total_bits,
+        .state_mask = gpu_ir.word_low_mask(wk, total_bits),
+    });
+    if (!expect_synth) {
+        try testing.expect(synth == null);
+        return;
+    }
+    try testing.expect(synth != null);
+    const expected = try pack_eval_inits_sorted(gpa, sc, ctx, &pool, vars, wk);
+    const got = try sc.dupe(gpu_ir.WordVal, synth.?);
+    std.mem.sort(gpu_ir.WordVal, got, wk, word_lt);
+    try testing.expectEqualSlices(gpu_ir.WordVal, expected, got);
+}
+
+test "gpu_lower: bit-space init synthesis matches eval_init on product, filtered, and fallback" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const cart_tla =
+        \\---- MODULE CartInit ----
+        \\EXTENDS Naturals
+        \\VARIABLES g, m
+        \\Pos == (1..2) \X (1..2)
+        \\Init == g \in [Pos -> BOOLEAN] /\ m \in 0..1
+        \\Next == UNCHANGED <<g, m>>
+        \\TypeOK == g \in [Pos -> BOOLEAN] /\ m \in 0..1
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    try check_synth_matches_eval(gpa, io, cart_tla, cfg, true);
+
+    const filt_tla =
+        \\---- MODULE FiltInit ----
+        \\EXTENDS Naturals
+        \\VARIABLES pc, flag, num, rem
+        \\P == 1..2
+        \\TypeOK ==
+        \\  /\ pc \in [P -> {"a", "b", "c"}]
+        \\  /\ flag \in [P -> BOOLEAN]
+        \\  /\ num \in [P -> 0..2]
+        \\  /\ rem \in [P -> SUBSET P]
+        \\Init ==
+        \\  /\ TypeOK
+        \\  /\ \A i \in P : (pc[i] = "a" => num[i] = 0 /\ ~flag[i])
+        \\  /\ \A i \in P : (pc[i] = "c" => i \notin rem[i])
+        \\Next == UNCHANGED <<pc, flag, num, rem>>
+        \\====
+    ;
+    try check_synth_matches_eval(gpa, io, filt_tla, cfg, true);
+
+    const fb_tla =
+        \\---- MODULE DisjFallback ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == (x = 0 /\ y = 1) \/ (x = 1 /\ y = 0)
+        \\Next == x' = y /\ y' = x
+        \\TypeOK == x \in 0..1 /\ y \in 0..1
+        \\====
+    ;
+    try check_synth_matches_eval(gpa, io, fb_tla, cfg, false);
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, fb_tla, cfg);
+    defer loaded.deinit(gpa);
+    var diag: LowerDiag = .{};
+    var prog = try try_lower_extended(gpa, &loaded.env, .{}, &diag);
+    defer prog.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), prog.init_states.len);
+}
+
+fn check_a5_case(
+    tla: []const u8,
+    cfg: []const u8,
+    want: ?gpu_sim.GpuViolationKind,
+) !void {
+    const gpa = std.testing.allocator;
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, std.testing.io, tla, cfg);
+    defer loaded.deinit(gpa);
+    var diag: LowerDiag = .{};
+    var prog = try_lower_extended(gpa, &loaded.env, .{}, &diag) catch |err| {
+        if (want == null and err == error.GpuUnsupported) return;
+        return err;
+    };
+    defer prog.deinit(gpa);
+    const res = try gpu_sim.run_sim(gpa, &prog, .{});
+    try std.testing.expectEqual(want orelse .runtime_bail, res.violation);
+}
+
+test "gpu_lower: A5 regressions (fold op, primed bitsets, static DOMAIN, empty fold)" {
+    const cf = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const ci = cf ++ "INVARIANT Inv\n";
+    const fm = "---- MODULE A5F ----\nEXTENDS Integers, Functions\nVARIABLES f, s\n" ++
+        "TypeOK == f \\in [1..2 -> 1..2] /\\ s \\in 0..20\n" ++
+        "Init == f = [i \\in 1..2 |-> i] /\\ s = 0\n";
+    const sm = "---- MODULE A5S ----\nEXTENDS Integers\nVARIABLES x, S\n" ++
+        "TypeOK == x \\in 0..1 /\\ S \\in SUBSET {0}\nInit == x = 0 /\\ S = {}\n";
+    const dm = "---- MODULE A5D ----\nEXTENDS Integers\nVARIABLE f\n" ++
+        "TypeOK == f \\in [{1} -> 0..1]\nInit == f = [i \\in {1} |-> 0]\nNext == UNCHANGED f\n";
+    const fold_bails = [_][]const u8{
+        "Next == s' = FoldFunctionOnSet(1 + 2, 0, f, 1..2) /\\ UNCHANGED f\n====\n",
+        "Next == s' = FoldFunctionOnSet(1 * 2, 0, f, 1..2) /\\ UNCHANGED f\n====\n",
+        "Bad == 1 + 2\nNext == s' = FoldFunctionOnSet(Bad, 0, f, 1..2) /\\ UNCHANGED f\n====\n",
+        "Next == s' = FoldFunctionOnSet(+, 0, f', {}) /\\ f' = [i \\in 1..2 |-> i]\n====\n",
+        "Next == s' = FoldFunctionOnSet(+, 0, f', {i \\in 1..2 : FALSE})" ++
+            " /\\ f' = [i \\in 1..2 |-> i]\n====\n",
+    };
+    inline for (fold_bails) |tail| try check_a5_case(fm ++ tail, cf, null);
+    const set_bails = [_][]const u8{
+        "Next == (\\A a \\in {}, b \\in S' : a = b) /\\ x' = 1 /\\ S' = {0}\n====\n",
+        "Next == (\\A a \\in {0}, b \\in S' : a = b) /\\ x' = 1 /\\ S' = {0}\n====\n",
+        "Next == ((\\A a \\in {}, b \\in S : a = b)') /\\ x' = 1 /\\ S' = {0}\n====\n",
+        "Next == (\\A b \\in S' : b = 1) /\\ x' = 1 /\\ S' = {0}\n====\n",
+        "Next == ({} \\subseteq S') /\\ x' = 1 /\\ S' = {0}\n====\n",
+        "Next == (9 \\in {y \\in S' : y = 1}) /\\ x' = 1 /\\ S' = {0}\n====\n",
+        "Next == (9 \\in S') /\\ x' = 1 /\\ S' = {0}\n====\n",
+        "Next == S' = {0} /\\ (\\E b \\in S' : x' = b + 1)\nInv == x = 0\n====\n",
+        "Next == S' = {0} /\\ (\\E T \\in SUBSET S' : T = {0} /\\ x' = 1)\nInv == x = 0\n====\n",
+    };
+    inline for (set_bails) |tail| try check_a5_case(sm ++ tail, cf, null);
+    const sub_ok = "Next == x' = 1 /\\ S' = {0} /\\ ({0} \\subseteq S')\nInv == x = 0\n====\n";
+    const flt_ok = "Next == x' = 1 /\\ S' = {0} /\\ (0 \\in {y \\in S' : y = x})\n" ++
+        "Inv == x = 0\n====\n";
+    const flt_bail = "Next == (0 \\in {y \\in S' : y = 1}) /\\ x' = 1 /\\ S' = {0}\n====\n";
+    try check_a5_case(sm ++ sub_ok, ci, .invariant);
+    try check_a5_case(sm ++ flt_ok, ci, .invariant);
+    try check_a5_case(sm ++ flt_bail, cf, .runtime_bail);
+    const empty_sub = "---- MODULE A5E ----\nEXTENDS Integers\nVARIABLES x, S\n" ++
+        "TypeOK == x \\in 0..1 /\\ S \\in SUBSET {}\nInit == x = 0 /\\ S = {}\n" ++
+        "Next == (\\E b \\in S' : b = 0) /\\ x' = 1 /\\ S' = {}\n====\n";
+    try check_a5_case(empty_sub, cf, null);
+    const dom_bails = [_][]const u8{
+        "Inv == \\A k \\in DOMAIN [a |-> 1 \\div 0] : k = \"a\"\n====\n",
+        "Inv == \\A k \\in DOMAIN [i \\in {1} |-> 1 \\div 0] : k = 1\n====\n",
+        "Inv == \\A k \\in DOMAIN [f EXCEPT ![1] = 1 \\div 0] : k = 1\n====\n",
+        "Inv == \\A k \\in DOMAIN [f EXCEPT ![1 \\div 0] = 1] : k = 1\n====\n",
+        "Inv == \\A k \\in DOMAIN [f EXCEPT ![1][2] = 0] : k = 1\n====\n",
+        "Inv == ([a |-> 1 \\div 0] # [b |-> 0])\n====\n",
+    };
+    inline for (dom_bails) |tail| try check_a5_case(dm ++ tail, ci, null);
+    const a6_diff = "---- MODULE A6D ----\nEXTENDS Integers\nVARIABLES x, S\n" ++
+        "TypeOK == x \\in 0..1 /\\ S \\in SUBSET {1}\nInit == x = 0 /\\ S = {}\n" ++
+        "Next == ((\\A b \\in ({0, 1} \\ S) : b = 1)') /\\ x' = 1 /\\ S' = {1}\n====\n";
+    try check_a5_case(a6_diff, cf, null);
+    const a6_domp = "---- MODULE A6P ----\nEXTENDS Integers\nVARIABLES f, x\n" ++
+        "TypeOK == f \\in [{1} -> 0..1] /\\ x \\in 0..1\n" ++
+        "Init == f = [i \\in {1} |-> 0] /\\ x = 0\n" ++
+        "Next == (\\A k \\in DOMAIN f' : k = 1) /\\ f' = f /\\ x' = 1\n====\n";
+    try check_a5_case(a6_domp, cf, null);
+    const a6_fold = "---- MODULE A6F ----\nEXTENDS Integers, Functions\nVARIABLES f, s\n" ++
+        "TypeOK == f \\in [1..2 -> {1}] /\\ s \\in 0..5\n" ++
+        "Init == f = [i \\in 1..2 |-> 1] /\\ s = 0\n" ++
+        "Next == s' = FoldFunctionOnSet(+, 0, f', 1..2) /\\ f' = [i \\in 1..2 |-> 1]\n====\n";
+    try check_a5_case(a6_fold, cf, null);
+}

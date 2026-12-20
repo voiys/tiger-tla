@@ -169,6 +169,47 @@ fn emit_check_oa_field(C: type, self: *C, t: anytype, off: u16, wd: u8) Error!vo
     assert(self.a.pos() > at);
 }
 
+pub fn emit_pop_count(C: type, self: *C, t: anytype, m: WordVal, h: u32) Error!void {
+    const M = C.mac;
+    const is_w32 = self.prog.word_kind == .w32;
+    assert(h < max_stack);
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 8);
+    assert(!is_w32 or self.lanes == 1);
+    const at = self.a.pos();
+    var active: u32 = 0;
+    for (0..self.lanes) |ln| {
+        const lm = if (is_w32) m[ln] & std.math.maxInt(u32) else m[ln];
+        if (lm != 0) active += 1;
+    }
+    if (active == 0) {
+        try self.store_imm_slot(t, h, 0);
+        assert(self.a.pos() > at);
+        return;
+    }
+    var seen: u32 = 0;
+    for (0..self.lanes) |ln| {
+        const lm = if (is_w32) m[ln] & std.math.maxInt(u32) else m[ln];
+        if (lm == 0) continue;
+        try M.ld64(&self.a, M.R.acc, M.R.cur, @intCast(ln * 8));
+        try M.and_imm64(&self.a, M.R.acc, M.R.acc, lm);
+        try self.emit_popcnt_acc();
+        if (active == 1) {
+            seen += 1;
+            continue;
+        }
+        if (seen == 0) {
+            try M.mov64(&self.a, M.R.pacc, M.R.acc);
+        } else {
+            try M.add64(&self.a, M.R.pacc, M.R.pacc, M.R.acc);
+        }
+        seen += 1;
+    }
+    assert(seen == active);
+    try self.store_slot(t, h, if (active == 1) M.R.acc else M.R.pacc);
+    assert(self.a.pos() > at);
+}
+
 pub fn emit_mask_test(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
     assert(h < max_stack);

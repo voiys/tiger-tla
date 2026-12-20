@@ -494,16 +494,29 @@ pub fn collect_point_eq_pairs(
 ) Err!PointEqCollect {
     assert(lhs_root.node < self.ctx.store.nodes.items.len);
     assert(rhs_root.node < self.ctx.store.nodes.items.len);
-    const lkeys = try self.resolve_static_domain(lhs_root);
-    const rkeys = try self.resolve_static_domain(rhs_root);
+    const lkeys = try self.resolve_static_domain(lhs_root, false);
+    const rkeys = try self.resolve_static_domain(rhs_root, false);
     if (lkeys == null or rkeys == null) return .not_composite;
     const lk = lkeys.?;
     const rk = rkeys.?;
-    if (lk.len != rk.len) return .mismatch;
-    for (lk) |k| if ((try self.ctx.find_val(rk, k)) == null) return .mismatch;
     const l_is_rec = try self.is_record_term(lhs_root, lhs_p);
     const r_is_rec = try self.is_record_term(rhs_root, rhs_p);
-    if (l_is_rec != r_is_rec) return .mismatch;
+    var mismatch = lk.len != rk.len or l_is_rec != r_is_rec;
+    if (!mismatch) {
+        for (lk) |k| if ((try self.ctx.find_val(rk, k)) == null) {
+            mismatch = true;
+            break;
+        };
+    }
+    if (mismatch) {
+        if (!lhs_p and !rhs_p and
+            (try self.resolve_static_domain(lhs_root, true)) != null and
+            (try self.resolve_static_domain(rhs_root, true)) != null)
+        {
+            return .mismatch;
+        }
+        return error.Bail;
+    }
     for (lk) |k| {
         const lp = (try self.project_comp_at(lhs_root, lhs_p, k, l_is_rec)) orelse
             return error.Bail;

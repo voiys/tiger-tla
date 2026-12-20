@@ -104,6 +104,17 @@ const eval_mods = [_][]const u8{
     "test_support",
 };
 
+fn split_mods(
+    comptime prefix: []const u8,
+    comptime list: []const u8,
+) [std.mem.count(u8, list, " ") + 1][]const u8 {
+    var out: [std.mem.count(u8, list, " ") + 1][]const u8 = undefined;
+    var it = std.mem.splitScalar(u8, list, ' ');
+    var i: usize = 0;
+    while (it.next()) |name| : (i += 1) out[i] = prefix ++ name;
+    return out;
+}
+
 const bfs_mods = [_][]const u8{
     "spin_barrier",
     "general_ir",
@@ -269,7 +280,7 @@ const bfs_mods = [_][]const u8{
     "cache_types",
     "cache_tests_a",
     "cache_tests_b",
-};
+} ++ split_mods("general_bfs_compact_", "init par par_commit rec tbl");
 
 const gpu_mods = [_][]const u8{
     "bitpack_ir",
@@ -280,38 +291,6 @@ const gpu_mods = [_][]const u8{
     "gpu_dom_infer_scan",
     "gpu_dom_infer_union",
     "gpu_lower",
-    "gpu_lower_actions",
-    "gpu_lower_apply",
-    "gpu_lower_assign",
-    "gpu_lower_choose",
-    "gpu_lower_coerce",
-    "gpu_lower_ctx",
-    "gpu_lower_dompool",
-    "gpu_lower_drive",
-    "gpu_lower_dyn",
-    "gpu_lower_emit",
-    "gpu_lower_except",
-    "gpu_lower_jitsym",
-    "gpu_lower_layout",
-    "gpu_lower_multi",
-    "gpu_lower_node",
-    "gpu_lower_pointeq",
-    "gpu_lower_program",
-    "gpu_lower_setmap",
-    "gpu_lower_split",
-    "gpu_lower_steps",
-    "gpu_lower_witness",
-    "gpu_lower_types",
-    "gpu_lower_assign_seq",
-    "gpu_lower_fold",
-    "gpu_lower_static",
-    "gpu_lower_tests_a",
-    "gpu_lower_tests_b",
-    "gpu_lower_rules",
-    "gpu_lower_rules_btor",
-    "gpu_lower_rules_fold",
-    "gpu_lower_rules_pat",
-    "gpu_lower_rules_sym",
     "gpu_msl",
     "gpu_msl_emit_direct",
     "gpu_msl_emit_direct_ops",
@@ -349,7 +328,12 @@ const gpu_mods = [_][]const u8{
     "gpu_host_rt",
     "gpu_host_rt_encode",
     "gpu_host_rt_tests",
-};
+} ++ split_mods(
+    "gpu_lower_",
+    "actions apply assign assign_seq choose coerce ctx dompool drive dyn emit except fold init " ++
+        "jitsym layout multi node pointeq program rules rules_btor rules_fold rules_pat " ++
+        "rules_sym setmap split static steps tests_a tests_b types witness",
+);
 
 const jit_mods = [_][]const u8{
     "x64_asm",

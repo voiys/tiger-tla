@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const ExprWork = std.ArrayList(ExprTask);
 const ast = @import("ast.zig");
 const none = ast.invalid_id;
+const expr_mentions_any = @import("general_ir_match.zig").expr_mentions_any;
 const dompool_mod = @import("gpu_lower_dompool.zig");
 const map_eval_err = dompool_mod.map_eval_err;
 const range_of_ints = dompool_mod.range_of_ints;
@@ -105,14 +106,13 @@ pub fn compile_apply_node(
     last_kind: *ValKind,
 ) Err!void {
     const xs = self.ctx.args(ap.args);
-    const name = self.ctx.str(ap.op_name);
-    assert(name.len > 0);
+    assert(self.ctx.str(ap.op_name).len > 0);
     if (ap.module_alias == none) {
-        if (std.mem.eql(u8, name, "Len") and xs.len == 1) {
+        if (xs.len == 1 and try self.ctx.is_builtin_named(t, ap, "Len")) {
             try self.compile_len_apply(t.with(xs[0]), last_kind);
             return;
         }
-        if (std.mem.eql(u8, name, "Head") and xs.len == 1) {
+        if (xs.len == 1 and try self.ctx.is_builtin_named(t, ap, "Head")) {
             const pl = (try self.resolve_place(t.with(xs[0]))) orelse return error.Bail;
             const lid = self.tables.find_seq(pl.off) orelse return error.Bail;
             const seq_dom = self.pool.nodes.items[pl.dom].kind.sequence;
@@ -120,14 +120,14 @@ pub fn compile_apply_node(
             last_kind.* = try self.val_kind_of_dom(seq_dom.elem);
             return;
         }
-        if (std.mem.eql(u8, name, "Cardinality") and xs.len == 1) {
+        if (xs.len == 1 and try self.ctx.is_builtin_named(t, ap, "Cardinality")) {
             try work.append(self.ctx.gpa, .{ .emit_op = .set_card });
             const ev: ExprTask = .{ .eval = .{ .term = t.with(xs[0]), .hint = null } };
             try work.append(self.ctx.gpa, ev);
             last_kind.* = .{ .int = .{ .lo = 0, .hi = 64 } };
             return;
         }
-        if (std.mem.eql(u8, name, "FoldFunctionOnSet") and xs.len == 4) {
+        if (xs.len == 4 and try self.ctx.is_builtin_named(t, ap, "FoldFunctionOnSet")) {
             return self.compile_fold_fcn_on_set(work, t, xs, last_kind);
         }
         if (xs.len == 2 and try rules.try_sum_pop_count(self, t, last_kind)) return;
@@ -352,9 +352,8 @@ pub fn compile_len_apply(self: *ExtCompiler, raw_arg: Term, last_kind: *ValKind)
         return;
     }
     if (n == .apply and n.apply.module_alias == none) {
-        const nm = self.ctx.str(n.apply.op_name);
         const ax = self.ctx.args(n.apply.args);
-        if (std.mem.eql(u8, nm, "Append") and ax.len == 2) {
+        if (ax.len == 2 and try self.ctx.is_builtin_named(arg, n.apply, "Append")) {
             const pl = (try self.resolve_place(arg.with(ax[0]))) orelse return error.Bail;
             const lid = self.tables.find_seq(pl.off) orelse return error.Bail;
             try self.emit(.{ .seq_len = .{ .layout = lid, .source = pl.source } });
@@ -363,7 +362,7 @@ pub fn compile_len_apply(self: *ExtCompiler, raw_arg: Term, last_kind: *ValKind)
             last_kind.* = any_int_kind;
             return;
         }
-        if (std.mem.eql(u8, nm, "Tail") and ax.len == 1) {
+        if (ax.len == 1 and try self.ctx.is_builtin_named(arg, n.apply, "Tail")) {
             const pl = (try self.resolve_place(arg.with(ax[0]))) orelse return error.Bail;
             const lid = self.tables.find_seq(pl.off) orelse return error.Bail;
             try self.emit(.{ .seq_len = .{ .layout = lid, .source = pl.source } });
@@ -388,7 +387,7 @@ pub fn try_compile_minmax_choose(
     last_kind: *ValKind,
 ) Err!bool {
     assert(ch.body < self.ctx.store.nodes.items.len);
-    if (ch.bound.is_tuple) return false;
+    if (ch.bound.is_tuple or ch.bound.set_node == none) return false;
     const set_t = try self.ctx.expand(t.with(ch.bound.set_node));
     var cands: [32]Term = undefined;
     const n_cands = (try self.collect_minmax_cands(set_t, &cands)) orelse return false;
@@ -436,7 +435,7 @@ pub fn collect_minmax_cands(self: *ExtCompiler, set_t: Term, out: *[32]Term) Err
     }
     if (sn == .set_map) {
         const bs = self.ctx.bounds(sn.set_map.bounds);
-        if (bs.len != 1) return null;
+        if (bs.len != 1 or bs[0].set_node == none) return null;
         const elems = (try self.resolve_const_set_elems(
             set_t.with(bs[0].set_node),
             32,
@@ -458,33 +457,56 @@ pub fn match_minmax_cmp(
     set_t: Term,
 ) Err!?bool {
     assert(ch.body < self.ctx.store.nodes.items.len);
-    const body_t = try self.ctx.expand(t.with(ch.body));
+    const body_t = try self.ctx.strip_labels(t.with(ch.body));
+    assert(body_t.env == t.env);
     const bn = self.ctx.expr(body_t);
     if (bn != .quant or !bn.quant.is_forall) return null;
     const qbs = self.ctx.bounds(bn.quant.bounds);
     if (qbs.len != 1 or qbs[0].is_tuple or qbs[0].names.len != 1) return null;
+    if (ch.bound.set_node == none or qbs[0].set_node == none) return null;
     const qbn = self.ctx.expr(body_t.with(bn.quant.body));
     if (qbn != .op or (qbn.op.kind != .le and qbn.op.kind != .ge)) return null;
     const cxs = self.ctx.args(qbn.op.args);
     if (cxs.len != 2) return null;
     const xns = ast.AstStore.get_slice(ast.StrId, &self.ctx.store.str_ids, ch.bound.names);
     const yns = ast.AstStore.get_slice(ast.StrId, &self.ctx.store.str_ids, qbs[0].names);
-    if (xns.len != 1 or yns.len != 1) return null;
+    if (xns.len != 1 or yns.len != 1 or xns[0] == yns[0]) return null;
+    if (expr_mentions_any(self.ctx.env, qbs[0].set_node, &.{xns[0]})) return null;
     const l0 = self.ctx.expr(body_t.with(cxs[0]));
     const r0 = self.ctx.expr(body_t.with(cxs[1]));
-    const x_is_lhs = l0 == .ident and l0.ident.name == xns[0];
-    const x_is_rhs = r0 == .ident and r0.ident.name == xns[0];
+    const x_is_lhs = l0 == .ident and l0.ident.module_alias == none and l0.ident.name == xns[0];
+    const x_is_rhs = r0 == .ident and r0.ident.module_alias == none and r0.ident.name == xns[0];
     if (!x_is_lhs and !x_is_rhs) return null;
     const other_node = if (x_is_lhs) cxs[1] else cxs[0];
     const other_e = self.ctx.expr(body_t.with(other_node));
-    var matched = other_e == .ident and other_e.ident.name == yns[0];
-    if (!matched) {
-        matched = try self.match_range_minmax_other(set_t, body_t, qbs[0], other_node, yns[0]);
+    var matched = other_e == .ident and other_e.ident.module_alias == none and
+        other_e.ident.name == yns[0];
+    if (matched) {
+        const qset_t = try self.ctx.expand(body_t.with(qbs[0].set_node));
+        matched = try minmax_sets_match(self, set_t, qset_t);
+    } else {
+        matched = try self.match_range_minmax_other(
+            set_t,
+            body_t,
+            qbs[0],
+            other_node,
+            xns[0],
+            yns[0],
+        );
     }
     if (!matched) return null;
     const is_min = (qbn.op.kind == .le and x_is_lhs) or (qbn.op.kind == .ge and x_is_rhs);
     assert(x_is_lhs != x_is_rhs);
     return is_min;
+}
+
+fn minmax_sets_match(self: *ExtCompiler, set_t: Term, qset_t: Term) Err!bool {
+    assert(set_t.node < self.ctx.store.nodes.items.len);
+    assert(qset_t.node < self.ctx.store.nodes.items.len);
+    if (set_t.node == qset_t.node and set_t.env == qset_t.env) return true;
+    const sv = (try self.ctx.eval_const(set_t)) orelse return false;
+    const qv = (try self.ctx.eval_const(qset_t)) orelse return false;
+    return self.ctx.same(sv, qv);
 }
 
 pub fn match_range_minmax_other(
@@ -493,6 +515,7 @@ pub fn match_range_minmax_other(
     body_t: Term,
     qb: ast.Bound,
     other_node: ast.NodeId,
+    x_name: ast.StrId,
     y_name: ast.StrId,
 ) Err!bool {
     assert(other_node < self.ctx.store.nodes.items.len);
@@ -500,6 +523,7 @@ pub fn match_range_minmax_other(
     if (sn != .set_map) return false;
     const mbs = self.ctx.bounds(sn.set_map.bounds);
     if (mbs.len != 1 or mbs[0].is_tuple or mbs[0].names.len != 1) return false;
+    if (mbs[0].set_node == none or qb.set_node == none) return false;
     const v_name = ast.AstStore.get_slice(ast.StrId, &self.ctx.store.str_ids, mbs[0].names)[0];
     const m_elems = (try self.resolve_const_set_elems(
         set_t.with(mbs[0].set_node),
@@ -519,9 +543,10 @@ pub fn match_range_minmax_other(
     if (margs.len != 1 or oargs.len != 1) return false;
     const ma = self.ctx.expr(set_t.with(margs[0]));
     const oa = self.ctx.expr(body_t.with(oargs[0]));
-    if (ma != .ident or ma.ident.name != v_name or oa != .ident or oa.ident.name != y_name) {
-        return false;
-    }
+    if (ma != .ident or ma.ident.module_alias != none or ma.ident.name != v_name) return false;
+    if (oa != .ident or oa.ident.module_alias != none or oa.ident.name != y_name) return false;
+    if (expr_mentions_any(self.ctx.env, me.fcn_apply.fcn, &.{v_name})) return false;
+    if (expr_mentions_any(self.ctx.env, oe.fcn_apply.fcn, &.{ x_name, y_name })) return false;
     const mpl = (try self.resolve_place(set_t.with(me.fcn_apply.fcn))) orelse return false;
     const opl = (try self.resolve_place(body_t.with(oe.fcn_apply.fcn))) orelse return false;
     assert(mpl.dom < self.pool.nodes.items.len);

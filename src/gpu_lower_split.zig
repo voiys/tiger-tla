@@ -268,6 +268,7 @@ pub fn try_split_exists(
     const bounds = try self.flatten_bounds(raw_bounds, 4);
     assert(bounds.len > 0);
     assert(idx < flat.len);
+    for (bounds) |b| if (b.set_node == none) return false;
     if (!try self.has_prime_in_term(tm.with(q.body))) return false;
     const b0 = bounds[0];
     const saved_len = self.binds.items.len;
@@ -276,8 +277,7 @@ pub fn try_split_exists(
 
     if (bounds.len == 1) {
         if (try self.resolve_bit_set(tm.with(b0.set_node))) |bitems| {
-            try self.split_exists_bitset(br, flat, idx, tm, b0, q.body, bitems, work);
-            return true;
+            return try self.split_exists_bitset(br, flat, idx, tm, b0, q.body, bitems, work);
         }
     }
     if (try self.resolve_const_set_elems(tm.with(b0.set_node), max_items)) |elems| {
@@ -317,6 +317,7 @@ pub fn try_split_exists_extra(
     // Case 1: `\E x \in {y \in CONST_SET : pred(y)} : body`
     if (sn == .set_filter) {
         const sf = sn.set_filter;
+        if (sf.bound.set_node == none) return false;
         const csv = (try self.ctx.eval_const(set_t.with(sf.bound.set_node))) orelse
             return false;
         const elems = try self.ctx.enumerate_set(csv, 64);
@@ -345,8 +346,7 @@ pub fn try_split_exists_extra(
         if (pxs.len != 1) return false;
         const bitems = (try self.resolve_bit_set(set_t.with(pxs[0]))) orelse return false;
         if (bitems.len > 8) return false;
-        try self.split_exists_powerset(br, flat, idx, tm, b0, body_node, bitems, work);
-        return true;
+        return try self.split_exists_powerset(br, flat, idx, tm, b0, body_node, bitems, work);
     }
     // Case 3: `\E x \in S1 \cup S2 ... : body` (union of finite bitsets, e.g. ReadersWriters)
     if (sn == .op and sn.op.kind == .cup) {
@@ -371,6 +371,7 @@ pub fn split_exists_bitset_union(
 ) Err!bool {
     assert(idx < flat.len);
     assert(body_node < self.ctx.store.nodes.items.len);
+    if (self.prime_depth > 0) return false;
     var stack: [16]Term = undefined;
     stack[0] = root_set;
     var sp: usize = 1;
@@ -444,9 +445,11 @@ pub fn split_exists_powerset(
     body_node: ast.NodeId,
     bitems: []const BitItem,
     work: *BranchWork,
-) Err!void {
+) Err!bool {
     assert(bitems.len <= 8);
     assert(idx < flat.len);
+    if (self.prime_depth > 0) return false;
+    for (bitems) |bi| if (bi.source != .current) return false;
     const total: usize = @as(usize, 1) << @intCast(bitems.len);
     var vals_buf: [8]Id = undefined;
     var body_conjs: std.ArrayList(Term) = .empty;
@@ -472,6 +475,7 @@ pub fn split_exists_powerset(
         }
         try self.push_exists_branch(work, br, flat, idx, bt.with(body_node), gb);
     }
+    return true;
 }
 
 pub fn push_exists_branch(
@@ -499,9 +503,11 @@ pub fn split_exists_bitset(
     body_node: ast.NodeId,
     bitems: []const BitItem,
     work: *BranchWork,
-) Err!void {
+) Err!bool {
     assert(idx < flat.len);
     assert(body_node < self.ctx.store.nodes.items.len);
+    if (self.prime_depth > 0) return false;
+    for (bitems) |it| if (it.source != .current) return false;
     var body_conjs: std.ArrayList(Term) = .empty;
     defer body_conjs.deinit(self.ctx.gpa);
     var i = bitems.len;
@@ -513,6 +519,7 @@ pub fn split_exists_bitset(
         const gb = try append_u16(self.ctx.gpa, br.guard_bits, it.bit_off);
         try self.push_exists_branch(work, br, flat, idx, bt.with(body_node), gb);
     }
+    return true;
 }
 
 pub fn split_multi_exists(
@@ -529,14 +536,13 @@ pub fn split_multi_exists(
     assert(bounds.len <= 4);
     assert(idx < flat.len);
     const Frame = struct { term: Term, b_idx: usize, e_idx: usize, items: []const Id };
+    var pre: [4][]const Id = undefined;
+    for (bounds, 0..) |b, k| {
+        const sk = (try self.ctx.eval_const(tm.with(b.set_node))) orelse return error.Bail;
+        pre[k] = try self.ctx.enumerate_set(sk, max_items);
+    }
     var frames: [4]Frame = undefined;
-    const s0 = (try self.ctx.eval_const(tm.with(bounds[0].set_node))) orelse return error.Bail;
-    frames[0] = .{
-        .term = tm,
-        .b_idx = 0,
-        .e_idx = 0,
-        .items = try self.ctx.enumerate_set(s0, max_items),
-    };
+    frames[0] = .{ .term = tm, .b_idx = 0, .e_idx = 0, .items = pre[0] };
     var sp: usize = 1;
     while (sp > 0) {
         const top = &frames[sp - 1];
@@ -548,14 +554,8 @@ pub fn split_multi_exists(
         top.e_idx += 1;
         const bt = try self.ctx.bind_bound(top.term, bounds[top.b_idx], el);
         if (top.b_idx + 1 < bounds.len) {
-            const sn = (try self.ctx.eval_const(bt.with(bounds[top.b_idx + 1].set_node))) orelse
-                return error.Bail;
-            frames[sp] = .{
-                .term = bt,
-                .b_idx = top.b_idx + 1,
-                .e_idx = 0,
-                .items = try self.ctx.enumerate_set(sn, max_items),
-            };
+            const nb = top.b_idx + 1;
+            frames[sp] = .{ .term = bt, .b_idx = nb, .e_idx = 0, .items = pre[nb] };
             sp += 1;
         } else {
             const nt = try replace_at(self.ctx.gpa, flat, idx, .{ .term = bt.with(body_node) });

@@ -230,3 +230,435 @@ test "ttla-017: a multi-init batch defers the huge SUBSET and still finds the vi
     const tla = comptime module17("Integers", "x, y", init, next, "x");
     try expect_text(tla, cfg17, .{ .workers = 1 }, .{ .status = .invariant });
 }
+
+// ------------------------------------------------------------------------------ ad833512
+
+test "ad833512: single-element set with non-deep tuple child in hoisted quantifier" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    const tla =
+        "---- MODULE Ad833512Ok ----\n" ++
+        "VARIABLE v\n" ++
+        "Init == v = 0\n" ++
+        "Next == UNCHANGED v\n" ++
+        "Inv == \\A q \\in { x \\in {<<{1, 2, 3}>>} : TRUE } : TRUE\n" ++
+        "====\n";
+    try expect_text(tla, cfg, .{ .workers = 1 }, .{ .status = .ok });
+    try expect_text(tla, cfg, .{ .workers = 1, .tier_mode = .force_general }, .{
+        .status = .ok,
+    });
+}
+
+test "ad833512: hoisted non-deep singleton set with failing CHOOSE in Init errors cleanly" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    const tla =
+        "---- MODULE Ad833512Err ----\n" ++
+        "VARIABLE v\n" ++
+        "Init == v = (CHOOSE bound \\in {} : FALSE)\n" ++
+        "Next == UNCHANGED v\n" ++
+        "Inv == \\A q \\in { x \\in {<<{1, 2, 3}>>} : TRUE } : TRUE\n" ++
+        "====\n";
+    try expect_text(tla, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+}
+
+// ------------------------------------------------------------------------------ A1 blockers
+
+test "A1 blocker 1: unbounded forall in Init falls back cleanly instead of panicking" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const tla =
+        "---- MODULE A1Blocker1 ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLE x\n" ++
+        "TypeOK == x \\in 0..1\n" ++
+        "Init == x = 0 /\\ (\\A y : y = y)\n" ++
+        "Next == UNCHANGED x\n" ++
+        "====\n";
+    try expect_text(tla, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+}
+
+test "A1 blocker 2a: Init equality after failing implication preserves TLC error order" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const tla =
+        "---- MODULE A1Blocker2a ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLE x\n" ++
+        "TypeOK == x \\in 0..1\n" ++
+        "Init == x \\in 0..1 /\\ (x = 0 => 1 \\div 0 = 0) /\\ x = 1\n" ++
+        "Next == UNCHANGED x\n" ++
+        "====\n";
+    try expect_text(tla, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+}
+
+test "A1 blocker 2b: Init predicate before binding equality errors as undefined" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const tla =
+        "---- MODULE A1Blocker2b ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLE x\n" ++
+        "TypeOK == x \\in 0..1\n" ++
+        "Init == (x # 0) /\\ x = 1\n" ++
+        "Next == UNCHANGED x\n" ++
+        "====\n";
+    try expect_text(tla, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+}
+
+test "A1 blocker 3: primed zero-width variable in Init falls back to runtime error" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const tla =
+        "---- MODULE A1Blocker3 ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLE x\n" ++
+        "TypeOK == x \\in 0..0\n" ++
+        "Init == x \\in 0..0 /\\ x' = 0\n" ++
+        "Next == UNCHANGED x\n" ++
+        "====\n";
+    try expect_text(tla, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+}
+
+test "A1 blocker 4: compact record overflow at start_k > 0 preserves generated count" {
+    const cfg = "SPECIFICATION Spec\nPROPERTY Live\n";
+    const tla =
+        "---- MODULE A1Blocker4 ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLES a, b, c, d, e\n" ++
+        "Init == a = 0 /\\ b = 0 /\\ c = 0 /\\ d = 0 /\\ e = 0\n" ++
+        "Next ==\n" ++
+        "    \\/ (b = 0 /\\ b' = 1 /\\ UNCHANGED <<a, c, d, e>>)\n" ++
+        "    \\/ (a < 80 /\\ a' = a + 1 /\\ UNCHANGED <<b, c, d, e>>)\n" ++
+        "Spec == Init /\\ [][Next]_<<a, b, c, d, e>>\n" ++
+        "Live == []<>(b >= 0)\n" ++
+        "====\n";
+    var r = check_text(tla, cfg, .{ .workers = 1, .check_deadlock = false });
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(Status.ok, r.status);
+    try testing.expectEqual(@as(u64, 162), r.distinct);
+    try testing.expectEqual(@as(u64, 242), r.generated);
+}
+
+test "A1 blocker 5: compact record overflow after eval error preserves runtime error" {
+    const cfg = "SPECIFICATION Spec\nPROPERTY Live\n";
+    const tla =
+        "---- MODULE A1Blocker5 ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLES a, b, c, d, e\n" ++
+        "Init == a = 0 /\\ b = 0 /\\ c = 0 /\\ d = 0 /\\ e = 0\n" ++
+        "Next ==\n" ++
+        "    \\/ (b = 0 /\\ b' = 1 /\\ UNCHANGED <<a, c, d, e>>)\n" ++
+        "    \\/ (a < 80 /\\ a' = a + 1 /\\ UNCHANGED <<b, c, d, e>>)\n" ++
+        "    \\/ (a = 63 /\\ (1 \\div (a - a)) = 0 /\\ UNCHANGED <<a, b, c, d, e>>)\n" ++
+        "Spec == Init /\\ [][Next]_<<a, b, c, d, e>>\n" ++
+        "Live == []<>(b >= 0)\n" ++
+        "====\n";
+    try expect_text(tla, cfg, .{ .workers = 1, .check_deadlock = false }, .{
+        .status = .runtime_error,
+    });
+}
+
+// ------------------------------------------------------------------------------ A2 blockers
+
+fn a2_module(
+    comptime vars: []const u8,
+    comptime type_ok: []const u8,
+    comptime init: []const u8,
+    comptime next: []const u8,
+) []const u8 {
+    assert(vars.len > 0);
+    assert(type_ok.len > 0);
+    assert(init.len > 0);
+    assert(next.len > 0);
+    return "---- MODULE A2Repro ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLES " ++ vars ++ "\n" ++
+        "TypeOK == " ++ type_ok ++ "\n" ++
+        "Init == " ++ init ++ "\n" ++
+        "Next == " ++ next ++ "\n" ++
+        "====\n";
+}
+
+test "A2 B1: unbounded binders in Init, TypeOK and Next error cleanly" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const cases = [_]struct {
+        type_ok: []const u8,
+        init: []const u8,
+        next: []const u8,
+    }{
+        .{
+            .type_ok = "x \\in 0..1",
+            .init = "x \\in 0..1 /\\ x = (CHOOSE y : y = 0)",
+            .next = "UNCHANGED x",
+        },
+        .{
+            .type_ok = "x \\in 0..1 /\\ (\\A y : y = y)",
+            .init = "x = 0",
+            .next = "UNCHANGED x",
+        },
+        .{
+            .type_ok = "x \\in 0..1",
+            .init = "x = 0",
+            .next = "x' = (CHOOSE y : y = 0)",
+        },
+        .{
+            .type_ok = "x \\in 0..1",
+            .init = "x = 0",
+            .next = "\\E y : x' = 0",
+        },
+    };
+    inline for (cases) |tc| {
+        const tla = comptime a2_module("x", tc.type_ok, tc.init, tc.next);
+        try expect_text(tla, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+    }
+}
+
+test "A2 B2/B3: unbound 0-width reads, DOMAIN, i32 overflow and primed Init error" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const cases = [_]struct {
+        vars: []const u8,
+        type_ok: []const u8,
+        init: []const u8,
+        next: []const u8,
+    }{
+        .{
+            .vars = "x",
+            .type_ok = "x \\in 0..0",
+            .init = "(x # 1) /\\ x = 0",
+            .next = "UNCHANGED x",
+        },
+        .{
+            .vars = "s",
+            .type_ok = "s \\in SUBSET {}",
+            .init = "(s # {1}) /\\ s = {}",
+            .next = "UNCHANGED s",
+        },
+        .{
+            .vars = "f",
+            .type_ok = "f \\in [1..2 -> 0..0]",
+            .init = "(f[1] = 0) /\\ f = [i \\in 1..2 |-> 0]",
+            .next = "UNCHANGED f",
+        },
+        .{
+            .vars = "f",
+            .type_ok = "f \\in [1..2 -> 0..1]",
+            .init = "(1 \\in DOMAIN f) /\\ f = [i \\in 1..2 |-> 0]",
+            .next = "UNCHANGED f",
+        },
+        .{
+            .vars = "x, y",
+            .type_ok = "x \\in 1..3 /\\ y \\in 0..1",
+            .init = "x \\in 1..3 /\\ y \\in 0..1 /\\ " ++
+                "((x = 1 /\\ y = 0) => (x + 2147483647 = 0)) /\\ (y = 1)",
+            .next = "UNCHANGED <<x, y>>",
+        },
+        .{
+            .vars = "f",
+            .type_ok = "f \\in [1..2 -> 0..1]",
+            .init = "f \\in [1..2 -> 0..1] /\\ (1 \\in DOMAIN f')",
+            .next = "UNCHANGED f",
+        },
+    };
+    inline for (cases) |tc| {
+        const tla = comptime a2_module(tc.vars, tc.type_ok, tc.init, tc.next);
+        try expect_text(tla, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+    }
+}
+
+test "A2 med: minmax CHOOSE with mismatched or unbounded inner forall errors cleanly" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const bad1 = comptime a2_module(
+        "x",
+        "x \\in 0..1",
+        "x = 0",
+        "x' = CHOOSE y \\in {0, 1} : \\A z \\in {99} : y >= z",
+    );
+    const bad2 = comptime a2_module(
+        "x",
+        "x \\in 0..1",
+        "x = 0",
+        "x' = CHOOSE y \\in {0, 1} : \\A z : y <= z",
+    );
+    try expect_text(bad1, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+    try expect_text(bad2, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+}
+
+// ------------------------------------------------------------------------------ A3 blockers
+
+test "A3 N1: Init shallow expansion preserves failing projections and beta-redexes" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const cases = [_]struct { vars: []const u8, type_ok: []const u8, init: []const u8 }{
+        .{
+            .vars = "x, y",
+            .type_ok = "x \\in 0..1 /\\ y \\in 0..1",
+            .init = "<<x, y'>>[1] = 0 /\\ y = 0",
+        },
+        .{
+            .vars = "x, y",
+            .type_ok = "x \\in 0..1 /\\ y \\in 0..1",
+            .init = "x = 0 /\\ <<TRUE, y'>>[1] /\\ y = 0",
+        },
+        .{
+            .vars = "x",
+            .type_ok = "x \\in 0..1",
+            .init = "[i \\in {1} |-> x][1] = 0",
+        },
+    };
+    inline for (cases) |tc| {
+        const next = "UNCHANGED <<" ++ tc.vars ++ ">>";
+        const tla = comptime a2_module(tc.vars, tc.type_ok, tc.init, next);
+        try expect_text(tla, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+    }
+}
+
+test "A3 N2: multi-bound quantifier domains evaluate in the outer env" {
+    const cfg_t = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const cfg_i = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    const init_err =
+        "---- MODULE A3N2a ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLE x\n" ++
+        "S == {x}\n" ++
+        "TypeOK == x \\in 0..0\n" ++
+        "Init == (\\A S \\in {{0}}, z \\in S : z = 0) /\\ x = 0\n" ++
+        "Next == UNCHANGED x\n" ++
+        "====\n";
+    const inv_type =
+        "---- MODULE A3N2b ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLE x\n" ++
+        "S == {0}\n" ++
+        "TypeOK == x \\in 0..1 /\\ (\\A S \\in {{1}}, z \\in S : z = x + 1)\n" ++
+        "Init == x = 0\n" ++
+        "Next == UNCHANGED x\n" ++
+        "====\n";
+    const inv_next =
+        "---- MODULE A3N2c ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLE x\n" ++
+        "S == {1}\n" ++
+        "TypeOK == x \\in 0..1\n" ++
+        "Init == x = 0\n" ++
+        "Next == x = 0 /\\ (\\E S \\in {{0}}, z \\in S : x' = z)\n" ++
+        "Inv == x = 0\n" ++
+        "====\n";
+    try expect_text(init_err, cfg_t, .{ .workers = 1 }, .{ .status = .runtime_error });
+    try expect_text(inv_type, cfg_t, .{ .workers = 1 }, .{ .status = .invariant });
+    try expect_text(inv_next, cfg_i, .{ .workers = 1 }, .{ .status = .invariant });
+}
+
+test "A3 N3: INSTANCE override of Len with a primed LAMBDA errors cleanly" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const in_init =
+        "---- MODULE A3N3a ----\n" ++
+        "EXTENDS Integers, Sequences\n" ++
+        "VARIABLES x, y\n" ++
+        "TypeOK == x \\in 0..1 /\\ y \\in 0..1\n" ++
+        "---- MODULE Sub ----\n" ++
+        "CONSTANT Len(_)\n" ++
+        "Bad(s) == Len(s)\n" ++
+        "====\n" ++
+        "I == INSTANCE Sub WITH Len <- LAMBDA a : y'\n" ++
+        "Init == x = 0 /\\ y = 0 /\\ I!Bad(<<>>) = 0\n" ++
+        "Next == UNCHANGED <<x, y>>\n" ++
+        "====\n";
+    const in_next =
+        "---- MODULE A3N3b ----\n" ++
+        "EXTENDS Integers, Sequences\n" ++
+        "VARIABLES x, y\n" ++
+        "TypeOK == x \\in 0..1 /\\ y \\in 0..1\n" ++
+        "---- MODULE Sub ----\n" ++
+        "CONSTANT Len(_)\n" ++
+        "Bad(s) == Len(s)\n" ++
+        "====\n" ++
+        "I == INSTANCE Sub WITH Len <- LAMBDA a : y'\n" ++
+        "Init == x = 0 /\\ y = 0\n" ++
+        "Next == x' = I!Bad(<<>>) /\\ y' = 0\n" ++
+        "====\n";
+    try expect_text(in_init, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+    try expect_text(in_next, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+}
+
+test "A3 N4/N5: shadowed CHOOSE minmax, expanded body, and primed tuple projection error" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const n4_shadow =
+        "---- MODULE A3N4a ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLE x\n" ++
+        "S == {0, 1}\n" ++
+        "TypeOK == x \\in 0..1\n" ++
+        "Init == x = 0\n" ++
+        "Next == x' = (CHOOSE S \\in S : \\A z \\in S : S <= z)\n" ++
+        "====\n";
+    const n4_expand =
+        "---- MODULE A3N4b ----\n" ++
+        "EXTENDS Integers\n" ++
+        "VARIABLE x\n" ++
+        "P(y) == \\A z \\in {0, 1} : y <= z\n" ++
+        "TypeOK == x \\in 0..1\n" ++
+        "Init == x = 0\n" ++
+        "Next == x' = (CHOOSE y \\in {0, 1} : P(1))\n" ++
+        "====\n";
+    const n5_prime = comptime a2_module(
+        "x, y",
+        "x \\in 0..1 /\\ y \\in 0..1",
+        "x = 0 /\\ y = 0",
+        "<<TRUE, y'>>[1] /\\ x' = 1 /\\ y' = 0",
+    );
+    try expect_text(n4_shadow, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+    try expect_text(n4_expand, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+    try expect_text(n5_prime, cfg, .{ .workers = 1 }, .{ .status = .runtime_error });
+}
+
+// ------------------------------------------------------------------------------ A4 blockers
+
+test "A4 B-A4-0: minmax CHOOSE never expands zero-arg defs across binder scope" {
+    const ci = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    const ct = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const m1 = "---- MODULE A40a ----\nEXTENDS Integers\nVARIABLE x\nS == {x, 0}\ny == 1\n" ++
+        "P == \\A z \\in S : y >= z\nTypeOK == x \\in 0..1\nInit == x = 1\n" ++
+        "Next == x' = (CHOOSE y \\in S : P)\nInv == x = 1\n====\n";
+    const m2 = "---- MODULE A40b ----\nEXTENDS Integers\nVARIABLE x\ny == 1\n" ++
+        "T == {a \\in {0, 1} : a <= x}\nP == \\A z \\in T : y >= z\nTypeOK == x \\in 0..1\n" ++
+        "Init == x = 1\nNext == x' = (CHOOSE y \\in T : P)\nInv == x = 1\n====\n";
+    const m3 = "---- MODULE A40c ----\nEXTENDS Integers\nVARIABLE x\ny == 1\n" ++
+        "P == \\A z \\in {0, 1} : y <= z\nTypeOK == x \\in 0..1\nInit == x = 0\n" ++
+        "Next == x' = (CHOOSE y \\in {0, 1} : P)\n====\n";
+    try expect_text(m1, ci, .{ .workers = 1 }, .{ .status = .invariant });
+    try expect_text(m2, ci, .{ .workers = 1 }, .{ .status = .invariant });
+    try expect_text(m3, ct, .{ .workers = 1 }, .{ .status = .runtime_error });
+}
+
+test "A4 B-A4-1/B-A4-2: Init const=var and multi-bound empty-first domains error" {
+    const ct = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    const b1 = comptime a2_module("x", "x \\in 0..1", "0 = x", "UNCHANGED x");
+    const b2a = comptime a2_module(
+        "x",
+        "x \\in 0..1",
+        "x = 0 /\\ (\\A a \\in {}, b \\in 42 : a = b)",
+        "UNCHANGED x",
+    );
+    const b2b = "---- MODULE A42b ----\nEXTENDS Integers\nVARIABLE x\n" ++
+        "TypeOK == x \\in 0..1\nInit == x = 0\nNext == UNCHANGED x\n" ++
+        "Inv == \\A a \\in {}, b \\in (1 \\div 0) : a = x\n====\n";
+    try expect_text(b1, ct, .{ .workers = 1 }, .{ .status = .runtime_error });
+    try expect_text(b2a, ct, .{ .workers = 1 }, .{ .status = .runtime_error });
+    try expect_text(
+        b2b,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n",
+        .{ .workers = 1 },
+        .{ .status = .runtime_error },
+    );
+}
+
+test "A4 B-A4-3/B-A4-4: seq-to-set and FoldFunctionOnSet respect binder scope and aliases" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    const b3 = "---- MODULE A43 ----\nEXTENDS Integers, Sequences\nVARIABLES s, res\n" ++
+        "P(i) == s[i]\nTypeOK == s \\in Seq({1, 2}) /\\ Len(s) <= 2 /\\ res \\in SUBSET {1, 2}\n" ++
+        "Init == s = <<1, 2>> /\\ res = {}\n" ++
+        "Next == res' = { P(1) : i \\in DOMAIN s } /\\ UNCHANGED s\n" ++
+        "Inv == res = {} \\/ 2 \\in res\n====\n";
+    const b4 = "---- MODULE A44 ----\nEXTENDS Integers, Functions\nVARIABLES f, s\n" ++
+        "---- MODULE Sub ----\na == 10\n====\nI == INSTANCE Sub\n" ++
+        "TypeOK == f \\in [1..2 -> 1..2] /\\ s \\in 0..20\n" ++
+        "Init == f = [i \\in 1..2 |-> i] /\\ s = 0\n" ++
+        "Next == s' = FoldFunctionOnSet(LAMBDA a, b : I!a + b, 0, f, 1..2) /\\ UNCHANGED f\n" ++
+        "Inv == s = 0 \\/ s = 3\n====\n";
+    try expect_text(b3, cfg, .{ .workers = 1 }, .{ .status = .invariant });
+    try expect_text(b4, cfg, .{ .workers = 1 }, .{ .status = .invariant });
+}

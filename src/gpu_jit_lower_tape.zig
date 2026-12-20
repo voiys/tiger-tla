@@ -630,7 +630,6 @@ pub fn analyze_tape_linear(_: anytype, t: anytype) Error!void {
             .loop_idx,
             .loop_set_bit,
             .loop_end,
-            .pop_count,
             .pop_rule,
             .bool_pop_grid,
             => return error.Unsupported,

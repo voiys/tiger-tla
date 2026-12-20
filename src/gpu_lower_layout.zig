@@ -104,7 +104,7 @@ fn probe_forall_body(ctx: ExtCtx, t: Term, q: @FieldType(ast.Expr, "quant")) Err
     assert(q.is_forall);
     assert(q.body < ctx.store.nodes.items.len);
     const bounds = ctx.bounds(q.bounds);
-    if (bounds.len != 1) return null;
+    if (bounds.len != 1 or bounds[0].set_node == none) return null;
     const set_v = (try ctx.eval_const(t.with(bounds[0].set_node))) orelse return null;
     const elems = ctx.enumerate_set(set_v, 32) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -161,8 +161,7 @@ fn len_var_of_term(ctx: ExtCtx, raw: Term) Err!?u32 {
     assert(raw.node < ctx.store.nodes.items.len);
     const t = try ctx.expand(raw);
     const n = ctx.expr(t);
-    if (n != .apply or n.apply.module_alias != none) return null;
-    if (!std.mem.eql(u8, ctx.env.strings.get(n.apply.op_name), "Len")) return null;
+    if (n != .apply or !try ctx.is_builtin_named(t, n.apply, "Len")) return null;
     const largs = ctx.args(n.apply.args);
     if (largs.len != 1) return null;
     assert(largs[0] < ctx.store.nodes.items.len);
@@ -232,7 +231,7 @@ fn try_record_len_bound(
     assert(vars.len <= 64);
 }
 
-const PackTask = struct { dom: DomId, off: u16, val: Id };
+pub const PackTask = struct { dom: DomId, off: u16, val: Id };
 
 pub fn pack_val_into_word(
     ctx: ExtCtx,
@@ -247,7 +246,35 @@ pub fn pack_val_into_word(
     assert(root_val != none);
     var work: std.ArrayList(PackTask) = .empty;
     defer work.deinit(ctx.gpa);
-    try work.append(ctx.gpa, .{ .dom = root_dom, .off = root_off, .val = root_val });
+    return pack_val_into_word_buf(
+        ctx,
+        pool,
+        kind,
+        root_dom,
+        root_off,
+        root_val,
+        word,
+        ctx.gpa,
+        &work,
+    );
+}
+
+/// Packs `root_val` using `wgpa` consistently for the reusable `work` stack.
+pub fn pack_val_into_word_buf(
+    ctx: ExtCtx,
+    pool: *const DomPool,
+    kind: WordKind,
+    root_dom: DomId,
+    root_off: u16,
+    root_val: Id,
+    word: *WordVal,
+    wgpa: Allocator,
+    work: *std.ArrayList(PackTask),
+) Err!void {
+    assert(root_dom < pool.nodes.items.len);
+    assert(root_val != none);
+    work.clearRetainingCapacity();
+    try work.append(wgpa, .{ .dom = root_dom, .off = root_off, .val = root_val });
     const p = &ctx.env.pool;
     while (work.pop()) |t| {
         const node = pool.nodes.items[t.dom];
@@ -275,23 +302,25 @@ pub fn pack_val_into_word(
                     word.* = gpu_ir.word_set_bit(kind, word.*, t.off + idx);
                 }
             },
-            .record => |fields| try pack_rec_children(ctx, &work, fields, t.off, t.val),
+            .record => |fields| try pack_rec_children(ctx, wgpa, work, fields, t.off, t.val),
             .function => |f| try pack_fcn_children(
                 ctx,
-                &work,
+                wgpa,
+                work,
                 f.keys,
                 f.elem,
                 f.elem_bits,
                 t.off,
                 t.val,
             ),
-            .sequence => |s| try pack_seq_children(ctx, &work, kind, s, t.off, t.val, word),
+            .sequence => |s| try pack_seq_children(ctx, wgpa, work, kind, s, t.off, t.val, word),
         }
     }
 }
 
 fn pack_rec_children(
     ctx: ExtCtx,
+    work_gpa: Allocator,
     work: *std.ArrayList(PackTask),
     fields: []const RecFieldDom,
     base_off: u16,
@@ -313,12 +342,13 @@ fn pack_rec_children(
         }
         const fv = found orelse return error.Bail;
         const off = base_off + rf.rel_off;
-        try work.append(ctx.gpa, .{ .dom = rf.dom, .off = off, .val = fv });
+        try work.append(work_gpa, .{ .dom = rf.dom, .off = off, .val = fv });
     }
 }
 
 fn pack_seq_children(
     ctx: ExtCtx,
+    work_gpa: Allocator,
     work: *std.ArrayList(PackTask),
     kind: WordKind,
     s: @FieldType(DomKind, "sequence"),
@@ -335,13 +365,41 @@ fn pack_seq_children(
     word.* = gpu_ir.word_set_field(kind, word.*, base_off, s.len_bits, te.n);
     for (0..te.n) |k| {
         const eoff: u16 = base_off + s.len_bits + @as(u16, @intCast(k)) * s.elem_bits;
-        try work.append(ctx.gpa, .{ .dom = s.elem, .off = eoff, .val = p.kid(val, @intCast(k)) });
+        try work.append(work_gpa, .{
+            .dom = s.elem,
+            .off = eoff,
+            .val = p.kid(val, @intCast(k)),
+        });
     }
+}
+
+fn find_fcn_val(
+    p: *value.ValuePool,
+    val: Id,
+    n: u32,
+    k_id: Id,
+    ki: usize,
+) Err!?Id {
+    assert(n > 0);
+    assert(ki < n);
+    const k_at = p.kid(val, @intCast(ki));
+    if (k_at == k_id) return p.kid(val, @intCast(n + ki));
+    const eq_at = p.value_eq(k_at, k_id) catch |err| return map_eval_err(err);
+    if (eq_at) return p.kid(val, @intCast(n + ki));
+    for (0..n) |j| {
+        if (j == ki) continue;
+        const kj = p.kid(val, @intCast(j));
+        if (kj == k_id) return p.kid(val, @intCast(n + j));
+        const eq = p.value_eq(kj, k_id) catch |err| return map_eval_err(err);
+        if (eq) return p.kid(val, @intCast(n + j));
+    }
+    return null;
 }
 
 fn pack_fcn_children(
     ctx: ExtCtx,
-    work: anytype,
+    work_gpa: Allocator,
+    work: *std.ArrayList(PackTask),
     keys: []const Id,
     elem_dom: DomId,
     elem_bits: u16,
@@ -355,18 +413,9 @@ fn pack_fcn_children(
         const fe = p.get(val);
         if (fe.n != keys.len) return error.Bail;
         for (keys, 0..) |k_id, ki| {
-            var found: ?Id = null;
-            for (0..fe.n) |j| {
-                const eq = p.value_eq(p.kid(val, @intCast(j)), k_id) catch |err|
-                    return map_eval_err(err);
-                if (eq) {
-                    found = p.kid(val, @intCast(fe.n + j));
-                    break;
-                }
-            }
-            const ev = found orelse return error.Bail;
+            const ev = (try find_fcn_val(p, val, fe.n, k_id, ki)) orelse return error.Bail;
             const eoff: u16 = base_off + @as(u16, @intCast(ki)) * elem_bits;
-            try work.append(ctx.gpa, .{ .dom = elem_dom, .off = eoff, .val = ev });
+            try work.append(work_gpa, .{ .dom = elem_dom, .off = eoff, .val = ev });
         }
         return;
     }
@@ -380,7 +429,7 @@ fn pack_fcn_children(
         }
         for (0..te.n) |ki| {
             const eoff: u16 = base_off + @as(u16, @intCast(ki)) * elem_bits;
-            try work.append(ctx.gpa, .{
+            try work.append(work_gpa, .{
                 .dom = elem_dom,
                 .off = eoff,
                 .val = p.kid(val, @intCast(ki)),

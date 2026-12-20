@@ -313,6 +313,10 @@ pub fn tape_may_error(ops: []const GpuOp) bool {
     for (ops) |op| {
         switch (op) {
             .bail,
+            .int_add,
+            .int_sub,
+            .int_mul,
+            .int_neg,
             .int_div_floor,
             .int_mod,
             .set_add_int,

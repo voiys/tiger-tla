@@ -123,7 +123,7 @@ fn range_has_unsupported_op(prog: *const GpuProgram, r: ir.Range) bool {
     assert(r.start + r.len <= prog.ops.len);
     for (prog.ops[r.start..][0..r.len]) |op| {
         switch (op) {
-            .pop_count, .pop_rule, .bool_pop_grid => return true,
+            .pop_rule, .bool_pop_grid => return true,
             else => {},
         }
     }
@@ -826,7 +826,7 @@ pub const Compiler = struct {
                 try self.analyze_loop_begin(t, pc, h - @as(i32, e.pop));
             },
             .loop_end => try common.analyze_loop_end(t, pc, h),
-            .pop_count, .pop_rule, .bool_pop_grid => return error.Unsupported,
+            .pop_rule, .bool_pop_grid => return error.Unsupported,
             else => try common.merge_h(t, pc + 1, nh),
         }
     }

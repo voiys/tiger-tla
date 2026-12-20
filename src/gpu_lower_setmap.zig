@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const ExprWork = std.ArrayList(ExprTask);
 const ast = @import("ast.zig");
 const none = ast.invalid_id;
+const expr_mentions_any = @import("general_ir_match.zig").expr_mentions_any;
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const max_lut_prod = ctx_mod.max_lut_prod;
 const ir = @import("bitpack_ir.zig");
@@ -38,9 +39,10 @@ pub fn try_compile_seq_to_set(
     last_kind: *ValKind,
 ) Err!bool {
     assert(elem_node < self.ctx.store.nodes.items.len);
-    if (b0.is_tuple or b0.names.len != 1) return false;
+    if (b0.is_tuple or b0.names.len != 1 or b0.set_node == none) return false;
     const dom_src = (try self.resolve_seq_dom_src(t.with(b0.set_node))) orelse return false;
-    const elem_t = try self.ctx.expand(t.with(elem_node));
+    const elem_t = try self.ctx.strip_labels(t.with(elem_node));
+    assert(elem_t.env == t.env);
     const en = self.ctx.expr(elem_t);
     if (en != .fcn_apply) return false;
     const fargs = self.ctx.args(en.fcn_apply.args);
@@ -50,6 +52,7 @@ pub fn try_compile_seq_to_set(
     if (arg_n != .ident or arg_n.ident.module_alias != none or arg_n.ident.name != bname) {
         return false;
     }
+    if (expr_mentions_any(self.ctx.env, en.fcn_apply.fcn, &.{bname})) return false;
     const elem_src = (try self.resolve_seq_set_src(elem_t.with(en.fcn_apply.fcn))) orelse
         return false;
     if (!seq_set_srcs_equal(dom_src, elem_src)) return false;
@@ -503,7 +506,7 @@ pub fn peek_expr_kind(self: *ExtCompiler, root: Term) Err!?ValKind {
     if (n == .field_access) {
         const rec_t = try self.ctx.expand(t.with(n.field_access.rec));
         const rn = self.ctx.expr(rec_t);
-        if (rn == .choose) {
+        if (rn == .choose and rn.choose.bound.set_node != none) {
             const sn = rec_t.with(rn.choose.bound.set_node);
             const items = (try self.resolve_bit_set(sn)) orelse return null;
             if (items.len == 0) return null;
