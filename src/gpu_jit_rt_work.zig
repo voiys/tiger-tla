@@ -119,6 +119,17 @@ fn finish_work_err(comptime L: usize, ctx: *ExecCtx, r: c_int) c_int {
     return r;
 }
 
+fn finish_state(comptime L: usize, ctx: *ExecCtx, r_in: c_int) c_int {
+    var r = r_in;
+    if (r == 0 and ctx.w.check_deadlock != 0 and ctx.emitted == 0) {
+        r = drain_all_lanes(L, ctx);
+        if (r == 0) r = record_viol(L, ctx, 2, -1, ctx.cur);
+    }
+    if (r != 0) return finish_work_err(L, ctx, r);
+    retire_states(ctx);
+    return 0;
+}
+
 pub fn work_chunk(comptime L: usize, ctx: *ExecCtx, lo: u64, hi: u64) c_int {
     assert(lo < hi);
     assert(hi <= ctx.sh.front_len);
@@ -126,7 +137,28 @@ pub fn work_chunk(comptime L: usize, ctx: *ExecCtx, lo: u64, hi: u64) c_int {
     const w = ctx.w;
     const jp = ctx.jp;
     var i = lo;
-    while (i < hi) : (i += 1) {
+    while (i < hi) {
+        if (jp.batch_fn) |bf| {
+            if (ctx.single_worker != 0 and ctx.pend_head == ctx.pend_tail and
+                ctx.st_head == ctx.st_tail and sh.stop.* == 0 and
+                w.out_cap - w.out_len >= aot.max_fresh and w.budget >= aot.max_fresh)
+            {
+                var batch_st: c_int = -1;
+                const next_i = bf(ctx, i, hi, &batch_st);
+                assert(batch_st >= -1);
+                assert(next_i >= i);
+                assert(next_i <= hi);
+                if (batch_st == -1) {
+                    i = next_i;
+                    if (i == hi) break;
+                } else {
+                    const fr = finish_state(L, ctx, batch_st);
+                    if (fr != 0) return fr;
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
         if (ctx.st_tail -% ctx.st_head == ring_cap) {
             const dr = drain_all_lanes(L, ctx);
             if (dr != 0) return finish_work_err(L, ctx, dr);
@@ -157,14 +189,11 @@ pub fn work_chunk(comptime L: usize, ctx: *ExecCtx, lo: u64, hi: u64) c_int {
         ctx.st_rem[slot] = 0;
         ctx.st_done[slot] = 0;
         ctx.emitted = 0;
-        var r = jp.expand_fn(ctx);
+        const r = jp.expand_fn(ctx);
         ctx.st_done[slot] = 1;
-        if (r == 0 and w.check_deadlock != 0 and ctx.emitted == 0) {
-            r = drain_all_lanes(L, ctx);
-            if (r == 0) r = record_viol(L, ctx, 2, -1, ctx.cur);
-        }
-        if (r != 0) return finish_work_err(L, ctx, r);
-        retire_states(ctx);
+        const fr = finish_state(L, ctx, r);
+        if (fr != 0) return fr;
+        i += 1;
     }
     const dr = drain_all_lanes(L, ctx);
     if (dr != 0) return finish_work_err(L, ctx, dr);

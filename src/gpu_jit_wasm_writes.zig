@@ -486,7 +486,7 @@ fn emit_emit_state(wc: *WasmCtx, fb: *FuncBuilder, t: *const TapeState, mult_slo
     try fb.i32_const_u(t.aid);
     try fb.i64_const_u(t.im);
     if (mult_slot != null) try fb.local_get(mult_l) else try fb.i64_const(1);
-    try fb.call_check_ret(wjit.cand_imp(wc.lanes, t.skip_cons), t.tmp_i32);
+    try fb.call_check_ret(wc.emit_cand_fn(t.skip_cons), t.tmp_i32);
     try fb.local_get(ctx_p);
     try fb.ld_off(ctx_p, wjit.off_emit_cnt, false);
     try fb.i32_const(1);

@@ -136,6 +136,12 @@ pub const JitSym = struct {
 };
 
 pub const ExpandFn = *const fn (ctx: *ExecCtx) callconv(.c) c_int;
+pub const BatchFn = *const fn (
+    ctx: *ExecCtx,
+    lo: u64,
+    hi: u64,
+    out_status: *c_int,
+) callconv(.c) u64;
 pub const SymCanonFn = *const fn (
     state: [*]const u64,
     out: [*]u64,
@@ -181,6 +187,7 @@ pub const ExecCtx = extern struct {
     st_done: [ring_cap]u8 = undefined,
     pend_key: [ring_cap * 8]u64 = undefined,
     scratch_out: u64 = 0,
+    inv_ok: u32 = 0,
 };
 
 pub const JitProg = struct {
@@ -190,6 +197,7 @@ pub const JitProg = struct {
     prog: *const GpuProgram,
     lanes: u8,
     expand_fn: ExpandFn,
+    batch_fn: ?BatchFn = null,
     inv_fns: []const PredFn = &.{},
     cons_fn: ?PredFn = null,
     dom_fn: ?PredFn = null,

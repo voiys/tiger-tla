@@ -41,6 +41,7 @@ pub const op_i32_load8_u: u8 = 0x2D;
 pub const op_i32_load16_u: u8 = 0x2F;
 pub const op_i32_store: u8 = 0x36;
 pub const op_i64_store: u8 = 0x37;
+pub const op_i32_store8: u8 = 0x3A;
 pub const op_i32_const: u8 = 0x41;
 pub const op_i64_const: u8 = 0x42;
 
@@ -268,6 +269,9 @@ pub const FuncBuilder = struct {
     }
     pub fn i32_store(self: *FuncBuilder, al: u32, off: u32) !void {
         try self.emit_mem(op_i32_store, al, off);
+    }
+    pub fn i32_store8(self: *FuncBuilder, al: u32, off: u32) !void {
+        try self.emit_mem(op_i32_store8, al, off);
     }
     pub fn i64_store(self: *FuncBuilder, al: u32, off: u32) !void {
         try self.emit_mem(op_i64_store, al, off);

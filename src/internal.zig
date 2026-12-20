@@ -370,6 +370,7 @@ pub const gpu_jit_x64 = @import("gpu_jit_x64.zig");
 pub const gpu_jit_a64 = @import("gpu_jit_a64.zig");
 pub const wasm_asm = @import("wasm_asm.zig");
 pub const gpu_jit_wasm = @import("gpu_jit_wasm.zig");
+pub const gpu_jit_wasm_emit = @import("gpu_jit_wasm_emit.zig");
 pub const gpu_jit_wasm_ops = @import("gpu_jit_wasm_ops.zig");
 pub const gpu_jit_wasm_rules = @import("gpu_jit_wasm_rules.zig");
 pub const gpu_jit_wasm_seq = @import("gpu_jit_wasm_seq.zig");

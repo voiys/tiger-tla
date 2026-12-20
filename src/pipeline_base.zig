@@ -63,6 +63,7 @@ pub const WasmJitCache = struct {
     has_dom: bool = false,
     n_impl: u32 = 0,
     n_impl_init: u32 = 0,
+    has_batch: bool = false,
     jp: ?rt_types.JitProg = null,
     attached: bool = false,
     compiled_for_deadlock: bool = false,
@@ -155,8 +156,10 @@ pub const WasmJitCache = struct {
         self.has_dom = art.has_dom;
         self.n_impl = art.n_impl;
         self.n_impl_init = art.n_impl_init;
+        self.has_batch = art.has_batch;
         assert(self.n_exports == 1 + self.n_inv + @intFromBool(self.has_cons) +
-            @intFromBool(self.has_dom) + self.n_impl + self.n_impl_init);
+            @intFromBool(self.has_dom) + self.n_impl + self.n_impl_init +
+            @intFromBool(self.has_batch));
         return self.compiled_info();
     }
 
@@ -190,13 +193,20 @@ pub const WasmJitCache = struct {
         errdefer if (impl_fns.len > 0) gpa.free(impl_fns);
         idx += self.n_impl;
         const impl_init_fns = try alloc_pred_slots(gpa, slots, idx, self.n_impl_init);
-        assert(idx + self.n_impl_init == slots.len);
+        idx += self.n_impl_init;
+        const batch_fn: ?rt_types.BatchFn = if (self.has_batch) blk: {
+            const p: rt_types.BatchFn = @ptrFromInt(@as(usize, slots[idx]));
+            idx += 1;
+            break :blk p;
+        } else null;
+        assert(idx == slots.len);
         const sym_val = self.sym;
         self.sym = null;
         self.jp = .{
             .prog = &self.prog.?,
             .lanes = gpu_ir.kind_lanes(self.prog.?.word_kind),
             .expand_fn = @ptrFromInt(@as(usize, slots[0])),
+            .batch_fn = batch_fn,
             .inv_fns = inv_fns,
             .cons_fn = cons_fn,
             .dom_fn = dom_fn,

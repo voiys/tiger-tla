@@ -25,6 +25,7 @@ const wasm = @import("wasm_asm.zig");
 const FuncBuilder = wasm.FuncBuilder;
 const ModuleBuilder = wasm.ModuleBuilder;
 const wops = @import("gpu_jit_wasm_ops.zig");
+const wemit = @import("gpu_jit_wasm_emit.zig");
 const wrules = @import("gpu_jit_wasm_rules.zig");
 const wwrites = @import("gpu_jit_wasm_writes.zig");
 
@@ -103,6 +104,7 @@ pub const WasmArtifact = struct {
     has_dom: bool,
     n_impl: u32,
     n_impl_init: u32,
+    has_batch: bool = false,
     pub fn deinit(self: *WasmArtifact, gpa: Allocator) void {
         if (self.bytes.len > 0) gpa.free(self.bytes);
         self.* = undefined;
@@ -180,6 +182,13 @@ pub const WasmCtx = struct {
     mb: ModuleBuilder,
     ty_expand: u32 = 0,
     ty_pred: u32 = 0,
+    ty_cand: u32 = 0,
+    inline_emit_fn: ?u32 = null,
+
+    pub fn emit_cand_fn(self: *const WasmCtx, fast: bool) u32 {
+        if (fast) if (self.inline_emit_fn) |fi| return fi;
+        return cand_imp(self.lanes, fast);
+    }
 
     pub fn init(gpa: Allocator, prog: *const GpuProgram) CompileErr!WasmCtx {
         const lanes = gpu_ir.kind_lanes(prog.word_kind);
@@ -189,7 +198,7 @@ pub const WasmCtx = struct {
         const i32_t = wasm.val_i32;
         const ty_expand = try mb.add_type(&.{i32_t}, &.{i32_t});
         const ty_pred = try mb.add_type(&.{ i32_t, i32_t, i32_t, i32_t }, &.{i32_t});
-        try setup_imports(&mb);
+        const ty_cand = try setup_imports(&mb);
         return .{
             .gpa = gpa,
             .prog = prog,
@@ -199,6 +208,7 @@ pub const WasmCtx = struct {
             .mb = mb,
             .ty_expand = ty_expand,
             .ty_pred = ty_pred,
+            .ty_cand = ty_cand,
         };
     }
     pub fn deinit(self: *WasmCtx) void {
@@ -207,7 +217,7 @@ pub const WasmCtx = struct {
     }
 };
 
-fn setup_imports(mb: *ModuleBuilder) error{OutOfMemory}!void {
+fn setup_imports(mb: *ModuleBuilder) error{OutOfMemory}!u32 {
     const i32_t = wasm.val_i32;
     const i64_t = wasm.val_i64;
     const ty_cand = try mb.add_type(&.{ i32_t, i32_t, i64_t, i64_t }, &.{i32_t});
@@ -226,29 +236,36 @@ fn setup_imports(mb: *ModuleBuilder) error{OutOfMemory}!void {
     for (import_names, tys, 0..) |name, ty, i| {
         assert(try mb.add_import_func(import_module, name, ty) == i);
     }
+    return ty_cand;
 }
 
 /// Compiles `prog` to a standalone WebAssembly binary module.
 /// Returns `null` on unsupported IR constructs; never swallows `error.OutOfMemory`.
-/// Note: `sym` is unused in v1 because runtime `canonicalize_lanes` handles symmetry.
 pub fn compile_to_wasm(
     gpa: Allocator,
     prog: *const GpuProgram,
     sym: ?*const rt_types.JitSym,
 ) error{OutOfMemory}!?WasmArtifact {
-    _ = sym;
     assert(prog.vars.len > 0);
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     if (decline_reason(prog) != null) return null;
-    return compile_inner(gpa, prog) catch |err| switch (err) {
+    return compile_inner(gpa, prog, sym) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unsupported => return null,
     };
 }
 
-fn compile_inner(gpa: Allocator, prog: *const GpuProgram) CompileErr!WasmArtifact {
+fn compile_inner(
+    gpa: Allocator,
+    prog: *const GpuProgram,
+    sym: ?*const rt_types.JitSym,
+) CompileErr!WasmArtifact {
     var wc = try WasmCtx.init(gpa, prog);
     defer wc.deinit();
+    const inv_fns = try wemit.compile_inv_fns(&wc);
+    defer gpa.free(inv_fns);
+    const use_inline = wemit.can_inline_emit(prog, sym);
+    if (use_inline) wc.inline_emit_fn = try wemit.compile_inline_emit(&wc, inv_fns);
     const bit_fn = try wrules.compile_bit_rules(&wc);
     const delta_fns = try gpa.alloc(u32, prog.delta_rules.len);
     defer gpa.free(delta_fns);
@@ -263,8 +280,10 @@ fn compile_inner(gpa: Allocator, prog: *const GpuProgram) CompileErr!WasmArtifac
     }
     var exports: std.ArrayList(u32) = .empty;
     defer exports.deinit(gpa);
-    try exports.append(gpa, try compile_expand_fn(&wc, bit_fn, delta_fns, act_fns, act_gs));
-    const c = try compile_pred_exports(&wc, &exports);
+    const expand_fn = try compile_expand_fn(&wc, bit_fn, delta_fns, act_fns, act_gs);
+    try exports.append(gpa, expand_fn);
+    const c = try compile_pred_exports(&wc, inv_fns, &exports);
+    if (use_inline) try exports.append(gpa, try wemit.compile_expand_batch(&wc, expand_fn));
     for (exports.items, 0..) |fidx, i| {
         var name_buf: [16]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "f{d}", .{i}) catch unreachable;
@@ -278,6 +297,7 @@ fn compile_inner(gpa: Allocator, prog: *const GpuProgram) CompileErr!WasmArtifac
         .has_dom = c.has_dom,
         .n_impl = c.n_impl,
         .n_impl_init = c.n_impl_init,
+        .has_batch = use_inline,
     };
 }
 
@@ -289,17 +309,13 @@ const ExportCounts = struct {
     n_impl_init: u32,
 };
 
-fn compile_pred_exports(wc: *WasmCtx, exports: *std.ArrayList(u32)) CompileErr!ExportCounts {
+fn compile_pred_exports(
+    wc: *WasmCtx,
+    inv_fns: []const u32,
+    exports: *std.ArrayList(u32),
+) CompileErr!ExportCounts {
     const p = wc.prog;
-    for (p.invariants) |inv| {
-        const fi = if (inv.fast) |fp|
-            try wrules.compile_fast_pred(wc, fp)
-        else if (inv.ops.len > 0)
-            try wops.compile_pred(wc, inv.ops)
-        else
-            return error.Unsupported;
-        try exports.append(wc.gpa, fi);
-    }
+    for (inv_fns) |fi| try exports.append(wc.gpa, fi);
     var has_cons = false;
     if (p.constraints_fast) |fp| {
         try exports.append(wc.gpa, try wrules.compile_fast_pred(wc, fp));

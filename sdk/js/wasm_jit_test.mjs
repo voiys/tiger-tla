@@ -964,4 +964,202 @@ log("\n=== 8. E1+E4 tests (seq delta rules, lut_lookup, table pool, fast-cand) =
   );
 }
 
+log("\n=== 9. E2+E5a tests (inline emit, intra-module invs, batch loop, multi-lane) ===");
+{
+  const e2Cases = [
+    {
+      label: "inline-emit inv violation (no constraint/sym)",
+      ws: inlineSpec(
+        "E2InvViol",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES a, b",
+          "TypeOK == a \\in 0..5 /\\ b \\in 0..5",
+          "Init == a = 0 /\\ b = 0",
+          "Next == (a < 5 /\\ a' = a + 1 /\\ UNCHANGED b) \\/ (b < 5 /\\ b' = b + 1 /\\ UNCHANGED a)",
+          "BadInv == a + b < 7",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANTS TypeOK BadInv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "invariant" },
+    },
+    {
+      label: "inline-emit inv using scratch_out (div/mod + host_eval)",
+      ws: inlineSpec(
+        "E2InvScratch",
+        [
+          "EXTENDS Integers",
+          "VARIABLE x",
+          "TypeOK == x \\in 0..9",
+          "Init == x = 0",
+          "Next == x' = (x + 1) % 10",
+          "DivInv == (x \\div 3) * 3 + (x % 3) = x",
+          "ChooseInv == (CHOOSE y \\in 0..9 : y = x) = x",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANTS TypeOK DivInv ChooseInv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline-emit deadlock caught in batch loop",
+      ws: inlineSpec(
+        "E2BatchDeadlock",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES x, y",
+          "TypeOK == x \\in 0..4 /\\ y \\in 0..4",
+          "Init == x = 0 /\\ y = 0",
+          "Next == (x < 4 /\\ x' = x + 1 /\\ UNCHANGED y) \\/ (y < 4 /\\ y' = y + 1 /\\ UNCHANGED x)",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK TRUE\n",
+      ),
+      opts: { checkDeadlock: true },
+      expect: { status: "deadlock" },
+    },
+    {
+      label: "inline-emit self-loop counting",
+      ws: inlineSpec(
+        "E2SelfLoop",
+        [
+          "EXTENDS Naturals",
+          "VARIABLE x",
+          "TypeOK == x \\in 0..4",
+          "Init == x = 0",
+          "Next == x' = x \\/ x' = (x + 1) % 5",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline-emit mult>1 nondet duplicate successors",
+      ws: inlineSpec(
+        "E2Mult",
+        [
+          "EXTENDS Naturals",
+          "VARIABLE x",
+          "TypeOK == x \\in 0..4",
+          "Init == x = 0",
+          "Next == \\E k \\in 1..5 : x' = (x + (k \\div 5)) % 5",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline-emit L=2 (w128) parity",
+      ws: inlineSpec(
+        "E2Lane2",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES s1, s2",
+          "D == 1..40",
+          "TypeOK == s1 \\subseteq D /\\ s2 \\subseteq D",
+          "Init == s1 = {} /\\ s2 = {}",
+          "Flip1 == \\E k \\in {1, 20, 40} : s1' = (IF k \\in s1 THEN s1 \\ {k} ELSE s1 \\cup {k}) /\\ UNCHANGED s2",
+          "Flip2 == \\E k \\in {1, 20, 40} : s2' = (IF k \\in s2 THEN s2 \\ {k} ELSE s2 \\cup {k}) /\\ UNCHANGED s1",
+          "Next == Flip1 \\/ Flip2",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline-emit L=4 (w256) parity",
+      ws: inlineSpec(
+        "E2Lane4",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES s1, s2, s3, s4",
+          "D == 1..40",
+          "TypeOK == s1 \\subseteq D /\\ s2 \\subseteq D /\\ s3 \\subseteq D /\\ s4 \\subseteq D",
+          "Init == s1 = {} /\\ s2 = {} /\\ s3 = {} /\\ s4 = {}",
+          "F1 == s1' = (IF 1 \\in s1 THEN s1 \\ {1} ELSE s1 \\cup {1}) /\\ UNCHANGED <<s2, s3, s4>>",
+          "F2 == s2' = (IF 2 \\in s2 THEN s2 \\ {2} ELSE s2 \\cup {2}) /\\ UNCHANGED <<s1, s3, s4>>",
+          "F3 == s3' = (IF 3 \\in s3 THEN s3 \\ {3} ELSE s3 \\cup {3}) /\\ UNCHANGED <<s1, s2, s4>>",
+          "F4 == s4' = (IF 4 \\in s4 THEN s4 \\ {4} ELSE s4 \\cup {4}) /\\ UNCHANGED <<s1, s2, s3>>",
+          "Next == F1 \\/ F2 \\/ F3 \\/ F4",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline-emit L=8 (w512) parity",
+      ws: inlineSpec(
+        "E2Lane8",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES s1, s2, s3, s4, s5, s6, s7",
+          "D == 1..40",
+          "TypeOK == s1 \\subseteq D /\\ s2 \\subseteq D /\\ s3 \\subseteq D /\\ s4 \\subseteq D /\\ s5 \\subseteq D /\\ s6 \\subseteq D /\\ s7 \\subseteq D",
+          "Init == s1 = {} /\\ s2 = {} /\\ s3 = {} /\\ s4 = {} /\\ s5 = {} /\\ s6 = {} /\\ s7 = {}",
+          "F1 == s1' = (IF 1 \\in s1 THEN s1 \\ {1} ELSE s1 \\cup {1}) /\\ UNCHANGED <<s2, s3, s4, s5, s6, s7>>",
+          "F2 == s2' = (IF 2 \\in s2 THEN s2 \\ {2} ELSE s2 \\cup {2}) /\\ UNCHANGED <<s1, s3, s4, s5, s6, s7>>",
+          "F3 == s3' = (IF 3 \\in s3 THEN s3 \\ {3} ELSE s3 \\cup {3}) /\\ UNCHANGED <<s1, s2, s4, s5, s6, s7>>",
+          "F4 == s4' = (IF 4 \\in s4 THEN s4 \\ {4} ELSE s4 \\cup {4}) /\\ UNCHANGED <<s1, s2, s3, s5, s6, s7>>",
+          "F5 == s5' = (IF 5 \\in s5 THEN s5 \\ {5} ELSE s5 \\cup {5}) /\\ UNCHANGED <<s1, s2, s3, s4, s6, s7>>",
+          "F6 == s6' = (IF 6 \\in s6 THEN s6 \\ {6} ELSE s6 \\cup {6}) /\\ UNCHANGED <<s1, s2, s3, s4, s5, s7>>",
+          "F7 == s7' = (IF 7 \\in s7 THEN s7 \\ {7} ELSE s7 \\cup {7}) /\\ UNCHANGED <<s1, s2, s3, s4, s5, s6>>",
+          "Next == F1 \\/ F2 \\/ F3 \\/ F4 \\/ F5 \\/ F6 \\/ F7",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "symmetry + CONSTRAINT bypasses inline-emit",
+      ws: inlineSpec(
+        "E2SymConsBypass",
+        [
+          "EXTENDS Naturals, TLC",
+          "CONSTANT Procs",
+          "VARIABLE busy",
+          "Perms == Permutations(Procs)",
+          "Init == busy = [p \\in Procs |-> FALSE]",
+          "Next == \\E p \\in Procs : ~busy[p] /\\ busy' = [busy EXCEPT ![p] = TRUE]",
+          "Cons == \\E p \\in Procs : ~busy[p]",
+          "Inv == busy \\in [Procs -> BOOLEAN]",
+        ].join("\n"),
+        [
+          "INIT Init",
+          "NEXT Next",
+          "CONSTRAINT Cons",
+          "INVARIANT Inv",
+          "CONSTANT Procs = {p1, p2, p3}",
+          "SYMMETRY Perms",
+          "CHECK_DEADLOCK FALSE",
+        ].join("\n"),
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "table grow boundary: GameOfLife(4)",
+      ws: {
+        ...readExample("fast-suite/GameOfLife", "GameOfLife.tla"),
+        config: "CONSTANT N = 4\nINVARIANT TypeOK\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n",
+      },
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+  ];
+  for (const tc of e2Cases) {
+    assertParity(tc.label, tc.ws, tc.opts ?? {}, tc.expect ?? {});
+  }
+}
+
 log("\nALL wasm_jit_test.mjs CHECKS PASSED!");
