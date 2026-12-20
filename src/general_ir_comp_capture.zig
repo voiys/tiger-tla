@@ -519,11 +519,11 @@ pub fn push_cap_lambda(
 ) bool {
     assert(sp.* <= stack.len);
     assert(lb.body != invalid);
-    const names = env.str_ids(lb.params);
-    if (sp.* + 2 > stack.len or @as(usize, sh_len.*) + names.len > shadows.len) return false;
+    const prms = ast.AstStore.get_slice(ast.Param, &env.store.params, lb.params);
+    if (sp.* + 2 > stack.len or @as(usize, sh_len.*) + prms.len > shadows.len) return false;
     const saved = sh_len.*;
-    for (names) |nm| {
-        shadows[sh_len.*] = nm;
+    for (prms) |pr| {
+        shadows[sh_len.*] = pr.name;
         sh_len.* += 1;
     }
     stack[sp.*] = .{ .node = invalid, .restore_sh = saved };

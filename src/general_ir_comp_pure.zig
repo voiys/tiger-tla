@@ -164,6 +164,19 @@ const PureState = struct {
         }
         return true;
     }
+
+    pub fn push_bound_params(self: *PureState, prms: []const ast.Param) bool {
+        assert(self.bsp <= self.bound.len);
+        assert(self.sp <= self.stack.len);
+        if (prms.len == 0) return true;
+        if (self.bsp + prms.len > self.bound.len) return false;
+        if (!self.push(.{ .kind = .pop_bound, .count = @intCast(prms.len) })) return false;
+        for (prms) |p| {
+            self.bound[self.bsp] = p.name;
+            self.bsp += 1;
+        }
+        return true;
+    }
 };
 
 pub fn expr_is_pure_guard(
@@ -237,7 +250,8 @@ pub fn pure_push_bind(self: *Compiler, ps: *PureState, lb: LexBind, depth: u8) b
                 .lambda => |l| l,
                 else => return false,
             };
-            if (!ps.push_bound_names(self.env.str_ids(lm.params))) return false;
+            const prms = AstStore.get_slice(ast.Param, &self.env.store.params, lm.params);
+            if (!ps.push_bound_params(prms)) return false;
             break :blk lm.body;
         },
         .rec_fcn, .op_bin, .slot, .const_val => return false,
@@ -282,15 +296,7 @@ pub fn pure_push_ref(
 pub fn pure_push_params(self: *Compiler, ps: *PureState, d: DefId) bool {
     assert(d < self.env.store.defs.items.len);
     assert(ps.bsp <= ps.bound.len);
-    const prms = self.env.def_params(d);
-    if (prms.len == 0) return true;
-    if (ps.bsp + prms.len > ps.bound.len) return false;
-    if (!ps.push(.{ .kind = .pop_bound, .count = @intCast(prms.len) })) return false;
-    for (prms) |p| {
-        ps.bound[ps.bsp] = p.name;
-        ps.bsp += 1;
-    }
-    return true;
+    return ps.push_bound_params(self.env.def_params(d));
 }
 
 pub fn pure_push_local(self: *Compiler, ps: *PureState, cell_id: u32, w: PureWork) bool {

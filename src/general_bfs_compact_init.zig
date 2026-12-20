@@ -230,7 +230,6 @@ fn dedup_init_loop(ck: *Checker, tbl: *CompactIdTable, total: usize) BfsError!?F
     var unique: u32 = 0;
     var k: usize = 0;
     while (k < total) : (k += 1) {
-        if (ck.env.ctx.stop_requested) break;
         ck.generated += 1;
         ck.init_generated += 1;
         if (ck.depth == 0) ck.depth = 1;

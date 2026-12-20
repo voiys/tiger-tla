@@ -145,6 +145,7 @@ pub fn step_unchanged(self: *MaskAnalyzer, n: NodeId, env: u32) void {
         };
         if (vi_opt) |vi| {
             self.record_read(vi, false);
+            self.record_write(vi);
             return;
         }
     }

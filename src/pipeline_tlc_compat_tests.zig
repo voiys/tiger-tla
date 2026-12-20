@@ -433,3 +433,141 @@ test "w29 lazy Apalache/Variants/Option defs never force unused defaults" {
         151,
     );
 }
+
+test "h14: higher-order lambda passing does not panic in IR purity walk" {
+    const compose =
+        \\---- MODULE H14Compose ----
+        \\EXTENDS Integers
+        \\Compose(f(_), g(_), a) == f(g(a))
+        \\ASSUME Compose(LAMBDA x : x + 1, LAMBDA x : x * 2, 3) = 7
+        \\====
+    ;
+    try expect_text(compose, "", .{}, .{});
+
+    const pass_on =
+        \\---- MODULE H14PassOn ----
+        \\EXTENDS Integers
+        \\Apply(f(_), a) == f(a)
+        \\Twice(f(_), a) == Apply(f, Apply(f, a))
+        \\ASSUME Twice(LAMBDA x : x * 2, 1) = 4
+        \\====
+    ;
+    try expect_text(pass_on, "", .{}, .{});
+}
+
+test "h14: CONSTRAINT excluding initial states with PROPERTY skips on_init hook" {
+    const all_excl =
+        \\---- MODULE H14ConAll ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Next == x' = x + 1
+        \\Spec == x = 0 /\ [][Next]_x /\ WF_x(Next)
+        \\No == x > 5
+        \\Prop == <>(x = 99)
+        \\====
+    ;
+    try expect_text(
+        all_excl,
+        "SPECIFICATION Spec\nPROPERTY Prop\nCONSTRAINT No\n",
+        .{ .tier_mode = .force_general },
+        .{ .generated = 1, .distinct = 0 },
+    );
+
+    const some_excl =
+        \\---- MODULE H14ConSome ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Next == x' = x + 1
+        \\Con == x <= 2
+        \\Spec2 == x \in {0, 7} /\ [][Next]_x /\ WF_x(Next)
+        \\Prop == <>(x = 1)
+        \\====
+    ;
+    try expect_text(
+        some_excl,
+        "SPECIFICATION Spec2\nPROPERTY Prop\nCONSTRAINT Con\n",
+        .{ .tier_mode = .force_general },
+        .{ .generated = 5, .distinct = 3 },
+    );
+}
+
+test "h14: TLCCache never serves stale values for state or action level" {
+    const state_spec =
+        \\---- MODULE H14CacheState ----
+        \\EXTENDS TLCExt, Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 3
+        \\Inv == TLCCache(x, 0) = x /\ TLCCache(x, 0) = x
+        \\====
+    ;
+    try expect_text(
+        state_spec,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        .{},
+        .{ .generated = 4, .distinct = 3 },
+    );
+
+    const action_spec =
+        \\---- MODULE H14CacheAct ----
+        \\EXTENDS TLCExt, Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 3
+        \\Act == TLCCache(x', 0) = x'
+        \\====
+    ;
+    try expect_text(
+        action_spec,
+        "INIT Init\nNEXT Next\nACTION_CONSTRAINT Act\n",
+        .{},
+        .{ .generated = 4, .distinct = 3 },
+    );
+}
+
+test "h14: TLCSet exit in Init emits initial states before stopping BFS" {
+    const spec =
+        \\---- MODULE H14ExitInit ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLE x
+        \\Init == x = 0 /\ TLCSet("exit", TRUE)
+        \\Next == x' = x
+        \\====
+    ;
+    try expect_text(
+        spec,
+        "INIT Init\nNEXT Next\n",
+        .{},
+        .{ .generated = 1, .distinct = 1 },
+    );
+    try expect_text(
+        spec,
+        "INIT Init\nNEXT Next\n",
+        .{ .tier_mode = .force_general },
+        .{ .generated = 1, .distinct = 1 },
+    );
+}
+
+test "h14: ENABLED with conflicting prime and UNCHANGED evaluates FALSE" {
+    const cases = [_][]const u8{
+        "x' = 1 /\\ UNCHANGED x",
+        "x' = 1 /\\ UNCHANGED <<x>>",
+        "UNCHANGED x /\\ x' = 1",
+    };
+    for (cases, 0..) |act_body, i| {
+        const spec = try std.fmt.allocPrint(
+            testing.allocator,
+            "---- MODULE H14EnUnch{d} ----\nEXTENDS Naturals\nVARIABLE x\n" ++
+                "Init == x = 0\nA == {s}\nNext == x' = 0\nInv == ENABLED A\n====\n",
+            .{ i, act_body },
+        );
+        defer testing.allocator.free(spec);
+        try expect_text_exit(
+            spec,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            .{},
+            .invariant,
+            12,
+        );
+    }
+}

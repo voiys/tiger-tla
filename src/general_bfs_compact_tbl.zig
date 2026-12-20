@@ -28,6 +28,8 @@ pub const max_state_id: u32 = 0x7FFF_FFFD;
 pub const atomic_batch_sz: u32 = 128;
 const atomic_guard: usize = max_general_workers * (atomic_batch_sz + 1);
 const can_mmap = builtin.target.os.tag == .linux or builtin.target.os.tag == .macos;
+const can_atomic64 =
+    builtin.target.cpu.arch != .wasm32 and builtin.target.os.tag != .freestanding;
 
 pub const Mode = enum(u8) { direct, hash64 };
 
@@ -399,7 +401,13 @@ pub const CompactIdTable = struct {
         if ((cv & cur_level_bit) == 0) return .{ .old_level = cv - 1 };
         const owner = (cv & ~cur_level_bit) - 1;
         if (sid >= owner) return .{ .cur_level = .{ .slot = @intCast(idx), .need_stage = false } };
-        const prev = @atomicRmw(u64, &self.entries[idx], .Min, want_e, .monotonic);
+        const prev = if (comptime can_atomic64)
+            @atomicRmw(u64, &self.entries[idx], .Min, want_e, .monotonic)
+        else blk: {
+            const old = self.entries[idx];
+            if (want_e < old) self.entries[idx] = want_e;
+            break :blk old;
+        };
         const pv: u32 = @truncate(prev);
         const need = sid < (pv & ~cur_level_bit) - 1;
         return .{ .cur_level = .{ .slot = @intCast(idx), .need_stage = need } };
@@ -416,14 +424,19 @@ pub const CompactIdTable = struct {
         assert(idx <= self.mask);
         assert(want_e != 0);
         const slot = &self.entries[idx];
-        var cur = @atomicLoad(u64, slot, .monotonic);
+        var cur = if (comptime can_atomic64) @atomicLoad(u64, slot, .monotonic) else slot.*;
         while (@as(u32, @truncate(cur)) == 0) {
             if (limit <= atomic_guard or
                 @as(usize, self.atomic_size.load(.monotonic)) >= limit - atomic_guard)
             {
                 return .table_full;
             }
-            const prev = @cmpxchgWeak(u64, slot, 0, want_e, .monotonic, .monotonic);
+            const prev: ?u64 = if (comptime can_atomic64)
+                @cmpxchgWeak(u64, slot, 0, want_e, .monotonic, .monotonic)
+            else if (slot.* == 0) blk: {
+                slot.* = want_e;
+                break :blk null;
+            } else slot.*;
             if (prev == null) {
                 local_ins.* += 1;
                 if (local_ins.* >= atomic_batch_sz) {
@@ -483,6 +496,11 @@ pub const CompactIdTable = struct {
         }
         const want: u64 = (@as(u64, key) << 32) | (cur_level_bit | (sid + 1));
         const repl: u64 = (@as(u64, key) << 32) | claimed_val;
+        if (comptime !can_atomic64) {
+            if (self.entries[slot_idx] != want) return false;
+            self.entries[slot_idx] = repl;
+            return true;
+        }
         return @cmpxchgStrong(
             u64,
             &self.entries[slot_idx],

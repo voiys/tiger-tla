@@ -486,7 +486,6 @@ pub fn initial(self: *Checker) BfsError!?Failure {
     const total = if (n == 0) 0 else self.rows.items.len / n;
     var k: usize = 0;
     while (k < total) : (k += 1) {
-        if (self.env.ctx.stop_requested) break;
         const r = self.rows.items[k * n .. (k + 1) * n];
         self.generated += 1;
         self.init_generated += 1;
@@ -558,10 +557,12 @@ pub fn initial_checks(self: *Checker, id: u32, r: []const ValueId) BfsError!?Fai
     assert(self.metadata_valid());
     const env = self.env;
     self.sync_stats(1);
-    if (self.hooks) |h| {
-        if (h.on_init_fn) |cb| {
-            if (try cb(h.ctx, id, r, self.states.items, self.n)) |hit| {
-                return try self.temporal_hit_failure(hit, r, -1, true);
+    if (id != no_parent) {
+        if (self.hooks) |h| {
+            if (h.on_init_fn) |cb| {
+                if (try cb(h.ctx, id, r, self.states.items, self.n)) |hit| {
+                    return try self.temporal_hit_failure(hit, r, -1, true);
+                }
             }
         }
     }

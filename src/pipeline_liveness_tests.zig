@@ -429,7 +429,7 @@ test "pipeline: Wave 11A K1/K2/K3/K4/K12 overrides, op tables, TLCCache and TLCG
         \\OverInit == x = F(1)
         \\Next == x < 3 /\ x' = x + 1
         \\C == TLCCache(x + 10, {})
-        \\Inv == C = 11 /\ TLCGet("level") >= 1 /\ TLCGet("distinct") >= 1
+        \\Inv == C = x + 10 /\ TLCGet("level") >= 1 /\ TLCGet("distinct") >= 1
         \\P1 == TLCGet("diameter") = 3
         \\P2 == TLCGet("stats").distinct = 3
         \\====

@@ -103,6 +103,10 @@ pub fn ev_tlc_cache(self: *ModelEnv, f: Frame, args: []const NodeId) Error!void 
         },
         1 => {
             const deps_v = self.take();
+            if ((try self.node_level_in_env(args[0], f.env)) > 0) {
+                self.top().step = 3;
+                return self.push_eval(args[0], f.env, false);
+            }
             const fp = (try self.pool.value_fp(deps_v)).fold64();
             const key = ValuePool.mix_add(@as(u64, f.node) *% 0x9e3779b97f4a7c15, fp);
             if (self.tlc_cache.get(key)) |cached| return self.finish(cached);
@@ -111,7 +115,7 @@ pub fn ev_tlc_cache(self: *ModelEnv, f: Frame, args: []const NodeId) Error!void 
             t.step = 2;
             return self.push_eval(args[0], f.env, false);
         },
-        else => {
+        2 => {
             const v = self.take();
             const kept = self.pool.promote_keep_lazy(v) catch |err| switch (err) {
                 error.EvalFailed => return self.finish(v),
@@ -120,6 +124,7 @@ pub fn ev_tlc_cache(self: *ModelEnv, f: Frame, args: []const NodeId) Error!void 
             try self.tlc_cache.put(self.gpa, f.x, kept);
             return self.finish(kept);
         },
+        else => return self.finish(self.take()),
     }
 }
 
