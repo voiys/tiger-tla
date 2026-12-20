@@ -75,7 +75,14 @@
             meta = with pkgs.lib; {
               description = "TLA+ and PlusCal model checker, compatible with TLC";
               homepage = "https://github.com/voiys/tiger-tla";
-              license = licenses.mit;
+              license = {
+                fullName = "MIT + NO CLAUDE License (MITNC-1.0)";
+                shortName = "MITNC-1.0";
+                spdxId = "LicenseRef-MITNC-1.0";
+                url = "https://github.com/voiys/tiger-tla/blob/main/LICENSE";
+                free = false;
+                redistributable = true;
+              };
               mainProgram = "ttla";
               platforms = builtins.attrNames sources;
             };
@@ -114,7 +121,14 @@
             meta = with pkgs.lib; {
               description = "Embeddable C/Zig library for TLA+ model checking and trace validation";
               homepage = "https://github.com/voiys/tiger-tla";
-              license = licenses.mit;
+              license = {
+                fullName = "MIT + NO CLAUDE License (MITNC-1.0)";
+                shortName = "MITNC-1.0";
+                spdxId = "LicenseRef-MITNC-1.0";
+                url = "https://github.com/voiys/tiger-tla/blob/main/LICENSE";
+                free = false;
+                redistributable = true;
+              };
               platforms = builtins.attrNames sources;
             };
           };

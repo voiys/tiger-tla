@@ -40,7 +40,7 @@ export const softwareApplication = (origin: string) => ({
   applicationCategory: "DeveloperApplication",
   operatingSystem: "macOS, Linux, Windows",
   softwareVersion: FACTS.version,
-  license: `https://opensource.org/licenses/${FACTS.license}`,
+  license: FACTS.repo.licenseUrl,
   downloadUrl: FACTS.repo.releasesUrl,
   installUrl: `${origin}${sitePathFor({ _tag: "Downloads" })}`,
   sameAs: [GITHUB_REPO_URL],

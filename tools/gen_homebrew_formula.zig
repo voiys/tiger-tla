@@ -351,7 +351,7 @@ const formula_tpl =
     \\  desc "TLA+ and PlusCal model checker, compatible with TLC"
     \\  homepage "https://github.com/voiys/tiger-tla"
     \\  version "{[ver]s}"
-    \\  license "MIT"
+    \\  license :cannot_represent
     \\
     \\  on_macos do
     \\    if Hardware::CPU.arm?

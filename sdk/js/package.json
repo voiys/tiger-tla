@@ -2,7 +2,7 @@
   "name": "@tiger-tla/core",
   "version": "0.15.0",
   "description": "Zero-dependency, zero-import WebAssembly TLA+ model checker and online DST TraceSession oracle",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "publishConfig": {
     "access": "public"
   },
@@ -20,6 +20,7 @@
     "tiger-tla-core.mjs",
     "tiger-tla-core.d.ts",
     "tiger-tla-core.wasm",
+    "LICENSE",
     "README.md"
   ],
   "keywords": [

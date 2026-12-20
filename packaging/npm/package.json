@@ -3,7 +3,7 @@
   "version": "0.15.0",
   "mcpName": "io.github.voiys/tiger-tla",
   "description": "Fast, drop-in TLA+ and PlusCal model checker written in Zig (one binary, no Java)",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "bin": {
     "tiger-tla": "bin/ttla.mjs",
@@ -12,6 +12,7 @@
   "files": [
     "bin/ttla.mjs",
     "checksums.json",
+    "LICENSE",
     "README.md",
     "skills"
   ],

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/voiys/tiger-tla/actions/workflows/ci.yml/badge.svg)](https://github.com/voiys/tiger-tla/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/voiys/tiger-tla)](https://github.com/voiys/tiger-tla/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-black.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-black.svg)](LICENSE)
 [![WASM Playground](https://img.shields.io/badge/try%20live-WASM%20playground-e8320a.svg)](https://tiger-tla.dev/playground)
 
 The fastest drop-in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) and PlusCal model checker — one binary, no Java. Keeps TLC's flags, exit codes, and state counts so it slots straight into your scripts, CI, and editor.
@@ -137,4 +137,4 @@ zig build -Doptimize=safe
 
 Issues, minimal reproducers, and TLC mismatch reports are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). External pull requests are not accepted.
 
-MIT. See [LICENSE](LICENSE).
+MIT + NO CLAUDE License (MITNC-1.0). See [LICENSE](LICENSE).

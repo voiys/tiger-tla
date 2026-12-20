@@ -2,7 +2,7 @@ class TigerTla < Formula
   desc "TLA+ and PlusCal model checker, compatible with TLC"
   homepage "https://github.com/voiys/tiger-tla"
   version "0.15.0"
-  license "MIT"
+  license :cannot_represent
 
   on_macos do
     if Hardware::CPU.arm?

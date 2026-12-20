@@ -12,8 +12,8 @@ export const VERSION = "0.15.0";
 export const REPO_SLUG = "voiys/tiger-tla";
 export const REPO_URL = `https://github.com/${REPO_SLUG}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
-/** ../LICENSE:1-3; GitHub API `license: MIT` (checked 2026-12-15). */
-export const LICENSE = "MIT";
+/** ../LICENSE:1-2 (`MIT + NO CLAUDE License (MITNC-1.0)`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`). */
+export const LICENSE = "MITNC-1.0";
 /** TLA+ Arena site root (footer: "Built on 2026-12-14 from f9a893e by workflow run 49196705092"; fetched 2026-12-15). */
 export const ARENA_ROOT = "https://tlaplus-arena.julin.ai";
 export const ARENA_URL = `${ARENA_ROOT}/checkers/ttla/index.html`;

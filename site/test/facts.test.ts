@@ -360,7 +360,9 @@ describe("facts match the product's own sources", () => {
   });
 
   test("license: ../LICENSE", () => {
-    expect(repoFile("LICENSE").startsWith(`${FACTS.license} License`)).toBe(true);
+    const license = repoFile("LICENSE");
+    expect(license).toContain(`MIT + NO CLAUDE License (${FACTS.license})`);
+    expect(license).toContain(`SPDX-License-Identifier: LicenseRef-${FACTS.license}`);
   });
 
   test("every live channel command is in ../README.md, except the short list the README does not carry", () => {
