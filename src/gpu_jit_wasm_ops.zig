@@ -100,6 +100,18 @@ pub fn compile_action(
 fn alloc_tape_locals(wc: *WasmCtx, fb: *FuncBuilder, t: *TapeState) !void {
     t.cur_ptr = if (t.is_action) try fb.add_local(wasm.val_i32) else wjit.param_cur;
     for (0..wc.lanes) |ln| t.cur_locals[ln] = try fb.add_local(wasm.val_i64);
+    if (t.is_action) {
+        for (0..wc.lanes) |ln| {
+            t.os_locals[ln] = try fb.add_local(wasm.val_i64);
+            t.oa_locals[ln] = try fb.add_local(wasm.val_i64);
+            if (t.has_inline_seq) {
+                t.seq_tmp_os[ln] = try fb.add_local(wasm.val_i64);
+                t.seq_tmp_oa[ln] = try fb.add_local(wasm.val_i64);
+            }
+        }
+        t.lg_local = try fb.add_local(wasm.val_i64);
+        t.emit_cnt_local = try fb.add_local(wasm.val_i32);
+    }
     for (0..@as(usize, @intCast(t.max_h))) |s| t.slot_locals[s] = try fb.add_local(wasm.val_i64);
     if (t.is_action or t.pred_uses_locals) {
         for (0..16) |s| t.local_vars[s] = try fb.add_local(wasm.val_i64);
@@ -171,6 +183,7 @@ fn analyze_op(wc: *WasmCtx, t: *TapeState, pc: u32) CompileErr!void {
         t.bail_at[pc] = true;
         return;
     }
+    if (t.is_action and wjit.wseqops.can_inline_seq(wc.prog, op)) t.has_inline_seq = true;
     if (nh > t.max_h) t.max_h = nh;
     switch (op) {
         .jump => |tgt| try common.analyze_jump(t, pc, tgt, nh, false),
@@ -422,17 +435,16 @@ fn emit_loop_xfer(
     }
     if (l.mode != .emit) return;
     if (save)
-        try fb.ld_set(fl.saved_lg, wjit.param_ctx, wjit.off_lg, true)
+        try fb.copy_local(fl.saved_lg, t.lg_local)
     else
-        try fb.st_local(wjit.param_ctx, wjit.off_lg, fl.saved_lg, true);
+        try fb.copy_local(t.lg_local, fl.saved_lg);
     for (0..wc.lanes) |ln| {
-        const d: u32 = @intCast(ln * 8);
         if (save) {
-            try fb.ld_set(fl.saved_os[ln], wjit.param_ctx, wjit.off_os + d, true);
-            try fb.ld_set(fl.saved_oa[ln], wjit.param_ctx, wjit.off_oa + d, true);
+            try fb.copy_local(fl.saved_os[ln], t.os_locals[ln]);
+            try fb.copy_local(fl.saved_oa[ln], t.oa_locals[ln]);
         } else {
-            try fb.st_local(wjit.param_ctx, wjit.off_os + d, fl.saved_os[ln], true);
-            try fb.st_local(wjit.param_ctx, wjit.off_oa + d, fl.saved_oa[ln], true);
+            try fb.copy_local(t.os_locals[ln], fl.saved_os[ln]);
+            try fb.copy_local(t.oa_locals[ln], fl.saved_oa[ln]);
         }
     }
 }

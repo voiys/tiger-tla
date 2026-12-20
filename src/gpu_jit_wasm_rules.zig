@@ -425,6 +425,7 @@ pub fn compile_bit_rules(wc: *WasmCtx) CompileErr!?u32 {
         try fb.i32_const_u(br.action_id);
         try fb.i64_const_u(br.check_inv_mask);
         try fb.i64_const(1);
+        if (wc.emit_cand_is_inline(fast)) try wjit.wemit.emit_push_mem_os(&fb, wc.lanes);
         try fb.call_check_ret(wc.emit_cand_fn(fast), rc_l);
         try fb.end();
     }
@@ -463,11 +464,13 @@ pub fn compile_delta_rule(wc: *WasmCtx, dr: gpu_ir.GpuDeltaRule) CompileErr!u32 
     for (p.rule_updates[dr.update_start..][0..dr.update_len]) |u| {
         try emit_rule_update(wc, &fb, &cur, &src_snap, sc, u);
     }
+    const fast = rt_mask.prog_no_cons(p);
     try fb.local_get(wjit.param_ctx);
     try fb.i32_const_u(dr.rule.action_id);
     try fb.i64_const_u(dr.rule.check_inv_mask);
     try fb.i64_const(1);
-    try fb.call(wc.emit_cand_fn(rt_mask.prog_no_cons(p)));
+    if (wc.emit_cand_is_inline(fast)) try wjit.wemit.emit_push_mem_os(&fb, wc.lanes);
+    try fb.call(wc.emit_cand_fn(fast));
     return wc.mb.add_func(wc.ty_expand, &fb);
 }
 

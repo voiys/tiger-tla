@@ -25,9 +25,10 @@ const wasm = @import("wasm_asm.zig");
 const FuncBuilder = wasm.FuncBuilder;
 const ModuleBuilder = wasm.ModuleBuilder;
 const wops = @import("gpu_jit_wasm_ops.zig");
-const wemit = @import("gpu_jit_wasm_emit.zig");
+pub const wemit = @import("gpu_jit_wasm_emit.zig");
 const wrules = @import("gpu_jit_wasm_rules.zig");
 const wwrites = @import("gpu_jit_wasm_writes.zig");
+pub const wseqops = @import("gpu_jit_wasm_seq_ops.zig");
 
 pub const import_module = "env";
 pub const import_mem_name = "memory";
@@ -141,6 +142,13 @@ pub const TapeState = struct {
     skip_cons: bool = false,
     cur_ptr: u32 = 0,
     cur_locals: [8]u32 = @splat(0),
+    os_locals: [8]u32 = @splat(0),
+    oa_locals: [8]u32 = @splat(0),
+    seq_tmp_os: [8]u32 = @splat(0),
+    seq_tmp_oa: [8]u32 = @splat(0),
+    lg_local: u32 = 0,
+    emit_cnt_local: u32 = 0,
+    has_inline_seq: bool = false,
     slot_locals: [common.max_stack]u32 = @splat(0),
     local_vars: [16]u32 = @splat(0),
     lm_local: u32 = 0,
@@ -183,10 +191,20 @@ pub const WasmCtx = struct {
     ty_expand: u32 = 0,
     ty_pred: u32 = 0,
     ty_cand: u32 = 0,
+    ty_emit_inline: u32 = 0,
     inline_emit_fn: ?u32 = null,
+    inline_emit_cons_fn: ?u32 = null,
+
+    pub fn emit_cand_is_inline(self: *const WasmCtx, fast: bool) bool {
+        return (if (fast) self.inline_emit_fn else self.inline_emit_cons_fn) != null;
+    }
 
     pub fn emit_cand_fn(self: *const WasmCtx, fast: bool) u32 {
-        if (fast) if (self.inline_emit_fn) |fi| return fi;
+        if (fast) {
+            if (self.inline_emit_fn) |fi| return fi;
+        } else {
+            if (self.inline_emit_cons_fn) |fi| return fi;
+        }
         return cand_imp(self.lanes, fast);
     }
 
@@ -196,9 +214,14 @@ pub const WasmCtx = struct {
         var mb = ModuleBuilder.init(gpa);
         errdefer mb.deinit();
         const i32_t = wasm.val_i32;
+        const i64_t = wasm.val_i64;
         const ty_expand = try mb.add_type(&.{i32_t}, &.{i32_t});
         const ty_pred = try mb.add_type(&.{ i32_t, i32_t, i32_t, i32_t }, &.{i32_t});
         const ty_cand = try setup_imports(&mb);
+        var ep: [12]u8 = undefined;
+        ep[0..4].* = .{ i32_t, i32_t, i64_t, i64_t };
+        @memset(ep[4 .. 4 + lanes], i64_t);
+        const ty_emit_inline = try mb.add_type(ep[0 .. 4 + lanes], &.{i32_t});
         return .{
             .gpa = gpa,
             .prog = prog,
@@ -209,6 +232,7 @@ pub const WasmCtx = struct {
             .ty_expand = ty_expand,
             .ty_pred = ty_pred,
             .ty_cand = ty_cand,
+            .ty_emit_inline = ty_emit_inline,
         };
     }
     pub fn deinit(self: *WasmCtx) void {
@@ -264,8 +288,15 @@ fn compile_inner(
     defer wc.deinit();
     const inv_fns = try wemit.compile_inv_fns(&wc);
     defer gpa.free(inv_fns);
+    const cons_fn = try wemit.compile_cons_fn(&wc);
     const use_inline = wemit.can_inline_emit(prog, sym);
-    if (use_inline) wc.inline_emit_fn = try wemit.compile_inline_emit(&wc, inv_fns);
+    if (use_inline) {
+        const fast_fn = try wemit.compile_inline_emit(&wc, inv_fns);
+        wc.inline_emit_fn = fast_fn;
+        if (cons_fn) |cf| {
+            wc.inline_emit_cons_fn = try wemit.compile_inline_emit_cons(&wc, cf, fast_fn);
+        }
+    }
     const bit_fn = try wrules.compile_bit_rules(&wc);
     const delta_fns = try gpa.alloc(u32, prog.delta_rules.len);
     defer gpa.free(delta_fns);
@@ -282,7 +313,7 @@ fn compile_inner(
     defer exports.deinit(gpa);
     const expand_fn = try compile_expand_fn(&wc, bit_fn, delta_fns, act_fns, act_gs);
     try exports.append(gpa, expand_fn);
-    const c = try compile_pred_exports(&wc, inv_fns, &exports);
+    const c = try compile_pred_exports(&wc, inv_fns, cons_fn, &exports);
     if (use_inline) try exports.append(gpa, try wemit.compile_expand_batch(&wc, expand_fn));
     for (exports.items, 0..) |fidx, i| {
         var name_buf: [16]u8 = undefined;
@@ -312,18 +343,13 @@ const ExportCounts = struct {
 fn compile_pred_exports(
     wc: *WasmCtx,
     inv_fns: []const u32,
+    cons_fn: ?u32,
     exports: *std.ArrayList(u32),
 ) CompileErr!ExportCounts {
     const p = wc.prog;
     for (inv_fns) |fi| try exports.append(wc.gpa, fi);
-    var has_cons = false;
-    if (p.constraints_fast) |fp| {
-        try exports.append(wc.gpa, try wrules.compile_fast_pred(wc, fp));
-        has_cons = true;
-    } else if (p.constraints) |r| {
-        try exports.append(wc.gpa, try wops.compile_pred(wc, r));
-        has_cons = true;
-    }
+    if (cons_fn) |cf| try exports.append(wc.gpa, cf);
+    const has_cons = cons_fn != null;
     var has_dom = false;
     if (!p.trusted_domains) if (p.state_domain) |r| {
         try exports.append(wc.gpa, try wops.compile_pred(wc, r));

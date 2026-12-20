@@ -1162,4 +1162,259 @@ log("\n=== 9. E2+E5a tests (inline emit, intra-module invs, batch loop, multi-la
   }
 }
 
+log("\n=== 10. E3 tests (constraint inline-emit, inline seq ops, WASM-local sync) ===");
+{
+  const e3Cases = [
+    {
+      label: "constraint inline-emit filtered state violates invariant",
+      ws: inlineSpec(
+        "E3ConsFilteredViol",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES a, b",
+          "TypeOK == a \\in 0..4 /\\ b \\in 0..4",
+          "Init == a = 0 /\\ b = 0",
+          "IncA == a < 4 /\\ a' = a + 1 /\\ UNCHANGED b",
+          "IncB == b < 4 /\\ b' = b + 1 /\\ UNCHANGED a",
+          "Next == IncA \\/ IncB",
+          "Cons == a + b <= 4",
+          "Inv == a + b <= 4",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nCONSTRAINT Cons\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "invariant", usedBitpack: false },
+    },
+    {
+      label: "constraint inline-emit mixed skip_cons=true/false actions",
+      ws: inlineSpec(
+        "E3ConsMixedSkip",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES clk, q, flag",
+          "TypeOK == clk \\in 0..5 /\\ q \\in Seq(1..3) /\\ Len(q) <= 3 /\\ flag \\in BOOLEAN",
+          "Init == clk = 0 /\\ q = <<>> /\\ flag = FALSE",
+          "Push == Len(q) < 3 /\\ q' = Append(q, (clk % 3) + 1) /\\ UNCHANGED <<clk, flag>>",
+          "Pop == q # <<>> /\\ q' = Tail(q) /\\ flag' = ~flag /\\ UNCHANGED clk",
+          "Tick == clk < 5 /\\ clk' = clk + 1 /\\ UNCHANGED <<q, flag>>",
+          "Next == Push \\/ Pop \\/ Tick",
+          "Cons == clk <= 3",
+          "Inv == TypeOK /\\ (flag \\in BOOLEAN)",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nCONSTRAINT Cons\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "constraint inline-emit deadlock check with all filtered",
+      ws: inlineSpec(
+        "E3ConsDeadlock",
+        [
+          "EXTENDS Naturals",
+          "VARIABLE x",
+          "TypeOK == x \\in 0..3",
+          "Init == x = 0",
+          "Next == x' = x + 1",
+          "Cons == x <= 1",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nCONSTRAINT Cons\nINVARIANT Inv\nCHECK_DEADLOCK TRUE\n",
+      ),
+      opts: { checkDeadlock: true },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline seq Tail(<<>>) underflow bail",
+      ws: inlineSpec(
+        "E3SeqTailEmpty",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES q, s",
+          "TypeOK == q \\in Seq(1..2) /\\ Len(q) <= 2 /\\ s \\in 0..1",
+          "Init == q = <<>> /\\ s = 0",
+          "Bad == s = 0 /\\ s' = 1 /\\ q' = Tail(q)",
+          "Next == Bad",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+    },
+    {
+      label: "inline seq Append past capacity bail",
+      ws: inlineSpec(
+        "E3SeqAppendCap",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES q, s",
+          "TypeOK == q \\in Seq(1..2) /\\ Len(q) <= 2 /\\ s \\in 0..1",
+          "Init == q = <<1, 2>> /\\ s = 0",
+          "Bad == s = 0 /\\ s' = 1 /\\ q' = Append(q, 1)",
+          "Next == Bad",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+    },
+    {
+      label: "inline seq non-patch oa conflict bail",
+      ws: inlineSpec(
+        "E3SeqConflict",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES q, s",
+          "TypeOK == q \\in Seq(1..2) /\\ Len(q) <= 2 /\\ s \\in 0..1",
+          "Init == q = <<1, 2>> /\\ s = 0",
+          "Bad == s = 0 /\\ s' = 1 /\\ q' = <<1>> /\\ q' = Tail(q)",
+          "Next == Bad",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+    },
+    {
+      label: "inline seq patch vs unassigned oa bail",
+      ws: inlineSpec(
+        "E3SeqNextUnassigned",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES q, r",
+          "TypeOK == q \\in Seq(1..2) /\\ Len(q) <= 2 /\\ r \\in Seq(1..2) /\\ Len(r) <= 2",
+          "Init == q = <<1>> /\\ r = <<>>",
+          "Step == Len(q) = 1 /\\ r' = Tail(q') /\\ q' = Append(q, 2)",
+          "Next == Step",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+    },
+    {
+      label: "inline seq self-aliasing q'=Tail(q) and Append(Tail(q), x)",
+      ws: inlineSpec(
+        "E3SeqSelfAlias",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES q, m",
+          "TypeOK == q \\in Seq(1..3) /\\ Len(q) <= 4 /\\ m \\in [1..3 -> 0..3]",
+          "Init == q = <<1, 2, 3>> /\\ m = [i \\in 1..3 |-> 0]",
+          "Rot == q # <<>> /\\ q' = Append(Tail(q), Head(q)) /\\ m' = [m EXCEPT ![Head(q)] = (@ + 1) % 4]",
+          "Drop == Len(q) > 1 /\\ q' = Tail(q) /\\ UNCHANGED m",
+          "Add == Len(q) < 4 /\\ q' = Append(q, 2) /\\ UNCHANGED m",
+          "Next == Rot \\/ Drop \\/ Add",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline seq from_layout != to_layout (copy, tail, append)",
+      ws: inlineSpec(
+        "E3SeqCrossLayout",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES q, r",
+          "TypeOK == q \\in Seq(1..2) /\\ Len(q) <= 2 /\\ r \\in Seq(1..3) /\\ Len(r) <= 3",
+          "Init == q = <<1, 2>> /\\ r = <<>>",
+          "CopyQR == r' = q /\\ UNCHANGED q",
+          "AppendQR == r' = Append(q, 3) /\\ UNCHANGED q",
+          "TailQR == q # <<>> /\\ r' = Tail(q) /\\ UNCHANGED q",
+          "Next == CopyQR \\/ AppendQR \\/ TailQR",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline seq from_layout != to_layout overflow bail",
+      ws: inlineSpec(
+        "E3SeqCrossOverflow",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES q, r",
+          "TypeOK == q \\in Seq(1..3) /\\ Len(q) <= 3 /\\ r \\in Seq(1..2) /\\ Len(r) <= 2",
+          "Init == q = <<1, 2, 3>> /\\ r = <<>>",
+          "CopyQR == r' = q /\\ UNCHANGED q",
+          "Next == CopyQR",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+    },
+    {
+      label: "inline seq L=2 (w128) cross-lane parity",
+      ws: inlineSpec(
+        "E3SeqLane2",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES s, q, r",
+          "TypeOK == s \\subseteq 1..40 /\\ q \\in Seq(1..7) /\\ Len(q) <= 5 /\\ r \\in Seq(1..7) /\\ Len(r) <= 5",
+          "Init == s = {} /\\ q = <<1, 2, 3>> /\\ r = <<>>",
+          "Shift == q # <<>> /\\ Len(r) < 5 /\\ q' = Tail(q) /\\ r' = Append(r, Head(q)) /\\ s' = s \\cup {Head(q)}",
+          "Back == r # <<>> /\\ Len(q) < 5 /\\ r' = Tail(r) /\\ q' = Append(q, Head(r)) /\\ UNCHANGED s",
+          "Next == Shift \\/ Back",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline seq L=4 (w256) cross-lane parity",
+      ws: inlineSpec(
+        "E3SeqLane4",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES s1, s2, q, r",
+          "D == 1..60",
+          "TypeOK == s1 \\subseteq D /\\ s2 \\subseteq D /\\ q \\in Seq(1..7) /\\ Len(q) <= 4 /\\ r \\in Seq(1..7) /\\ Len(r) <= 4",
+          "Init == s1 = {} /\\ s2 = {} /\\ q = <<1, 2, 3>> /\\ r = <<>>",
+          "Shift == q # <<>> /\\ Len(r) < 4 /\\ q' = Tail(q) /\\ r' = Append(r, Head(q)) /\\ s1' = s1 \\cup {Head(q)} /\\ UNCHANGED s2",
+          "Back == r # <<>> /\\ Len(q) < 4 /\\ r' = Tail(r) /\\ q' = Append(q, Head(r)) /\\ s2' = s2 \\cup {Head(r)} /\\ UNCHANGED s1",
+          "Next == Shift \\/ Back",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "mixed WASM-locals + EXCEPT + patch_bit_set_dyn + host_eval + emit loop",
+      ws: inlineSpec(
+        "E3MixedSync",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES m, s, q, x",
+          "TypeOK == m \\in [1..3 -> 0..3] /\\ s \\subseteq 1..4 /\\ q \\in Seq(1..3) /\\ Len(q) <= 3 /\\ x \\in 0..3",
+          "Init == m = [i \\in 1..3 |-> 0] /\\ s = {} /\\ q = <<1>> /\\ x = 0",
+          "Step == \\E v \\in 1..3 :",
+          "  LET picked == CHOOSE y \\in 1..3 : y = v IN",
+          "    /\\ x' = picked",
+          "    /\\ s' = s \\cup {picked}",
+          "    /\\ m' = [m EXCEPT ![picked] = (@ + 1) % 4]",
+          "    /\\ q' = IF Len(q) < 3 THEN Append(q, picked) ELSE Tail(q)",
+          "Next == Step",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+  ];
+  for (const tc of e3Cases) {
+    assertParity(tc.label, tc.ws, tc.opts ?? {}, tc.expect ?? {});
+  }
+}
+
 log("\nALL wasm_jit_test.mjs CHECKS PASSED!");

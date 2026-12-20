@@ -72,21 +72,42 @@ pub fn call_out_slot(fb: *FuncBuilder, imp: u32, slot: u32, bc: i32) !void {
     try fb.ld_set(slot, ctx_p, wjit.off_scratch_out, true);
 }
 
-fn emit_check_oa_field(fb: *FuncBuilder, t: *const TapeState, off: u16, wd: u8) !void {
-    const d: u32 = @as(u32, off >> 6) * 8;
+pub fn emit_check_oa_field(fb: *FuncBuilder, t: *const TapeState, off: u16, wd: u8) !void {
+    assert(t.is_action);
+    assert(wd <= 64);
+    const ln: usize = off >> 6;
     const sh: u6 = @truncate(off);
     const m = ir.mask64(wd);
-    const bc: i32 = if (t.is_action) aot.status_bail else 1;
-    try fb.ld_off(ctx_p, wjit.off_oa + d, true);
-    try fb.const_op(m << sh, wasm.op_i64_and);
+    try fb.get_const_op(t.oa_locals[ln], m << sh, wasm.op_i64_and);
     try fb.const_op(m << sh, wasm.op_i64_ne);
-    try fb.if_ret(bc);
+    try fb.if_ret(aot.status_bail);
     if (@as(u32, sh) + wd > 64) {
         const hi_m = m >> @intCast(64 - @as(u32, sh));
-        try fb.ld_off(ctx_p, wjit.off_oa + d + 8, true);
-        try fb.const_op(hi_m, wasm.op_i64_and);
+        try fb.get_const_op(t.oa_locals[ln + 1], hi_m, wasm.op_i64_and);
         try fb.const_op(hi_m, wasm.op_i64_ne);
-        try fb.if_ret(bc);
+        try fb.if_ret(aot.status_bail);
+    }
+}
+
+pub const SyncMode = enum { os_only, os_oa, all };
+
+pub fn emit_sync_act(
+    fb: *FuncBuilder,
+    lanes: u8,
+    t: *const TapeState,
+    comptime store: bool,
+    mode: SyncMode,
+) !void {
+    if (!t.is_action) return;
+    try wjit.wemit.emit_xfer_lanes(fb, wjit.off_os, lanes, &t.os_locals, store);
+    if (mode != .os_only) {
+        try wjit.wemit.emit_xfer_lanes(fb, wjit.off_oa, lanes, &t.oa_locals, store);
+    }
+    if (mode == .all) {
+        if (store)
+            try fb.st_local(ctx_p, wjit.off_lg, t.lg_local, true)
+        else
+            try fb.ld_set(t.lg_local, ctx_p, wjit.off_lg, true);
     }
 }
 
@@ -107,8 +128,7 @@ pub fn emit_read_field_core(
         if (r.source == .next) {
             if (t.is_action) {
                 if (f.assignment) |s| {
-                    try fb.ld_off(ctx_p, wjit.off_lg, true);
-                    try fb.const_op(@as(u64, 1) << s, wasm.op_i64_and);
+                    try fb.get_const_op(t.lg_local, @as(u64, 1) << s, wasm.op_i64_and);
                     try fb.op_if_ret(wasm.op_i64_eqz, bc);
                 }
             } else {
@@ -121,50 +141,58 @@ pub fn emit_read_field_core(
         try emit_extract_cur_field(fb, &t.cur_locals, f.offset, f.width);
     } else if (t.is_action) {
         try emit_check_oa_field(fb, t, f.offset, f.width);
-        try fb.ptr_add(ctx_p, wjit.off_os);
-        try fb.local_set(t.tmp_i32);
-        try emit_extract_ptr_field(fb, t.tmp_i32, f.offset, f.width);
+        try emit_extract_cur_field(fb, &t.os_locals, f.offset, f.width);
     } else {
         try fb.get_op(wjit.param_nx, wasm.op_i32_eqz);
         try fb.if_ret(1);
         try emit_extract_ptr_field(fb, wjit.param_nx, f.offset, f.width);
     }
     try fb.local_set(dst);
+    try emit_decode_field_val(fb, t, f, dst, bc);
+    try fb.copy_local(t.slot_locals[h], dst);
+}
+
+pub fn emit_decode_field_val(
+    fb: *FuncBuilder,
+    t: *const TapeState,
+    f: ir.Field,
+    dst: u32,
+    bc: i32,
+) !void {
+    assert(f.width <= 64);
+    assert(bc == 1 or bc == aot.status_bail);
     const mw = ir.mask64(f.width);
     if (f.max_code < mw) {
         try fb.get_const_op(dst, f.max_code, wasm.op_i64_gt_u);
         try fb.if_ret(bc);
     }
-    if (f.int_base) |base| {
-        const mr = @min(f.max_code, mw);
-        if (mr > std.math.maxInt(u32)) {
-            try fb.get_const_op(dst, std.math.maxInt(u32), wasm.op_i64_gt_u);
-            try fb.if_ret(bc);
-        }
-        if (base != 0) {
-            try fb.local_get(dst);
-            try fb.i64_const(base);
-            try fb.emit_op(wasm.op_i64_add);
-            try fb.local_set(dst);
-        }
-        if (@as(i64, base) + @as(i64, @intCast(@min(mr, std.math.maxInt(u32)))) >
-            std.math.maxInt(i32)) try wops.emit_as_int_bail(fb, t, dst);
+    const base = f.int_base orelse return;
+    const mr = @min(f.max_code, mw);
+    if (mr > std.math.maxInt(u32)) {
+        try fb.get_const_op(dst, std.math.maxInt(u32), wasm.op_i64_gt_u);
+        try fb.if_ret(bc);
     }
-    try fb.copy_local(t.slot_locals[h], dst);
+    if (base != 0) {
+        try fb.local_get(dst);
+        try fb.i64_const(base);
+        try fb.emit_op(wasm.op_i64_add);
+        try fb.local_set(dst);
+    }
+    if (@as(i64, base) + @as(i64, @intCast(@min(mr, std.math.maxInt(u32)))) >
+        std.math.maxInt(i32)) try wops.emit_as_int_bail(fb, t, dst);
 }
 
 pub fn emit_zero_action_ctx(fb: *FuncBuilder, lanes: u8, t: *const TapeState) CompileErr!void {
+    assert(t.is_action);
     assert(lanes >= 1);
     assert(lanes <= 8);
     for (0..lanes) |ln| {
-        const d: u32 = @intCast(ln * 8);
-        try fb.st_zero(ctx_p, wjit.off_os + d, true);
-        try fb.st_zero(ctx_p, wjit.off_oa + d, true);
+        try fb.set_const(t.os_locals[ln], 0);
+        try fb.set_const(t.oa_locals[ln], 0);
     }
-    try fb.st_zero(ctx_p, wjit.off_lg, true);
-    try fb.st_zero(ctx_p, wjit.off_lm, true);
-    try fb.st_zero(ctx_p, wjit.off_ath, false);
-    try fb.st_zero(ctx_p, wjit.off_emit_cnt, false);
+    try fb.set_const(t.lg_local, 0);
+    try fb.i32_const(0);
+    try fb.local_set(t.emit_cnt_local);
     try fb.set_const(t.lm_local, 0);
     try fb.i32_const(0);
     try fb.local_set(t.ath_local);
@@ -174,12 +202,11 @@ pub fn emit_action_tail_check(fb: *FuncBuilder, lanes: u8, t: *const TapeState) 
     assert(t.is_action);
     assert(lanes >= 1);
     assert(lanes <= 8);
-    try fb.ld_off(ctx_p, wjit.off_emit_cnt, false);
-    try fb.emit_op(wasm.op_i32_eqz);
+    try fb.get_op(t.emit_cnt_local, wasm.op_i32_eqz);
     try fb.if_void();
-    try fb.ld_off(ctx_p, wjit.off_lg, true);
+    try fb.local_get(t.lg_local);
     for (0..lanes) |ln| {
-        try fb.ld_off(ctx_p, wjit.off_oa + @as(u32, @intCast(ln * 8)), true);
+        try fb.local_get(t.oa_locals[ln]);
         try fb.emit_op(wasm.op_i64_or);
     }
     try fb.const_op(0, wasm.op_i64_ne);
@@ -189,10 +216,12 @@ pub fn emit_action_tail_check(fb: *FuncBuilder, lanes: u8, t: *const TapeState) 
     try fb.ret();
 }
 
-/// Writes `val_l & mask` into `ctx.os[ln]` with `ctx.oa[ln]` conflict/patch validation.
-pub fn emit_write_lane(
+/// Writes `val_l & mask` into `os_arr[ln]` with `oa_arr[ln]` conflict/patch validation.
+pub fn emit_write_lane_locs(
     fb: *FuncBuilder,
     t: *const TapeState,
+    os_arr: *const [8]u32,
+    oa_arr: *const [8]u32,
     ln: usize,
     mask: u64,
     val_l: u32,
@@ -200,30 +229,34 @@ pub fn emit_write_lane(
 ) !void {
     assert(ln < 8);
     assert(mask != 0);
-    const oa_t = t.tmp[2];
-    const os_t = t.tmp[3];
     const ov_t = t.tmp[4];
-    const d: u32 = @intCast(ln * 8);
-    try fb.ld_set(oa_t, ctx_p, wjit.off_oa + d, true);
-    try fb.ld_set(os_t, ctx_p, wjit.off_os + d, true);
-    try fb.get_const_op(oa_t, mask, wasm.op_i64_and);
+    try fb.get_const_op(oa_arr[ln], mask, wasm.op_i64_and);
     if (patch) try fb.const_op(mask, wasm.op_i64_ne) else {
         try fb.local_tee(ov_t);
         try fb.get_op(val_l, wasm.op_i64_and);
-        try fb.bin_ll(ov_t, os_t, wasm.op_i64_and);
+        try fb.bin_ll(ov_t, os_arr[ln], wasm.op_i64_and);
         try fb.emit_op(wasm.op_i64_ne);
     }
     try fb.if_ret(aot.status_bail);
-    try fb.local_get(ctx_p);
     if (mask != std.math.maxInt(u64)) {
-        try fb.get_const_op(os_t, ~mask, wasm.op_i64_and);
+        try fb.get_const_op(os_arr[ln], ~mask, wasm.op_i64_and);
         try fb.get_const_op(val_l, mask, wasm.op_i64_and);
         try fb.emit_op(wasm.op_i64_or);
     } else try fb.local_get(val_l);
-    try fb.i64_store(3, wjit.off_os + d);
-    try fb.local_get(ctx_p);
-    try fb.get_const_op(oa_t, mask, wasm.op_i64_or);
-    try fb.i64_store(3, wjit.off_oa + d);
+    try fb.local_set(os_arr[ln]);
+    try fb.or_local_bit(oa_arr[ln], mask);
+}
+
+pub fn emit_write_lane(
+    fb: *FuncBuilder,
+    t: *const TapeState,
+    ln: usize,
+    m: u64,
+    v: u32,
+    p: bool,
+) !void {
+    assert(t.is_action);
+    try emit_write_lane_locs(fb, t, &t.os_locals, &t.oa_locals, ln, m, v, p);
 }
 
 fn emit_os_merge(fb: *FuncBuilder, d: u32, m: u64, val_l: u32, sh: u6, right: bool) !void {
@@ -346,9 +379,9 @@ pub fn emit_write_op(
         .unchanged => |m| try emit_mask_lanes(wc, fb, t, m, true),
         .copy_unchanged => |cu| {
             try emit_mask_lanes(wc, fb, t, cu.mask, true);
-            try emit_or_lg(fb, cu.logical);
+            try emit_or_lg(fb, t, cu.logical);
         },
-        .mark_assigned => |a| try emit_or_lg(fb, @as(u64, 1) << a),
+        .mark_assigned => |a| try emit_or_lg(fb, t, @as(u64, 1) << a),
         .write_zero_mask => |m| try emit_mask_lanes(wc, fb, t, m, false),
         .emit_state => try emit_emit_state(wc, fb, t, null),
         .emit_state_mult => try emit_emit_state(wc, fb, t, h - 1),
@@ -358,29 +391,20 @@ pub fn emit_write_op(
     }
 }
 
-fn emit_or_lg(fb: *FuncBuilder, m: u64) !void {
+fn emit_or_lg(fb: *FuncBuilder, t: *const TapeState, m: u64) !void {
     if (m == 0) return;
-    try fb.local_get(ctx_p);
-    try fb.ld_off(ctx_p, wjit.off_lg, true);
-    try fb.const_op(m, wasm.op_i64_or);
-    try fb.i64_store(3, wjit.off_lg);
+    assert(t.is_action);
+    try fb.or_local_bit(t.lg_local, m);
 }
 
-fn emit_write_field(
-    wc: *WasmCtx,
+pub fn emit_encode_field_val(
     fb: *FuncBuilder,
     t: *const TapeState,
     f: ir.Field,
-    h: u32,
-    patch: bool,
+    raw_l: u32,
 ) !void {
-    if (@as(u32, f.offset) + f.width > wc.prog.total_bits or f.width > 64) {
-        return wops.emit_bail_ret(fb, t);
-    }
+    assert(f.width <= 64);
     const bc: i32 = if (t.is_action) aot.status_bail else 1;
-    const raw_l = t.tmp[0];
-    const sh_l = t.tmp[1];
-    try fb.copy_local(raw_l, t.slot_locals[h - 1]);
     const lim = @min(f.max_code, ir.mask64(f.width));
     if (f.int_base) |base| {
         try wops.emit_as_int_bail(fb, t, raw_l);
@@ -399,8 +423,25 @@ fn emit_write_field(
         try fb.get_const_op(raw_l, lim, wasm.op_i64_gt_u);
         try fb.if_ret(bc);
     }
+}
+
+fn emit_write_field(
+    wc: *WasmCtx,
+    fb: *FuncBuilder,
+    t: *const TapeState,
+    f: ir.Field,
+    h: u32,
+    patch: bool,
+) !void {
+    if (@as(u32, f.offset) + f.width > wc.prog.total_bits or f.width > 64) {
+        return wops.emit_bail_ret(fb, t);
+    }
+    const raw_l = t.tmp[0];
+    const sh_l = t.tmp[1];
+    try fb.copy_local(raw_l, t.slot_locals[h - 1]);
+    try emit_encode_field_val(fb, t, f, raw_l);
     if (f.width > 0) try emit_wf_lanes(wc, fb, t, f, raw_l, sh_l, patch);
-    if (f.assignment) |a| try emit_or_lg(fb, @as(u64, 1) << a);
+    if (f.assignment) |a| try emit_or_lg(fb, t, @as(u64, 1) << a);
 }
 
 fn emit_wf_lanes(
@@ -472,31 +513,32 @@ fn emit_emit_state(wc: *WasmCtx, fb: *FuncBuilder, t: *const TapeState, mult_slo
         try fb.if_void();
     }
     for (0..wc.lanes) |ln| {
-        try fb.ld_off(ctx_p, wjit.off_oa + @as(u32, @intCast(ln * 8)), true);
-        try fb.const_op(wc.prog.state_mask[ln], wasm.op_i64_ne);
+        try fb.get_const_op(t.oa_locals[ln], wc.prog.state_mask[ln], wasm.op_i64_ne);
         try fb.if_ret(aot.status_bail);
     }
     if (wc.prog.required_assignments != 0) {
-        try fb.ld_off(ctx_p, wjit.off_lg, true);
-        try fb.const_op(wc.prog.required_assignments, wasm.op_i64_and);
+        try fb.get_const_op(t.lg_local, wc.prog.required_assignments, wasm.op_i64_and);
         try fb.const_op(wc.prog.required_assignments, wasm.op_i64_ne);
         try fb.if_ret(aot.status_bail);
     }
+    const is_inl = wc.emit_cand_is_inline(t.skip_cons);
+    if (!is_inl) try wjit.wemit.emit_xfer_lanes(fb, wjit.off_os, wc.lanes, &t.os_locals, true);
     try fb.local_get(ctx_p);
     try fb.i32_const_u(t.aid);
     try fb.i64_const_u(t.im);
     if (mult_slot != null) try fb.local_get(mult_l) else try fb.i64_const(1);
+    if (is_inl) for (0..wc.lanes) |ln| try fb.local_get(t.os_locals[ln]);
     try fb.call_check_ret(wc.emit_cand_fn(t.skip_cons), t.tmp_i32);
-    try fb.local_get(ctx_p);
-    try fb.ld_off(ctx_p, wjit.off_emit_cnt, false);
+    try fb.local_get(t.emit_cnt_local);
     try fb.i32_const(1);
     try fb.emit_op(wasm.op_i32_add);
-    try fb.i32_store(2, wjit.off_emit_cnt);
+    try fb.local_set(t.emit_cnt_local);
     if (mult_slot != null) try fb.end();
 }
 
 fn emit_host_call(wc: *WasmCtx, fb: *FuncBuilder, t: *const TapeState, rid: u16, out: ?u32) !void {
     if (rid >= wc.prog.host_regions.len) return wops.emit_bail_ret(fb, t);
+    if (out == null) try emit_sync_act(fb, wc.lanes, t, true, .os_oa);
     try fb.local_get(ctx_p);
     try fb.local_get(t.cur_ptr);
     try fb.i32_const_u(rid);
@@ -506,10 +548,11 @@ fn emit_host_call(wc: *WasmCtx, fb: *FuncBuilder, t: *const TapeState, rid: u16,
     if (out) |s| try call_out_slot(fb, @backingInt(wjit.Imp.host_eval), t.slot_locals[s], bc) else {
         try fb.call(@backingInt(wjit.Imp.host_eval));
         try fb.if_ret(bc);
+        try emit_sync_act(fb, wc.lanes, t, false, .os_oa);
     }
 }
 
-fn emit_src_ptr(fb: *FuncBuilder, t: *const TapeState, src: ir.StateSource) !u32 {
+pub fn emit_src_ptr(fb: *FuncBuilder, t: *const TapeState, src: ir.StateSource) !u32 {
     if (src == .current) {
         try fb.copy_local(t.tmp_i32, t.cur_ptr);
         return 0;
@@ -525,41 +568,6 @@ fn emit_src_ptr(fb: *FuncBuilder, t: *const TapeState, src: ir.StateSource) !u32
     return 0;
 }
 
-fn emit_seq_lh(
-    wc: *WasmCtx,
-    fb: *FuncBuilder,
-    t: *const TapeState,
-    r: ir.SequenceRead,
-    h: u32,
-    head: bool,
-) !void {
-    const bc: i32 = if (t.is_action) aot.status_bail else 1;
-    if (r.layout >= wc.prog.sequences.len) return wops.emit_bail_ret(fb, t);
-    const seq = wc.prog.sequences[r.layout];
-    try emit_read_field_core(wc, fb, t, .{ .field = seq.len, .source = r.source }, h);
-    if (head) {
-        try fb.get_op(t.slot_locals[h], wasm.op_i64_eqz);
-        try fb.if_ret(bc);
-    }
-    try fb.get_const_op(t.slot_locals[h], seq.capacity, wasm.op_i64_gt_u);
-    try fb.if_ret(bc);
-    if (head) try emit_read_field_core(wc, fb, t, .{ .field = seq.first, .source = r.source }, h);
-}
-
-fn emit_idx_op(fb: *FuncBuilder, t: *const TapeState, op: GpuOp, h: u32, bc: i32) !void {
-    const src = if (op == .seq_index) op.seq_index.source else op.fcn_index.source;
-    const lay = if (op == .seq_index) op.seq_index.layout else op.fcn_index.layout;
-    const coa = try emit_src_ptr(fb, t, src);
-    try fb.local_get(ctx_p);
-    try fb.local_get(t.tmp_i32);
-    try fb.i32_const_u(lay);
-    try fb.i32_const_u(coa);
-    try fb.local_get(t.slot_locals[h - 1]);
-    try fb.ptr_add(ctx_p, wjit.off_scratch_out);
-    const imp = if (op == .seq_index) wjit.Imp.seq_index else wjit.Imp.fcn_index;
-    try call_out_slot(fb, @backingInt(imp), t.slot_locals[h - 1], bc);
-}
-
 pub fn emit_helper_op(
     wc: *WasmCtx,
     fb: *FuncBuilder,
@@ -569,45 +577,30 @@ pub fn emit_helper_op(
 ) !void {
     const bc: i32 = if (t.is_action) aot.status_bail else 1;
     switch (op) {
-        .seq_len => |r| try emit_seq_lh(wc, fb, t, r, h, false),
-        .seq_head => |r| try emit_seq_lh(wc, fb, t, r, h, true),
-        .seq_index, .fcn_index => try emit_idx_op(fb, t, op, h, bc),
-        .seq_tail, .seq_copy => |sw| {
-            const coa = try emit_src_ptr(fb, t, sw.from.source);
-            try fb.local_get(ctx_p);
-            try fb.local_get(t.tmp_i32);
-            try fb.i32_const_u(sw.from.layout);
-            try fb.i32_const_u(sw.to);
-            try fb.i32_const_u(coa);
-            try fb.i32_const_u(@intFromBool(sw.patch));
-            try fb.call(@backingInt(if (op == .seq_tail) wjit.Imp.seq_tail else wjit.Imp.seq_copy));
-            try fb.if_ret(bc);
-        },
-        .seq_append => |sw| {
-            const coa = try emit_src_ptr(fb, t, sw.from.source);
-            try fb.local_get(ctx_p);
-            try fb.local_get(t.tmp_i32);
-            try fb.i32_const_u(sw.from.layout);
-            try fb.i32_const_u(sw.to);
-            try fb.local_get(t.slot_locals[h - 1]);
-            try fb.i32_const_u(coa | (@as(u32, @intFromBool(sw.patch)) << 1));
-            try fb.call(@backingInt(wjit.Imp.seq_append));
-            try fb.if_ret(bc);
+        .seq_len => |r| try wjit.wseqops.emit_seq_lh(wc, fb, t, r, h, false),
+        .seq_head => |r| try wjit.wseqops.emit_seq_lh(wc, fb, t, r, h, true),
+        .seq_index, .fcn_index => try wjit.wseqops.emit_idx_op(wc, fb, t, op, h),
+        .seq_tail, .seq_copy, .seq_append => {
+            try wjit.wseqops.emit_seq_op(wc, fb, t, op, h, bc);
         },
         .except_update => |lay| {
+            try emit_sync_act(fb, wc.lanes, t, true, .all);
             try fb.local_get(ctx_p);
             try fb.i32_const_u(lay);
             try fb.local_get(t.slot_locals[h - 2]);
             try fb.local_get(t.slot_locals[h - 1]);
             try fb.call(@backingInt(wjit.Imp.except_update));
             try fb.if_ret(bc);
+            try emit_sync_act(fb, wc.lanes, t, false, .all);
         },
         .lut_lookup => |r| try wseq.emit_lut_lookup(wc, fb, t, r, h - 1),
         .patch_bit_set_dyn => {
+            try emit_sync_act(fb, wc.lanes, t, true, .os_oa);
             try fb.local_get(ctx_p);
             try fb.local_get(t.slot_locals[h - 1]);
             try fb.call(@backingInt(wjit.Imp.patch_bit_set_dyn));
             try fb.if_ret(bc);
+            try emit_sync_act(fb, wc.lanes, t, false, .os_only);
         },
         else => unreachable,
     }

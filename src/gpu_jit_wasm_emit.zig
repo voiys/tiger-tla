@@ -5,7 +5,6 @@ const std = @import("std");
 const assert = std.debug.assert;
 const aot = @import("aot.zig");
 const gpu_ir = @import("gpu_ir.zig");
-const rt_mask = @import("gpu_jit_rt_mask.zig");
 const rt_types = @import("gpu_jit_rt_types.zig");
 const wasm = @import("wasm_asm.zig");
 const wjit = @import("gpu_jit_wasm.zig");
@@ -57,7 +56,61 @@ const max_fresh_i64: i64 = @intCast(aot.max_fresh);
 pub fn can_inline_emit(prog: *const gpu_ir.GpuProgram, sym: ?*const rt_types.JitSym) bool {
     assert(prog.vars.len > 0);
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    return sym == null and prog.symmetry == null and rt_mask.prog_no_cons(prog);
+    return sym == null and prog.symmetry == null and prog.implied_actions.len == 0 and
+        (prog.trusted_domains or prog.state_domain == null);
+}
+
+pub fn compile_cons_fn(wc: *wjit.WasmCtx) wjit.CompileErr!?u32 {
+    assert(wc.prog.vars.len > 0);
+    assert(wc.lanes >= 1);
+    if (wc.prog.constraints_fast) |fp| return try wrules.compile_fast_pred(wc, fp);
+    if (wc.prog.constraints) |r| return try wops.compile_pred(wc, r);
+    return null;
+}
+
+pub fn emit_xfer_lanes(
+    fb: *wasm.FuncBuilder,
+    off: u32,
+    lanes: u8,
+    regs: *const [8]u32,
+    comptime store: bool,
+) !void {
+    assert(lanes >= 1);
+    assert(lanes <= 8);
+    for (0..lanes) |ln| {
+        const d: u32 = off + @as(u32, @intCast(ln * 8));
+        if (store) {
+            try fb.st_local(p_ctx, d, regs[ln], true);
+        } else {
+            try fb.ld_set(regs[ln], p_ctx, d, true);
+        }
+    }
+}
+
+pub fn emit_push_mem_os(fb: *wasm.FuncBuilder, lanes: u8) !void {
+    assert(lanes >= 1);
+    assert(lanes <= 8);
+    for (0..lanes) |ln| {
+        try fb.ld_off(p_ctx, wjit.off_os + @as(u32, @intCast(ln * 8)), true);
+    }
+}
+
+fn emit_cold_guards(
+    fb: *wasm.FuncBuilder,
+    lanes: u8,
+    os: *const [8]u32,
+) !void {
+    assert(lanes >= 1);
+    assert(lanes <= 8);
+    try fb.ld_off(p_ctx, off_single_w, false);
+    try fb.emit_op(wasm.op_i32_eqz);
+    try fb.br_if(0);
+    try fb.ld_off(p_ctx, off_pend_head, false);
+    try fb.ld_off(p_ctx, off_pend_tail, false);
+    try fb.emit_op(wasm.op_i32_ne);
+    try fb.br_if(0);
+    try fb.get_const_op(os[lanes - 1], 0, wasm.op_i64_lt_s);
+    try fb.br_if(0);
 }
 
 pub fn compile_inv_fns(wc: *wjit.WasmCtx) wjit.CompileErr![]u32 {
@@ -136,10 +189,16 @@ fn emit_bump_gen_emitted(fb: *wasm.FuncBuilder, w_l: u32, tmp_l: u32) !void {
     try fb.i32_store(2, off_emitted);
 }
 
-fn emit_miss_invs(fb: *wasm.FuncBuilder, inv_fns: []const u32) !void {
+fn emit_miss_invs(
+    fb: *wasm.FuncBuilder,
+    lanes: u8,
+    os: *const [8]u32,
+    inv_fns: []const u32,
+) !void {
     if (inv_fns.len == 0) return;
     try fb.get_const_op(p_im, 0, wasm.op_i64_ne);
     try fb.if_void();
+    try emit_xfer_lanes(fb, wjit.off_os, lanes, os, true);
     const check_bits = inv_fns.len <= 64;
     const cold_d: u32 = if (check_bits) 4 else 3;
     for (inv_fns, 0..) |inv_fi, k| {
@@ -255,7 +314,7 @@ fn emit_miss_branch(
     try fb.i32_const(max_fresh_i32);
     try fb.emit_op(wasm.op_i32_ge_u);
     try fb.br_if(2);
-    try emit_miss_invs(fb, inv_fns);
+    try emit_miss_invs(fb, lanes, &ls.os, inv_fns);
     try emit_commit_miss(fb, lanes, ls);
 }
 
@@ -316,12 +375,25 @@ fn emit_probe_loop(
     try fb.end(); // $probe
 }
 
-/// Emits internal `inline_emit_cand(ctx, aid, im, mult) -> i32`.
+fn emit_inline_preamble(fb: *wasm.FuncBuilder, lanes: u8, ls: *EmitLocals, load_sh: bool) !void {
+    assert(lanes == 1 or lanes == 2 or lanes == 4 or lanes == 8);
+    assert(ls.w_l >= 4 + lanes);
+    for (0..lanes) |ln| ls.os[ln] = 4 + @as(u32, @intCast(ln));
+    try fb.get_op(p_mult, wasm.op_i64_eqz);
+    try fb.if_ret(0);
+    try fb.block(); // $cold
+    try emit_cold_guards(fb, lanes, &ls.os);
+    if (load_sh) try fb.ld_set(ls.sh_l, p_ctx, off_sh, false);
+    try fb.ld_set(ls.w_l, p_ctx, off_w, false);
+    try emit_self_loop_check(fb, lanes, ls);
+}
+
+/// Emits internal `inline_emit_cand(ctx, aid, im, mult, os0..os{L-1}) -> i32`.
 /// Falls back to imported `jit_emit_cand_fast_L` before mutating any memory on cold paths.
 pub fn compile_inline_emit(wc: *wjit.WasmCtx, inv_fns: []const u32) wjit.CompileErr!u32 {
     assert(wc.lanes == 1 or wc.lanes == 2 or wc.lanes == 4 or wc.lanes == 8);
     assert(inv_fns.len <= 65536);
-    var fb = wasm.FuncBuilder.init(wc.gpa, 4);
+    var fb = wasm.FuncBuilder.init(wc.gpa, 4 + wc.lanes);
     defer fb.deinit();
     var ls: EmitLocals = .{
         .sh_l = try fb.add_local(wasm.val_i32),
@@ -337,25 +409,7 @@ pub fn compile_inline_emit(wc: *wjit.WasmCtx, inv_fns: []const u32) wjit.Compile
         .ek_l = try fb.add_local(wasm.val_i64),
         .tmp_l = try fb.add_local(wasm.val_i64),
     };
-    for (0..wc.lanes) |ln| ls.os[ln] = try fb.add_local(wasm.val_i64);
-    try fb.get_op(p_mult, wasm.op_i64_eqz);
-    try fb.if_ret(0);
-    try fb.block(); // $cold
-    try fb.ld_off(p_ctx, off_single_w, false);
-    try fb.emit_op(wasm.op_i32_eqz);
-    try fb.br_if(0);
-    try fb.ld_off(p_ctx, off_pend_head, false);
-    try fb.ld_off(p_ctx, off_pend_tail, false);
-    try fb.emit_op(wasm.op_i32_ne);
-    try fb.br_if(0);
-    for (0..wc.lanes) |ln| {
-        try fb.ld_set(ls.os[ln], p_ctx, wjit.off_os + @as(u32, @intCast(ln * 8)), true);
-    }
-    try fb.get_const_op(ls.os[wc.lanes - 1], 0, wasm.op_i64_lt_s);
-    try fb.br_if(0);
-    try fb.ld_set(ls.sh_l, p_ctx, off_sh, false);
-    try fb.ld_set(ls.w_l, p_ctx, off_w, false);
-    try emit_self_loop_check(&fb, wc.lanes, &ls);
+    try emit_inline_preamble(&fb, wc.lanes, &ls, true);
     try emit_hash_lanes(&fb, wc.lanes, &ls.os, ls.h_l);
     try fb.ld_set(ls.tab_l, ls.sh_l, off_sh_tab, false);
     try fb.ld_set(ls.mask_l, ls.sh_l, off_sh_mask, true);
@@ -366,9 +420,56 @@ pub fn compile_inline_emit(wc: *wjit.WasmCtx, inv_fns: []const u32) wjit.Compile
     try fb.set_const(ls.p_l, 0);
     try emit_probe_loop(&fb, wc.lanes, &ls, inv_fns);
     try fb.end(); // $cold
+    try emit_xfer_lanes(&fb, wjit.off_os, wc.lanes, &ls.os, true);
     for (0..4) |pi| try fb.local_get(@intCast(pi));
     try fb.call(wjit.cand_imp(wc.lanes, true));
-    return wc.mb.add_func(wc.ty_cand, &fb);
+    return wc.mb.add_func(wc.ty_emit_inline, &fb);
+}
+
+/// Emits internal `inline_emit_cand_cons(ctx, aid, im, mult, os0..os{L-1}) -> i32`.
+/// Checks self-loop before `cons_fn`, falls back to `jit_emit_cand_L` on filter/bail/cold.
+pub fn compile_inline_emit_cons(
+    wc: *wjit.WasmCtx,
+    cons_fn: u32,
+    fast_fn: u32,
+) wjit.CompileErr!u32 {
+    assert(wc.lanes == 1 or wc.lanes == 2 or wc.lanes == 4 or wc.lanes == 8);
+    assert(cons_fn >= wjit.import_names.len);
+    var fb = wasm.FuncBuilder.init(wc.gpa, 4 + wc.lanes);
+    defer fb.deinit();
+    var ls: EmitLocals = .{
+        .sh_l = 0,
+        .w_l = try fb.add_local(wasm.val_i32),
+        .tab_l = 0,
+        .ptr_l = try fb.add_local(wasm.val_i32),
+        .fr_ptr_l = 0,
+        .fr_l = 0,
+        .h_l = 0,
+        .mask_l = 0,
+        .tag_l = 0,
+        .p_l = 0,
+        .ek_l = 0,
+        .tmp_l = try fb.add_local(wasm.val_i64),
+    };
+    try emit_inline_preamble(&fb, wc.lanes, &ls, false);
+    try emit_xfer_lanes(&fb, wjit.off_os, wc.lanes, &ls.os, true);
+    try fb.local_get(p_ctx);
+    try fb.ptr_add(p_ctx, wjit.off_os);
+    try fb.i32_const(0);
+    try fb.ptr_add(p_ctx, off_inv_ok);
+    try fb.call(cons_fn);
+    try fb.br_if(0);
+    try fb.ld_off(p_ctx, off_inv_ok, false);
+    try fb.emit_op(wasm.op_i32_eqz);
+    try fb.br_if(0);
+    for (0..4 + wc.lanes) |pi| try fb.local_get(@intCast(pi));
+    try fb.call(fast_fn);
+    try fb.ret();
+    try fb.end(); // $cold
+    try emit_xfer_lanes(&fb, wjit.off_os, wc.lanes, &ls.os, true);
+    for (0..4) |pi| try fb.local_get(@intCast(pi));
+    try fb.call(wjit.cand_imp(wc.lanes, false));
+    return wc.mb.add_func(wc.ty_emit_inline, &fb);
 }
 
 const BatchLocals = struct {
