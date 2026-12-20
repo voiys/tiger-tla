@@ -331,9 +331,6 @@ fn decline_reason(prog: *const GpuProgram) ?[]const u8 {
         if (dr.rule.action_id >= (1 << 24)) return "wasm JIT: bad delta aid";
         if (dr.update_start > prog.rule_updates.len or
             dr.update_len > prog.rule_updates.len - dr.update_start) return "wasm JIT: bad upd";
-        for (prog.rule_updates[dr.update_start..][0..dr.update_len]) |u| {
-            if (u == .sequence) return "wasm JIT: sequence delta update";
-        }
     }
     for (prog.actions) |a| if (a.action_id >= (1 << 24) or a.ops.len == 0 or
         bad_range(prog, a.ops)) return "wasm JIT: unsupported action";

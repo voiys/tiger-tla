@@ -78,7 +78,8 @@ pub fn compile_action(
     if (entry > ops.len) return error.Unsupported;
     var t = try init_tape(wc, ops, true, entry, act.action_id, act.inv_mask);
     defer deinit_tape(wc, &t);
-    t.skip_cons = rt_mask.action_can_skip_cons(wc.prog, act, wc.cons_mask);
+    t.skip_cons = rt_mask.action_can_skip_cons(wc.prog, act, wc.cons_mask) or
+        rt_mask.prog_no_cons(wc.prog);
     try analyze_tape(wc, &t);
     if (t.in_h[ops.len] > 0) return error.Unsupported;
     var fb = FuncBuilder.init(wc.gpa, 1);

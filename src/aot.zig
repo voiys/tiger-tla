@@ -14,6 +14,7 @@ const host_rt = @import("gpu_host_rt.zig");
 const simulate = @import("simulate.zig");
 const SpinBarrier = @import("spin_barrier.zig").SpinBarrier;
 const types = @import("types.zig");
+const wasm_pool = @import("aot_wasm_pool.zig");
 
 const Allocator = std.mem.Allocator;
 const is_wasm_or_freestanding = builtin.target.cpu.arch == .wasm32 or
@@ -828,12 +829,7 @@ pub fn outdegree_stats(
 /// Zero-filled table mapping (all-zero = empty slot, no init pass needed on mmap).
 fn table_alloc(gpa: Allocator, len: u64) Error![]u64 {
     assert(len > 0);
-    if (comptime is_wasm_or_freestanding) {
-        if (len > std.math.maxInt(usize) / @sizeOf(u64)) return error.OutOfMemory;
-        const buf = try gpa.alloc(u64, @intCast(len));
-        @memset(buf, 0);
-        return buf;
-    }
+    if (comptime is_wasm_or_freestanding) return wasm_pool.alloc(gpa, len);
     assert(len <= std.math.maxInt(usize) / 8);
     const mem = std.posix.mmap(null, len * 8, .{ .READ = true, .WRITE = true }, .{
         .TYPE = .PRIVATE,
@@ -850,7 +846,7 @@ fn table_alloc(gpa: Allocator, len: u64) Error![]u64 {
 
 fn table_free(gpa: Allocator, tab: []u64) void {
     assert(tab.len > 0);
-    if (comptime is_wasm_or_freestanding) return gpa.free(tab);
+    if (comptime is_wasm_or_freestanding) return wasm_pool.free(gpa, tab);
     const bytes: []align(std.heap.page_size_min) u8 = @alignCast(std.mem.sliceAsBytes(tab));
     assert(bytes.len == tab.len * 8);
     std.posix.munmap(bytes);

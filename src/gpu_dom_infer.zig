@@ -11,6 +11,7 @@
 //!    tiny specs or early violations, and marking speculative variables so runtime bounds checks
 //!    bail cleanly on any overflow).
 
+const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
@@ -42,10 +43,12 @@ const oom_or = scan.oom_or;
 pub const ExtraBounds = scan.ExtraBounds;
 pub const scan_extra_constraints = scan.scan_extra_constraints;
 
+const is_wasm_freestanding = builtin.target.cpu.arch == .wasm32 or
+    builtin.target.os.tag == .freestanding;
 const max_prerun_states: usize = 256;
 const max_prerun_settle: usize = 128;
-const max_prerun_steps: u64 = 2_000_000;
-const prerun_probe_steps: u64 = 1_000_000;
+const max_prerun_steps: u64 = if (is_wasm_freestanding) 150_000 else 2_000_000;
+const prerun_probe_steps: u64 = if (is_wasm_freestanding) 50_000 else 1_000_000;
 const prerun_probe_min_states: usize = 4;
 const int_headroom: i64 = 16;
 const seq_headroom: u16 = 6;

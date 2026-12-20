@@ -10,6 +10,7 @@ const ir = @import("bitpack_ir.zig");
 const wasm = @import("wasm_asm.zig");
 const wjit = @import("gpu_jit_wasm.zig");
 const wops = @import("gpu_jit_wasm_ops.zig");
+const wseq = @import("gpu_jit_wasm_seq.zig");
 
 const CompileErr = wjit.CompileErr;
 const FuncBuilder = wasm.FuncBuilder;
@@ -601,17 +602,7 @@ pub fn emit_helper_op(
             try fb.call(@backingInt(wjit.Imp.except_update));
             try fb.if_ret(bc);
         },
-        .lut_lookup => |r| {
-            if (r.start > wc.prog.values.len or r.len > wc.prog.values.len - r.start) {
-                return wops.emit_bail_ret(fb, t);
-            }
-            try fb.local_get(ctx_p);
-            try fb.i32_const_u(r.start);
-            try fb.i32_const_u(r.len);
-            try fb.local_get(t.slot_locals[h - 1]);
-            try fb.ptr_add(ctx_p, wjit.off_scratch_out);
-            try call_out_slot(fb, @backingInt(wjit.Imp.lut_lookup), t.slot_locals[h - 1], bc);
-        },
+        .lut_lookup => |r| try wseq.emit_lut_lookup(wc, fb, t, r, h - 1),
         .patch_bit_set_dyn => {
             try fb.local_get(ctx_p);
             try fb.local_get(t.slot_locals[h - 1]);

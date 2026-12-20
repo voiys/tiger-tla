@@ -6,9 +6,11 @@ const assert = std.debug.assert;
 const aot = @import("aot.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const ir = @import("bitpack_ir.zig");
+const rt_mask = @import("gpu_jit_rt_mask.zig");
 const wasm = @import("wasm_asm.zig");
 const wjit = @import("gpu_jit_wasm.zig");
 const wops = @import("gpu_jit_wasm_ops.zig");
+const wseq = @import("gpu_jit_wasm_seq.zig");
 const wwrites = @import("gpu_jit_wasm_writes.zig");
 
 const CompileErr = wjit.CompileErr;
@@ -414,6 +416,7 @@ pub fn compile_bit_rules(wc: *WasmCtx) CompileErr!?u32 {
     var cur: [8]u32 = @splat(0);
     try init_cur_fn(wc, &fb, &cur);
     const rc_l = try fb.add_local(wasm.val_i32);
+    const fast = rt_mask.prog_no_cons(wc.prog);
     for (wc.prog.bit_rules) |br| {
         try emit_mask_match(&fb, wc.lanes, &cur, br.guard_mask, br.guard_val);
         try fb.if_void();
@@ -422,7 +425,7 @@ pub fn compile_bit_rules(wc: *WasmCtx) CompileErr!?u32 {
         try fb.i32_const_u(br.action_id);
         try fb.i64_const_u(br.check_inv_mask);
         try fb.i64_const(1);
-        try fb.call_check_ret(wjit.cand_imp(wc.lanes, false), rc_l);
+        try fb.call_check_ret(wjit.cand_imp(wc.lanes, fast), rc_l);
         try fb.end();
     }
     try fb.i32_const(0);
@@ -441,6 +444,13 @@ pub fn compile_delta_rule(wc: *WasmCtx, dr: gpu_ir.GpuDeltaRule) CompileErr!u32 
     var cur: [8]u32 = @splat(0);
     try init_cur_fn(wc, &fb, &cur);
     const sc = try alloc_scratch(&fb);
+    var src_snap: [8]u32 = @splat(0);
+    for (p.rule_updates[dr.update_start..][0..dr.update_len]) |u| {
+        if (u == .sequence and u.sequence.write.from.source == .next) {
+            for (0..wc.lanes) |ln| src_snap[ln] = try fb.add_local(wasm.val_i64);
+            break;
+        }
+    }
     if (dr.compact_len > 0) {
         try emit_compact_guards_check(wc, &fb, &cur, sc, dr.compact_start, dr.compact_len);
         try fb.op_if_ret(wasm.op_i32_eqz, 0);
@@ -451,13 +461,13 @@ pub fn compile_delta_rule(wc: *WasmCtx, dr: gpu_ir.GpuDeltaRule) CompileErr!u32 
     }
     try emit_write_base_os(wc, &fb, &cur, dr.rule.write_keep, dr.rule.write_set);
     for (p.rule_updates[dr.update_start..][0..dr.update_len]) |u| {
-        try emit_rule_update(wc, &fb, &cur, sc, u);
+        try emit_rule_update(wc, &fb, &cur, &src_snap, sc, u);
     }
     try fb.local_get(wjit.param_ctx);
     try fb.i32_const_u(dr.rule.action_id);
     try fb.i64_const_u(dr.rule.check_inv_mask);
     try fb.i64_const(1);
-    try fb.call(wjit.cand_imp(wc.lanes, false));
+    try fb.call(wjit.cand_imp(wc.lanes, rt_mask.prog_no_cons(p)));
     return wc.mb.add_func(wc.ty_expand, &fb);
 }
 
@@ -465,6 +475,7 @@ fn emit_rule_update(
     wc: *WasmCtx,
     fb: *FuncBuilder,
     cur: *const [8]u32,
+    src_snap: *const [8]u32,
     sc: PredScratch,
     u: gpu_ir.GpuRuleUpdate,
 ) !void {
@@ -485,7 +496,16 @@ fn emit_rule_update(
             try emit_masked_os(wc, fb, cur, cw.mask, cw.no_keep, cw.no_set);
             try fb.end();
         },
-        .sequence => return error.Unsupported,
+        .sequence => |su| try wseq.emit_seq_delta_update(
+            wc,
+            fb,
+            cur,
+            src_snap,
+            sc.val,
+            sc.rhs,
+            sc.pacc,
+            su,
+        ),
     }
 }
 

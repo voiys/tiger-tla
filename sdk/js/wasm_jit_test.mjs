@@ -122,7 +122,7 @@ const exampleCases = [
     label: "Queue(3,4)",
     ws: readExample("fast-suite/Queue", "Queue.tla", "Queue.cfg"),
     opts: { checkDeadlock: false },
-    expect: { status: "ok" },
+    expect: { status: "ok", usedBitpack: true },
   },
   {
     label: "Store",
@@ -752,6 +752,216 @@ log("\n=== 7. Regression tests (HostInv, SymBasic, TraceSession busy/isolation, 
   } finally {
     mAssume.close();
   }
+}
+
+log("\n=== 8. E1+E4 tests (seq delta rules, lut_lookup, table pool, fast-cand) ===");
+{
+  const q = runCheck(readExample("fast-suite/Queue", "Queue.tla", "Queue.cfg"), {
+    checkDeadlock: false,
+  }).res;
+  assert.equal(q.used_bitpack, true);
+  assert.equal(q.distinct, 44044);
+  assert.equal(q.generated, 87361);
+  assert.equal(q.depth, 15);
+  log("  PASS Queue(3,4) exact parity: distinct=44044 gen=87361 depth=15 jit=true");
+
+  // .tail empty bail, .append_head reading cur not next, .append_constant full bail,
+  // and self-aliasing q' = Append(Tail(q), x).
+  const seqDeltaCases = [
+    {
+      label: "seq delta tail empty bail",
+      ws: inlineSpec(
+        "SeqDeltaTailEmpty",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLE q",
+          "TypeOK == q \\in Seq(1..2) /\\ Len(q) <= 2",
+          "Init == q = <<>>",
+          "Step == (q' = Tail(q)) \\/ (Len(q) < 2 /\\ q' = Append(q, 1))",
+          "Next == Step",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+    },
+    {
+      label: "seq delta append_head reads cur not next",
+      ws: inlineSpec(
+        "SeqDeltaAppendHeadCur",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLES q, r",
+          "TypeOK == q \\in Seq(1..3) /\\ Len(q) <= 3 /\\ r \\in Seq(1..3) /\\ Len(r) <= 3",
+          "Init == q = <<1, 2>> /\\ r = <<>>",
+          "Step == q # <<>> /\\ Len(r) < 3 /\\ q' = Tail(q) /\\ r' = Append(r, Head(q))",
+          "Refill == q = <<>> /\\ q' = <<3, 1>> /\\ r' = <<>>",
+          "Next == Step \\/ Refill",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "seq delta append_constant full bail",
+      ws: inlineSpec(
+        "SeqDeltaAppendFull",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLE q",
+          "TypeOK == q \\in Seq(1..2) /\\ Len(q) <= 2",
+          "Init == q = <<1>>",
+          "Step == (q' = Append(q, 2)) \\/ (q # <<>> /\\ q' = Tail(q))",
+          "Next == Step",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+    },
+    {
+      label: "seq delta self-aliasing Append(Tail(q), x)",
+      ws: inlineSpec(
+        "SeqDeltaAlias",
+        [
+          "EXTENDS Naturals, Sequences",
+          "VARIABLE q",
+          "TypeOK == q \\in Seq(1..3) /\\ Len(q) <= 3",
+          "Init == q = <<1, 2, 3>>",
+          "Rotate == q # <<>> /\\ q' = Append(Tail(q), Head(q))",
+          "PushOne == q # <<>> /\\ q' = Append(Tail(q), 2)",
+          "Next == Rotate \\/ PushOne",
+          "Inv == TypeOK /\\ Len(q) = 3",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline lut_lookup valid + OOB/negative bail",
+      ws: inlineSpec(
+        "LutOobNeg",
+        [
+          "EXTENDS Integers, Sequences",
+          "VARIABLES q, x, i",
+          "Pairs == {<<1, 10>>, <<2, 20>>}",
+          "TypeOK == q \\in Seq(Pairs) /\\ Len(q) <= 2 /\\ x \\in 0..20 /\\ i \\in -1..3",
+          "Init == q = <<<<1, 10>>, <<2, 20>>>> /\\ x = 0 /\\ i = 1",
+          "PickHead == q # <<>> /\\ x' = Head(q)[2] /\\ UNCHANGED <<q, i>>",
+          "PickIdx == i' \\in {-1, 0, 1, 2, 3} /\\ x' = x /\\ UNCHANGED q",
+          "UseBad == (i < 1 \\/ i > 2) /\\ x' = q[i][2] /\\ UNCHANGED <<q, i>>",
+          "Next == PickHead \\/ PickIdx \\/ UseBad",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+    },
+    {
+      label: "fast-cand sanity: CONSTRAINT spec filters without hiding violation",
+      ws: inlineSpec(
+        "FastCandCons",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES a, b",
+          "TypeOK == a \\in 0..4 /\\ b \\in 0..4",
+          "Init == a = 0 /\\ b = 0",
+          "IncA == a < 4 /\\ a' = a + 1 /\\ UNCHANGED b",
+          "IncB == b < 4 /\\ b' = b + 1 /\\ UNCHANGED a",
+          "Next == IncA \\/ IncB",
+          "Cons == a <= 3",
+          "Inv == TypeOK",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nCONSTRAINT Cons\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "fast-cand sanity: CONSTRAINT filtered state invariant violation",
+      ws: inlineSpec(
+        "FastCandConsViol",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES a, b",
+          "TypeOK == a \\in 0..4 /\\ b \\in 0..4",
+          "Init == a = 0 /\\ b = 0",
+          "IncA == a < 4 /\\ a' = a + 1 /\\ UNCHANGED b",
+          "IncB == b < 4 /\\ b' = b + 1 /\\ UNCHANGED a",
+          "Next == IncA \\/ IncB",
+          "Cons == a + b <= 5",
+          "Inv == a + b <= 5",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nCONSTRAINT Cons\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "invariant", usedBitpack: false },
+    },
+    {
+      label: "fast-cand sanity: untrusted speculative domain (jit=true)",
+      ws: inlineSpec(
+        "FastCandUntrustedDom",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES a, b",
+          "Init == a = 0 /\\ b = 0",
+          "Next == (a < 50 /\\ a' = a + 1 /\\ UNCHANGED b) \\/ (b < 2 /\\ b' = b + 1 /\\ UNCHANGED a)",
+          "Inv == a <= 50 /\\ b <= 2",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "fast-cand sanity: untrusted domain escape bails to general",
+      ws: inlineSpec(
+        "FastCandUntrustedEscape",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES a, b",
+          "Init == a = 0 /\\ b = 0",
+          "Next == (a < 300 /\\ a' = a + 1 /\\ UNCHANGED b) \\/ (b < 2 /\\ b' = b + 1 /\\ UNCHANGED a)",
+          "Inv == a <= 300 /\\ b <= 2",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok" },
+    },
+  ];
+  for (const tc of seqDeltaCases) {
+    assertParity(tc.label, tc.ws, tc.opts ?? {}, tc.expect ?? {});
+  }
+
+  // WasmTablePool reuse: 5 consecutive checks of Commit(4) must not grow memory on runs 2-5.
+  const commitWs = {
+    ...readExample("fast-suite/Commit", "Commit.tla"),
+    config: [
+      "SPECIFICATION Spec",
+      "CONSTANT Participants = {p1, p2, p3, p4}",
+      "INVARIANTS TypeOK Consistent",
+      "CHECK_DEADLOCK FALSE",
+    ].join("\n"),
+  };
+  let memAfterFirst = 0;
+  let memAfterLast = 0;
+  for (let i = 0; i < 5; i++) {
+    const r = runCheck(commitWs, { checkDeadlock: false }).res;
+    assert.equal(r.status, "ok");
+    assert.equal(r.used_bitpack, true);
+    const bytes = rawExports.memory.buffer.byteLength;
+    if (i === 0) memAfterFirst = bytes;
+    else assert.equal(bytes, memAfterFirst, `memory grew on Commit(4) run ${i + 1}`);
+    memAfterLast = bytes;
+  }
+  log(
+    `  PASS WasmTablePool Commit(4) x5: memory stayed ${memAfterFirst} bytes ` +
+      `(run5=${memAfterLast})`,
+  );
 }
 
 log("\nALL wasm_jit_test.mjs CHECKS PASSED!");

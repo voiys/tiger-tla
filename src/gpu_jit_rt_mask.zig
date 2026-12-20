@@ -124,6 +124,13 @@ pub fn cons_read_mask(prog: *const GpuProgram) ?WordVal {
     return null;
 }
 
+/// Returns `true` when candidate emission needs no domain, constraint, or implied-action checks.
+pub fn prog_no_cons(prog: *const GpuProgram) bool {
+    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    return prog.constraints == null and prog.constraints_fast == null and
+        prog.implied_actions.len == 0 and (prog.trusted_domains or prog.state_domain == null);
+}
+
 /// Returns `true` when `act` can soundly use `jit_emit_cand_fast_L` even though `cons_fn != null`:
 /// `dom_fn == null`, `impl_fns.len == 0`, and `act` never writes any bit read by `cons_fn`.
 pub fn action_can_skip_cons(
