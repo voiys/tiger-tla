@@ -3,6 +3,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const btor2 = @import("btor2.zig");
+const dst_yield = @import("dst_yield.zig");
 const eval = @import("eval.zig");
 const pt = @import("portfolio_types.zig");
 const types = @import("types.zig");
@@ -150,6 +151,7 @@ pub const RaceCoord = struct {
     ) bool {
         assert(kind == .hunter_walk or kind == .hunter_beam);
         assert(res.status != .ok);
+        dst_yield.yield_point(.coord_bug_before_cas);
         if (self.done.cmpxchgStrong(
             @backingInt(RaceState.running),
             @backingInt(RaceState.hunter_bug),
@@ -159,7 +161,9 @@ pub const RaceCoord = struct {
             res.deinit(gpa);
             return false;
         }
+        dst_yield.yield_point(.coord_bug_before_stop);
         self.signal_stop_bfs();
+        dst_yield.yield_point(.coord_bug_before_lock);
         spin_lock(&self.lock);
         defer spin_unlock(&self.lock);
         self.winner = kind;
@@ -176,10 +180,12 @@ pub const RaceCoord = struct {
             @atomicLoad(bool, flag, .acquire)
         else
             false;
+        dst_yield.yield_point(.coord_bfs_after_cancel_check);
         if (cancelled and res.status == .ok) {
             res.deinit(gpa);
             return false;
         }
+        dst_yield.yield_point(.coord_bfs_before_cas);
         if (self.done.cmpxchgStrong(
             @backingInt(RaceState.running),
             @backingInt(RaceState.bfs_done),
@@ -189,6 +195,7 @@ pub const RaceCoord = struct {
             res.deinit(gpa);
             return false;
         }
+        dst_yield.yield_point(.coord_bfs_before_lock);
         spin_lock(&self.lock);
         defer spin_unlock(&self.lock);
         self.winner = .bfs;
@@ -218,6 +225,7 @@ pub const RaceCoord = struct {
             res.deinit(gpa);
             return false;
         }
+        dst_yield.yield_point(.coord_ic3_before_cas);
         if (self.done.cmpxchgStrong(
             @backingInt(RaceState.running),
             @backingInt(RaceState.ic3_done),
@@ -227,7 +235,9 @@ pub const RaceCoord = struct {
             res.deinit(gpa);
             return false;
         }
+        dst_yield.yield_point(.coord_ic3_before_stop);
         self.signal_stop_bfs();
+        dst_yield.yield_point(.coord_ic3_before_lock);
         spin_lock(&self.lock);
         defer spin_unlock(&self.lock);
         self.winner = .ic3;

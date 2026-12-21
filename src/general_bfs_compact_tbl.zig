@@ -6,6 +6,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const dst_yield = @import("dst_yield.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const packed_row = @import("packed_row.zig");
@@ -347,6 +348,7 @@ pub const CompactIdTable = struct {
         assert(batch_len > 0);
         if (self.mode == .direct) {
             self.atomic_size.store(self.size, .monotonic);
+            dst_yield.record_u32(&self.atomic_size.raw, self.size);
             return;
         }
         const headroom: usize = @min(@as(usize, batch_len) * 2, 131_072) + atomic_guard;
@@ -356,6 +358,7 @@ pub const CompactIdTable = struct {
             try self.grow_hash(gpa);
         }
         self.atomic_size.store(self.size, .monotonic);
+        dst_yield.record_u32(&self.atomic_size.raw, self.size);
     }
 
     pub inline fn atomic_insert_level(
@@ -378,12 +381,14 @@ pub const CompactIdTable = struct {
         var cur = @atomicLoad(u32, slot, .monotonic);
         while (cur == 0) {
             const prev = @cmpxchgWeak(u32, slot, 0, want, .monotonic, .monotonic);
+            dst_yield.yield_point(.compact_after_cas);
             if (prev == null) return .{ .inserted = key };
             cur = prev.?;
         }
         if ((cur & cur_level_bit) == 0) return .{ .old_level = cur - 1 };
         const owner = (cur & ~cur_level_bit) - 1;
         if (sid >= owner) return .{ .cur_level = .{ .slot = key, .need_stage = false } };
+        dst_yield.yield_point(.compact_before_min);
         const prev = @atomicRmw(u32, slot, .Min, want, .monotonic);
         return .{ .cur_level = .{ .slot = key, .need_stage = sid < (prev & ~cur_level_bit) - 1 } };
     }
@@ -401,6 +406,7 @@ pub const CompactIdTable = struct {
         if ((cv & cur_level_bit) == 0) return .{ .old_level = cv - 1 };
         const owner = (cv & ~cur_level_bit) - 1;
         if (sid >= owner) return .{ .cur_level = .{ .slot = @intCast(idx), .need_stage = false } };
+        dst_yield.yield_point(.compact_before_min);
         const prev = if (comptime can_atomic64)
             @atomicRmw(u64, &self.entries[idx], .Min, want_e, .monotonic)
         else blk: {
@@ -426,9 +432,13 @@ pub const CompactIdTable = struct {
         const slot = &self.entries[idx];
         var cur = if (comptime can_atomic64) @atomicLoad(u64, slot, .monotonic) else slot.*;
         while (@as(u32, @truncate(cur)) == 0) {
-            if (limit <= atomic_guard or
-                @as(usize, self.atomic_size.load(.monotonic)) >= limit - atomic_guard)
-            {
+            const seen_sz = dst_yield.maybe_stale_u32_ordered(
+                .compact_cap_guard,
+                &self.atomic_size.raw,
+                self.atomic_size.load(.monotonic),
+                .non_decreasing,
+            );
+            if (limit <= atomic_guard or @as(usize, seen_sz) >= limit - atomic_guard) {
                 return .table_full;
             }
             const prev: ?u64 = if (comptime can_atomic64)
@@ -437,10 +447,14 @@ pub const CompactIdTable = struct {
                 slot.* = want_e;
                 break :blk null;
             } else slot.*;
+            dst_yield.yield_point(.compact_after_cas);
             if (prev == null) {
                 local_ins.* += 1;
                 if (local_ins.* >= atomic_batch_sz) {
-                    _ = self.atomic_size.fetchAdd(local_ins.*, .monotonic);
+                    dst_yield.yield_point(.compact_before_batch_flush);
+                    const batch = local_ins.*;
+                    const old_sz = self.atomic_size.fetchAdd(batch, .monotonic);
+                    dst_yield.record_u32(&self.atomic_size.raw, old_sz +% batch);
                     local_ins.* = 0;
                 }
                 return .{ .inserted = @intCast(idx) };
@@ -482,6 +496,7 @@ pub const CompactIdTable = struct {
     ) bool {
         assert(sid <= max_state_id);
         assert(self.n_slots >= 1);
+        dst_yield.yield_point(.compact_commit_slot);
         if (self.mode == .direct) {
             assert(slot_idx == key);
             const want: u32 = cur_level_bit | (sid + 1);

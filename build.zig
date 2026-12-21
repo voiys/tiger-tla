@@ -11,6 +11,7 @@ const BuildCfg = struct {
     sdk_threads: bool,
     sdk_jit: bool,
     sdk_metal: bool,
+    dst_yield: bool,
     is_free: bool,
     wasm_optimize: std.lang.Optimize,
     test_filter: ?[]const u8,
@@ -82,6 +83,11 @@ fn parse_build_cfg(b: *std.Build) BuildCfg {
         "test-filter",
         "Only run unit tests whose name contains this substring",
     );
+    const dst_yield = b.option(
+        bool,
+        "dst_yield",
+        "Enable comptime concurrency DST yield/stale-read hooks (default: false)",
+    ) orelse false;
     const sdk = parse_sdk_opts(b, target);
     std.debug.assert(pkg_version.len > 0);
     return .{
@@ -92,6 +98,7 @@ fn parse_build_cfg(b: *std.Build) BuildCfg {
         .sdk_threads = sdk.threads,
         .sdk_jit = sdk.jit,
         .sdk_metal = sdk.metal,
+        .dst_yield = dst_yield and !sdk.is_free,
         .is_free = sdk.is_free,
         .wasm_optimize = wasm_optimize,
         .test_filter = test_filter,
@@ -171,6 +178,7 @@ pub fn build(b: *std.Build) void {
         cfg.sdk_metal,
         cfg.sdk_threads and !cfg.is_free,
         cfg.sdk_jit and !cfg.is_free,
+        cfg.dst_yield,
     );
     const pub_mod = b.addModule("tiger_tla", .{
         .root_source_file = b.path("src/root.zig"),
@@ -185,6 +193,7 @@ pub fn build(b: *std.Build) void {
         cfg.cli_metal,
         !cfg.is_free,
         !cfg.is_free,
+        cfg.dst_yield,
     );
     const cli_pub_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
@@ -227,6 +236,7 @@ fn make_engine_opts(
     enable_metal: bool,
     enable_threads: bool,
     enable_jit: bool,
+    dst_yield: bool,
 ) *std.Build.Step.Options {
     std.debug.assert(b.graph.host.result.os.tag != .freestanding);
     std.debug.assert(pkg_version.len > 0);
@@ -235,6 +245,7 @@ fn make_engine_opts(
     opts.addOption(bool, "enable_metal", enable_metal);
     opts.addOption(bool, "enable_threads", enable_threads);
     opts.addOption(bool, "enable_jit", enable_jit);
+    opts.addOption(bool, "dst_yield", dst_yield);
     return opts;
 }
 
@@ -245,9 +256,10 @@ fn make_engine_mod(
     enable_metal: bool,
     enable_threads: bool,
     enable_jit: bool,
+    dst_yield: bool,
 ) *std.Build.Module {
     std.debug.assert(b.graph.host.result.os.tag != .freestanding);
-    const opts = make_engine_opts(b, enable_metal, enable_threads, enable_jit);
+    const opts = make_engine_opts(b, enable_metal, enable_threads, enable_jit, dst_yield);
     const mod = b.createModule(.{
         .root_source_file = b.path("src/internal.zig"),
         .target = target,
@@ -340,7 +352,10 @@ fn add_suite_test(
         .target = cfg.target,
         .optimize = cfg.optimize,
     });
-    mod.addOptions("build_options", make_engine_opts(b, use_metal, !cfg.is_free, !cfg.is_free));
+    mod.addOptions(
+        "build_options",
+        make_engine_opts(b, use_metal, !cfg.is_free, !cfg.is_free, cfg.dst_yield),
+    );
     mod.addOptions("test_options", test_opts);
     if (use_metal) attach_metal_bridge(b, mod, cfg.target);
     const run = add_filtered_test(b, cfg, mod);
@@ -421,6 +436,22 @@ fn add_layer_test_steps(
     return .{ .all = run_all, .core = run_core, .tools = run_tools };
 }
 
+fn add_dst_concurrency_test(b: *std.Build, cfg: BuildCfg) void {
+    std.debug.assert(b.graph.host.result.os.tag != .freestanding);
+    const dst_conc_mod = b.createModule(.{
+        .root_source_file = b.path("src/dst_concurrency_tests.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+    });
+    const opts = make_engine_opts(b, false, !cfg.is_free, !cfg.is_free, true);
+    dst_conc_mod.addOptions("build_options", opts);
+    const run_dst_conc = add_filtered_test(b, cfg, dst_conc_mod);
+    b.step(
+        "test-dst-concurrency",
+        "Run multi-seed concurrency DST stress tests with -Ddst_yield=true",
+    ).dependOn(&run_dst_conc.step);
+}
+
 fn add_tests(
     b: *std.Build,
     cfg: BuildCfg,
@@ -470,18 +501,15 @@ fn add_tests(
         .{ .name = "tiger_tla", .module = pub_mod },
         .{ .name = "tiger_tla_internal", .module = sdk_engine_mod },
     });
-
     const layers = add_layer_test_steps(b, cfg, run_exe_tests);
-    const extras_step = b.step(
-        "test-extras",
-        "Run leaf tooling, C-API, fuzzer, and WASM unit tests",
-    );
+    const extras_desc = "Run leaf tooling, C-API, fuzzer, and WASM unit tests";
+    const extras_step = b.step("test-extras", extras_desc);
     extras_step.dependOn(&layers.tools.step);
     extras_step.dependOn(&run_c_tests.step);
     extras_step.dependOn(&run_fuzz_tests.step);
     extras_step.dependOn(&run_wasm_tests.step);
     extras_step.dependOn(&run_wasm_core_tests.step);
-
+    add_dst_concurrency_test(b, cfg);
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&layers.all.step);
     test_step.dependOn(&run_exe_tests.step);
@@ -663,13 +691,13 @@ fn add_wasm_targets(b: *std.Build, wasm_optimize: std.lang.Optimize) void {
         .os_tag = .freestanding,
         .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
     });
-    const wasm_engine_mod = make_engine_mod(b, wasm_target, wasm_optimize, false, false, false);
+    const wasm_eng = make_engine_mod(b, wasm_target, wasm_optimize, false, false, false, false);
     const wasm_pub_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .imports = &.{
-            .{ .name = "tiger_tla_internal", .module = wasm_engine_mod },
+            .{ .name = "tiger_tla_internal", .module = wasm_eng },
         },
     });
 
@@ -682,7 +710,7 @@ fn add_wasm_targets(b: *std.Build, wasm_optimize: std.lang.Optimize) void {
             .strip = wasm_optimize != .debug,
             .imports = &.{
                 .{ .name = "tiger_tla", .module = wasm_pub_mod },
-                .{ .name = "tiger_tla_internal", .module = wasm_engine_mod },
+                .{ .name = "tiger_tla_internal", .module = wasm_eng },
             },
         }),
     });
@@ -701,7 +729,7 @@ fn add_wasm_targets(b: *std.Build, wasm_optimize: std.lang.Optimize) void {
             .strip = wasm_optimize != .debug,
             .imports = &.{
                 .{ .name = "tiger_tla", .module = wasm_pub_mod },
-                .{ .name = "tiger_tla_internal", .module = wasm_engine_mod },
+                .{ .name = "tiger_tla_internal", .module = wasm_eng },
             },
         }),
     });

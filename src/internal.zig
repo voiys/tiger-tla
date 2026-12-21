@@ -96,6 +96,7 @@ pub const eval_test_builder = @import("eval_test_builder.zig");
 pub const eval_tests_a = @import("eval_tests_a.zig");
 pub const eval_tests_b = @import("eval_tests_b.zig");
 pub const test_support = @import("test_support.zig");
+pub const dst_yield = @import("dst_yield.zig");
 pub const spin_barrier = @import("spin_barrier.zig");
 pub const json_doc = @import("json_doc.zig");
 pub const json_parse = @import("json_parse.zig");

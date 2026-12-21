@@ -5,6 +5,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const dst_yield = @import("dst_yield.zig");
 const value = @import("value.zig");
 
 pub const BfsError = error{OutOfMemory};
@@ -411,6 +412,7 @@ pub const FpSet128 = struct {
             self.owner_sids = next;
         }
         self.atomic_size.store(self.size, .monotonic);
+        dst_yield.record_u32(&self.atomic_size.raw, self.size);
     }
 
     inline fn atomic_match_in_group(
@@ -434,10 +436,15 @@ pub const FpSet128 = struct {
                 if ((ctrl[lane] & ctrl_level_bit) == 0) {
                     return .{ .old_level = if (self.ids.len > 0) self.ids[slot] else 0 };
                 }
-                const cur_owner = self.owner_sids[slot].load(.monotonic);
+                const cur_owner = dst_yield.maybe_stale_u32(
+                    .fpset_before_owner_min,
+                    &self.owner_sids[slot].raw,
+                    self.owner_sids[slot].load(.monotonic),
+                );
                 if (sid >= cur_owner) {
                     return .{ .cur_level = .{ .slot = slot, .need_stage = false } };
                 }
+                dst_yield.yield_point(.fpset_before_owner_min);
                 const prev = self.owner_sids[slot].fetchMin(sid, .acq_rel);
                 return .{ .cur_level = .{ .slot = slot, .need_stage = sid < prev } };
             }
@@ -528,7 +535,13 @@ pub const FpSet128 = struct {
             }
             const empties = match_byte(&ctrl, ctrl_empty);
             if (empties == 0) return null;
-            if (limit <= guard or @as(usize, self.atomic_size.load(.monotonic)) >= limit - guard) {
+            const seen_sz = dst_yield.maybe_stale_u32_ordered(
+                .fpset_cap_guard,
+                &self.atomic_size.raw,
+                self.atomic_size.load(.monotonic),
+                .non_decreasing,
+            );
+            if (limit <= guard or @as(usize, seen_sz) >= limit - guard) {
                 return .table_full;
             }
             const lane: usize = @intCast(@ctz(empties));
@@ -540,14 +553,19 @@ pub const FpSet128 = struct {
                 .acq_rel,
                 .acquire,
             ) == null) {
+                dst_yield.yield_point(.fpset_after_claim_ctrl);
                 const slot: u32 = @intCast(g * group_width + lane);
                 grp.fps[lane] = fp;
                 self.owner_sids[slot].store(sid, .monotonic);
                 local_ins.* += 1;
                 if (local_ins.* >= atomic_batch_sz) {
-                    _ = self.atomic_size.fetchAdd(local_ins.*, .monotonic);
+                    dst_yield.yield_point(.fpset_before_batch_flush);
+                    const batch = local_ins.*;
+                    const old_sz = self.atomic_size.fetchAdd(batch, .monotonic);
+                    dst_yield.record_u32(&self.atomic_size.raw, old_sz +% batch);
                     local_ins.* = 0;
                 }
+                dst_yield.yield_point(.fpset_before_publish_ctrl);
                 @atomicStore(u8, &grp.ctrl[lane], tag | ctrl_level_bit, .release);
                 return .{ .inserted = slot };
             }
@@ -562,6 +580,7 @@ pub const FpSet128 = struct {
     ) bool {
         assert(slot < self.capacity());
         assert(self.owner_sids.len == self.capacity());
+        if (parallel) dst_yield.yield_point(.fpset_commit_slot);
         if (self.owner_sids[slot].raw != sid) return false;
         const g: usize = slot / group_width;
         const lane: usize = slot % group_width;

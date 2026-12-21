@@ -116,6 +116,7 @@ fn split_mods(
 }
 
 const bfs_mods = [_][]const u8{
+    "dst_yield",
     "spin_barrier",
     "general_ir",
     "general_ir_common",

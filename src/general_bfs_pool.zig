@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const disk_store = @import("disk_store.zig");
+const dst_yield = @import("dst_yield.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
 const intern = @import("intern.zig");
@@ -132,6 +133,7 @@ pub const GeneralWorkerPool = struct {
         self.stopping = false;
         self.thread_gate.store(.pending, .monotonic);
         errdefer {
+            dst_yield.yield_point(.pool_before_gate_cancel);
             self.thread_gate.store(.cancelled, .release);
             for (self.threads[0..self.thread_count]) |t| t.join();
             self.thread_count = 0;
@@ -144,6 +146,7 @@ pub const GeneralWorkerPool = struct {
                 .{ self, id },
             ) catch return error.OutOfMemory;
         }
+        dst_yield.yield_point(.pool_after_spawn);
         self.thread_gate.store(.running, .release);
     }
 
@@ -179,8 +182,10 @@ pub const GeneralWorkerPool = struct {
         assert(id > 0);
         assert(id < self.workers.len);
         while (self.thread_gate.load(.acquire) == .pending) std.atomic.spinLoopHint();
+        dst_yield.yield_point(.pool_worker_after_gate);
         if (self.thread_gate.load(.acquire) == .cancelled) return;
         while (true) {
+            dst_yield.yield_point(.pool_worker_before_start);
             self.start.wait();
             if (self.stopping) return;
             self.run_task(id);
@@ -292,6 +297,7 @@ pub const GeneralWorkerPool = struct {
                         }
                     }
                     assert(ps.fp_slot != no_parent);
+                    dst_yield.yield_point(.pool_before_commit_slot);
                     const won = (!record or ps.row_start != invalid) and
                         afps.commit_slot_parallel(ps.fp_slot, pp.sid);
                     if (won) {
@@ -516,6 +522,7 @@ pub const GeneralWorkerPool = struct {
         while (true) {
             if (self.oom_flag.load(.acquire) or self.need_serial_flag.load(.acquire) or
                 self.shape_mismatch_flag.load(.acquire)) break;
+            dst_yield.yield_point(.pool_before_chunk_fetch);
             const cid = self.next_chunk.fetchAdd(1, .monotonic);
             if (cid >= self.num_chunks) break;
             const p_start = self.level_start + cid * self.chunk_size;
@@ -532,7 +539,9 @@ pub const GeneralWorkerPool = struct {
         }
         if (self.atomic_fps) |afps| {
             if (w.local_atomic_ins > 0) {
-                _ = afps.atomic_size.fetchAdd(w.local_atomic_ins, .monotonic);
+                dst_yield.yield_point(.pool_before_final_flush);
+                const old_sz = afps.atomic_size.fetchAdd(w.local_atomic_ins, .monotonic);
+                dst_yield.record_u32(&afps.atomic_size.raw, old_sz +% w.local_atomic_ins);
                 w.local_atomic_ins = 0;
             }
         }

@@ -4,6 +4,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const dst_yield = @import("dst_yield.zig");
 
 const is_wasm = builtin.target.cpu.arch == .wasm32;
 const is_freestanding = builtin.target.os.tag == .freestanding;
@@ -29,11 +30,16 @@ pub const SpinBarrier = struct {
         assert(self.total <= 256);
         if (comptime is_wasm or is_freestanding) return;
         const gen = self.generation.load(.acquire);
+        dst_yield.yield_point(.barrier_after_load_gen);
         const prev = self.arrived.fetchAdd(1, .acq_rel);
+        dst_yield.yield_point(.barrier_after_fetch_add);
         assert(prev < self.total);
         if (prev + 1 == self.total) {
             self.arrived.store(0, .monotonic);
+            dst_yield.yield_point(.barrier_after_reset_arrived);
             self.generation.store(gen +% 1, .seq_cst);
+            dst_yield.yield_point(.barrier_after_store_gen);
+            dst_yield.yield_point(.barrier_before_wake);
             if (self.waiters.load(.seq_cst) != 0) {
                 if (self.io) |io| {
                     io.futexWake(u32, &self.generation.raw, std.math.maxInt(u32));
@@ -59,8 +65,13 @@ pub const SpinBarrier = struct {
         assert(self.total > 1);
         assert(self.total <= 256);
         _ = self.waiters.fetchAdd(1, .seq_cst);
-        defer _ = self.waiters.fetchSub(1, .acq_rel);
+        dst_yield.yield_point(.barrier_park_after_inc);
+        defer {
+            dst_yield.yield_point(.barrier_park_before_dec);
+            _ = self.waiters.fetchSub(1, .acq_rel);
+        }
         if (self.generation.load(.seq_cst) == gen) {
+            dst_yield.yield_point(.barrier_park_before_wait);
             if (self.io) |io| {
                 io.futexWaitUncancelable(u32, &self.generation.raw, gen);
             } else {
