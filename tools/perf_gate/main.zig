@@ -84,6 +84,7 @@ test {
     _ = @import("pmu.zig");
     _ = @import("sentinel.zig");
     _ = @import("scale.zig");
+    _ = @import("scale_report.zig");
     _ = @import("gates.zig");
     _ = @import("cli.zig");
 }

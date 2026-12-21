@@ -19,6 +19,9 @@ pub const usage =
     \\  --rounds N            interleaved rounds per case
     \\  --confirm-rounds N    rounds used to confirm a flagged regression (default 5)
     \\  --workers N           ttla worker count (default 1)
+    \\  --workers-list LIST   scale: comma-separated worker counts (e.g. 1,2,4,8)
+    \\  --enforce-scale       scale: fail on efficiency/CPU-inflation/RSS-cap breaches
+    \\  --record-scale-baseline PATH  scale: write JSON baseline report
     \\  --max-runtime HH:MM:SS  Arena runtime cap (default 00:01:00)
     \\  --timeout SECONDS     per-run timeout (default 120)
     \\  --allow-non-safe      permit non-ReleaseSafe candidates
@@ -68,6 +71,9 @@ pub const Opts = struct {
     rounds: ?u32 = null,
     confirm_rounds: u32 = 5,
     workers: u32 = 1,
+    workers_list: ?[]const u32 = null,
+    enforce_scale: bool = false,
+    record_scale_baseline: ?[]const u8 = null,
     max_runtime: []const u8 = "00:01:00",
     timeout: f64 = 120.0,
     allow_non_safe: bool = false,
@@ -117,6 +123,31 @@ fn parsePositive(a: Allocator, why: Sink, name: []const u8, val: []const u8) Par
     return f;
 }
 
+const max_workers_list_len: usize = 32;
+const max_workers_value: u32 = 1024;
+
+fn parseWorkersList(a: Allocator, why: Sink, val: []const u8) ParseError![]const u32 {
+    if (val.len == 0) return bad(a, why, "argument --workers-list: must not be empty", .{});
+    var list: std.ArrayList(u32) = .empty;
+    var it = std.mem.splitScalar(u8, val, ',');
+    while (it.next()) |raw| {
+        const tok = std.mem.trim(u8, raw, " \t");
+        const n = try parseCount(a, why, "--workers-list", tok);
+        if (n > max_workers_value) {
+            return bad(a, why, "argument --workers-list: {d} exceeds max {d}", .{
+                n, max_workers_value,
+            });
+        }
+        if (list.items.len >= max_workers_list_len) {
+            return bad(a, why, "argument --workers-list: at most {d} entries", .{
+                max_workers_list_len,
+            });
+        }
+        if (std.mem.indexOfScalar(u32, list.items, n) == null) try list.append(a, n);
+    }
+    return list.items;
+}
+
 const Switch = enum {
     allow_fetch,
     holdout_only,
@@ -125,6 +156,7 @@ const Switch = enum {
     update_baseline,
     no_baseline,
     allow_new_cases,
+    enforce_scale,
     perf_stat,
     help,
 };
@@ -137,6 +169,7 @@ const switches = [_]struct { flag: []const u8, id: Switch }{
     .{ .flag = "--update-baseline", .id = .update_baseline },
     .{ .flag = "--no-baseline", .id = .no_baseline },
     .{ .flag = "--allow-new-cases", .id = .allow_new_cases },
+    .{ .flag = "--enforce-scale", .id = .enforce_scale },
     .{ .flag = "--perf-stat", .id = .perf_stat },
     .{ .flag = "--help", .id = .help },
     .{ .flag = "-h", .id = .help },
@@ -151,6 +184,7 @@ fn setSwitch(o: *Opts, id: Switch) void {
         .update_baseline => o.update_baseline = true,
         .no_baseline => o.no_baseline = true,
         .allow_new_cases => o.allow_new_cases = true,
+        .enforce_scale => o.enforce_scale = true,
         .perf_stat => o.perf_stat = true,
         .help => o.help = true,
     }
@@ -174,6 +208,7 @@ fn setText(o: *Opts, name: []const u8, val: []const u8) bool {
         .{ "--wasm", "wasm" },
         .{ "--json-out", "json_out" },
         .{ "--max-runtime", "max_runtime" },
+        .{ "--record-scale-baseline", "record_scale_baseline" },
     };
     inline for (fields) |f| {
         if (std.mem.eql(u8, name, f[0])) {
@@ -211,15 +246,20 @@ fn setValued(a: Allocator, why: Sink, o: *Opts, name: []const u8, val: []const u
         );
         return;
     }
+    if (std.mem.eql(u8, name, "--workers-list")) {
+        o.workers_list = try parseWorkersList(a, why, val);
+        return;
+    }
     if (setText(o, name, val)) return;
     if (try setNumber(a, why, o, name, val)) return;
     return bad(a, why, "unrecognized arguments: {s}", .{name});
 }
 
 const valued = [_][]const u8{
-    "--tier",      "--bin",    "--base",           "--baseline",   "--examples-dir",
-    "--cache-dir", "--rounds", "--confirm-rounds", "--workers",    "--max-runtime",
-    "--timeout",   "--wasm",   "--json-out",       "--max-rss-mb",
+    "--tier",         "--bin",          "--base",        "--baseline",
+    "--examples-dir", "--cache-dir",    "--rounds",      "--confirm-rounds",
+    "--workers",      "--workers-list", "--max-runtime", "--timeout",
+    "--wasm",         "--json-out",     "--max-rss-mb",  "--record-scale-baseline",
 };
 
 fn isValued(name: []const u8) bool {
@@ -342,4 +382,23 @@ test "bad arguments are usage errors, never traps" {
     try expectUsage(&.{ "--diff-baseline", "only-one.json" }, "expected 2 arguments");
     try expectUsage(&.{"--allow-fetch=yes"}, "ignored explicit argument");
     try expectUsage(&.{ "--bin", "--base" }, "expected one argument");
+}
+
+test "scale flags parse cleanly and reject malformed workers lists" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var why: []const u8 = "";
+    const argv = [_][]const u8{
+        "--tier",          "scale",                   "--workers-list",  "1,2,4,4,8",
+        "--enforce-scale", "--record-scale-baseline", "/tmp/scale.json",
+    };
+    const o = try parse(arena.allocator(), &argv, &why);
+    try std.testing.expectEqual(Tier.scale, o.tier);
+    try std.testing.expect(o.enforce_scale);
+    try std.testing.expectEqualStrings("/tmp/scale.json", o.record_scale_baseline.?);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 4, 8 }, o.workers_list.?);
+    try expectUsage(&.{ "--workers-list", "" }, "must not be empty");
+    try expectUsage(&.{ "--workers-list", "1,0" }, "at least 1");
+    try expectUsage(&.{ "--workers-list", "1,abc" }, "invalid int");
+    try expectUsage(&.{"--enforce-scale=yes"}, "ignored explicit argument");
 }

@@ -625,7 +625,20 @@ pub fn run(ctx: *const Ctx, o: Opts) !u8 {
         .baseline = null,
         .pmu_ok = o.perf_stat and try pmu.available(ctx),
     };
-    if (o.tier == .scale) return scale.run(ctx, cand_bin, holdout, o.timeout);
+    if (o.tier == .scale) {
+        return scale.run(ctx, .{
+            .bin = cand_bin,
+            .holdout = holdout,
+            .examples_dir = o.examples_dir,
+            .cache_dir = o.cache_dir,
+            .workers_list = o.workers_list,
+            .timeout_s = o.timeout,
+            .enforce_scale = o.enforce_scale,
+            .record_baseline_path = o.record_scale_baseline orelse o.json_out,
+            .target = meta.target,
+            .build_mode = meta.build_mode,
+        });
+    }
     const baseline_path = try baselineFile(ctx, o, meta.target);
     ev.baseline = try maybeLoadBaseline(ctx, o, baseline_path);
     const assembled = try assemble(ctx, o);

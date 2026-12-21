@@ -8,6 +8,16 @@ const Ctx = proc.Ctx;
 const Pmu = proc.Pmu;
 
 const events = "instructions:u,cycles:u,LLC-load-misses:u,branch-misses:u";
+const scale_events_grouped = "context-switches,LLC-load-misses:u,instructions:u";
+const scale_events_single = [_][]const u8{
+    "context-switches",
+    "LLC-load-misses:u",
+    "instructions:u",
+};
+
+fn isArm() bool {
+    return builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .arm;
+}
 
 /// `perf` is only usable on Linux with the binary installed; anything else skips cleanly.
 pub fn available(ctx: *const Ctx) !bool {
@@ -46,9 +56,10 @@ pub fn parseStat(text: []const u8, distinct: ?i64) ?Pmu {
         if (std.mem.startsWith(u8, ev, "cycles")) p.cycles = v;
         if (std.mem.startsWith(u8, ev, "LLC-load-misses")) p.llc_misses = v;
         if (std.mem.startsWith(u8, ev, "branch-misses")) p.branch_misses = v;
+        if (std.mem.startsWith(u8, ev, "context-switches")) p.context_switches = v;
     }
     const any = p.instructions != null or p.cycles != null or
-        p.llc_misses != null or p.branch_misses != null;
+        p.llc_misses != null or p.branch_misses != null or p.context_switches != null;
     if (!any) return null;
     const ins = p.instructions orelse return p;
     if (p.cycles) |cyc| {
@@ -60,6 +71,31 @@ pub fn parseStat(text: []const u8, distinct: ?i64) ?Pmu {
     return p;
 }
 
+fn mergePmu(base: *Pmu, next: Pmu) void {
+    if (next.instructions) |v| base.instructions = v;
+    if (next.cycles) |v| base.cycles = v;
+    if (next.llc_misses) |v| base.llc_misses = v;
+    if (next.branch_misses) |v| base.branch_misses = v;
+    if (next.context_switches) |v| base.context_switches = v;
+    if (next.ipc) |v| base.ipc = v;
+    if (next.ins_per_distinct) |v| base.ins_per_distinct = v;
+}
+
+fn measureEvents(
+    ctx: *const Ctx,
+    event_spec: []const u8,
+    cmd: []const []const u8,
+    cwd: []const u8,
+    timeout_s: f64,
+    distinct: ?i64,
+) !?Pmu {
+    const head = [_][]const u8{ "perf", "stat", "-x,", "-e", event_spec, "--" };
+    const argv = try std.mem.concat(ctx.a, []const u8, &.{ &head, cmd });
+    const m = try proc.measure(ctx, argv, cwd, timeout_s);
+    if (m.timed_out) return null;
+    return parseStat(m.output, distinct);
+}
+
 /// Run `cmd` under `perf stat`; null when the run timed out or printed no counters.
 pub fn measure(
     ctx: *const Ctx,
@@ -68,11 +104,42 @@ pub fn measure(
     timeout_s: f64,
     distinct: ?i64,
 ) !?Pmu {
-    const head = [_][]const u8{ "perf", "stat", "-x,", "-e", events, "--" };
-    const argv = try std.mem.concat(ctx.a, []const u8, &.{ &head, cmd });
-    const m = try proc.measure(ctx, argv, cwd, timeout_s);
-    if (m.timed_out) return null;
-    return parseStat(m.output, distinct);
+    return measureEvents(ctx, events, cmd, cwd, timeout_s, distinct);
+}
+
+/// Measure scale PMU counters (`context-switches`, `LLC-load-misses`, `instructions`).
+/// On ARM, each event runs in its own single-counter `perf stat` invocation to avoid
+/// event-group/multiplexing corruption (ClickHouse #140382).
+pub fn measureScale(
+    ctx: *const Ctx,
+    cmd: []const []const u8,
+    cwd: []const u8,
+    timeout_s: f64,
+    distinct: ?i64,
+) !?Pmu {
+    if (!isArm()) return measureEvents(ctx, scale_events_grouped, cmd, cwd, timeout_s, distinct);
+    var combined: Pmu = .{};
+    var any = false;
+    for (scale_events_single) |ev| {
+        const one = try measureEvents(ctx, ev, cmd, cwd, timeout_s, distinct) orelse continue;
+        mergePmu(&combined, one);
+        any = true;
+    }
+    return if (any) combined else null;
+}
+
+test "parseStat reads context-switches and mergePmu combines single-counter runs" {
+    const cs = parseStat("17,,context-switches,100,100.00,,\n", null).?;
+    const llc = parseStat("2048,,LLC-load-misses:u,100,100.00,,\n", null).?;
+    const ins = parseStat("50000,,instructions:u,100,100.00,,\n", 100).?;
+    var merged: Pmu = .{};
+    mergePmu(&merged, cs);
+    mergePmu(&merged, llc);
+    mergePmu(&merged, ins);
+    try std.testing.expectEqual(@as(?i64, 17), merged.context_switches);
+    try std.testing.expectEqual(@as(?i64, 2048), merged.llc_misses);
+    try std.testing.expectEqual(@as(?i64, 50_000), merged.instructions);
+    try std.testing.expectEqual(@as(?f64, 500.0), merged.ins_per_distinct);
 }
 
 test "parseStat reads the four events and derives ipc and instructions per state" {

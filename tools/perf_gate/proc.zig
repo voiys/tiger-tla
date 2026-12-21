@@ -4,6 +4,7 @@
 //! input (files, ttla output, baselines) is never asserted on: problems are reported with
 //! `fatal` (exit 1) and numeric JSON fields are read through non-trapping accessors.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
@@ -265,6 +266,9 @@ pub const Measured = struct {
     timed_out: bool,
     wall_ms: f64,
     cpu_ms: f64,
+    user_ms: f64,
+    sys_ms: f64,
+    peak_rss_kb: u64,
     rss_mb: f64,
     /// stdout followed by stderr.
     output: []const u8,
@@ -275,8 +279,39 @@ const Drained = struct {
     stderr: []const u8,
     timed_out: bool,
     rc: ?i64,
-    rss_mb: f64,
+    rss_bytes: u64,
+    user_ms: ?f64,
+    sys_ms: ?f64,
 };
+
+const RusageTimes = struct {
+    user_ms: ?f64 = null,
+    sys_ms: ?f64 = null,
+};
+
+fn rusageTimes(rus: std.process.Child.ResourceUsageStatistics) RusageTimes {
+    switch (builtin.os.tag) {
+        .linux,
+        .macos,
+        .driverkit,
+        .ios,
+        .maccatalyst,
+        .tvos,
+        .visionos,
+        .watchos,
+        .dragonfly,
+        .freebsd,
+        .netbsd,
+        .openbsd,
+        .illumos,
+        .serenity,
+        => {
+            const ru = rus.rusage orelse return .{};
+            return .{ .user_ms = @max(tvMs(ru.utime), 0.0), .sys_ms = @max(tvMs(ru.stime), 0.0) };
+        },
+        else => return .{},
+    }
+}
 
 fn termCode(term: std.process.Child.Term) ?i64 {
     return switch (term) {
@@ -344,20 +379,36 @@ fn spawnAndDrain(
     const so = try ctx.a.dupe(u8, mr.reader(0).buffered());
     const se = try ctx.a.dupe(u8, mr.reader(1).buffered());
     if (timed_out) {
-        return .{ .stdout = so, .stderr = se, .timed_out = true, .rc = null, .rss_mb = 0.0 };
+        return .{
+            .stdout = so,
+            .stderr = se,
+            .timed_out = true,
+            .rc = null,
+            .rss_bytes = 0,
+            .user_ms = null,
+            .sys_ms = null,
+        };
     }
     try mr.checkAnyError();
     const rc = termCode(try child.wait(ctx.io));
-    const rss_bytes = child.resource_usage_statistics.getMaxRss() orelse 0;
-    const rss_mb = @as(f64, @floatFromInt(rss_bytes)) / bytes_per_mb;
-    return .{ .stdout = so, .stderr = se, .timed_out = false, .rc = rc, .rss_mb = rss_mb };
+    const rss_bytes: u64 = @intCast(child.resource_usage_statistics.getMaxRss() orelse 0);
+    const rt = rusageTimes(child.resource_usage_statistics);
+    return .{
+        .stdout = so,
+        .stderr = se,
+        .timed_out = false,
+        .rc = rc,
+        .rss_bytes = rss_bytes,
+        .user_ms = rt.user_ms,
+        .sys_ms = rt.sys_ms,
+    };
 }
 
 fn tvMs(tv: anytype) f64 {
     return @as(f64, @floatFromInt(tv.sec)) * 1000.0 + @as(f64, @floatFromInt(tv.usec)) / 1000.0;
 }
 
-/// Run `argv` capturing wall ms, CPU ms (user+system, child delta) and peak RSS (MB).
+/// Run `argv` capturing wall ms, rusage user/sys/CPU ms and peak RSS (KiB & MB).
 pub fn measure(
     ctx: *const Ctx,
     argv: []const []const u8,
@@ -369,13 +420,18 @@ pub fn measure(
     const d = try spawnAndDrain(ctx, argv, cwd, timeout_s);
     const wall_ns = nowNs(ctx.io) - t0;
     const ru1 = std.posix.getrusage(std.posix.rusage.CHILDREN);
-    const cpu_ms = tvMs(ru1.utime) - tvMs(ru0.utime) + tvMs(ru1.stime) - tvMs(ru0.stime);
+    const user_ms = d.user_ms orelse @max(tvMs(ru1.utime) - tvMs(ru0.utime), 0.0);
+    const sys_ms = d.sys_ms orelse @max(tvMs(ru1.stime) - tvMs(ru0.stime), 0.0);
+    const rss_mb = @as(f64, @floatFromInt(d.rss_bytes)) / bytes_per_mb;
     return .{
         .rc = d.rc,
         .timed_out = d.timed_out,
         .wall_ms = @as(f64, @floatFromInt(wall_ns)) / 1.0e6,
-        .cpu_ms = @max(cpu_ms, 0.0),
-        .rss_mb = d.rss_mb,
+        .cpu_ms = @max(user_ms + sys_ms, 0.0),
+        .user_ms = user_ms,
+        .sys_ms = sys_ms,
+        .peak_rss_kb = d.rss_bytes / 1024,
+        .rss_mb = rss_mb,
         .output = try std.mem.concat(ctx.a, u8, &.{ d.stdout, d.stderr }),
     };
 }
@@ -411,6 +467,7 @@ pub const Pmu = struct {
     cycles: ?i64 = null,
     llc_misses: ?i64 = null,
     branch_misses: ?i64 = null,
+    context_switches: ?i64 = null,
     ipc: ?f64 = null,
     ins_per_distinct: ?f64 = null,
 };
@@ -425,6 +482,9 @@ pub const Res = struct {
     depth: ?i64,
     wall_ms: f64,
     cpu_ms: f64,
+    user_ms: f64 = 0.0,
+    sys_ms: f64 = 0.0,
+    peak_rss_kb: u64 = 0,
     rss_mb: f64,
     /// A JSON object, or `.null` when ttla printed no counters.
     perf: Json,
@@ -482,6 +542,9 @@ pub fn runCaseOnce(ctx: *const Ctx, ca: CaseArgs) !Res {
         .depth = intField(p, "depth"),
         .wall_ms = roundTo(m.wall_ms, 3),
         .cpu_ms = roundTo(m.cpu_ms, 3),
+        .user_ms = roundTo(m.user_ms, 3),
+        .sys_ms = roundTo(m.sys_ms, 3),
+        .peak_rss_kb = m.peak_rss_kb,
         .rss_mb = roundTo(m.rss_mb, 2),
         .perf = perf,
         .tail = tail,
@@ -583,6 +646,22 @@ test "writeFile writes through a symlinked directory and ensureDir keeps real er
     try ensureDir(&ctx, ".");
     // A regular file where a directory is required is a real error, not "create it".
     try std.testing.expectError(error.Fatal, ensureDir(&ctx, direct));
+}
+
+test "measure captures rusage user_ms, sys_ms, and peak_rss_kb" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    const ctx = testCtx(arena.allocator(), &env);
+    const script = "i=0; while [ $i -lt 5000 ]; do i=$((i+1)); done";
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    const m = try measure(&ctx, &argv, null, 10.0);
+    try std.testing.expect(!m.timed_out);
+    try std.testing.expectEqual(@as(?i64, 0), m.rc);
+    try std.testing.expect(m.user_ms >= 0.0 and m.sys_ms >= 0.0);
+    try std.testing.expectApproxEqAbs(m.user_ms + m.sys_ms, m.cpu_ms, 0.001);
+    try std.testing.expect(m.peak_rss_kb > 0);
 }
 
 test "measure cuts off a child that never stops writing at the deadline" {
