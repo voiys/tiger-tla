@@ -7,23 +7,23 @@
 
   outputs = { self, nixpkgs }:
     let
-      version = "0.15.0";
+      version = "0.16.0";
       sources = {
         aarch64-darwin = {
           asset = "tiger-tla-aarch64-macos";
-          sha256 = "sha256-oUcijiOnVUy8tgGD8XnIn947oZFfyFqJOcTQUc5PlEY=";
+          sha256 = "sha256-gy3cydX++UuV/LseRGLqt2fep1z53/vmZMDeoO60qh8=";
         };
         x86_64-darwin = {
           asset = "tiger-tla-x86_64-macos";
-          sha256 = "sha256-1HmBRyMFfiQaTKfQs2ayQtjIT21tbIuz7uLiMYZUoIE=";
+          sha256 = "sha256-UNcORaabh0XerPNYFCs+zvrHnzQ5M9PF3bT/FbQ86qk=";
         };
         x86_64-linux = {
           asset = "tiger-tla-x86_64-linux-musl";
-          sha256 = "sha256-Wfdz6bCfypgGZtqME2gDjYkos2qCwZxcUVwu3UenKrk=";
+          sha256 = "sha256-N9/If0zGVfNBPIBZW3at6o5Q3+eAVz470knunoeJgpI=";
         };
         aarch64-linux = {
           asset = "tiger-tla-aarch64-linux-musl";
-          sha256 = "sha256-XmhO/oqDw17cIUiHHRcLFnMdmkROpLphL5mXv1Imlp0=";
+          sha256 = "sha256-x3C35o/MjRNFTGParb/uWE5+9WT6LepXgWDHF8+2c3Q=";
         };
       };
       forAllSystems = f: nixpkgs.lib.genAttrs (builtins.attrNames sources) (system: f system);
