@@ -470,7 +470,13 @@ pub fn mock_lib_for_test(lanes: u32) aot.Library {
         fn work(_: *aot.Shared, _: *aot.Worker) callconv(.c) c_int {
             return aot.status_done;
         }
-        fn seed(_: *aot.Shared, _: *aot.Worker, _: [*]const u64, _: u64) callconv(.c) c_int {
+        fn seed(
+            _: *aot.Shared,
+            _: *aot.Worker,
+            _: [*]const u64,
+            _: u64,
+            _: u64,
+        ) callconv(.c) c_int {
             return aot.status_done;
         }
         fn rehash(_: *aot.Shared, _: [*]const u64, _: u64, _: u64) callconv(.c) c_int {

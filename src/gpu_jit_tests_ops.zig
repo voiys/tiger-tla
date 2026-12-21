@@ -193,7 +193,7 @@ pub fn test_run_jit_bfs(
     w.out_cap = out_cap;
     w.budget = cap_slots - 512;
     w.check_deadlock = @intFromBool(check_deadlock);
-    const sr = jrt.seed_entry(&sh, &w, front.ptr, prog.init_states.len);
+    const sr = jrt.seed_entry(&sh, &w, front.ptr, prog.init_states.len, lanes);
     if (sr != 0) {
         return .{
             .status = sr,

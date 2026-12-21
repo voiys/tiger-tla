@@ -330,19 +330,19 @@ test "gpu_jit_rt: TLC ordering for invariants, implied actions, visited, and fil
     stop = 0;
     Mock.reset(0, 0, 1);
     const s_init = [_]u64{77};
-    try testing.expectEqual(aot.status_violation, seed_lanes(1, &sh, &w, &jp, &s_init, 1));
+    try testing.expectEqual(aot.status_violation, seed_lanes(1, &sh, &w, &jp, &s_init, 1, 1));
     try testing.expectEqual(aot.viol_invariant, w.viol_kind);
     try testing.expectEqualStrings("CI", Mock.log[0..Mock.log_len]);
 
     // Duplicate init state (77 already inserted) skips both inv and impl_init.
     Mock.reset(0, 0, 1);
-    try testing.expectEqual(@as(c_int, 0), seed_lanes(1, &sh, &w, &jp, &s_init, 1));
+    try testing.expectEqual(@as(c_int, 0), seed_lanes(1, &sh, &w, &jp, &s_init, 1, 1));
     try testing.expectEqualStrings("C", Mock.log[0..Mock.log_len]);
 
     // Filtered init state (allowed == 0) passing inv must still catch impl_init violation.
     Mock.reset(1, 0, 0);
     const s_filt = [_]u64{88};
-    try testing.expectEqual(aot.status_violation, seed_lanes(1, &sh, &w, &jp, &s_filt, 1));
+    try testing.expectEqual(aot.status_violation, seed_lanes(1, &sh, &w, &jp, &s_filt, 1, 1));
     try testing.expectEqual(aot.viol_implied, w.viol_kind);
     try testing.expectEqualStrings("CIA", Mock.log[0..Mock.log_len]);
 

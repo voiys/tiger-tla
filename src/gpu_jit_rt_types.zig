@@ -188,6 +188,7 @@ pub const ExecCtx = extern struct {
     pend_key: [ring_cap * 8]u64 = undefined,
     scratch_out: u64 = 0,
     inv_ok: u32 = 0,
+    cur_seg_id: u32 = 0,
 };
 
 pub const JitProg = struct {

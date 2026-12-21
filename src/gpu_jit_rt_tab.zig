@@ -243,13 +243,54 @@ pub fn retire_states(ctx: *ExecCtx) void {
     }
 }
 
-fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
+fn ensure_out_slot(ctx: *ExecCtx, sid: usize) c_int {
     const w = ctx.w;
+    assert(w.out_len <= w.out_cap);
+    if (w.out_len < w.out_cap) return 0;
+    if (ctx.sh.roll_out) |rf| {
+        const rr = rf(ctx.sh, w);
+        if (rr != 0) {
+            ctx.bail_slot = @intCast(sid);
+            return rr;
+        }
+        assert(w.out_len < w.out_cap);
+        return 0;
+    }
+    ctx.bail_slot = @intCast(sid);
+    return aot.status_out_full;
+}
+
+fn drain_fresh_hit(comptime L: usize, ctx: *ExecCtx, sid: usize, idx: usize) c_int {
+    const w = ctx.w;
+    const st: *const [L]u64 = ctx.pend_st[idx * L ..][0..L];
+    w.distinct += 1;
+    ctx.st_fresh[sid] += 1;
+    if (ctx.st_fresh[sid] > aot.max_fresh or w.budget == 0) {
+        ctx.bail_slot = @intCast(sid);
+        return aot.status_bail;
+    }
+    const er = ensure_out_slot(ctx, sid);
+    if (er != 0) return er;
+    w.budget -= 1;
+    if (ctx.jp.inv_fns.len > 0) {
+        var vi: i32 = -1;
+        if (check_invs_mask(ctx, st, ctx.pend_im[idx], &vi) != 0) {
+            ctx.bail_slot = @intCast(sid);
+            return aot.status_bail;
+        }
+        if (vi >= 0) return record_viol(L, ctx, aot.viol_invariant, vi, st);
+    }
+    const dst = w.out + @as(usize, @intCast(w.out_len)) * L;
+    inline for (0..L) |i| dst[i] = st[i];
+    w.out_len += 1;
+    return 0;
+}
+
+fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
     const sh = ctx.sh;
     const jp = ctx.jp;
     const single = ctx.single_worker != 0;
     const defer_dom = jp.dom_fn != null and jp.cons_fn == null and jp.impl_fns.len == 0;
-    const has_invs = jp.inv_fns.len > 0;
     const has_impl = jp.impl_fns.len > 0;
     const has_sym = jp.sym != null;
     const pend_n = ctx.pend_tail -% ctx.pend_head;
@@ -278,24 +319,8 @@ fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
         }
         if (r == 0 and !has_impl) continue;
         if (r != 0) {
-            w.distinct += 1;
-            ctx.st_fresh[sid] += 1;
-            if (ctx.st_fresh[sid] > aot.max_fresh or w.out_len >= w.out_cap or w.budget == 0) {
-                ctx.bail_slot = @intCast(sid);
-                return aot.status_bail;
-            }
-            w.budget -= 1;
-            if (has_invs) {
-                var vi: i32 = -1;
-                if (check_invs_mask(ctx, st, ctx.pend_im[idx], &vi) != 0) {
-                    ctx.bail_slot = @intCast(sid);
-                    return aot.status_bail;
-                }
-                if (vi >= 0) return record_viol(L, ctx, aot.viol_invariant, vi, st);
-            }
-            const dst = w.out + @as(usize, @intCast(w.out_len)) * L;
-            inline for (0..L) |i| dst[i] = st[i];
-            w.out_len += 1;
+            const fr = drain_fresh_hit(L, ctx, sid, idx);
+            if (fr != 0) return fr;
         }
         if (has_impl) {
             var bad: i32 = -1;

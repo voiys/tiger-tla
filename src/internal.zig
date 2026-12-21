@@ -341,6 +341,7 @@ pub const gpu_metal_seed = @import("gpu_metal_seed.zig");
 pub const gpu_metal_wave = @import("gpu_metal_wave.zig");
 pub const gpu_metal_words = @import("gpu_metal_words.zig");
 pub const aot = @import("aot.zig");
+pub const aot_frontier_bag = @import("aot_frontier_bag.zig");
 pub const aot_handoff = @import("aot_handoff.zig");
 pub const aot_tests = @import("aot_tests.zig");
 pub const aot_wasm_pool = @import("aot_wasm_pool.zig");
