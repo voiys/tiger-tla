@@ -59,6 +59,39 @@ fn check_eligible(env: *const eval.ModelEnv, diag: *LowerDiag) bool {
     return true;
 }
 
+/// Retained static Stage A + B domain plan for live observation (no prerun).
+/// Every `ValueId` stored inside `pool` is promoted into the model's permanent arena.
+pub const StaticDomPlan = struct {
+    arena: *std.heap.ArenaAllocator,
+    pool: *DomPool,
+    vars: []VarLayoutInfo,
+    known_bits: u32,
+    need_obs_mask: u64,
+    need_seq_mask: u64,
+
+    pub fn deinit(self: *StaticDomPlan, gpa: Allocator) void {
+        assert(self.vars.len > 0);
+        assert(self.vars.len <= 64);
+        self.arena.deinit();
+        gpa.destroy(self.arena);
+        self.* = undefined;
+    }
+};
+
+pub const LowerOutcome = union(enum) {
+    ok: GpuProgram,
+    needs_obs: ?StaticDomPlan,
+};
+
+pub const ExtendedLowerOpts = struct {
+    allow_prerun: bool = dom_infer.is_wasm_or_freestanding,
+    obs_in: ?dom_infer.ObsInput = null,
+    out_sym: ?*?jrt.JitSym = null,
+    want_plan: bool = false,
+    pack_rows: ?[]const Id = null,
+    out_packed: ?*[]WordVal = null,
+};
+
 /// Lowers `env` directly into an arena-owned `GpuProgram` using recursive composite-domain
 /// bit-packing (supporting nested functions, records, wide bitsets up to 448 bits, and
 /// bounded sequences). Returns `error.GpuUnsupported` with a diagnostic reason on bail.
@@ -71,7 +104,10 @@ pub fn try_lower_extended(
     assert(env.frozen);
     assert(env.var_count() > 0);
     assert(env.root_module < env.store.modules.items.len);
-    return try_lower_extended_inner(gpa, env, opts, diag, null);
+    return switch (try try_lower_extended_mode(gpa, env, opts, diag, .{})) {
+        .ok => |p| p,
+        .needs_obs => error.GpuUnsupported,
+    };
 }
 
 /// Same as `try_lower_extended`, plus lowers small-group (`|G| <= 24`) `SYMMETRY` into a
@@ -86,25 +122,30 @@ pub fn try_lower_extended_with_sym(
     assert(env.frozen);
     assert(env.var_count() > 0);
     assert(out_sym.* == null);
-    return try_lower_extended_inner(gpa, env, opts, diag, out_sym);
+    return switch (try try_lower_extended_mode(gpa, env, opts, diag, .{ .out_sym = out_sym })) {
+        .ok => |p| p,
+        .needs_obs => error.GpuUnsupported,
+    };
 }
 
-fn try_lower_extended_inner(
+/// Static-first or live-observation-assisted extended lowering. Returns `.needs_obs` without
+/// calling `eval_next` when `allow_prerun == false` and `obs_in == null` leaves vars unresolved.
+pub fn try_lower_extended_mode(
     gpa: Allocator,
     env: *eval.ModelEnv,
     opts: types.CheckOptions,
     diag: *LowerDiag,
-    out_sym: ?*?jrt.JitSym,
-) LowerError!GpuProgram {
+    ext_opts: ExtendedLowerOpts,
+) LowerError!LowerOutcome {
     assert(env.frozen);
     assert(env.var_count() > 0);
     if (!check_eligible(env, diag)) return error.GpuUnsupported;
 
     const arena = try gpa.create(std.heap.ArenaAllocator);
     arena.* = std.heap.ArenaAllocator.init(gpa);
-    var keep = false;
-    defer if (!keep) {
-        if (out_sym) |sp| {
+    var keep_arena = false;
+    defer if (!keep_arena) {
+        if (ext_opts.out_sym) |sp| {
             if (sp.*) |*s| {
                 s.deinit(gpa);
                 sp.* = null;
@@ -117,7 +158,7 @@ fn try_lower_extended_inner(
     const scope = try CompileScope.begin(scratch, env);
     defer scope.restore(env);
 
-    const prog = compile_extended_body(gpa, scratch, env, opts, diag, out_sym) catch |err|
+    const out = compile_extended_body(gpa, arena, env, opts, diag, ext_opts) catch |err|
         switch (err) {
             error.Bail => {
                 if (diag.reason.len == 0) {
@@ -127,11 +168,16 @@ fn try_lower_extended_inner(
             },
             error.OutOfMemory => return error.OutOfMemory,
         };
-    keep = true;
-    var out = prog;
-    out.arena = arena;
-    assert(out.total_bits < gpu_ir.kind_bits(out.word_kind));
-    return out;
+    keep_arena = (out == .ok or out.needs_obs != null);
+    return switch (out) {
+        .ok => |prog_in| blk: {
+            var prog = prog_in;
+            prog.arena = arena;
+            assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+            break :blk .{ .ok = prog };
+        },
+        .needs_obs => |plan| .{ .needs_obs = plan },
+    };
 }
 
 fn discover_var_domains(
@@ -140,7 +186,8 @@ fn discover_var_domains(
     vars: []VarLayoutInfo,
     opts: types.CheckOptions,
     diag: *LowerDiag,
-) Err!void {
+    ext_opts: ExtendedLowerOpts,
+) Err!dom_infer.InferOutcome {
     const env = ctx.env;
     assert(vars.len == env.var_count());
     for (env.invariants.items) |inv| {
@@ -150,18 +197,103 @@ fn discover_var_domains(
         try scan_term_for_domains(ctx, pool, vars, .{ .node = c.node, .env = c.env }, false);
     }
     if (has_missing_dom(vars)) try scan_unconfigured_type_ok(ctx, pool, vars);
-    dom_infer.infer_missing_domains(
+    const out = dom_infer.infer_domains_mode(
         ctx,
         pool,
         vars,
         opts.check_deadlock and env.check_deadlock,
+        ext_opts.allow_prerun,
+        ext_opts.obs_in,
     ) catch |err| {
         if (err == error.Bail) {
             diag.reason = "extended domain inference could not bound every variable";
         }
         return err;
     };
+    if (out == .needs_obs) {
+        diag.reason = "extended domain inference needs live observation";
+    }
     assert(vars.len > 0);
+    return out;
+}
+
+fn promote_dom_ids(env_pool: *value.ValuePool, ids: []Id) Err!void {
+    for (ids) |*id| {
+        if (value.ValuePool.is_scratch(id.*)) {
+            id.* = env_pool.promote(id.*) catch |err| return map_eval_err(err);
+        }
+    }
+}
+
+fn build_static_plan(
+    arena: *std.heap.ArenaAllocator,
+    env: *eval.ModelEnv,
+    pool: *DomPool,
+    vars: []VarLayoutInfo,
+) Err!StaticDomPlan {
+    assert(vars.len > 0);
+    assert(vars.len <= 64);
+    for (pool.nodes.items) |*node| {
+        switch (node.kind) {
+            .enumeration => |xs| try promote_dom_ids(&env.pool, @constCast(xs)),
+            .subset => |xs| try promote_dom_ids(&env.pool, @constCast(xs)),
+            .function => |f| try promote_dom_ids(&env.pool, @constCast(f.keys)),
+            else => {},
+        }
+    }
+    var need_obs_mask: u64 = 0;
+    var need_seq_mask: u64 = 0;
+    for (vars, 0..) |v, vi| {
+        const bit = @as(u64, 1) << @intCast(vi);
+        if (v.dom == none) {
+            need_obs_mask |= bit;
+        } else if (dom_infer.var_needs_seq_cap(pool, v)) {
+            need_seq_mask |= bit;
+        }
+    }
+    return .{
+        .arena = arena,
+        .pool = pool,
+        .vars = vars,
+        .known_bits = dom_infer.known_static_bits(pool, vars),
+        .need_obs_mask = need_obs_mask,
+        .need_seq_mask = need_seq_mask,
+    };
+}
+
+fn pack_rows_into_words(
+    scratch: Allocator,
+    ctx: ExtCtx,
+    pool: *const DomPool,
+    vars: []const VarLayoutInfo,
+    word_kind: WordKind,
+    rows: []const Id,
+) Err![]WordVal {
+    const nvars = vars.len;
+    assert(nvars > 0);
+    if (rows.len == 0 or rows.len % nvars != 0) return error.Bail;
+    const n_rows = rows.len / nvars;
+    const out = try scratch.alloc(WordVal, n_rows);
+    var work: std.ArrayList(layout_mod.PackTask) = .empty;
+    defer work.deinit(scratch);
+    for (0..n_rows) |ri| {
+        var w = gpu_ir.word_zero;
+        for (vars, 0..) |v, vi| {
+            try pack_val_into_word_buf(
+                ctx,
+                pool,
+                word_kind,
+                v.dom,
+                v.offset,
+                rows[ri * nvars + vi],
+                &w,
+                scratch,
+                &work,
+            );
+        }
+        out[ri] = w;
+    }
+    return out;
 }
 
 fn layout_var_bits(pool: *DomPool, vars: []VarLayoutInfo, diag: *LowerDiag) Err!u32 {
@@ -209,48 +341,62 @@ fn load_body_sym_perms(ctx: ExtCtx, jit: bool, diag: *LowerDiag) Err![]const Sym
 
 fn compile_extended_body(
     gpa: Allocator,
-    scratch: Allocator,
+    arena: *std.heap.ArenaAllocator,
     env: *eval.ModelEnv,
     opts: types.CheckOptions,
     diag: *LowerDiag,
-    out_sym: ?*?jrt.JitSym,
-) Err!GpuProgram {
+    ext_opts: ExtendedLowerOpts,
+) Err!LowerOutcome {
+    const scratch = arena.allocator();
     const ctx: ExtCtx = .{ .gpa = scratch, .env = env, .store = env.store };
     const nvars = env.var_count();
     assert(env.frozen);
     assert(nvars > 0);
     assert(nvars <= 64);
-    const sym_perms = try load_body_sym_perms(ctx, out_sym != null, diag);
+    const sym_perms = try load_body_sym_perms(ctx, ext_opts.out_sym != null, diag);
     assert(sym_perms.len <= max_flat_sym_perms);
     if (!try static_ast_eligible(ctx, diag)) return error.Bail;
-    var pool: DomPool = .{ .gpa = scratch };
+    const pool = try scratch.create(DomPool);
+    pool.* = .{ .gpa = scratch };
     const vars = try scratch.alloc(VarLayoutInfo, nvars);
     @memset(vars, .{});
 
-    try discover_var_domains(ctx, &pool, vars, opts, diag);
-    const total_bits = try layout_var_bits(&pool, vars, diag);
+    const inf = try discover_var_domains(ctx, pool, vars, opts, diag, ext_opts);
+    if (inf == .needs_obs) {
+        const plan: ?StaticDomPlan = if (ext_opts.want_plan)
+            try build_static_plan(arena, env, pool, vars)
+        else
+            null;
+        return .{ .needs_obs = plan };
+    }
+    const total_bits = try layout_var_bits(pool, vars, diag);
     const word_kind = ir.WordKind.from_bits(total_bits) catch return error.Bail;
     const state_mask = gpu_ir.word_low_mask(word_kind, total_bits);
+    if (ext_opts.pack_rows) |rows| {
+        assert(ext_opts.out_packed != null);
+        const packed_words = try pack_rows_into_words(scratch, ctx, pool, vars, word_kind, rows);
+        ext_opts.out_packed.?.* = packed_words;
+    }
     var extras: ProgramExtras = .{ .view = try rules.compile_view(ctx, vars, word_kind, diag) };
 
     var tables: LayoutTables = .{};
-    for (vars) |v| try tables.register_var(scratch, &pool, &env.pool, v.dom, v.offset);
+    for (vars) |v| try tables.register_var(scratch, pool, &env.pool, v.dom, v.offset);
     const sym_stage: SymStage = .{
         .gpa = gpa,
         .ctx = ctx,
-        .pool = &pool,
+        .pool = pool,
         .tables = &tables,
         .vars = vars,
         .wk = word_kind,
         .state_mask = state_mask,
         .perms = sym_perms,
     };
-    try sym_stage.run(out_sym, &extras, diag);
-    return finish_extended_program(
+    try sym_stage.run(ext_opts.out_sym, &extras, diag);
+    return .{ .ok = try finish_extended_program(
         gpa,
         scratch,
         ctx,
-        &pool,
+        pool,
         vars,
         &tables,
         word_kind,
@@ -259,7 +405,7 @@ fn compile_extended_body(
         extras,
         opts,
         diag,
-    );
+    ) };
 }
 
 /// Lowers the loaded permutation group into the small-group JIT plan or a flat spec.

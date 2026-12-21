@@ -173,6 +173,26 @@ pub fn store_serial_packed_state(
         self.act.appendAssumeCapacity(ai);
     }
     self.total_distinct += 1;
+    if (self.live_obs) |obs| {
+        var mat_buf: [packed_row.max_vars]ValueId = undefined;
+        const row_vals = materialize_row_buf(
+            &self.packed_schema,
+            &self.packed_leaves,
+            null,
+            &self.env.pool,
+            t_slots,
+            &mat_buf,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => {
+                obs.disable();
+                self.live_obs = null;
+                self.depth = @max(self.depth, lvl + 1);
+                return id;
+            },
+        };
+        if (!try obs.observe_and_store(self.env, row_vals, id)) self.live_obs = null;
+    }
     self.depth = @max(self.depth, lvl + 1);
     return id;
 }

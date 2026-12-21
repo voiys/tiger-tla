@@ -58,6 +58,8 @@ pub const Run = struct {
     opts: types.CheckOptions,
     stage2_out: ?*?cache.Stage2Entry = null,
     assumptions_verified: bool = false,
+    skip_live_obs: bool = false,
+    allow_jit_run: bool = true,
     pre_low: ?*Lowered = null,
 };
 

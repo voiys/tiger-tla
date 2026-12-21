@@ -507,6 +507,7 @@ pub fn can_parallel_base(self: *const Checker) bool {
     assert(self.n == self.env.var_count());
     if (comptime builtin.target.os.tag == .freestanding) return false;
     if (self.parallel_disabled) return false;
+    if (self.live_obs != null) return false;
     if (!self.env.compiled.parallel_safe) return false;
     if (self.hooks) |h| {
         if (h.on_step_fn != null) return false;

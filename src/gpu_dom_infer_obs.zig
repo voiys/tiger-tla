@@ -39,22 +39,160 @@ pub fn new_obs(gpa: Allocator) Allocator.Error!*ObsShape {
     return p;
 }
 
+/// Deep-clones a slice of `ObsShape` trees into `dst_gpa` (typically a scratch arena)
+/// using an explicit bounded work stack (zero recursion) so the caller's live shapes
+/// are never mutated or tied to scratch allocations.
+pub fn clone_obs_slice(dst_gpa: Allocator, src: []const *ObsShape) Err![]*ObsShape {
+    assert(src.len > 0);
+    assert(src.len <= 64);
+    const out = try dst_gpa.alloc(*ObsShape, src.len);
+    for (src, out) |s, *d| d.* = try clone_obs(dst_gpa, s);
+    return out;
+}
+
+const CloneTask = struct { src: *const ObsShape, dst: *ObsShape };
+
+fn clone_obs(dst_gpa: Allocator, root: *const ObsShape) Err!*ObsShape {
+    const out = try new_obs(dst_gpa);
+    var work: std.ArrayList(CloneTask) = .empty;
+    defer work.deinit(dst_gpa);
+    try work.append(dst_gpa, .{ .src = root, .dst = out });
+    var steps: u32 = 0;
+    while (work.pop()) |t| {
+        steps += 1;
+        if (steps > 4096) return error.Bail;
+        try clone_obs_one(dst_gpa, &work, t.src, t.dst);
+    }
+    assert(steps > 0);
+    return out;
+}
+
+fn clone_obs_one(
+    dst_gpa: Allocator,
+    work: *std.ArrayList(CloneTask),
+    src: *const ObsShape,
+    dst: *ObsShape,
+) Err!void {
+    assert(dst.* == .empty);
+    switch (src.*) {
+        .empty => dst.* = .empty,
+        .boolean => dst.* = .boolean,
+        .integer => |r| dst.* = .{ .integer = r },
+        .enumeration => |xs| {
+            var list: std.ArrayList(Id) = .empty;
+            try list.appendSlice(dst_gpa, xs.items);
+            dst.* = .{ .enumeration = list };
+        },
+        .subset => |xs| {
+            var list: std.ArrayList(Id) = .empty;
+            try list.appendSlice(dst_gpa, xs.items);
+            dst.* = .{ .subset = list };
+        },
+        .record => |fields| {
+            const copy = try dst_gpa.alloc(ObsRecField, fields.len);
+            for (fields, copy) |sf, *df| {
+                df.* = .{ .name = sf.name, .shape = try new_obs(dst_gpa) };
+                try work.append(dst_gpa, .{ .src = sf.shape, .dst = df.shape });
+            }
+            dst.* = .{ .record = copy };
+        },
+        .function => |f| {
+            const keys = try dst_gpa.alloc(Id, f.keys.len);
+            @memcpy(keys, f.keys);
+            const elem = try new_obs(dst_gpa);
+            try work.append(dst_gpa, .{ .src = f.elem, .dst = elem });
+            dst.* = .{ .function = .{ .keys = keys, .elem = elem } };
+        },
+        .sequence => |s| {
+            const elem = try new_obs(dst_gpa);
+            try work.append(dst_gpa, .{ .src = s.elem, .dst = elem });
+            dst.* = .{ .sequence = .{ .elem = elem, .max_len = s.max_len } };
+        },
+    }
+}
+
+const max_obs_nodes: usize = 4096;
+pub const PromoteObsError = value.Error || error{Bail};
+
+/// Promotes any scratch `ValueId` retained inside an `ObsShape` tree (zero recursion)
+/// so observed shapes remain valid across `Frontier.advance()` arena swaps.
+pub fn promote_obs_ids(
+    env_pool: *value.ValuePool,
+    scratch_gpa: Allocator,
+    root: *ObsShape,
+) PromoteObsError!void {
+    var stack: std.ArrayListUnmanaged(*ObsShape) = .empty;
+    defer stack.deinit(scratch_gpa);
+    try stack.append(scratch_gpa, root);
+    var visited: usize = 0;
+    while (stack.pop()) |cur| {
+        visited += 1;
+        if (visited > max_obs_nodes) return error.Bail;
+        switch (cur.*) {
+            .empty, .boolean, .integer => {},
+            .enumeration => |*xs| try promote_id_slice(env_pool, xs.items),
+            .subset => |*xs| try promote_id_slice(env_pool, xs.items),
+            .record => |fields| {
+                if (fields.len > max_obs_nodes - stack.items.len) return error.Bail;
+                for (fields) |rf| try stack.append(scratch_gpa, rf.shape);
+            },
+            .function => |f| {
+                try promote_id_slice(env_pool, @constCast(f.keys));
+                if (stack.items.len >= max_obs_nodes) return error.Bail;
+                try stack.append(scratch_gpa, f.elem);
+            },
+            .sequence => |s| {
+                if (stack.items.len >= max_obs_nodes) return error.Bail;
+                try stack.append(scratch_gpa, s.elem);
+            },
+        }
+    }
+    assert(visited > 0);
+}
+
+fn promote_id_slice(env_pool: *value.ValuePool, ids: []Id) value.Error!void {
+    for (ids) |*id| {
+        if (value.ValuePool.is_scratch(id.*)) {
+            id.* = try env_pool.promote(id.*);
+        }
+    }
+}
+
 const ObsTask = struct {
     shape: *ObsShape,
     val: Id,
 };
 
+const ObsCtx = struct {
+    shape: ExtCtx,
+    scratch: Allocator,
+
+    fn scratch_ext(self: ObsCtx) ExtCtx {
+        return .{ .gpa = self.scratch, .env = self.shape.env, .store = self.shape.store };
+    }
+};
+
 pub fn observe_val(ctx: ExtCtx, root_shape: *ObsShape, root_val: Id) Err!bool {
+    return observe_val_with_scratch(ctx, ctx.gpa, root_shape, root_val);
+}
+
+pub fn observe_val_with_scratch(
+    ctx: ExtCtx,
+    scratch_gpa: Allocator,
+    root_shape: *ObsShape,
+    root_val: Id,
+) Err!bool {
     assert(root_val != none);
+    const oc: ObsCtx = .{ .shape = ctx, .scratch = scratch_gpa };
     var work: std.ArrayList(ObsTask) = .empty;
-    defer work.deinit(ctx.gpa);
-    try work.append(ctx.gpa, .{ .shape = root_shape, .val = root_val });
+    defer work.deinit(scratch_gpa);
+    try work.append(scratch_gpa, .{ .shape = root_shape, .val = root_val });
     var steps: u32 = 0;
     var grew = false;
     while (work.pop()) |task| {
         steps += 1;
-        if (steps > 4096) return error.Bail;
-        if (try observe_one(ctx, &work, task.shape, task.val)) grew = true;
+        if (steps > max_obs_nodes) return error.Bail;
+        if (try observe_one(oc, &work, task.shape, task.val)) grew = true;
     }
     assert(steps > 0);
     return grew;
@@ -75,12 +213,12 @@ fn promote_int_to_enum(ctx: ExtCtx, shape: *ObsShape, lo: i32, hi: i32, extra_va
     shape.* = .{ .enumeration = list };
 }
 
-fn observe_one(ctx: ExtCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val: Id) Err!bool {
+fn observe_one(oc: ObsCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val: Id) Err!bool {
     assert(val != none);
-    const p = &ctx.env.pool;
+    const p = &oc.shape.env.pool;
     const tag = p.tag(val);
     if (shape.* == .empty) {
-        try init_obs_shape(ctx, work, shape, val, tag);
+        try init_obs_shape(oc, work, shape, val, tag);
         return true;
     }
     var grew = false;
@@ -91,7 +229,7 @@ fn observe_one(ctx: ExtCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val
             // Only untyped model values (`b == 0`) compare cleanly against ints in TLC;
             // mixing ints with strings or typed model values would throw `EvalFailed` on `=`.
             if (tag == .model_v and p.get(val).b == 0) {
-                try promote_int_to_enum(ctx, shape, r.lo, r.hi, val);
+                try promote_int_to_enum(oc.shape, shape, r.lo, r.hi, val);
                 return true;
             }
             if (tag != .int_v) return error.Bail;
@@ -101,38 +239,39 @@ fn observe_one(ctx: ExtCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val
             r.hi = @max(r.hi, iv);
         },
         .enumeration => |*xs| {
-            if ((try ctx.find_val(xs.items, val)) == null) {
+            if ((try oc.shape.find_val(xs.items, val)) == null) {
                 if (xs.items.len >= lower.max_items) return error.Bail;
-                try xs.append(ctx.gpa, val);
+                try xs.append(oc.shape.gpa, val);
                 grew = true;
             }
         },
         .subset => |*xs| {
             if (!value.ValuePool.is_set_tag(tag)) return error.Bail;
-            const elems = try ctx.enumerate_set(val, lower.max_subset_elems);
+            const elems = try oc.scratch_ext().enumerate_set(val, lower.max_subset_elems);
+            defer oc.scratch.free(elems);
             for (elems) |el| {
-                if ((try ctx.find_val(xs.items, el)) == null) {
+                if ((try oc.shape.find_val(xs.items, el)) == null) {
                     if (xs.items.len >= lower.max_subset_elems) return error.Bail;
-                    try xs.append(ctx.gpa, el);
+                    try xs.append(oc.shape.gpa, el);
                     grew = true;
                 }
             }
         },
-        .record => |fields| try observe_record_into(ctx, work, fields, val),
-        .function => |f| try observe_fcn_into(ctx, work, f.keys, f.elem, val),
+        .record => |fields| try observe_record_into(oc, work, fields, val),
+        .function => |f| try observe_fcn_into(oc, work, f.keys, f.elem, val),
         .sequence => |*s| {
             if (s.max_len == 0 and s.elem.* == .empty and tag == .tuple and
                 is_hetero_tuple(p, val))
             {
                 const empty_tup = p.mk_tuple(&.{}) catch |err| return lower.map_eval_err(err);
                 var list: std.ArrayList(Id) = .empty;
-                try list.append(ctx.gpa, empty_tup);
-                try list.append(ctx.gpa, val);
+                try list.append(oc.shape.gpa, empty_tup);
+                try list.append(oc.shape.gpa, val);
                 shape.* = .{ .enumeration = list };
                 return true;
             }
             const prev_len = s.max_len;
-            try observe_seq_into(ctx, work, s.elem, &s.max_len, val);
+            try observe_seq_into(oc, work, s.elem, &s.max_len, val);
             if (s.max_len > prev_len) grew = true;
         },
     }
@@ -141,14 +280,14 @@ fn observe_one(ctx: ExtCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val
 }
 
 fn init_obs_shape(
-    ctx: ExtCtx,
+    oc: ObsCtx,
     work: *std.ArrayList(ObsTask),
     shape: *ObsShape,
     val: Id,
     tag: value.Tag,
 ) Err!void {
     assert(shape.* == .empty);
-    const p = &ctx.env.pool;
+    const p = &oc.shape.env.pool;
     switch (tag) {
         .bool_v => shape.* = .boolean,
         .int_v => {
@@ -157,62 +296,69 @@ fn init_obs_shape(
         },
         .str_v, .model_v => {
             var list: std.ArrayList(Id) = .empty;
-            try list.append(ctx.gpa, val);
+            try list.append(oc.shape.gpa, val);
             shape.* = .{ .enumeration = list };
         },
         .record => {
             const e = p.get(val);
             if (e.n == 0 or e.n > lower.max_items) return error.Bail;
-            const fields = try ctx.gpa.alloc(ObsRecField, e.n);
+            const fields = try oc.shape.gpa.alloc(ObsRecField, e.n);
             for (fields, 0..) |*f, i| {
-                f.* = .{ .name = p.kid(val, @intCast(i)), .shape = try new_obs(ctx.gpa) };
+                f.* = .{ .name = p.kid(val, @intCast(i)), .shape = try new_obs(oc.shape.gpa) };
                 const kv = p.kid(val, @intCast(e.n + i));
-                try work.append(ctx.gpa, .{ .shape = f.shape, .val = kv });
+                try work.append(oc.scratch, .{ .shape = f.shape, .val = kv });
             }
             shape.* = .{ .record = fields };
         },
         .fcn => {
             const e = p.get(val);
             if (e.n == 0 or e.n > lower.max_items) return error.Bail;
-            const keys = try ctx.gpa.alloc(Id, e.n);
-            const elem = try new_obs(ctx.gpa);
+            const keys = try oc.shape.gpa.alloc(Id, e.n);
+            const elem = try new_obs(oc.shape.gpa);
             for (0..e.n) |i| {
                 keys[i] = p.kid(val, @intCast(i));
-                try work.append(ctx.gpa, .{ .shape = elem, .val = p.kid(val, @intCast(e.n + i)) });
+                const kv = p.kid(val, @intCast(e.n + i));
+                try work.append(oc.scratch, .{ .shape = elem, .val = kv });
             }
             shape.* = .{ .function = .{ .keys = keys, .elem = elem } };
         },
-        .tuple => try init_obs_tuple(ctx, work, shape, val),
+        .tuple => try init_obs_tuple(oc, work, shape, val),
         else => {
             if (!value.ValuePool.is_set_tag(tag)) return error.Bail;
             var list: std.ArrayList(Id) = .empty;
-            const elems = try ctx.enumerate_set(val, lower.max_subset_elems);
-            try list.appendSlice(ctx.gpa, elems);
+            const elems = try oc.scratch_ext().enumerate_set(val, lower.max_subset_elems);
+            defer oc.scratch.free(elems);
+            try list.appendSlice(oc.shape.gpa, elems);
             shape.* = .{ .subset = list };
         },
     }
     assert(shape.* != .empty);
 }
 
-fn init_obs_tuple(ctx: ExtCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val: Id) Err!void {
-    const p = &ctx.env.pool;
+fn init_obs_tuple(
+    oc: ObsCtx,
+    work: *std.ArrayList(ObsTask),
+    shape: *ObsShape,
+    val: Id,
+) Err!void {
+    const p = &oc.shape.env.pool;
     assert(shape.* == .empty);
     assert(p.tag(val) == .tuple);
     const e = p.get(val);
     if (is_hetero_tuple(p, val)) {
         var list: std.ArrayList(Id) = .empty;
-        try list.append(ctx.gpa, val);
+        try list.append(oc.shape.gpa, val);
         shape.* = .{ .enumeration = list };
         return;
     }
-    const elem = try new_obs(ctx.gpa);
+    const elem = try new_obs(oc.shape.gpa);
     for (0..e.n) |i| {
         const kid = p.kid(val, @intCast(i));
         // Sequence elements cannot themselves pack as nested sequences; enumerate tuples up front.
         if (elem.* == .empty and p.tag(kid) == .tuple) {
             elem.* = .{ .enumeration = .empty };
         }
-        try work.append(ctx.gpa, .{ .shape = elem, .val = kid });
+        try work.append(oc.scratch, .{ .shape = elem, .val = kid });
     }
     shape.* = .{ .sequence = .{ .elem = elem, .max_len = @intCast(e.n) } };
 }
@@ -230,31 +376,31 @@ fn is_hetero_tuple(p: *const value.ValuePool, val: Id) bool {
 }
 
 fn observe_record_into(
-    ctx: ExtCtx,
+    oc: ObsCtx,
     work: *std.ArrayList(ObsTask),
     fields: []ObsRecField,
     val: Id,
 ) Err!void {
-    const p = &ctx.env.pool;
+    const p = &oc.shape.env.pool;
     assert(fields.len > 0);
     if (p.tag(val) != .record) return error.Bail;
     const e = p.get(val);
     if (e.n != fields.len) return error.Bail;
     for (fields, 0..) |f, i| {
         if (p.kid(val, @intCast(i)) != f.name) return error.Bail;
-        try work.append(ctx.gpa, .{ .shape = f.shape, .val = p.kid(val, @intCast(e.n + i)) });
+        try work.append(oc.scratch, .{ .shape = f.shape, .val = p.kid(val, @intCast(e.n + i)) });
     }
     assert(e.n == fields.len);
 }
 
 fn observe_fcn_into(
-    ctx: ExtCtx,
+    oc: ObsCtx,
     work: *std.ArrayList(ObsTask),
     keys: []const Id,
     elem: *ObsShape,
     val: Id,
 ) Err!void {
-    const p = &ctx.env.pool;
+    const p = &oc.shape.env.pool;
     assert(keys.len > 0);
     assert(val != none);
     if (p.tag(val) == .fcn) {
@@ -264,7 +410,7 @@ fn observe_fcn_into(
             const eq = p.value_eq(p.kid(val, @intCast(i)), k) catch |err|
                 return lower.map_eval_err(err);
             if (!eq) return error.Bail;
-            try work.append(ctx.gpa, .{ .shape = elem, .val = p.kid(val, @intCast(e.n + i)) });
+            try work.append(oc.scratch, .{ .shape = elem, .val = p.kid(val, @intCast(e.n + i)) });
         }
         return;
     }
@@ -272,7 +418,7 @@ fn observe_fcn_into(
         const e = p.get(val);
         if (e.n != keys.len) return error.Bail;
         for (0..e.n) |i| {
-            try work.append(ctx.gpa, .{ .shape = elem, .val = p.kid(val, @intCast(i)) });
+            try work.append(oc.scratch, .{ .shape = elem, .val = p.kid(val, @intCast(i)) });
         }
         return;
     }
@@ -280,13 +426,13 @@ fn observe_fcn_into(
 }
 
 fn observe_seq_into(
-    ctx: ExtCtx,
+    oc: ObsCtx,
     work: *std.ArrayList(ObsTask),
     elem: *ObsShape,
     max_len: *u16,
     val: Id,
 ) Err!void {
-    const p = &ctx.env.pool;
+    const p = &oc.shape.env.pool;
     assert(val != none);
     if (p.tag(val) != .tuple) return error.Bail;
     const e = p.get(val);
@@ -299,7 +445,7 @@ fn observe_seq_into(
         } else if (elem.* == .sequence) {
             return error.Bail;
         }
-        try work.append(ctx.gpa, .{ .shape = elem, .val = kid });
+        try work.append(oc.scratch, .{ .shape = elem, .val = kid });
     }
     assert(max_len.* <= 64);
 }

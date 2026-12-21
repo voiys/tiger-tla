@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const disk_store = @import("disk_store.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
+const live_obs_mod = @import("live_dom_obs.zig");
 const value = @import("value.zig");
 const ValueId = value.ValueId;
 const no_parent = fpset_mod.no_parent;
@@ -44,6 +45,13 @@ pub fn run_once(self: *Checker) BfsError!Failure {
         -1,
     );
     if (try self.run_initial_phase()) |r| return r;
+    if (self.live_obs) |obs| {
+        if (obs.disabled and obs.promoted_declined == null) {
+            self.live_obs = null;
+        } else {
+            obs.record_work(self.vm.interp_steps, self.eval_fallbacks, self.init_generated);
+        }
+    }
     self.last_ckpt_ms = self.now_ms();
     self.last_live_ms = self.last_ckpt_ms;
     const deadlock = self.effective_deadlock_check();
@@ -55,7 +63,7 @@ pub fn run_once(self: *Checker) BfsError!Failure {
         const level_end = self.current_level_end(lvl);
         if (try self.prepare_disk_state()) |f| return f;
         const batch_end = self.current_batch_end(level_end);
-        try self.maybe_compile_jit(batch_end - self.head);
+        if (self.live_obs == null) try self.maybe_compile_jit(batch_end - self.head);
         if (self.can_parallel_level(batch_end - self.head)) {
             const par_f = if (self.packed_active)
                 try self.run_parallel_level_packed(batch_end, level_end, lvl, deadlock)
@@ -74,6 +82,14 @@ pub fn run_once(self: *Checker) BfsError!Failure {
             continue;
         }
         if (try self.step_serial_state(lvl, level_end, deadlock)) |f| return f;
+        if (self.need_restart_unpacked) return self.finish_ok();
+        if (self.live_obs) |obs| {
+            if (obs.disabled and obs.promoted_declined == null) {
+                self.live_obs = null;
+            } else if (try self.maybe_handoff_live_obs(obs, level_end)) {
+                return .{ .status = .ok };
+            }
+        }
     }
     if (self.packed_active) self.env.reset_scratch();
     self.sync_stats(self.depth);
@@ -102,6 +118,7 @@ pub fn fold_worker_interp_steps(self: *Checker, pool: *GeneralWorkerPool) void {
 pub fn maybe_compile_jit(self: *Checker, frontier_len: u32) BfsError!void {
     assert(self.metadata_valid());
     if (comptime !build_options.enable_jit) return;
+    if (self.live_obs != null) return;
     if (self.active_jit_tried()) return;
     const jit_step_thresh: u64 = 300_000;
     const jit_state_thresh: u32 = 4096;
@@ -125,6 +142,54 @@ pub fn maybe_compile_jit(self: *Checker, frontier_len: u32) BfsError!void {
     }
 }
 
+pub fn maybe_handoff_live_obs(
+    self: *Checker,
+    obs: *live_obs_mod.LiveObs,
+    level_end: u32,
+) BfsError!bool {
+    assert(self.metadata_valid());
+    assert(!self.need_restart_unpacked);
+    if (obs.disabled and obs.promoted_declined == null) {
+        self.live_obs = null;
+        return false;
+    }
+    if (self.head != level_end) return false;
+    const front_first: u32 = if (self.frontier) |*fr| fr.first else self.head;
+    const front_end: u32 = if (self.frontier) |*fr| fr.end else self.count();
+    assert(front_end == self.count());
+    if (front_first >= front_end) return false;
+    if (!obs.ready_to_promote(self.count())) return false;
+    const need_rows: usize = @as(usize, front_end) * self.n;
+    if (obs.obs_visited_rows.items.len < need_rows) {
+        obs.disable();
+        self.live_obs = null;
+        return false;
+    }
+    assert(obs.obs_visited_rows.items.len == need_rows);
+    const hs: live_obs_mod.HandoffState = .{
+        .obs = obs.obs,
+        .seq_lens = obs.seq_lens,
+        .visited_rows = obs.obs_visited_rows.items[0..need_rows],
+        .front_first = front_first,
+        .front_end = front_end,
+        .generated = self.generated,
+        .init_generated = self.init_generated,
+        .init_distinct = self.init_distinct,
+        .depth = self.depth,
+        .outdeg = self.outdeg.items,
+        .outdeg_count = self.outdeg_count,
+        .outdeg_sum = self.outdeg_sum,
+    };
+    const act = try obs.promote_fn.?(obs.promote_ctx, obs, hs);
+    if (act == .fallback) {
+        obs.disable();
+        self.live_obs = null;
+        return false;
+    }
+    self.promoted_to_jit = true;
+    return true;
+}
+
 pub inline fn advance_packed_level_if_done(self: *Checker, level_end: u32) void {
     if (self.head != level_end) return;
     self.env.reset_scratch();
@@ -134,6 +199,19 @@ pub inline fn advance_packed_level_if_done(self: *Checker, level_end: u32) void 
     } else {
         self.advance_record_accs(level_end);
     }
+}
+
+fn record_obs_delta(self: *Checker, vm0: u64, fb0: u64, gen0: u64) void {
+    const obs = self.live_obs orelse return;
+    if (obs.disabled and obs.promoted_declined == null) {
+        self.live_obs = null;
+        return;
+    }
+    obs.record_work(
+        self.vm.interp_steps -| vm0,
+        self.eval_fallbacks -| fb0,
+        self.generated -| gen0,
+    );
 }
 
 pub fn step_serial_state(
@@ -147,9 +225,13 @@ pub fn step_serial_state(
     const sid = self.head;
     self.head += 1;
     self.sync_stats(lvl);
+    const obs_vm0 = self.vm.interp_steps;
+    const obs_fb0 = self.eval_fallbacks;
+    const obs_gen0 = self.generated;
     if (self.packed_active) {
         switch (try self.expand_packed(sid, lvl, deadlock)) {
             .ok => {
+                record_obs_delta(self, obs_vm0, obs_fb0, obs_gen0);
                 self.advance_packed_level_if_done(level_end);
                 return self.maybe_periodic_live();
             },
@@ -158,6 +240,7 @@ pub fn step_serial_state(
         }
     }
     if (try self.expand(sid, lvl, level_end)) |f| return f;
+    record_obs_delta(self, obs_vm0, obs_fb0, obs_gen0);
     if (self.acts.items.len == 0 and self.stream_emitted == 0 and deadlock) {
         return .{
             .status = .deadlock,

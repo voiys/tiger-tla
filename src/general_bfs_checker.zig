@@ -11,6 +11,7 @@ const value = @import("value.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
+const live_obs_mod = @import("live_dom_obs.zig");
 const dispatch_mod = @import("general_bfs_dispatch.zig");
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -197,6 +198,10 @@ pub const Checker = struct {
     stream_emitted: u64 = 0,
     /// Some action streams subsets: the packed batch path defers to single-state expansion.
     has_streaming_subset: bool = false,
+    /// Optional live domain observer armed only after native static lowering returned `needs_obs`.
+    live_obs: ?*live_obs_mod.LiveObs = null,
+    /// True once `live_obs` handed off the search to `aot_handoff` (promoted or declined).
+    promoted_to_jit: bool = false,
 
     pub const DedupRef = struct { worker_id: u16, succ_idx: u32 };
     pub const recent_fp_len: usize = 2048;
@@ -389,6 +394,7 @@ pub const Checker = struct {
     pub const active_jit_tried = gb_ck_run.active_jit_tried;
     pub const fold_worker_interp_steps = gb_ck_run.fold_worker_interp_steps;
     pub const maybe_compile_jit = gb_ck_run.maybe_compile_jit;
+    pub const maybe_handoff_live_obs = gb_ck_run.maybe_handoff_live_obs;
     pub const advance_packed_level_if_done = gb_ck_run.advance_packed_level_if_done;
     pub const step_serial_state = gb_ck_run.step_serial_state;
     pub const post_expand_step = gb_ck_run.post_expand_step;

@@ -14,6 +14,7 @@ const assert = std.debug.assert;
 const dispatch_mod = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
+const live_obs_mod = @import("live_dom_obs.zig");
 const packed_row = @import("packed_row.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
@@ -183,6 +184,34 @@ pub fn run_general_bfs_packed(
         null,
         0,
         &dummy_cap,
+        null,
+    );
+}
+
+/// Runs general BFS with a live domain observer (used by native flying-start and `--tier compare`).
+pub fn run_general_bfs_with_obs(
+    gpa: std.mem.Allocator,
+    env: *ModelEnv,
+    opts: types.CheckOptions,
+    graph: ?*types.CsrGraph,
+    out_rows: ?*std.ArrayList(ValueId),
+    live_obs: ?*live_obs_mod.LiveObs,
+) BfsError!types.CheckResult {
+    assert(env.frozen);
+    assert(opts.workers >= 1);
+    var dummy_cap = false;
+    return run_general_bfs_impl(
+        gpa,
+        env,
+        opts,
+        graph,
+        out_rows,
+        null,
+        null,
+        null,
+        0,
+        &dummy_cap,
+        live_obs,
     );
 }
 
@@ -212,6 +241,7 @@ pub fn run_general_bfs_seeds(
         seed_rows,
         max_distinct_cap,
         hit_cap_out,
+        null,
     );
 }
 
@@ -226,6 +256,7 @@ fn run_general_bfs_impl(
     seed_rows: ?[]const ValueId,
     max_distinct_cap: u32,
     hit_cap_out: *bool,
+    live_obs: ?*live_obs_mod.LiveObs,
 ) BfsError!types.CheckResult {
     assert(env.frozen);
     assert(opts.workers >= 1);
@@ -241,8 +272,18 @@ fn run_general_bfs_impl(
     ck.allow_packed_record = out_packed != null;
     ck.seed_rows = seed_rows;
     ck.max_distinct_cap = if (max_distinct_cap > 0) max_distinct_cap else opts.max_states;
+    ck.live_obs = live_obs;
     defer if (env.drivers.items.len == 0) env.reset_scratch();
     const f = try ck.run();
+    if (ck.promoted_to_jit) {
+        if (live_obs) |obs| {
+            if (obs.promoted_result) |pr| {
+                obs.promoted_result = null;
+                return pr;
+            }
+        }
+        return .{ .status = .ok };
+    }
     hit_cap_out.* = ck.hit_distinct_cap;
     var r = try ck.result(f);
     errdefer r.deinit(gpa);

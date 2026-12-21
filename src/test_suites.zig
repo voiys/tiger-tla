@@ -333,7 +333,7 @@ const gpu_mods = [_][]const u8{
     "actions apply assign assign_seq choose coerce ctx dompool drive dyn emit except fold init " ++
         "jitsym layout multi node pointeq program rules rules_btor rules_fold rules_pat " ++
         "rules_sym setmap split static steps tests_a tests_b types witness",
-);
+) ++ split_mods("", "live_dom_obs aot_handoff");
 
 const jit_mods = [_][]const u8{
     "x64_asm",

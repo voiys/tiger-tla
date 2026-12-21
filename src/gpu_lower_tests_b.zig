@@ -216,7 +216,7 @@ test "gpu_lower: ReadersWriters sequence SelectSeq/ToSet/Head-tuple/bitset-union
         \\Next == (\E a \in Actors : TryRead(a)) \/ (\E a \in Actors : TryWrite(a))
         \\        \/ ReadOrWrite \/ Stop
         \\TypeOK == readers \subseteq Actors /\ writers \subseteq Actors
-        \\          /\ waiting \in Seq({"read", "write"} \times Actors)
+        \\          /\ waiting \in Seq({"read", "write"} \times Actors) /\ Len(waiting) <= 4
         \\Safety == ~(readers /= {} /\ writers /= {}) /\ Cardinality(writers) <= 1
         \\====
     ;

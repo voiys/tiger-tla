@@ -6,6 +6,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const aot = @import("aot.zig");
+const aot_handoff = @import("aot_handoff.zig");
 const auto_symmetry = @import("auto_symmetry.zig");
 const general_bfs = @import("general_bfs.zig");
 const pipe_base = @import("pipeline_base.zig");
@@ -21,13 +22,8 @@ const pipe_init_prune = @import("pipeline_init_prune.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
-const allow_jit = pipe_base.allow_jit;
-const is_wasm_or_freestanding = pipe_base.is_wasm_or_freestanding;
 const Outcome = pipe_base.Outcome;
 const OomError = pipe_base.OomError;
-const JitStep = pipe_base.JitStep;
-const failure = pipe_base.failure;
-const assumption_failure = pipe_base.assumption_failure;
 const Run = pipe_lowered.Run;
 const Lowered = pipe_lowered.Lowered;
 const prepare_lowered = pipe_lowered.prepare_lowered;
@@ -61,68 +57,153 @@ pub fn search_with_wasm_jit(run: Run, wasm_jit: ?*pipe_base.WasmJitCache) OomErr
     }
 }
 
-/// `--tier bitpack`: the native JIT tier alone; every decline is a loud runtime error.
+/// `--tier bitpack`: static-first, then bounded live-obs flying start; every decline errors.
 fn search_forced_jit(run: Run) OomError!types.CheckResult {
     assert(run.opts.tier_mode == .force_bitpack);
     assert(run.env.frozen);
     var cur = run;
-    switch (try jit_step(&cur)) {
-        .done => |r| {
-            var res = r;
-            if (run.opts.por) res.por_fallback_reason = "bitpack tier forced";
-            return res;
-        },
-        .declined => |why| return try failure(
-            run.gpa,
-            .runtime_error,
-            "The bitpack tier declined this model ({s}) (--tier bitpack); " ++
-                "use --tier auto or general.",
-            .{why},
-        ),
-    }
-}
-
-/// The native JIT on the safety-only `--tier auto` subset: a verdict, or the decline reason
-/// (the caller then falls back to the general tier). Verifies ASSUME once, first.
-fn jit_step(run: *Run) OomError!JitStep {
-    assert(run.env.frozen);
-    assert(run.opts.workers >= 1);
-    if (comptime !allow_jit) return .{ .declined = "the native JIT is not in this build" };
-    if (run.stage2_out != null) return .{ .declined = "stage2 cache needs the default engine" };
-    if (run.env.live_props.items.len > 0) {
-        return .{ .declined = "temporal properties need the default engine" };
-    }
-    if (run.opts.record_graph) {
-        return .{ .declined = "state-graph recording needs the default engine" };
-    }
-    if (run.opts.max_states > 0 or run.opts.cancel_flag != null) {
-        return .{ .declined = "-maxStates/cancellation need the default engine" };
-    }
-    if (!run.assumptions_verified) {
-        if (try assumption_failure(run.gpa, run.env)) |af| return .{ .done = af };
-        run.assumptions_verified = true;
+    if (comptime !pipe_base.allow_jit) {
+        return try bitpack_err(run.gpa, "the native JIT is not in this build");
     }
     var jit_opts = run.opts;
     jit_opts.tier_mode = .auto;
     jit_opts.por = false;
-    switch (try aot.try_run_jit(run.gpa, run.env, jit_opts)) {
+    if (try jit_caller_decline(&cur, jit_opts)) |why| return try bitpack_err(run.gpa, why);
+    if (!cur.assumptions_verified) {
+        if (try pipe_base.assumption_failure(cur.gpa, cur.env)) |af| return af;
+        cur.assumptions_verified = true;
+    }
+    switch (try aot_handoff.try_run_static(cur.gpa, cur.env, jit_opts, false)) {
         .checked => |r| {
             var res = r;
             res.used_jit = true;
-            return .{ .done = res };
+            if (run.opts.por) res.por_fallback_reason = "bitpack tier forced";
+            return res;
         },
-        .declined => |why| return .{ .declined = why },
+        .declined => |why| return try bitpack_err(run.gpa, why),
+        .needs_obs => |plan| return try forced_jit_with_obs(&cur, jit_opts, plan),
+        .skip_to_general => unreachable,
     }
 }
 
-fn wasm_jit_step(run: *Run, wj: *pipe_base.WasmJitCache) OomError!JitStep {
+fn bitpack_err(gpa: Allocator, why: []const u8) OomError!types.CheckResult {
+    return pipe_base.failure(
+        gpa,
+        .runtime_error,
+        "The bitpack tier declined this model ({s}) (--tier bitpack); " ++
+            "use --tier auto or general.",
+        .{why},
+    );
+}
+
+fn forced_jit_with_obs(
+    run: *Run,
+    jit_opts: types.CheckOptions,
+    plan: aot_handoff.StaticDomPlan,
+) OomError!types.CheckResult {
+    var hctx: aot_handoff.HandoffCtx = .{ .gpa = run.gpa, .env = run.env, .opts = jit_opts };
+    var obs = try aot_handoff.LiveObs.init(run.gpa, run.env, plan, .{
+        .promote_ctx = &hctx,
+        .promote_fn = aot_handoff.promote_callback,
+    });
+    defer obs.deinit();
+    var res = try general_bfs.run_general_bfs_with_obs(
+        run.gpa,
+        run.env,
+        jit_opts,
+        null,
+        null,
+        &obs,
+    );
+    if (res.used_jit) {
+        if (run.opts.por) res.por_fallback_reason = "bitpack tier forced";
+        return res;
+    }
+    res.deinit(run.gpa);
+    const why = obs.promoted_declined orelse
+        "model finished before live-obs promotion or handoff declined";
+    return try bitpack_err(run.gpa, why);
+}
+
+fn jit_caller_decline(run: *const Run, jit_opts: types.CheckOptions) OomError!?[]const u8 {
+    if (!run.allow_jit_run) return null;
+    if (run.stage2_out != null) return "stage2 cache needs the default engine";
+    if (run.env.live_props.items.len > 0) return "temporal properties need the default engine";
+    if (run.opts.record_graph) return "state-graph recording needs the default engine";
+    if (run.opts.max_states > 0 or run.opts.cancel_flag != null) {
+        return "-maxStates/cancellation need the default engine";
+    }
+    return aot.jit_pre_decline(run.env, jit_opts);
+}
+
+fn search_auto_native(run: *Run) OomError!types.CheckResult {
+    assert(run.env.frozen);
+    var jit_opts = run.opts;
+    jit_opts.tier_mode = .auto;
+    jit_opts.por = false;
+    if (!run.allow_jit_run) return general(run.*);
+    if (try jit_caller_decline(run, jit_opts)) |why| {
+        var res = try general(run.*);
+        res.jit_decline_reason = why;
+        return res;
+    }
+    if (!run.assumptions_verified) {
+        if (try pipe_base.assumption_failure(run.gpa, run.env)) |af| return af;
+        run.assumptions_verified = true;
+    }
+    switch (try aot_handoff.try_run_static(run.gpa, run.env, jit_opts, true)) {
+        .checked => |r| {
+            var res = r;
+            res.used_jit = true;
+            return res;
+        },
+        .skip_to_general => return general(run.*),
+        .declined => |why| {
+            var res = try general(run.*);
+            res.jit_decline_reason = why;
+            return res;
+        },
+        .needs_obs => |plan| return try auto_run_with_obs(run, jit_opts, plan),
+    }
+}
+
+fn auto_run_with_obs(
+    run: *Run,
+    jit_opts: types.CheckOptions,
+    plan: aot_handoff.StaticDomPlan,
+) OomError!types.CheckResult {
+    if (run.skip_live_obs) {
+        var pm = plan;
+        pm.deinit(run.gpa);
+        return general(run.*);
+    }
+    var hctx: aot_handoff.HandoffCtx = .{ .gpa = run.gpa, .env = run.env, .opts = jit_opts };
+    var obs = try aot_handoff.LiveObs.init(run.gpa, run.env, plan, .{
+        .promote_ctx = &hctx,
+        .promote_fn = aot_handoff.promote_callback,
+    });
+    defer obs.deinit();
+    var res = try general_with_obs(run.*, &obs);
+    if (obs.promoted_declined) |why| {
+        res.deinit(run.gpa);
+        var retry = run.*;
+        retry.skip_live_obs = true;
+        retry.allow_jit_run = false;
+        var r2 = try general(retry);
+        r2.jit_decline_reason = why;
+        return r2;
+    }
+    return res;
+}
+
+fn wasm_jit_step(run: *Run, wj: *pipe_base.WasmJitCache) OomError!pipe_base.JitStep {
     assert(run.env.frozen);
     assert(wj.attached);
     assert(!wj.declined);
     assert(wj.jp != null);
     assert(wj.prog != null);
     if (!run.assumptions_verified) {
-        if (try assumption_failure(run.gpa, run.env)) |af| return .{ .done = af };
+        if (try pipe_base.assumption_failure(run.gpa, run.env)) |af| return .{ .done = af };
         run.assumptions_verified = true;
     }
     var jit_opts = run.opts;
@@ -153,7 +234,7 @@ fn search_auto_wasm(run: Run, wasm_jit: ?*pipe_base.WasmJitCache) OomError!types
     if (run.opts.por) return search_auto_por(run);
     var cur = run;
     var jit_decline: ?[]const u8 = null;
-    if (comptime is_wasm_or_freestanding) {
+    if (comptime pipe_base.is_wasm_or_freestanding) {
         if (wasm_jit) |wj| {
             if (wj.attached and !wj.declined and wj.jp != null and wj.prog != null and
                 wj.compiled_for_deadlock == cur.opts.check_deadlock and
@@ -168,12 +249,7 @@ fn search_auto_wasm(run: Run, wasm_jit: ?*pipe_base.WasmJitCache) OomError!types
             }
         }
     }
-    if (comptime allow_jit) {
-        switch (try jit_step(&cur)) {
-            .done => |r| return r,
-            .declined => |why| jit_decline = why,
-        }
-    }
+    if (comptime pipe_base.allow_jit) return search_auto_native(&cur);
     var res = try general(cur);
     res.jit_decline_reason = jit_decline;
     return res;
@@ -189,21 +265,32 @@ fn search_auto_por(run: Run) OomError!types.CheckResult {
     if (eligible) return general(run);
     var fallback_run = run;
     fallback_run.opts.por = false;
-    var jit_why: ?[]const u8 = null;
-    if (comptime allow_jit) {
-        switch (try jit_step(&fallback_run)) {
-            .done => |r| {
-                var res = r;
-                res.por_fallback_reason = reason;
-                return res;
-            },
-            .declined => |why| jit_why = why,
-        }
-    }
-    var res = try general(fallback_run);
+    var res = if (comptime pipe_base.allow_jit)
+        try search_auto_native(&fallback_run)
+    else
+        try general(fallback_run);
     res.por_fallback_reason = reason;
-    res.jit_decline_reason = jit_why;
     return res;
+}
+
+fn general_with_obs(run: Run, live_obs: *aot_handoff.LiveObs) OomError!types.CheckResult {
+    assert(run.env.frozen);
+    assert(run.env.live_props.items.len == 0);
+    assert(!run.opts.record_graph);
+    assert(run.stage2_out == null);
+    var r = try general_bfs.run_general_bfs_with_obs(
+        run.gpa,
+        run.env,
+        run.opts,
+        null,
+        null,
+        live_obs,
+    );
+    errdefer r.deinit(run.gpa);
+    if (live_obs.promoted_declined != null) return r;
+    try auto_symmetry.refine_invariant_eval_nested(run.gpa, run.env, &r);
+    var graph = types.CsrGraph.init_empty();
+    return finish_general_post(run, &graph, &.{}, r);
 }
 
 /// The general tier: pre-BFS temporal lowering, safety search (+ on-the-fly monitors &
@@ -390,6 +477,54 @@ fn general_live(
     try check_live(run, graph, rows, r);
 }
 
+fn compare_jit_step(
+    run: *Run,
+    jit_opts: types.CheckOptions,
+    obs: ?*const aot_handoff.LiveObs,
+) OomError!pipe_base.JitStep {
+    if (comptime !pipe_base.allow_jit) {
+        return .{ .declined = "the native JIT is not in this build" };
+    }
+    if (try jit_caller_decline(run, jit_opts)) |why| return .{ .declined = why };
+    if (obs) |o| {
+        if (o.disabled) return .{ .declined = "live observation disabled during general search" };
+    }
+    if (!run.assumptions_verified) {
+        if (try pipe_base.assumption_failure(run.gpa, run.env)) |af| return .{ .done = af };
+        run.assumptions_verified = true;
+    }
+    const outcome: aot.Outcome = if (obs) |o|
+        try aot_handoff.try_run_jit_with_obs(run.gpa, run.env, jit_opts, o)
+    else switch (try aot_handoff.try_run_static(run.gpa, run.env, jit_opts, false)) {
+        .checked => |r| .{ .checked = r },
+        .declined => |why| .{ .declined = why },
+        .needs_obs => |pl| blk: {
+            var pm = pl;
+            pm.deinit(run.gpa);
+            break :blk .{ .declined = "the spec does not lower to the bit-packed transition IR" };
+        },
+        .skip_to_general => unreachable,
+    };
+    switch (outcome) {
+        .checked => |p| {
+            var res = p;
+            res.used_jit = true;
+            return .{ .done = res };
+        },
+        .declined => |why| return .{ .declined = why },
+    }
+}
+
+fn prepare_compare_obs(
+    run: *const Run,
+    gen_run: *const Run,
+    packed_opts: types.CheckOptions,
+) OomError!?aot_handoff.LiveObs {
+    if (comptime !pipe_base.allow_jit) return null;
+    if ((try jit_caller_decline(gen_run, packed_opts)) != null) return null;
+    return try aot_handoff.prepare_compare_obs(run.gpa, run.env, packed_opts);
+}
+
 /// Runs both tiers and requires identical safety results before checking liveness.
 fn compare(run: Run) OomError!Outcome {
     assert(run.opts.tier_mode == .compare_tiers);
@@ -401,13 +536,37 @@ fn compare(run: Run) OomError!Outcome {
     var gen_run = run;
     gen_run.opts.por = false;
     gen_run.opts.skip_teardown = false;
-    var r = try general_search(gen_run, &graph, &rows);
+    var packed_opts = run.opts;
+    packed_opts.record_graph = false;
+    packed_opts.skip_teardown = false;
+    packed_opts.tier_mode = .auto;
+    packed_opts.por = false;
+    var cmp_obs = try prepare_compare_obs(&run, &gen_run, packed_opts);
+    defer if (cmp_obs) |*o| o.deinit();
+    var r = if (cmp_obs) |*o|
+        try general_bfs.run_general_bfs_with_obs(
+            gen_run.gpa,
+            gen_run.env,
+            gen_run.opts,
+            if (gen_run.opts.record_graph) &graph else null,
+            if (gen_run.opts.record_graph) &rows else null,
+            o,
+        )
+    else
+        try general_search(gen_run, &graph, &rows);
     errdefer r.deinit(run.gpa);
     var packed_run = run;
     packed_run.opts.record_graph = false;
     packed_run.opts.skip_teardown = false;
     packed_run.assumptions_verified = run.env.assumptions_checked;
-    switch (try jit_step(&packed_run)) {
+    const jit_res = if (cmp_obs) |*o|
+        if (o.disabled)
+            pipe_base.JitStep{ .declined = "live observation disabled during general search" }
+        else
+            try compare_jit_step(&packed_run, packed_opts, o)
+    else
+        try compare_jit_step(&packed_run, packed_opts, null);
+    switch (jit_res) {
         .declined => {},
         .done => |p| {
             var packed_result = p;

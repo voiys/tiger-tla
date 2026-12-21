@@ -429,6 +429,9 @@ pub fn store_state(
     if (parent == no_parent) self.init_distinct += 1;
     if (self.perms.items.len > 0) self.state_perm.appendAssumeCapacity(key.best_perm);
     self.depth = @max(self.depth, lvl);
+    if (self.live_obs) |obs| {
+        if (!try obs.observe_and_store(self.env, r, id)) self.live_obs = null;
+    }
     assert(self.count() == id + 1);
     return id;
 }
@@ -516,6 +519,7 @@ pub fn reset_for_retry(self: *Checker) BfsError!void {
     } else {
         fresh.packed_disabled = true;
     }
+    if (self.live_obs) |obs| obs.disable();
     self.deinit();
     self.* = fresh;
     if (self.env.drivers.items.len == 0) self.env.reset_scratch();

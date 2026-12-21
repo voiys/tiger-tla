@@ -27,6 +27,7 @@ pub fn static_ast_eligible(ctx: ExtCtx, diag: *LowerDiag) Err!bool {
     assert(env.actions.items.len > 0);
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(ctx.gpa);
+    if (!try static_ast_check_list(ctx, env.init_preds.items, false, &seen, diag)) return false;
     if (!try static_ast_check_list(ctx, env.actions.items, false, &seen, diag)) return false;
     if (!try static_ast_check_list(ctx, env.invariants.items, false, &seen, diag)) return false;
     if (!try static_ast_check_list(ctx, env.constraints.items, false, &seen, diag)) return false;
@@ -70,7 +71,10 @@ fn static_ast_check_list(
     var steps: u32 = 0;
     while (work.pop()) |cur| {
         steps += 1;
-        if (steps > 8192) break;
+        if (steps > 8192) {
+            diag.reason = "static AST eligibility check exceeded 8192-node limit";
+            return false;
+        }
         const n = ctx.expr(cur);
         switch (n) {
             .op => |o| {
@@ -694,4 +698,35 @@ fn init_check_apply_unexpanded(
         },
         else => false,
     };
+}
+
+test "gpu_lower_static: exceeding 8192-node AST check limit fails closed" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var buf: std.Io.Writer.Allocating = .init(gpa);
+    defer buf.deinit();
+    try buf.writer.writeAll(
+        \\---- MODULE BigAstCheck ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next ==
+        \\
+    );
+    for (0..2800) |i| {
+        if (i == 0) {
+            try buf.writer.writeAll("  \\/ (x' = 0 /\\ x = 0)\n");
+        } else {
+            try buf.writer.print("  \\/ (x' = {d} /\\ x = 0)\n", .{i % 2});
+        }
+    }
+    try buf.writer.writeAll("====\n");
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, buf.written(), "INIT Init\nNEXT Next\n");
+    defer loaded.deinit(gpa);
+    var diag: LowerDiag = .{};
+    const ctx: ExtCtx = .{ .gpa = gpa, .env = &loaded.env, .store = loaded.env.store };
+    try testing.expect(!try static_ast_eligible(ctx, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.reason, "8192") != null);
 }

@@ -5,9 +5,13 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const aot = @import("aot.zig");
+const aot_handoff = @import("aot_handoff.zig");
+const general_bfs = @import("general_bfs.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const gpu_jit_a64 = @import("gpu_jit_a64.zig");
 const gpu_jit_x64 = @import("gpu_jit_x64.zig");
+const gpu_lower = @import("gpu_lower.zig");
+const live_dom_obs = @import("live_dom_obs.zig");
 const pipeline = @import("pipeline.zig");
 const test_support = @import("test_support.zig");
 const types = @import("types.zig");
@@ -224,7 +228,7 @@ test "jit: ReadersWriters sequence and exact witness count parity vs general BFS
         \\Next == (\E a \in Actors : TryRead(a)) \/ (\E a \in Actors : TryWrite(a))
         \\        \/ ReadOrWrite \/ Stop
         \\TypeOK == readers \subseteq Actors /\ writers \subseteq Actors
-        \\          /\ waiting \in Seq({"read", "write"} \times Actors)
+        \\          /\ waiting \in Seq({"read", "write"} \times Actors) /\ Len(waiting) <= 4
         \\Safety == ~(readers /= {} /\ writers /= {}) /\ Cardinality(writers) <= 1
         \\====
     ;
@@ -240,6 +244,19 @@ test "jit: ReadersWriters sequence and exact witness count parity vs general BFS
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Safety\n",
         4,
     );
+    // Unbounded waiting sequence runs cleanly through native flying start auto-tier.
+    const gpa = testing.allocator;
+    const needle = " /\\ Len(waiting) <= 4";
+    const pos = std.mem.indexOf(u8, rw_tla, needle).?;
+    const rw_unbounded = try std.mem.concat(
+        gpa,
+        u8,
+        &.{ rw_tla[0..pos], rw_tla[pos + needle.len ..] },
+    );
+    defer gpa.free(rw_unbounded);
+    const rw_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Safety\n";
+    var rw_auto = try expect_auto_matches_general(rw_unbounded, rw_cfg, .ok, null);
+    defer rw_auto.deinit(gpa);
 
     // Implied disjunction witness parity + dynamic SubSeq/cat + sentinel-safe rec.field + f[a,b].
     const ext_tla =
@@ -421,4 +438,372 @@ test "gpu_jit_x64: StateConstraint filtering parity" {
     ;
     const cfg = "INIT Init\nNEXT Next\nCONSTRAINT Cons\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     try check_parity(tla, cfg, .ok);
+}
+
+fn run_handoff_test(
+    tla: []const u8,
+    cfg: []const u8,
+    upgrade_at: u64,
+    opts: types.CheckOptions,
+) !struct { res: types.CheckResult, declined: ?[]const u8 } {
+    const gpa = testing.allocator;
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, testing.io, tla, cfg);
+    defer loaded.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    const out = try gpu_lower.try_lower_extended_mode(gpa, &loaded.env, opts, &diag, .{
+        .allow_prerun = false,
+        .want_plan = true,
+    });
+    const plan = switch (out) {
+        .needs_obs => |p| p.?,
+        .ok => return error.TestUnexpectedResult,
+    };
+    var hctx: aot_handoff.HandoffCtx = .{ .gpa = gpa, .env = &loaded.env, .opts = opts };
+    var obs = try live_dom_obs.LiveObs.init(gpa, &loaded.env, plan, .{
+        .upgrade_at_steps = upgrade_at,
+        .promote_ctx = &hctx,
+        .promote_fn = aot_handoff.promote_callback,
+    });
+    defer obs.deinit();
+    const res = try general_bfs.run_general_bfs_with_obs(gpa, &loaded.env, opts, null, null, &obs);
+    return .{ .res = res, .declined = obs.promoted_declined };
+}
+
+fn expect_auto_matches_general(
+    tla: []const u8,
+    cfg: []const u8,
+    want_status: types.CheckStatus,
+    want_jit: ?bool,
+) !types.CheckResult {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const gen_opts: types.CheckOptions = .{ .tier_mode = .force_general };
+    var ref = pipeline.check_buffers(gpa, io, tla, cfg, gen_opts);
+    defer ref.deinit(gpa);
+    var auto_r = pipeline.check_buffers(gpa, io, tla, cfg, .{});
+    errdefer auto_r.deinit(gpa);
+    try testing.expectEqual(want_status, ref.status);
+    try testing.expectEqual(ref.status, auto_r.status);
+    try testing.expectEqual(ref.distinct, auto_r.distinct);
+    try testing.expectEqual(ref.generated, auto_r.generated);
+    try testing.expectEqual(ref.depth, auto_r.depth);
+    if (want_status == .invariant) {
+        try testing.expectEqualStrings(ref.violated_name.?, auto_r.violated_name.?);
+    }
+    if (want_jit) |wj| try testing.expectEqual(wj, auto_r.used_jit);
+    return auto_r;
+}
+
+test "flying start: tiny static uses JIT; tiny inferred stays general; medium promotes" {
+    if (comptime !(gpu_jit_a64.supported or gpu_jit_x64.supported)) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Tiny static pure spec runs directly on JIT in auto tier.
+    const tiny_static =
+        \\---- MODULE TinyStatic ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 8
+        \\TypeOK == x \in 0..7
+        \\====
+    ;
+    const ts_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    var r_ts = pipeline.check_buffers(gpa, io, tiny_static, ts_cfg, .{});
+    defer r_ts.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r_ts.status);
+    try testing.expect(r_ts.used_jit);
+    try testing.expectEqual(@as(u64, 8), r_ts.distinct);
+
+    // Tiny inferred spec finishes in general without prerun or JIT compile.
+    const tiny_inf =
+        \\---- MODULE TinyInf ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x < 10 /\ x' = x + 1
+        \\====
+    ;
+    const cfg_ti = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    var r_ti = pipeline.check_buffers(gpa, io, tiny_inf, cfg_ti, .{});
+    defer r_ti.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r_ti.status);
+    try testing.expect(!r_ti.used_jit);
+    try testing.expectEqual(@as(u64, 11), r_ti.distinct);
+
+    // Medium inferred spec promotes at exact BFS level boundary with full parity.
+    const med_tla =
+        \\---- MODULE MedInf ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b, c
+        \\Init == a = 0 /\ b = 0 /\ c = 0
+        \\Next ==
+        \\  \/ (a < 15 /\ a' = a + 1 /\ UNCHANGED <<b, c>>)
+        \\  \/ (b < 15 /\ b' = b + 1 /\ UNCHANGED <<a, c>>)
+        \\  \/ (c < 15 /\ c' = c + 1 /\ UNCHANGED <<a, b>>)
+        \\====
+    ;
+    const med_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    var auto_r = try expect_auto_matches_general(med_tla, med_cfg, .ok, true);
+    defer auto_r.deinit(gpa);
+    try testing.expect(auto_r.used_bitpack);
+
+    var forced = try run_handoff_test(med_tla, med_cfg, 10, .{ .check_deadlock = false });
+    defer forced.res.deinit(gpa);
+    try testing.expect(forced.declined == null);
+    try testing.expect(forced.res.used_jit);
+    try testing.expectEqual(auto_r.distinct, forced.res.distinct);
+    try testing.expectEqual(auto_r.generated, forced.res.generated);
+    try testing.expectEqual(auto_r.depth, forced.res.depth);
+    try testing.expectEqual(auto_r.outdegree.max, forced.res.outdegree.max);
+    try testing.expectEqual(auto_r.outdegree.min, forced.res.outdegree.min);
+}
+
+test "flying start: speculative overflow bails without loop and shallow inv fails pre-promote" {
+    if (comptime !(gpu_jit_a64.supported or gpu_jit_x64.supported)) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    // Spec stays within `x \in 0..1` while `a` expands past promotion, then jumps to `x = 100`
+    // (past `int_headroom = 16`), causing JIT `status_bail` -> clean retry in general.
+    const bail_tla =
+        \\---- MODULE SpecBail ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b, x
+        \\Init == a = 0 /\ b = 0 /\ x = 0
+        \\Next ==
+        \\  \/ (a < 14 /\ a' = a + 1 /\ UNCHANGED <<b, x>>)
+        \\  \/ (b < 14 /\ b' = b + 1 /\ UNCHANGED <<a, x>>)
+        \\  \/ (a = 14 /\ b = 14 /\ x = 0 /\ x' = 100 /\ UNCHANGED <<a, b>>)
+        \\Inv == x < 50
+        \\====
+    ;
+    const bail_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var auto_b = try expect_auto_matches_general(bail_tla, bail_cfg, .invariant, false);
+    defer auto_b.deinit(gpa);
+
+    // Direct handoff proof that `status_bail` actually fired and declined cleanly.
+    var bh = try run_handoff_test(bail_tla, bail_cfg, 10, .{ .check_deadlock = false });
+    defer bh.res.deinit(gpa);
+    try testing.expect(bh.declined != null);
+
+    // Shallow invariant violation caught in general_bfs before promotion.
+    const shallow_tla =
+        \\---- MODULE ShallowInv ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b
+        \\Init == a = 0 /\ b = 0
+        \\Next ==
+        \\  \/ (a < 20 /\ a' = a + 1 /\ UNCHANGED b)
+        \\  \/ (b < 20 /\ b' = b + 1 /\ UNCHANGED a)
+        \\Inv == a < 2
+        \\====
+    ;
+    const shallow_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var auto_s = try expect_auto_matches_general(shallow_tla, shallow_cfg, .invariant, false);
+    defer auto_s.deinit(gpa);
+}
+
+test "flying start: SYMMETRY+CONSTRAINT handoff parity, collision bail, SYMMETRY+VIEW decline" {
+    if (comptime !(gpu_jit_a64.supported or gpu_jit_x64.supported)) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const sc_tla =
+        \\---- MODULE SymConsHandoff ----
+        \\EXTENDS Naturals, TLC
+        \\CONSTANT N
+        \\VARIABLES who, a, b
+        \\Sym == Permutations(N)
+        \\Init == who \in N /\ a = 0 /\ b = 0
+        \\Next ==
+        \\  \/ (who' = who /\ a' = a + 1 /\ UNCHANGED b)
+        \\  \/ (who' = who /\ b' = b + 1 /\ UNCHANGED a)
+        \\  \/ (\E n \in N : who' = n /\ UNCHANGED <<a, b>>)
+        \\Cons == a <= 12 /\ b <= 12
+        \\====
+    ;
+    const sc_cfg = "CONSTANT N = {n1, n2, n3}\nINIT Init\nNEXT Next\nCONSTRAINT Cons\n" ++
+        "SYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+    var ref = pipeline.check_buffers(gpa, io, sc_tla, sc_cfg, .{ .tier_mode = .force_general });
+    defer ref.deinit(gpa);
+    var ho = try run_handoff_test(sc_tla, sc_cfg, 10, .{ .check_deadlock = false });
+    defer ho.res.deinit(gpa);
+    try testing.expect(ho.declined == null);
+    try testing.expect(ho.res.used_jit);
+    try testing.expectEqual(ref.status, ho.res.status);
+    try testing.expectEqual(ref.distinct, ho.res.distinct);
+    try testing.expectEqual(ref.generated, ho.res.generated);
+    try testing.expectEqual(ref.depth, ho.res.depth);
+
+    // SYMMETRY + VIEW must decline upfront without arming live_obs (orbit collision tested
+    // directly in `aot_handoff.zig`).
+    const sv_tla =
+        \\---- MODULE SymViewDecline ----
+        \\EXTENDS TLC
+        \\CONSTANT N
+        \\VARIABLE x
+        \\Sym == Permutations(N)
+        \\V == x
+        \\Init == x \in N
+        \\Next == \E n \in N : x' = n
+        \\====
+    ;
+    var sv_env: gpu_ir.LoadedEnv = undefined;
+    try sv_env.load_buffers(
+        gpa,
+        io,
+        sv_tla,
+        "CONSTANT N = {n1, n2}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\n",
+    );
+    defer sv_env.deinit(gpa);
+    const sv_out = try aot_handoff.try_run_static(gpa, &sv_env.env, .{}, true);
+    try testing.expect(sv_out == .declined);
+    try testing.expect(std.mem.indexOf(u8, sv_out.declined, "SYMMETRY + VIEW") != null);
+}
+
+test "flying start audit: Repro1 packed restart on last state of level" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const repro1_tla =
+        \\---- MODULE Repro1 ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b, x, ok
+        \\TypeOK == x \in {[f |-> 0, h |-> 0], [g |-> 1, h |-> 0]}
+        \\Init == a = 0 /\ b = 0 /\ x = [f |-> 0, h |-> 0] /\ ok = 0
+        \\Next ==
+        \\  \/ (a = 0 /\ a' = 1 /\ b' \in 0..300 /\ x' = x /\ ok' = 0)
+        \\  \/ (a = 1 /\ b < 300 /\ (\E k \in 0..500 : k = b + 200 /\ k * 2 > 0)
+        \\      /\ a' = 1 /\ b' = b /\ x' = x /\ ok' = 0)
+        \\  \/ (a = 1 /\ b = 300 /\ a' = 2 /\ b' = 0 /\ x' = x /\ ok' = 0)
+        \\  \/ (a = 1 /\ b = 300 /\ a' = 1 /\ b' = 300 /\ x' = [g |-> 1, h |-> 0] /\ ok' = 0)
+        \\  \/ (a = 2 /\ a' = 2 /\ b' = 0 /\ x' = x /\ ok' = 1)
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    var ref = pipeline.check_buffers(gpa, io, repro1_tla, cfg, .{ .tier_mode = .force_general });
+    defer ref.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ref.status);
+    try testing.expectEqual(@as(u64, 610), ref.generated);
+    try testing.expectEqual(@as(u64, 307), ref.distinct);
+    try testing.expectEqual(@as(u32, 5), ref.depth);
+    var auto_r = pipeline.check_buffers(gpa, io, repro1_tla, cfg, .{ .tier_mode = .auto });
+    defer auto_r.deinit(gpa);
+    try testing.expectEqual(ref.status, auto_r.status);
+    try testing.expectEqual(ref.generated, auto_r.generated);
+    try testing.expectEqual(ref.distinct, auto_r.distinct);
+    try testing.expectEqual(ref.depth, auto_r.depth);
+    // Record shape changes ([f, h] -> [g, h]) on the last state of the level, so bitpack
+    // must decline loudly after unpacked restart instead of promoting a broken snapshot.
+    var bp_r = pipeline.check_buffers(gpa, io, repro1_tla, cfg, .{ .tier_mode = .force_bitpack });
+    defer bp_r.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.runtime_error, bp_r.status);
+    try testing.expect(std.mem.indexOf(u8, bp_r.message.?, "declined") != null);
+}
+
+test "flying start audit: Repro2, 65-field promote_obs_ids, and Repro4 Init PrintT" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Repro2: --tier compare with disabled cmp_obs must not panic or read stale scratch IDs.
+    const r2_tla =
+        \\---- MODULE Repro2 ----
+        \\EXTENDS Naturals
+        \\CONSTANT NULL
+        \\VARIABLE v
+        \\Init == v = [a |-> 0, b |-> 1000000]
+        \\Next == v = [a |-> 0, b |-> 1000000] /\ v' = [a |-> TRUE, b |-> NULL]
+        \\====
+    ;
+    const r2_cfg = "CONSTANT NULL = NULL\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    var r2_ref = pipeline.check_buffers(
+        gpa,
+        io,
+        r2_tla,
+        r2_cfg,
+        .{ .tier_mode = .force_general },
+    );
+    defer r2_ref.deinit(gpa);
+    var r2 = pipeline.check_buffers(gpa, io, r2_tla, r2_cfg, .{ .tier_mode = .compare_tiers });
+    defer r2.deinit(gpa);
+    try testing.expectEqual(r2_ref.status, r2.status);
+    try testing.expectEqual(types.CheckStatus.runtime_error, r2.status);
+    try testing.expectEqual(@as(u64, 2), r2.distinct);
+    // Non-erroring variant: disabled cmp_obs skips JIT cleanly and reports .ok.
+    const r2_ok_tla =
+        \\---- MODULE Repro2Ok ----
+        \\EXTENDS Naturals
+        \\CONSTANT NULL
+        \\VARIABLES step, v
+        \\Init == step = 0 /\ v = [a |-> 0, b |-> 1000000]
+        \\Next == step = 0 /\ step' = 1 /\ v' = [a |-> TRUE, b |-> NULL]
+        \\====
+    ;
+    var r2_ok = pipeline.check_buffers(
+        gpa,
+        io,
+        r2_ok_tla,
+        r2_cfg,
+        .{ .tier_mode = .compare_tiers },
+    );
+    defer r2_ok.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r2_ok.status);
+    try testing.expectEqual(@as(u64, 2), r2_ok.distinct);
+
+    // Repro2-65field: field f64 past 64 slots must still be promoted by promote_obs_ids.
+    var b65: std.Io.Writer.Allocating = .init(gpa);
+    defer b65.deinit();
+    try b65.writer.writeAll(
+        "---- MODULE Repro2F65 ----\nEXTENDS Naturals\nCONSTANT NULL\nVARIABLES step, r\n" ++
+            "Init == step = 0 /\\ r = [",
+    );
+    for (0..64) |i| try b65.writer.print("f{d:0>2} |-> 0, ", .{i});
+    try b65.writer.writeAll(
+        "f64 |-> 1000000]\n" ++
+            "Next == (step = 0 /\\ step' = 1 /\\ r' = [r EXCEPT !.f64 = NULL])\n" ++
+            "     \\/ (step = 1 /\\ step' = 2 /\\ r' = [r EXCEPT !.f64 = 1000001])\n====\n",
+    );
+    inline for ([_]types.TierMode{ .auto, .compare_tiers }) |mode| {
+        var g65 = pipeline.check_buffers(gpa, io, b65.written(), r2_cfg, .{ .tier_mode = mode });
+        defer g65.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.ok, g65.status);
+        try testing.expectEqual(@as(u64, 3), g65.generated);
+        try testing.expectEqual(@as(u64, 3), g65.distinct);
+        try testing.expectEqual(@as(u32, 3), g65.depth);
+    }
+}
+
+test "flying start audit: Repro4 impure PrintT in Init declines static and runs once" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const r4_tla =
+        \\---- MODULE Repro4 ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLE x
+        \\Init == PrintT("INIT_MARKER") /\ x = 0
+        \\Next == x < 2 /\ x' = x + 1
+        \\====
+    ;
+    const r4_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    var env4: gpu_ir.LoadedEnv = undefined;
+    try env4.load_buffers(gpa, io, r4_tla, r4_cfg);
+    defer env4.deinit(gpa);
+    env4.env.ctx.echo = false;
+    const opts4: types.CheckOptions = .{ .check_deadlock = false, .tier_mode = .auto };
+    const st4 = try aot_handoff.try_run_static(gpa, &env4.env, opts4, true);
+    try testing.expect(st4 == .declined);
+    try testing.expect(std.mem.indexOf(u8, st4.declined, "impure") != null);
+    var en_map = @import("pipeline_live_lower.zig").EnabledMap.empty;
+    defer en_map.deinit(gpa);
+    var out4 = try @import("pipeline_search.zig").search(.{
+        .gpa = gpa,
+        .io = io,
+        .env = &env4.env,
+        .enabled = &en_map,
+        .opts = opts4,
+    });
+    defer out4.result.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, out4.result.status);
+    try testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, env4.env.ctx.print_log.items, "INIT_MARKER"),
+    );
 }

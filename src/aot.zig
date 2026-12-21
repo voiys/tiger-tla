@@ -44,21 +44,16 @@ fn lower_checked_jit(
     const prev_echo = env.ctx.echo;
     env.ctx.echo = false;
     defer env.ctx.echo = prev_echo;
+    const use_jit_sym = env.symmetry != null and env.view == null;
     const no_lower = "the spec does not lower to the bit-packed transition IR";
-    var prog = gpu_ir.lower_env(gpa, env, opts, &diag) catch |err| switch (err) {
+    const low_res = if (use_jit_sym)
+        gpu_lower.try_lower_extended_with_sym(gpa, env, opts, &diag, &ext_sym)
+    else
+        gpu_ir.lower_env(gpa, env, opts, &diag);
+    var prog = low_res catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.GpuUnsupported => blk: {
-            if (env.symmetry == null or env.view != null) {
-                return .{ .declined = if (diag.reason.len > 0) diag.reason else no_lower };
-            }
-            diag = .{};
-            const low_sym = gpu_lower.try_lower_extended_with_sym;
-            break :blk low_sym(gpa, env, opts, &diag, &ext_sym) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.GpuUnsupported => {
-                    return .{ .declined = if (diag.reason.len > 0) diag.reason else no_lower };
-                },
-            };
+        error.GpuUnsupported => {
+            return .{ .declined = if (diag.reason.len > 0) diag.reason else no_lower };
         },
     };
     var keep = false;
@@ -180,7 +175,7 @@ pub fn try_run_jit(
     return try run_jit_program(gpa, env, &lib, &lw.prog, opts, &jp);
 }
 
-fn jit_budget_decline(env: *const eval.ModelEnv, prog: *const gpu_ir.GpuProgram) ?[]const u8 {
+pub fn jit_budget_decline(env: *const eval.ModelEnv, prog: *const gpu_ir.GpuProgram) ?[]const u8 {
     assert(env.frozen);
     assert(prog.vars.len > 0);
     const high_host = prog.host_regions.len > 0 and
@@ -192,7 +187,7 @@ fn jit_budget_decline(env: *const eval.ModelEnv, prog: *const gpu_ir.GpuProgram)
         return "JIT lowering budget exceeded (IR graph size)";
     return null;
 }
-fn jit_pre_decline(env: *const eval.ModelEnv, opts: types.CheckOptions) ?[]const u8 {
+pub fn jit_pre_decline(env: *const eval.ModelEnv, opts: types.CheckOptions) ?[]const u8 {
     assert(env.frozen);
     assert(opts.workers >= 1);
     if (opts.record_graph) return "state-graph recording needs the default engine";
@@ -310,7 +305,7 @@ pub const Library = struct {
 
 // ====================================================================== engine
 
-const Stats = struct {
+pub const Stats = struct {
     generated: u64 = 0,
     distinct: u64 = 0,
     init_generated: u64 = 0,
@@ -319,9 +314,9 @@ const Stats = struct {
     outdegree: types.OutdegreeStats = .{},
 };
 
-const RunEnd = union(enum) { ok, declined: []const u8 };
+pub const RunEnd = union(enum) { ok, declined: []const u8 };
 
-fn run_jit_program(
+pub fn run_jit_program(
     gpa: Allocator,
     env: *eval.ModelEnv,
     lib: *const Library,
@@ -581,7 +576,7 @@ pub const Engine = struct {
 
     /// Runs rounds over `front` until every state is expanded exactly once. A round ends early
     /// to grow the visited set or an output buffer; unexpanded states carry to the next round.
-    fn run_level(self: *Engine, front: []const u64) Error!RunEnd {
+    pub fn run_level(self: *Engine, front: []const u64) Error!RunEnd {
         assert(front.len % self.lanes == 0);
         assert(front.len > 0);
         var owned: ?[]u64 = null;

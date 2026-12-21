@@ -87,6 +87,7 @@ pub inline fn can_fast_serial_batch(self: *const Checker, level_end: u32) bool {
     assert(self.head <= level_end);
     assert(self.metadata_valid());
     return self.packed_active and !self.dense_active and !self.record and
+        self.live_obs == null and
         self.frontier != null and self.trace_log == null and
         self.opts.capture_graph_max == 0 and self.hooks == null and
         self.max_distinct_cap == 0 and self.opts.cancel_flag == null and

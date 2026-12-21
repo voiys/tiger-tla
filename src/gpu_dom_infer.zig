@@ -7,9 +7,8 @@
 //!    bounds are always marked speculative (never trusted without a configured invariant).
 //! 2. Static Init + Next set-union and literal collection (handles union-arm tuples such as
 //!    `{<<>>} \cup (N \times R)` and filtered compound bitsets such as DAG edges).
-//! 3. Bounded interpreter pre-run observation with headroom (exiting early without compiling on
-//!    tiny specs or early violations, and marking speculative variables so runtime bounds checks
-//!    bail cleanly on any overflow).
+//! 3. Live observation materialization (native: fed by `live_dom_obs.zig` without any prerun)
+//!    or bounded WASM-only pre-run observation (`comptime is_wasm_or_freestanding`).
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -32,24 +31,23 @@ const DomId = lower.DomId;
 const DomPool = lower.DomPool;
 const RecFieldDom = lower.RecFieldDom;
 const VarLayoutInfo = lower.VarLayoutInfo;
-const ObsShape = obs_mod.ObsShape;
+pub const ObsShape = obs_mod.ObsShape;
 const new_obs = obs_mod.new_obs;
 const observe_val = obs_mod.observe_val;
-const has_unresolved = scan.has_unresolved;
-const var_needs_seq_cap = scan.var_needs_seq_cap;
-const known_static_bits = scan.known_static_bits;
+pub const has_unresolved = scan.has_unresolved;
+pub const var_needs_seq_cap = scan.var_needs_seq_cap;
+pub const known_static_bits = scan.known_static_bits;
 const oom_or = scan.oom_or;
 
 pub const ExtraBounds = scan.ExtraBounds;
 pub const scan_extra_constraints = scan.scan_extra_constraints;
 
-const is_wasm_freestanding = builtin.target.cpu.arch == .wasm32 or
+pub const is_wasm_or_freestanding = builtin.target.cpu.arch.isWasm() or
     builtin.target.os.tag == .freestanding;
-const max_prerun_states: usize = 256;
-const max_prerun_settle: usize = 128;
-const max_prerun_steps: u64 = if (is_wasm_freestanding) 150_000 else 2_000_000;
-const prerun_probe_steps: u64 = if (is_wasm_freestanding) 50_000 else 1_000_000;
-const prerun_probe_min_states: usize = 4;
+
+pub const InferOutcome = enum { resolved, needs_obs };
+pub const ObsInput = struct { obs: []const *ObsShape, seq_lens: []const u16 };
+
 const int_headroom: i64 = 16;
 const seq_headroom: u16 = 6;
 const seq_min_cap: u16 = 12;
@@ -60,14 +58,33 @@ pub fn infer_missing_domains(
     vars: []VarLayoutInfo,
     check_deadlock: bool,
 ) Err!void {
+    const out = try infer_domains_mode(
+        ctx,
+        pool,
+        vars,
+        check_deadlock,
+        is_wasm_or_freestanding,
+        null,
+    );
+    if (out == .needs_obs) return error.Bail;
+}
+
+pub fn infer_domains_mode(
+    ctx: ExtCtx,
+    pool: *DomPool,
+    vars: []VarLayoutInfo,
+    check_deadlock: bool,
+    allow_prerun: bool,
+    obs_in: ?ObsInput,
+) Err!InferOutcome {
     assert(vars.len == ctx.env.var_count());
     assert(vars.len > 0);
     assert(vars.len <= 64);
-    if (!has_unresolved(pool, vars)) return;
+    if (!has_unresolved(pool, vars)) return .resolved;
 
     var extra: ExtraBounds = .{};
     try scan_extra_constraints(ctx, pool, vars, &extra);
-    if (!has_unresolved(pool, vars)) return;
+    if (!has_unresolved(pool, vars)) return .resolved;
 
     if (known_static_bits(pool, vars) >= 512) return error.Bail;
 
@@ -79,226 +96,250 @@ pub fn infer_missing_domains(
 
     try unions.infer_static_unions(ctx, pool, vars, init_rows.items);
     try scan.materialize_bounded_ints(ctx, pool, vars, init_rows.items);
-    if (!has_unresolved(pool, vars)) return;
+    if (!has_unresolved(pool, vars)) return .resolved;
 
     const known = known_static_bits(pool, vars);
     if (known >= 512) return error.Bail;
-    try infer_from_prerun(ctx, pool, vars, &extra, init_rows.items, known, check_deadlock);
-}
-
-// =========================================================================
-// Stage C: Bounded Pre-Run Observer with Headroom & Safety Early-Exit
-// =========================================================================
-
-const PrerunState = struct {
-    pool: *const DomPool,
-    vars: []const VarLayoutInfo,
-    obs: []*ObsShape,
-    seq_lens: []u16,
-    known_bits: u32,
-};
-
-fn observe_prerun_row(ctx: ExtCtx, ps: *PrerunState, row: []const Id) Err!bool {
-    assert(row.len == ps.vars.len);
-    assert(ps.obs.len == ps.vars.len);
-    var grew = false;
-    var extra_bits: u32 = 0;
-    for (ps.vars, 0..) |v, vi| {
-        if (v.dom == none) {
-            if (try observe_val(ctx, ps.obs[vi], row[vi])) grew = true;
-            const lb = obs_mod.obs_min_bits(ps.obs[vi]) orelse return error.Bail;
-            extra_bits +|= lb;
-        } else if (var_needs_seq_cap(ps.pool, v)) {
-            if (try obs_mod.observe_seq_len_into(ctx, ps.pool, v.dom, row[vi], &ps.seq_lens[vi])) {
-                grew = true;
-            }
-            if (ps.seq_lens[vi] > 0) {
-                const full = ps.pool.min_dom_bits(v.dom, ps.seq_lens[vi]);
-                const base = ps.pool.min_dom_bits(v.dom, 0);
-                extra_bits +|= full -| base;
-            }
+    if (obs_in) |oi| {
+        assert(oi.obs.len == nvars);
+        assert(oi.seq_lens.len == nvars);
+        const cloned = try obs_mod.clone_obs_slice(ctx.gpa, oi.obs);
+        try collect_static_except_literals(ctx, vars, cloned);
+        try materialize_obs_domains(ctx, pool, vars, &extra, cloned, oi.seq_lens);
+        return .resolved;
+    }
+    if (comptime is_wasm_or_freestanding) {
+        if (allow_prerun) {
+            try WasmPrerun.infer_from_prerun(
+                ctx,
+                pool,
+                vars,
+                &extra,
+                init_rows.items,
+                known,
+                check_deadlock,
+            );
+            return .resolved;
         }
     }
-    if (ps.known_bits +| extra_bits >= 512) return error.Bail;
-    return grew;
+    return .needs_obs;
 }
 
-fn state_fp(p: *value.ValuePool, row: []const Id) Err!u128 {
-    assert(row.len > 0);
-    var h = std.crypto.hash.Blake3.init(.{});
-    for (row) |v| {
-        const fp = p.value_fp(v) catch |err| return lower.map_eval_err(err);
-        var buf: [16]u8 = undefined;
-        std.mem.writeInt(u64, buf[0..8], fp.lo, .little);
-        std.mem.writeInt(u64, buf[8..16], fp.hi, .little);
-        h.update(&buf);
-    }
-    var out: [16]u8 = undefined;
-    h.final(&out);
-    assert(row.len <= 64);
-    return std.mem.readInt(u128, &out, .little);
-}
+// =========================================================================
+// Stage C (WASM-only): Bounded Pre-Run Observer with Headroom
+// =========================================================================
 
-fn check_prerun_state(env: *eval.ModelEnv, row: []const Id) Err!bool {
-    assert(row.len == env.var_count());
-    for (env.constraints.items) |c| {
-        const ok = env.eval_pred(c, row, null) catch |err| return lower.map_eval_err(err);
-        if (!ok) return false;
-    }
-    for (env.invariants.items) |inv| {
-        const ok = env.eval_pred(inv, row, null) catch |err| return lower.map_eval_err(err);
-        if (!ok) return error.Bail;
-    }
-    assert(row.len > 0);
-    return true;
-}
+const WasmPrerun = if (is_wasm_or_freestanding) struct {
+    const max_prerun_states: usize = 256;
+    const max_prerun_settle: usize = 128;
+    const max_prerun_steps: u64 = 150_000;
+    const prerun_probe_steps: u64 = 50_000;
+    const prerun_probe_min_states: usize = 4;
 
-fn infer_from_prerun(
-    ctx: ExtCtx,
-    pool: *DomPool,
-    vars: []VarLayoutInfo,
-    extra: *const ExtraBounds,
-    init_rows: []const Id,
-    known_bits: u32,
-    check_deadlock: bool,
-) Err!void {
-    assert(vars.len == ctx.env.var_count());
-    const env = ctx.env;
-    const nvars = vars.len;
-    assert(init_rows.len > 0);
-    assert(init_rows.len % nvars == 0);
-    const saved_budget = env.step_budget;
-    env.step_budget = max_prerun_steps;
-    defer env.step_budget = saved_budget;
-
-    const obs = try ctx.gpa.alloc(*ObsShape, nvars);
-    for (0..nvars) |i| obs[i] = try new_obs(ctx.gpa);
-    const seq_lens = try ctx.gpa.alloc(u16, nvars);
-    @memset(seq_lens, 0);
-    var ps: PrerunState = .{
-        .pool = pool,
-        .vars = vars,
-        .obs = obs,
-        .seq_lens = seq_lens,
-        .known_bits = known_bits,
+    const PrerunState = struct {
+        pool: *const DomPool,
+        vars: []const VarLayoutInfo,
+        obs: []*ObsShape,
+        seq_lens: []u16,
+        known_bits: u32,
     };
 
-    var queue: std.ArrayList(Id) = .empty;
-    defer queue.deinit(ctx.gpa);
-    var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
-    defer seen.deinit(ctx.gpa);
-
-    const n_init = init_rows.len / nvars;
-    for (0..n_init) |ri| {
-        const row = init_rows[ri * nvars ..][0..nvars];
-        if (!try check_prerun_state(env, row)) continue;
-        const fp = try state_fp(&env.pool, row);
-        const gop = try seen.getOrPut(ctx.gpa, fp);
-        if (!gop.found_existing) {
-            _ = try observe_prerun_row(ctx, &ps, row);
-            try queue.appendSlice(ctx.gpa, row);
-            if (seen.count() >= max_prerun_states) break;
-        }
-    }
-    if (seen.count() == 0) return error.Bail;
-
-    try run_prerun_bfs(ctx, &queue, &seen, &ps, nvars, check_deadlock);
-    try collect_static_except_literals(ctx, vars, obs);
-    try materialize_obs_domains(ctx, pool, vars, extra, obs, seq_lens);
-}
-
-fn prerun_probe_failed(env: *const eval.ModelEnv, seen_count: usize) bool {
-    assert(max_prerun_steps >= prerun_probe_steps);
-    const rem = env.step_budget orelse return false;
-    const spent = max_prerun_steps -| rem;
-    assert(spent <= max_prerun_steps);
-    return spent >= prerun_probe_steps and seen_count < prerun_probe_min_states;
-}
-
-fn run_prerun_bfs(
-    ctx: ExtCtx,
-    queue: *std.ArrayList(Id),
-    seen: *std.AutoHashMapUnmanaged(u128, void),
-    ps: *PrerunState,
-    nvars: usize,
-    check_deadlock: bool,
-) Err!void {
-    assert(nvars > 0);
-    assert(nvars <= 64);
-    const env = ctx.env;
-    var head: usize = 0;
-    var succs: std.ArrayList(Id) = .empty;
-    defer succs.deinit(env.gpa);
-    var acts: std.ArrayList(u32) = .empty;
-    defer acts.deinit(env.gpa);
-    var cur_copy: [64]Id = undefined;
-
-    while (head * nvars < queue.items.len and seen.count() < max_prerun_states) : (head += 1) {
-        if (prerun_probe_failed(env, seen.count())) return error.Bail;
-        @memcpy(cur_copy[0..nvars], queue.items[head * nvars ..][0..nvars]);
-        succs.clearRetainingCapacity();
-        acts.clearRetainingCapacity();
-        env.eval_next(cur_copy[0..nvars], &succs, &acts) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.EvalFailed => {
-                if (env.step_budget != null and env.step_budget.? == 0 and
-                    seen.count() >= max_prerun_settle)
-                {
-                    env.abort();
-                    break;
+    fn observe_prerun_row(ctx: ExtCtx, ps: *PrerunState, row: []const Id) Err!bool {
+        assert(row.len == ps.vars.len);
+        assert(ps.obs.len == ps.vars.len);
+        var grew = false;
+        var extra_bits: u32 = 0;
+        for (ps.vars, 0..) |v, vi| {
+            if (v.dom == none) {
+                if (try observe_val(ctx, ps.obs[vi], row[vi])) grew = true;
+                const lb = obs_mod.obs_min_bits(ps.obs[vi]) orelse return error.Bail;
+                extra_bits +|= lb;
+            } else if (var_needs_seq_cap(ps.pool, v)) {
+                if (try obs_mod.observe_seq_len_into(
+                    ctx,
+                    ps.pool,
+                    v.dom,
+                    row[vi],
+                    &ps.seq_lens[vi],
+                )) {
+                    grew = true;
                 }
-                return error.Bail;
-            },
-        };
-        if (succs.items.len == 0 and check_deadlock) return error.Bail;
-        try ingest_prerun_succs(ctx, queue, seen, ps, succs.items, nvars);
-    }
-    // If BFS finished the entire state space within the pre-run cap, decline compiling tiny specs.
-    if (head * nvars >= queue.items.len and seen.count() < max_prerun_settle) return error.Bail;
-    assert(seen.count() > 0);
-}
-
-fn ingest_prerun_succs(
-    ctx: ExtCtx,
-    queue: *std.ArrayList(Id),
-    seen: *std.AutoHashMapUnmanaged(u128, void),
-    ps: *PrerunState,
-    succs: []const Id,
-    nvars: usize,
-) Err!void {
-    assert(nvars > 0);
-    assert(nvars <= 64);
-    const env = ctx.env;
-    const n_succ = succs.len / nvars;
-    for (0..n_succ) |si| {
-        const row = succs[si * nvars ..][0..nvars];
-        const ok = check_prerun_state(env, row) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Bail => {
-                if (env.step_budget != null and env.step_budget.? == 0 and
-                    seen.count() >= max_prerun_settle)
-                {
-                    env.abort();
-                    return;
+                if (ps.seq_lens[vi] > 0) {
+                    const full = ps.pool.min_dom_bits(v.dom, ps.seq_lens[vi]);
+                    const base = ps.pool.min_dom_bits(v.dom, 0);
+                    extra_bits +|= full -| base;
                 }
-                return error.Bail;
-            },
-        };
-        if (!ok) continue;
-        const fp = try state_fp(&env.pool, row);
-        const gop = try seen.getOrPut(ctx.gpa, fp);
-        if (!gop.found_existing) {
-            _ = try observe_prerun_row(ctx, ps, row);
-            try queue.appendSlice(ctx.gpa, row);
-            if (seen.count() >= max_prerun_states) break;
+            }
         }
+        if (ps.known_bits +| extra_bits >= 512) return error.Bail;
+        return grew;
     }
-    assert(seen.count() <= max_prerun_states);
-}
+
+    fn state_fp(p: *value.ValuePool, row: []const Id) Err!u128 {
+        assert(row.len > 0);
+        var h = std.crypto.hash.Blake3.init(.{});
+        for (row) |v| {
+            const fp = p.value_fp(v) catch |err| return lower.map_eval_err(err);
+            var buf: [16]u8 = undefined;
+            std.mem.writeInt(u64, buf[0..8], fp.lo, .little);
+            std.mem.writeInt(u64, buf[8..16], fp.hi, .little);
+            h.update(&buf);
+        }
+        var out: [16]u8 = undefined;
+        h.final(&out);
+        assert(row.len <= 64);
+        return std.mem.readInt(u128, &out, .little);
+    }
+
+    fn check_prerun_state(env: *eval.ModelEnv, row: []const Id) Err!bool {
+        assert(row.len == env.var_count());
+        for (env.constraints.items) |c| {
+            const ok = env.eval_pred(c, row, null) catch |err| return lower.map_eval_err(err);
+            if (!ok) return false;
+        }
+        for (env.invariants.items) |inv| {
+            const ok = env.eval_pred(inv, row, null) catch |err| return lower.map_eval_err(err);
+            if (!ok) return error.Bail;
+        }
+        assert(row.len > 0);
+        return true;
+    }
+
+    fn infer_from_prerun(
+        ctx: ExtCtx,
+        pool: *DomPool,
+        vars: []VarLayoutInfo,
+        extra: *const ExtraBounds,
+        init_rows: []const Id,
+        known_bits: u32,
+        check_deadlock: bool,
+    ) Err!void {
+        assert(vars.len == ctx.env.var_count());
+        const env = ctx.env;
+        const nvars = vars.len;
+        assert(init_rows.len > 0);
+        assert(init_rows.len % nvars == 0);
+        const saved_budget = env.step_budget;
+        env.step_budget = max_prerun_steps;
+        defer env.step_budget = saved_budget;
+        const obs = try ctx.gpa.alloc(*ObsShape, nvars);
+        for (0..nvars) |i| obs[i] = try new_obs(ctx.gpa);
+        const seq_lens = try ctx.gpa.alloc(u16, nvars);
+        @memset(seq_lens, 0);
+        var ps: PrerunState = .{
+            .pool = pool,
+            .vars = vars,
+            .obs = obs,
+            .seq_lens = seq_lens,
+            .known_bits = known_bits,
+        };
+        var queue: std.ArrayList(Id) = .empty;
+        defer queue.deinit(ctx.gpa);
+        var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
+        defer seen.deinit(ctx.gpa);
+        const n_init = init_rows.len / nvars;
+        for (0..n_init) |ri| {
+            const row = init_rows[ri * nvars ..][0..nvars];
+            if (!try check_prerun_state(env, row)) continue;
+            const fp = try state_fp(&env.pool, row);
+            const gop = try seen.getOrPut(ctx.gpa, fp);
+            if (!gop.found_existing) {
+                _ = try observe_prerun_row(ctx, &ps, row);
+                try queue.appendSlice(ctx.gpa, row);
+                if (seen.count() >= max_prerun_states) break;
+            }
+        }
+        if (seen.count() == 0) return error.Bail;
+        try run_prerun_bfs(ctx, &queue, &seen, &ps, nvars, check_deadlock);
+        try collect_static_except_literals(ctx, vars, obs);
+        try materialize_obs_domains(ctx, pool, vars, extra, obs, seq_lens);
+    }
+
+    fn run_prerun_bfs(
+        ctx: ExtCtx,
+        queue: *std.ArrayList(Id),
+        seen: *std.AutoHashMapUnmanaged(u128, void),
+        ps: *PrerunState,
+        nvars: usize,
+        check_deadlock: bool,
+    ) Err!void {
+        assert(nvars > 0);
+        assert(nvars <= 64);
+        const env = ctx.env;
+        var head: usize = 0;
+        var succs: std.ArrayList(Id) = .empty;
+        defer succs.deinit(env.gpa);
+        var acts: std.ArrayList(u32) = .empty;
+        defer acts.deinit(env.gpa);
+        var cur_copy: [64]Id = undefined;
+        while (head * nvars < queue.items.len and seen.count() < max_prerun_states) : (head += 1) {
+            const rem = env.step_budget;
+            if (rem != null and (max_prerun_steps -| rem.?) >= prerun_probe_steps and
+                seen.count() < prerun_probe_min_states) return error.Bail;
+            @memcpy(cur_copy[0..nvars], queue.items[head * nvars ..][0..nvars]);
+            succs.clearRetainingCapacity();
+            acts.clearRetainingCapacity();
+            env.eval_next(cur_copy[0..nvars], &succs, &acts) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => {
+                    if (env.step_budget != null and env.step_budget.? == 0 and
+                        seen.count() >= max_prerun_settle)
+                    {
+                        env.abort();
+                        break;
+                    }
+                    return error.Bail;
+                },
+            };
+            if (succs.items.len == 0 and check_deadlock) return error.Bail;
+            try ingest_prerun_succs(ctx, queue, seen, ps, succs.items, nvars);
+        }
+        if (head * nvars >= queue.items.len and seen.count() < max_prerun_settle) return error.Bail;
+        assert(seen.count() > 0);
+    }
+
+    fn ingest_prerun_succs(
+        ctx: ExtCtx,
+        queue: *std.ArrayList(Id),
+        seen: *std.AutoHashMapUnmanaged(u128, void),
+        ps: *PrerunState,
+        succs: []const Id,
+        nvars: usize,
+    ) Err!void {
+        assert(nvars > 0);
+        assert(nvars <= 64);
+        const env = ctx.env;
+        const n_succ = succs.len / nvars;
+        for (0..n_succ) |si| {
+            const row = succs[si * nvars ..][0..nvars];
+            const ok = check_prerun_state(env, row) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bail => {
+                    if (env.step_budget != null and env.step_budget.? == 0 and
+                        seen.count() >= max_prerun_settle)
+                    {
+                        env.abort();
+                        return;
+                    }
+                    return error.Bail;
+                },
+            };
+            if (!ok) continue;
+            const fp = try state_fp(&env.pool, row);
+            const gop = try seen.getOrPut(ctx.gpa, fp);
+            if (!gop.found_existing) {
+                _ = try observe_prerun_row(ctx, ps, row);
+                try queue.appendSlice(ctx.gpa, row);
+                if (seen.count() >= max_prerun_states) break;
+            }
+        }
+        assert(seen.count() <= max_prerun_states);
+    }
+} else struct {};
 
 /// Enriches unresolved function/scalar observed shapes with static constant literals assigned
 /// via `[v EXCEPT ![...] = CONST]` in `Next` (e.g., terminal PlusCal `pc` labels like `"Done"`).
-fn collect_static_except_literals(
+pub fn collect_static_except_literals(
     ctx: ExtCtx,
     vars: []const VarLayoutInfo,
     obs: []*ObsShape,
@@ -441,7 +482,7 @@ fn obs_fits_universe(ctx: ExtCtx, elem: *const ObsShape, univ: []const Id) Err!b
     }
 }
 
-fn materialize_obs_domains(
+pub fn materialize_obs_domains(
     ctx: ExtCtx,
     pool: *DomPool,
     vars: []VarLayoutInfo,
@@ -637,31 +678,10 @@ fn materialize_empty_seq(ctx: ExtCtx, pool: *DomPool, hint_val: Id, cap: u16) Er
     return sid;
 }
 
-test "gpu_dom_infer: early abort on non-scalar seq elem and static Cardinality bound" {
+test "gpu_dom_infer: static Cardinality bound lowers speculative without prerun" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-
-    // Sequence of records cannot pack into scalar GPU sequence -> immediate state-0 abort.
-    const rec_seq_tla =
-        \\---- MODULE RecSeqAbort ----
-        \\EXTENDS Naturals, Sequences
-        \\VARIABLE q
-        \\Init == q = <<[a |-> 0, b |-> 1]>>
-        \\Next == q' = Append(q, [a |-> Len(q), b |-> 1])
-        \\====
-    ;
-    var env1: gpu_ir.LoadedEnv = undefined;
-    try env1.load_buffers(gpa, io, rec_seq_tla, "INIT Init\nNEXT Next\n");
-    defer env1.deinit(gpa);
-    var d1: gpu_ir.LowerDiag = .{};
-    try testing.expectError(
-        error.GpuUnsupported,
-        lower.try_lower_extended(gpa, &env1.env, .{}, &d1),
-    );
-    try testing.expect(d1.reason.len > 0);
-
-    // Variable bounded statically by `rdv = Cardinality({p \in 1..4 : ...})` skips prerun!
     const card_tla =
         \\---- MODULE CardBound ----
         \\EXTENDS Integers, FiniteSets
@@ -692,7 +712,7 @@ test "gpu_dom_infer: mixed Int union sentinel observation and bounded UNION Seq 
     const gpa = testing.allocator;
     const io = testing.io;
 
-    // `UNION { [1..k -> 0..2] : k \in 0..3 }` lowers directly to bounded sequence domain!
+    // Static union marks speculative, and bounded UNION Seq lowers directly without prerun.
     const useq_tla =
         \\---- MODULE BoundedSeqUnion ----
         \\EXTENDS Naturals, Sequences
@@ -713,96 +733,15 @@ test "gpu_dom_infer: mixed Int union sentinel observation and bounded UNION Seq 
     try testing.expectEqual(@as(usize, 1), prog1.sequences.len);
     try testing.expectEqual(@as(u16, 3), prog1.sequences[0].capacity);
     try testing.expect(prog1.trusted_domains);
-
-    // Mixed `Int \cup {NULL}` (untyped model value) promotes in either order with int headroom.
-    const mix_tla =
-        \\---- MODULE MixedIntSentinel ----
-        \\EXTENDS Naturals
-        \\CONSTANT NULL
-        \\VARIABLES x, y, c
-        \\Init == x = NULL /\ y = 0 /\ c = 0
-        \\Next ==
-        \\  \/ (c < 200 /\ x' = c /\ y' = NULL /\ c' = c + 1)
-        \\  \/ (c < 200 /\ x' = NULL /\ y' = c /\ c' = c + 1)
-        \\TypeOK == c \in 0..200
-        \\====
-    ;
-    const mix_cfg = "CONSTANT NULL = NULL\nINIT Init\nNEXT Next\nINVARIANT TypeOK\n";
-    var env2: gpu_ir.LoadedEnv = undefined;
-    try env2.load_buffers(gpa, io, mix_tla, mix_cfg);
-    defer env2.deinit(gpa);
-    var d2: gpu_ir.LowerDiag = .{};
-    var prog2 = try lower.try_lower_extended(gpa, &env2.env, .{}, &d2);
-    defer prog2.deinit(gpa);
-    try testing.expectEqual(@as(usize, 3), prog2.vars.len);
-    try testing.expect(!prog2.trusted_domains);
-}
-
-test "gpu_dom_infer: infer_static_unions sets speculative=true, seq cap clamps <=64, tuple obs" {
-    const testing = std.testing;
-    const gpu_sim = @import("gpu_sim.zig");
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    // P1 #4: infer_static_unions must mark inferred subset domains speculative (`!trusted`).
-    const union_tla =
-        \\---- MODULE StaticUnionSpeculative ----
-        \\EXTENDS Naturals
-        \\VARIABLE s
-        \\Init == s = {1}
-        \\Next == s' = s \cup {2}
-        \\====
-    ;
     var env_u: gpu_ir.LoadedEnv = undefined;
-    try env_u.load_buffers(gpa, io, union_tla, "INIT Init\nNEXT Next\n");
+    try env_u.load_buffers(gpa, io, "---- MODULE StaticUnionSpeculative ----\nEXTENDS Naturals\n" ++
+        "VARIABLE s\nInit == s = {1}\nNext == s' = s \\cup {2}\n====\n", "INIT Init\nNEXT Next\n");
     defer env_u.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog_u = try lower.try_lower_extended(gpa, &env_u.env, .{}, &diag);
+    var prog_u = try lower.try_lower_extended(gpa, &env_u.env, .{}, &d1);
     defer prog_u.deinit(gpa);
     try testing.expect(!prog_u.trusted_domains);
+    const gpu_sim = @import("gpu_sim.zig");
     const res_u = try gpu_sim.run_sim(gpa, &prog_u, .{});
     try testing.expectEqual(gpu_sim.GpuViolationKind.none, res_u.violation);
     try testing.expectEqual(@as(u64, 2), res_u.distinct);
-
-    // P1 #3: observed sequence of length 60 (`60 + seq_headroom = 66`) clamps cap to <= 64.
-    const long_seq_tla =
-        \\---- MODULE LongSeqClamp ----
-        \\EXTENDS Naturals, Sequences
-        \\VARIABLES q, c
-        \\Init == q = <<>> /\ c = 0
-        \\Next ==
-        \\  \/ (Len(q) < 60 /\ q' = Append(q, 0) /\ UNCHANGED c)
-        \\  \/ (Len(q) = 60 /\ c < 200 /\ UNCHANGED q /\ c' = c + 1)
-        \\TypeOK == c \in 0..200
-        \\====
-    ;
-    var env_s: gpu_ir.LoadedEnv = undefined;
-    try env_s.load_buffers(gpa, io, long_seq_tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
-    defer env_s.deinit(gpa);
-    var prog_s = try lower.try_lower_extended(gpa, &env_s.env, .{}, &diag);
-    defer prog_s.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), prog_s.sequences.len);
-    try testing.expect(prog_s.sequences[0].capacity <= 64);
-    try testing.expect(prog_s.sequences[0].capacity >= 60);
-
-    // P2 #2: sequence of tuples preserves initial-state tuple `<<1, 2>>` when observing `<<3, 4>>`.
-    const tup_seq_tla =
-        \\---- MODULE TupleSeqPreserve ----
-        \\EXTENDS Naturals, Sequences
-        \\VARIABLES q, c
-        \\Init == q = <<<<1, 2>>>> /\ c = 0
-        \\Next ==
-        \\  \/ (c < 200 /\ c' = c + 1 /\ q' = IF c = 0 THEN <<<<3, 4>>>> ELSE q)
-        \\  \/ (c = 200 /\ UNCHANGED <<q, c>>)
-        \\TypeOK == c \in 0..200
-        \\====
-    ;
-    var env_t: gpu_ir.LoadedEnv = undefined;
-    try env_t.load_buffers(gpa, io, tup_seq_tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
-    defer env_t.deinit(gpa);
-    var prog_t = try lower.try_lower_extended(gpa, &env_t.env, .{}, &diag);
-    defer prog_t.deinit(gpa);
-    const res_t = try gpu_sim.run_sim(gpa, &prog_t, .{});
-    try testing.expectEqual(gpu_sim.GpuViolationKind.none, res_t.violation);
-    try testing.expectEqual(@as(u64, 201), res_t.distinct);
 }
