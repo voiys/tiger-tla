@@ -6,7 +6,7 @@ body:
     id: version
     attributes:
       label: ttla version & platform
-      placeholder: "e.g. ttla 0.15.0, macOS arm64 / Linux x86_64"
+      placeholder: "e.g. ttla 0.16.0, macOS arm64 / Linux x86_64"
     validations:
       required: true
   - type: textarea
