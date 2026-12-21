@@ -167,7 +167,7 @@ fn analyze_tape(wc: *WasmCtx, t: *TapeState) CompileErr!void {
     t.in_h[t.entry] = 0;
     var pc: u32 = t.entry;
     while (pc < t.ops.len) : (pc += 1) if (t.in_h[pc] >= 0) try analyze_op(wc, t, pc);
-    assert(t.max_h <= max_stack);
+    if (t.max_h > max_stack) return error.Unsupported;
 }
 
 fn analyze_op(wc: *WasmCtx, t: *TapeState, pc: u32) CompileErr!void {
@@ -381,7 +381,7 @@ fn ensure_loop_frame(
     l: common.LoopInfo,
     depth: usize,
 ) !*const LoopFL {
-    assert(depth < common.max_loops);
+    if (depth >= common.max_loops) return error.Unsupported;
     const fl = &t.loop_frames[depth];
     if (!t.loop_frame_inited[depth]) {
         t.loop_frame_inited[depth] = true;

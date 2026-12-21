@@ -52,6 +52,7 @@ pub const decode_and_verify_witness = btor2_decode.decode_and_verify_witness;
 pub const SolverKind = btor2_solver.SolverKind;
 pub const DetectedSolver = btor2_solver.DetectedSolver;
 pub const classify_solver = btor2_solver.classify_solver;
+pub const build_solver_argv = btor2_solver.build_solver_argv;
 pub const detect_solver = btor2_solver.detect_solver;
 pub const run_ic3 = btor2_solver.run_ic3;
 pub const unencoded_obligation = btor2_solver.unencoded_obligation;

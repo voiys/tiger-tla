@@ -368,7 +368,7 @@ pub fn emit_write_op(
     op: GpuOp,
     h: u32,
 ) CompileErr!void {
-    assert(h <= common.max_stack);
+    if (h > common.max_stack) return error.Unsupported;
     switch (op) {
         .assign_field => |f| try emit_write_field(wc, fb, t, f, h, false),
         .patch_field => |f| try emit_write_field(wc, fb, t, f, h, true),

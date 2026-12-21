@@ -420,6 +420,19 @@ pub inline fn cleanup_run(
 ) void {
     assert(n_assigned_in <= max_mask_vars);
     assert(rc.pool.empty_set != none);
+    if (self.loop_mark_count > 0) {
+        var li: usize = max_vm_loops;
+        while (li > 0) {
+            li -= 1;
+            if (self.loop_mark_active[li]) {
+                rc.pool.pop_scratch_mark(self.loop_marks[li]);
+                self.loop_mark_active[li] = false;
+                self.loop_mark_tainted[li] = false;
+                self.loop_mark_count -= 1;
+            }
+        }
+        assert(self.loop_mark_count == 0);
+    }
     ir_vm_choice.pop_all_ps_marks(self, rc.pool);
     if (rc.packed_ctx) |pctx| {
         pctx.cur_slots = orig_cur_slots;

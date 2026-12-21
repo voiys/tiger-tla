@@ -111,6 +111,36 @@ test "wave25: E4200-E4203 duplicate, shadowing, and unknown operator errors" {
     }
 }
 
+test "DeclDuplicate: same-kind/same-arity VARIABLE and CONSTANT allowed; conflicts rejected" {
+    try expect_text(
+        "---- MODULE DupVar ----\nVARIABLE x\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        .{ .tier_mode = .force_general },
+        .{ .distinct = 1 },
+    );
+    try expect_text(
+        "---- MODULE DupConst ----\nCONSTANT c\nCONSTANT c\nVARIABLE x\n" ++
+            "Init == x = c\nNext == x' = x\n====\n",
+        "CONSTANT c = 7\nINIT Init\nNEXT Next\n",
+        .{ .tier_mode = .force_general },
+        .{ .distinct = 1 },
+    );
+    try expect_text(
+        "---- MODULE VarConstConflict ----\nVARIABLE x\nCONSTANT x\n" ++
+            "Init == x = 0\nNext == x' = x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        .{ .tier_mode = .force_general },
+        .{ .status = .parse_error },
+    );
+    try expect_text(
+        "---- MODULE ConstArityConflict ----\nCONSTANT c\nCONSTANT c(_)\nVARIABLE x\n" ++
+            "Init == x = 0\nNext == x' = x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        .{ .tier_mode = .force_general },
+        .{ .status = .parse_error },
+    );
+}
+
 test "wave25: TLC 1.8 named THEOREM/LEMMA/PROPOSITION/COROLLARY in cfg" {
     const spec =
         \\---- MODULE Wave25Theorems ----

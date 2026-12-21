@@ -165,12 +165,23 @@ test "BTOR2 witness simulator reconstructs intermediate states from input-only t
         \\@2
         \\.
     ;
-    var parsed = try btor2.parse_witness(gpa, wit_text, 1);
+    try expect_witness_inv(gpa, &tm.env, &exp, wit_text, 1, 3);
+}
+
+fn expect_witness_inv(
+    gpa: Allocator,
+    env: *@import("eval.zig").ModelEnv,
+    exp: *const btor2.ExportedModel,
+    wit_text: []const u8,
+    bad_count: u32,
+    expected_depth: u32,
+) !void {
+    var parsed = try btor2.parse_witness(gpa, wit_text, bad_count);
     defer parsed.deinit(gpa);
-    var res = try btor2.decode_and_verify_witness(gpa, &tm.env, &exp, &parsed, false);
+    var res = try btor2.decode_and_verify_witness(gpa, env, exp, &parsed, false);
     defer res.deinit(gpa);
     try std.testing.expectEqual(types.CheckStatus.invariant, res.status);
-    try std.testing.expectEqual(@as(u32, 3), res.depth);
+    try std.testing.expectEqual(expected_depth, res.depth);
 }
 
 fn constraint_witness(gpa: Allocator, steps: u32) btor2.BtorError!btor2.ParsedWitness {
@@ -382,4 +393,184 @@ test "BTOR2 export: OOM inside a bound-set binder returns OutOfMemory and leaves
         }
     } else return error.TestUnexpectedResult;
     try std.testing.expect(fail_index > 0);
+}
+
+test "BTOR2 export: LET/def shadowing, double-prime rejection, and no post-freeze cell leak" {
+    const gpa = std.testing.allocator;
+    // Double-prime `(x')'` must fail loudly instead of silently collapsing to `x'`.
+    {
+        const tla =
+            \\---- MODULE DoublePrime ----
+            \\EXTENDS Integers
+            \\VARIABLE x
+            \\TypeOK == x \in 0..2
+            \\Init == x = 0
+            \\Next == x' = 1
+            \\Inv == x = 0
+            \\====
+        ;
+        const cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
+        var tm = try simulate.TestModel.create(gpa, tla, cfg);
+        defer tm.destroy(gpa);
+        const cells_before = tm.env.cells.items.len;
+        const frozen_before = tm.env.cells_frozen;
+        // Manually wrap Inv in nested `.prime` nodes to bypass static validation and exercise
+        // `btor2_lower_core.start_op(.prime)` directly.
+        const btor2_builder = @import("btor2_builder.zig");
+        const btor2_lowerer = @import("btor2_lowerer.zig");
+        const btor2_types = @import("btor2_types.zig");
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var b = try btor2_builder.BtorBuilder.init(arena.allocator(), 1024);
+        const sx = try b.add_state(16, 16, "x");
+        const cur = [_]btor2_types.SymVal{.{ .bv_int = b.states.items[sx].nid }};
+        const nxt = [_]btor2_types.SymVal{.{ .bv_int = b.states.items[sx].nid }};
+        var lowerer: btor2_lowerer.ExprLowerer = .{
+            .arena = arena.allocator(),
+            .env = &tm.env,
+            .b = &b,
+            .int_width = 16,
+            .max_quant = 16,
+            .cur_vars = &cur,
+            .nxt_vars = &nxt,
+        };
+        const inv = tm.env.invariants.items[1];
+        const Store = @TypeOf(tm.store);
+        const loc = tm.store.loc_of(inv.node);
+        const p1_args = try Store.add_slice(
+            @TypeOf(inv.node),
+            &tm.store.node_ids,
+            gpa,
+            &.{inv.node},
+        );
+        const p1 = try tm.store.add_node(
+            gpa,
+            .{ .op = .{ .kind = .prime, .args = p1_args } },
+            loc,
+        );
+        const p2_args = try Store.add_slice(
+            @TypeOf(inv.node),
+            &tm.store.node_ids,
+            gpa,
+            &.{p1},
+        );
+        const p2 = try tm.store.add_node(
+            gpa,
+            .{ .op = .{ .kind = .prime, .args = p2_args } },
+            loc,
+        );
+        try std.testing.expectError(error.Unsupported, lowerer.lower_bool(p2, inv.env));
+        try std.testing.expectEqual(cells_before, tm.env.cells.items.len);
+        try std.testing.expectEqual(frozen_before, tm.env.cells_frozen);
+    }
+
+    // Export of a spec with LET must leave env.cells and env.cells_frozen untouched.
+    {
+        const tla =
+            \\---- MODULE LetNoLeak ----
+            \\EXTENDS Integers
+            \\VARIABLE x
+            \\TypeOK == x \in 0..3
+            \\Init == x = 0
+            \\Next == LET y == x + 1 IN y <= 3 /\ x' = y
+            \\Inv == LET lim == 3 IN x <= lim
+            \\====
+        ;
+        const cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
+        var tm = try simulate.TestModel.create(gpa, tla, cfg);
+        defer tm.destroy(gpa);
+        const cells_before = tm.env.cells.items.len;
+        const frozen_before = tm.env.cells_frozen;
+        var exp = try btor2.export_model(gpa, &tm.env, .{});
+        defer exp.deinit(gpa);
+        try std.testing.expectEqual(cells_before, tm.env.cells.items.len);
+        try std.testing.expectEqual(frozen_before, tm.env.cells_frozen);
+    }
+
+    // lower_ident must resolve a sub-module definition `x` before root `env.var_index`.
+    {
+        const tla =
+            \\---- MODULE ShadowVar ----
+            \\EXTENDS Integers
+            \\VARIABLE x
+            \\TypeOK == x \in 0..3
+            \\Init == x = 0
+            \\Next == x < 3 /\ x' = x + 1
+            \\---- MODULE Sub ----
+            \\x == 2
+            \\Val == x
+            \\====
+            \\S == INSTANCE Sub
+            \\Inv == x # S!Val
+            \\====
+        ;
+        const cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
+        var tm = try simulate.TestModel.create(gpa, tla, cfg);
+        defer tm.destroy(gpa);
+        const cells_before = tm.env.cells.items.len;
+        var exp = try btor2.export_model(gpa, &tm.env, .{});
+        defer exp.deinit(gpa);
+        try std.testing.expectEqual(cells_before, tm.env.cells.items.len);
+        // With S!Val == 2, x = 0 satisfies Inv and x = 2 violates Inv (if S!Val wrongly resolved
+        // to state var x, x # x would fail immediately at x = 0).
+        const wit_ok =
+            \\sat
+            \\b0
+            \\#0
+            \\0 00 x#0
+            \\@0
+            \\.
+        ;
+        var p0 = try btor2.parse_witness(gpa, wit_ok, 1);
+        defer p0.deinit(gpa);
+        try std.testing.expectError(
+            error.TraceReplayFailed,
+            btor2.decode_and_verify_witness(gpa, &tm.env, &exp, &p0, false),
+        );
+        const wit_bad =
+            \\sat
+            \\b1
+            \\#0
+            \\0 00 x#0
+            \\@0
+            \\@1
+            \\@2
+            \\.
+        ;
+        try expect_witness_inv(gpa, &tm.env, &exp, wit_bad, 2, 3);
+    }
+}
+
+test "BTOR2 solver argv passes format/output flags to bitwuzla and avr" {
+    var buf: [10][]const u8 = undefined;
+    const bitwuzla: btor2.DetectedSolver = .{
+        .path = @constCast("/usr/bin/bitwuzla"),
+        .kind = .bitwuzla,
+    };
+    const bw = btor2.build_solver_argv(&buf, &bitwuzla, "/tmp/m.btor2", "32", null, null);
+    try std.testing.expectEqual(@as(usize, 6), bw.len);
+    try std.testing.expectEqualStrings("--lang", bw[1]);
+    try std.testing.expectEqualStrings("btor2", bw[2]);
+    try std.testing.expectEqualStrings("-m", bw[3]);
+    try std.testing.expectEqualStrings("--print-model", bw[4]);
+    try std.testing.expectEqualStrings("/tmp/m.btor2", bw[5]);
+
+    const avr: btor2.DetectedSolver = .{
+        .path = @constCast("/opt/avr/avr.py"),
+        .kind = .avr,
+    };
+    const av = btor2.build_solver_argv(&buf, &avr, "/tmp/m.btor2", "32", null, "/tmp/avr_out");
+    try std.testing.expectEqual(@as(usize, 6), av.len);
+    try std.testing.expectEqualStrings("-o", av[1]);
+    try std.testing.expectEqualStrings("/tmp/avr_out", av[2]);
+    try std.testing.expectEqualStrings("-n", av[3]);
+    try std.testing.expectEqualStrings("ttla", av[4]);
+    try std.testing.expectEqualStrings("/tmp/m.btor2", av[5]);
+
+    const generic: btor2.DetectedSolver = .{
+        .path = @constCast("/usr/bin/custom"),
+        .kind = .generic,
+    };
+    const gen = btor2.build_solver_argv(&buf, &generic, "/tmp/m.btor2", "32", null, null);
+    try std.testing.expectEqual(@as(usize, 2), gen.len);
 }

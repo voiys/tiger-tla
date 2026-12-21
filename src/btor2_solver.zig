@@ -269,7 +269,7 @@ fn invoke_ic3_solver(
     var kbuf: [32]u8 = undefined;
     const kstr = std.fmt.bufPrint(&kbuf, "{d}", .{opts.max_depth}) catch "32";
     var argv_buf: [10][]const u8 = undefined;
-    const argv = build_solver_argv(&argv_buf, solver, tmp_path, kstr, null);
+    const argv = build_solver_argv(&argv_buf, solver, tmp_path, kstr, null, null);
     return run_and_interpret_argv(
         gpa,
         env,
@@ -295,7 +295,7 @@ fn invoke_ric3_all_props(
     var argv_buf: [10][]const u8 = undefined;
     for (0..exported.bads.len) |prop_idx| {
         const pstr = std.fmt.bufPrint(&pbuf, "{d}", .{prop_idx}) catch "0";
-        const argv = build_solver_argv(&argv_buf, solver, btor_path, "0", pstr);
+        const argv = build_solver_argv(&argv_buf, solver, btor_path, "0", pstr, null);
         var res = try run_and_interpret_argv(gpa, env, exported, solver.path, argv, 1, opts);
         if (res.status != .ok or !res.symbolic_proved) return res;
         if (prop_idx + 1 < exported.bads.len) res.deinit(gpa) else return res;
@@ -351,55 +351,33 @@ fn run_and_interpret_argv(
     return interpret_solver_verdict(gpa, env, exported, &parsed, solver_path, opts);
 }
 
-fn build_solver_argv(
+pub fn build_solver_argv(
     buf: *[10][]const u8,
     solver: *const DetectedSolver,
     btor_path: []const u8,
     kstr: []const u8,
     prop_str: ?[]const u8,
+    out_dir: ?[]const u8,
 ) []const []const u8 {
     assert(solver.path.len > 0);
     assert(btor_path.len > 0);
-    switch (solver.kind) {
-        .btormc => {
-            buf[0] = solver.path;
-            buf[1] = "--kind";
-            buf[2] = "--simple-path";
-            buf[3] = "--trace-gen-full";
-            buf[4] = "-kmax";
-            buf[5] = kstr;
-            buf[6] = btor_path;
-            return buf[0..7];
+    const args: []const []const u8 = switch (solver.kind) {
+        .btormc => &.{
+            solver.path, "--kind", "--simple-path", "--trace-gen-full", "-kmax", kstr, btor_path,
         },
-        .pono => {
-            buf[0] = solver.path;
-            buf[1] = "-e";
-            buf[2] = "ic3bits";
-            buf[3] = "--witness";
-            buf[4] = btor_path;
-            return buf[0..5];
-        },
-        .ric3 => {
-            buf[0] = solver.path;
-            buf[1] = "check";
-            buf[2] = "--cex";
-            buf[3] = "--ui";
-            buf[4] = "false";
-            buf[5] = btor_path;
-            buf[6] = "ic3";
-            if (prop_str) |ps| {
-                buf[7] = "--prop";
-                buf[8] = ps;
-                return buf[0..9];
-            }
-            return buf[0..7];
-        },
-        .avr, .bitwuzla, .generic => {
-            buf[0] = solver.path;
-            buf[1] = btor_path;
-            return buf[0..2];
-        },
-    }
+        .pono => &.{ solver.path, "-e", "ic3bits", "--witness", btor_path },
+        .ric3 => if (prop_str) |ps|
+            &.{ solver.path, "check", "--cex", "--ui", "false", btor_path, "ic3", "--prop", ps }
+        else
+            &.{ solver.path, "check", "--cex", "--ui", "false", btor_path, "ic3" },
+        // AVR (`avr.py`) writes `result.pr` and `cex.witness` under `<out_dir>/work_<name>/`.
+        .avr => &.{ solver.path, "-o", out_dir orelse ".", "-n", "ttla", btor_path },
+        // Bitwuzla defaults to SMT-LIBv2; `--lang btor2` selects BTOR2 parsing (SMT solver only).
+        .bitwuzla => &.{ solver.path, "--lang", "btor2", "-m", "--print-model", btor_path },
+        .generic => &.{ solver.path, btor_path },
+    };
+    @memcpy(buf[0..args.len], args);
+    return buf[0..args.len];
 }
 
 fn interpret_solver_verdict(

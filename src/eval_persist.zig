@@ -215,6 +215,62 @@ pub fn eval_set_elements(
     assert(self.frames.items.len == 0);
 }
 
+pub const PersistMark = struct {
+    cells_frozen: u32,
+    scopes_frozen: u32,
+    lazy_frozen: u32,
+    lazy_vals_frozen: u32,
+    scope_cache_count: u32,
+};
+
+/// Captures the frozen persistent binding watermarks so temporary lowerers (e.g. BTOR2 export)
+/// can leave `ModelEnv` structurally unchanged after exit.
+pub fn mark_persist(self: *const ModelEnv) PersistMark {
+    assert(self.frozen);
+    assert(self.cells.items.len >= self.cells_frozen);
+    assert(self.scopes.items.len >= self.scopes_frozen);
+    return .{
+        .cells_frozen = self.cells_frozen,
+        .scopes_frozen = self.scopes_frozen,
+        .lazy_frozen = self.lazy_frozen,
+        .lazy_vals_frozen = self.lazy_vals_frozen,
+        .scope_cache_count = self.scope_cache.count(),
+    };
+}
+
+/// Rolls persistent cells, scopes, lazy handles and scope-cache entries added after `mark` back.
+pub fn restore_persist(self: *ModelEnv, mark: PersistMark) void {
+    assert(self.frozen);
+    assert(mark.cells_frozen <= self.cells_frozen);
+    assert(mark.scopes_frozen <= self.scopes_frozen);
+    assert(mark.lazy_frozen <= self.lazy_frozen);
+    assert(mark.lazy_vals_frozen <= self.lazy_vals_frozen);
+    self.reset_scratch();
+    if (self.scope_cache.count() > mark.scope_cache_count) {
+        var it = self.scope_cache.iterator();
+        while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            const is_ext = (key >> 63) != 0;
+            const ref_id: u32 = @truncate(key);
+            const bad_key = if (is_ext)
+                ref_id >= mark.scopes_frozen
+            else
+                ref_id >= mark.cells_frozen;
+            if (e.value_ptr.* >= mark.scopes_frozen or bad_key) {
+                self.scope_cache.removeByPtr(e.key_ptr);
+            }
+        }
+    }
+    value.truncate_list(&self.cells, mark.cells_frozen);
+    value.truncate_list(&self.scopes, mark.scopes_frozen);
+    value.truncate_list(&self.lazy_fns, mark.lazy_frozen);
+    value.truncate_list(&self.lazy_state_vals, mark.lazy_vals_frozen);
+    self.cells_frozen = mark.cells_frozen;
+    self.scopes_frozen = mark.scopes_frozen;
+    self.lazy_frozen = mark.lazy_frozen;
+    self.lazy_vals_frozen = mark.lazy_vals_frozen;
+}
+
 /// Starts making persistent bindings on top of the persistent environment `env`.
 pub fn begin_persistent(self: *ModelEnv, env: u32) void {
     assert(self.frozen);

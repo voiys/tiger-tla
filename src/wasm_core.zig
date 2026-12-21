@@ -104,7 +104,7 @@ export fn wasm_alloc(len: usize) ?[*]u8 {
 export fn wasm_free(ptr: ?[*]u8, len: usize) void {
     const bytes = ptr orelse return;
     if (len == 0) return;
-    assert(len <= std.math.maxInt(isize));
+    if (len > std.math.maxInt(isize)) @trap();
     allocator.free(bytes[0..len]);
 }
 
@@ -356,10 +356,9 @@ export fn wasm_model_jit_compile_v1(
     if (addr == 0 or addr > std.math.maxInt(u32) or info.bytes.len > std.math.maxInt(u32)) {
         return 0;
     }
+    if (info.bytes.len == 0 or info.n_exports == 0) return 0;
     out_len.* = @intCast(info.bytes.len);
     out_n_fns.* = info.n_exports;
-    assert(out_len.* > 0);
-    assert(out_n_fns.* > 0);
     return @intCast(addr);
 }
 

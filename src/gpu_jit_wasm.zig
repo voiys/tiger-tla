@@ -462,7 +462,7 @@ fn emit_bt_act(
     act_fn: u32,
     bt: common.BitTest,
 ) !void {
-    assert((bt.bit >> 6) < wc.lanes);
+    if ((bt.bit >> 6) >= wc.lanes) return error.Unsupported;
     try fb.local_get(cur[bt.bit >> 6]);
     try fb.i64_sh_op(@truncate(bt.bit), wasm.op_i64_shr_u);
     try fb.const_op(1, wasm.op_i64_and);
@@ -611,7 +611,7 @@ fn emit_val_bsearch(
                 const mid = cur_cases.len / 2;
                 try fb.get_const_op(val_l, cur_cases[mid].val, wasm.op_i64_lt_u);
                 try fb.if_void();
-                assert(sp + 4 <= stack.len);
+                if (sp + 4 > stack.len) return error.Unsupported;
                 stack[sp] = .emit_end;
                 stack[sp + 1] = .{ .node = cur_cases[mid..] };
                 stack[sp + 2] = .emit_else;

@@ -37,12 +37,11 @@ pub const Pool = struct {
     reuse_hits: u64 = 0,
 
     pub fn push(self: *Pool, tab: []u64) void {
-        assert(tab.len >= wasm_page_u64s);
-        const order = order_for_len(tab.len) orelse unreachable;
+        if (tab.len < wasm_page_u64s) @trap();
+        const order = order_for_len(tab.len) orelse @trap();
         const addr = @intFromPtr(tab.ptr);
         const byte_len = tab.len * @sizeOf(u64);
-        assert(addr != 0);
-        assert((addr & (wasm_page_bytes - 1)) == 0);
+        if (addr == 0 or (addr & (wasm_page_bytes - 1)) != 0) @trap();
         tab[0] = self.heads[order];
         self.heads[order] = addr;
         self.pooled_bytes += byte_len;
@@ -53,10 +52,10 @@ pub const Pool = struct {
         const addr = self.heads[order];
         if (addr == 0) return null;
         const byte_len = n * @sizeOf(u64);
-        assert((addr & (wasm_page_bytes - 1)) == 0);
+        if ((addr & (wasm_page_bytes - 1)) != 0) @trap();
         const head_word: *const u64 = @ptrFromInt(addr);
         self.heads[order] = @intCast(head_word.*);
-        assert(self.pooled_bytes >= byte_len);
+        if (self.pooled_bytes < byte_len) @trap();
         self.pooled_bytes -= byte_len;
         self.reuse_hits += 1;
         const buf = @as([*]u64, @ptrFromInt(addr))[0..n];
@@ -70,16 +69,15 @@ pub const Pool = struct {
         const pages = n / wasm_page_u64s;
         const byte_len = pages * wasm_page_bytes;
         const prev = @wasmMemoryGrow(0, pages);
-        if (prev == -1) return error.OutOfMemory;
-        assert(prev >= 0);
+        if (prev < 0) return error.OutOfMemory;
         const prev_pages: usize = @intCast(prev);
         const addr = std.math.mul(usize, prev_pages, wasm_page_bytes) catch
             return error.OutOfMemory;
         if (addr == 0 or byte_len - 1 > std.math.maxInt(usize) - addr) {
             return error.OutOfMemory;
         }
+        if ((addr & (wasm_page_bytes - 1)) != 0) return error.OutOfMemory;
         self.grow_calls += 1;
-        assert((addr & (wasm_page_bytes - 1)) == 0);
         // WebAssembly guarantees freshly grown linear memory pages are zero-initialized.
         return @as([*]u64, @ptrFromInt(addr))[0..n];
     }
@@ -88,7 +86,7 @@ pub const Pool = struct {
 var global_pool: Pool = .{};
 
 pub fn alloc(gpa: Allocator, len: u64) error{OutOfMemory}![]u64 {
-    assert(len > 0);
+    if (len == 0) @trap();
     if (len > std.math.maxInt(usize) / @sizeOf(u64)) return error.OutOfMemory;
     const n: usize = @intCast(len);
     if (comptime is_wasm_freestanding) {
@@ -102,7 +100,7 @@ pub fn alloc(gpa: Allocator, len: u64) error{OutOfMemory}![]u64 {
 }
 
 pub fn free(gpa: Allocator, tab: []u64) void {
-    assert(tab.len > 0);
+    if (tab.len == 0) @trap();
     if (comptime is_wasm_freestanding) {
         if (tab.len >= wasm_page_u64s and std.math.isPowerOfTwo(tab.len)) {
             global_pool.push(tab);

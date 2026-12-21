@@ -728,10 +728,9 @@ pub fn check_assumption(
 /// parallel-safe constant expressions (no Print, TLCSet, RandomElement, ...), so the
 /// interpreter never repeats a side effect.
 ///
-/// The VM does not reclaim scratch inside a loop the way the interpreter's rewind marks do,
-/// so the attempt may allocate at most `assume_vm_scratch_max` values (the pool then fails
-/// it like a full arena): a longer constant loop is left to the interpreter, and the
-/// attempt's scratch is dropped before the interpreter starts.
+/// Quantifier loops rewind scratch per iteration during pure evaluation; `assume_vm_scratch_max`
+/// remains as a hard upper bound so non-quantifier constant loops fall back to the interpreter
+/// instead of exhausting memory.
 pub fn assumption_holds_vm(self: *ModelEnv, a: ast.AssumeDecl, env: u32) Error!bool {
     assert(a.body != invalid);
     assert(env < self.cells.items.len);

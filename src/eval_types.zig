@@ -51,6 +51,8 @@ pub const Sym = struct {
     hidden: bool = false,
     /// Packed (line << 32) | col where a module-local VARIABLE was declared (0 = from top/EXTENDS).
     decl_pos: u64 = 0,
+    /// Declared arity for constants (0 for variables and other symbols).
+    arity: u8 = 0,
 };
 
 pub const SymTable = std.AutoHashMapUnmanaged(StrId, Sym);

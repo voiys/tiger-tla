@@ -5,6 +5,7 @@ const ast = @import("ast.zig");
 const btor2_limits = @import("btor2_limits.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
 const btor2_types = @import("btor2_types.zig");
+const eval_persist = @import("eval_persist.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
 
@@ -29,6 +30,8 @@ const none_val = value.none;
 pub fn lower(self: *ExprLowerer, root: NodeId, root_env: u32) BtorError!SymVal {
     assert(root != invalid);
     assert(root_env < self.env.cells.items.len);
+    const pmark = eval_persist.mark_persist(self.env);
+    defer eval_persist.restore_persist(self.env, pmark);
     const fbase = self.frames.items.len;
     const vbase = self.vstack.items.len;
     const lbase = self.locals.items.len;
@@ -280,23 +283,6 @@ pub fn lower_ident(
             try self.vstack.append(self.arena, lv);
             return;
         }
-        if (self.env.var_index.get(name)) |vi| {
-            const table = if (self.prime_active)
-                (self.nxt_vars orelse return error.Unsupported)
-            else
-                self.cur_vars;
-            try self.vstack.append(self.arena, table[vi]);
-            return;
-        }
-        const txt = self.env.name_text(name);
-        if (std.mem.eql(u8, txt, "TRUE")) {
-            try self.vstack.append(self.arena, .{ .bv_bool = self.b.one1 });
-            return;
-        }
-        if (std.mem.eql(u8, txt, "FALSE")) {
-            try self.vstack.append(self.arena, .{ .bv_bool = self.b.zero1 });
-            return;
-        }
     }
     const found = self.env.resolve_def_in_env(cur_env, alias, name) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -316,6 +302,24 @@ pub fn lower_ident(
             try self.push_expr(.expr, def.body, rd.env);
             return;
         }
+    } else if (alias == invalid) {
+        if (self.env.var_index.get(name)) |vi| {
+            const table = if (self.prime_active)
+                (self.nxt_vars orelse return error.Unsupported)
+            else
+                self.cur_vars;
+            try self.vstack.append(self.arena, table[vi]);
+            return;
+        }
+        const txt = self.env.name_text(name);
+        if (std.mem.eql(u8, txt, "TRUE")) {
+            try self.vstack.append(self.arena, .{ .bv_bool = self.b.one1 });
+            return;
+        }
+        if (std.mem.eql(u8, txt, "FALSE")) {
+            try self.vstack.append(self.arena, .{ .bv_bool = self.b.zero1 });
+            return;
+        }
     }
     try self.lower_const_fallback(nid, cur_env);
 }
@@ -331,7 +335,7 @@ pub fn start_op(
     assert(cur_env < self.env.cells.items.len);
     assert(args.len <= 256);
     if (kind == .prime) {
-        if (args.len != 1 or self.nxt_vars == null) return error.Unsupported;
+        if (args.len != 1 or self.nxt_vars == null or self.prime_active) return error.Unsupported;
         try self.frames.append(self.arena, .{
             .kind = .prime_pop,
             .node = nid,

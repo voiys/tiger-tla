@@ -150,7 +150,9 @@ pub fn add_own_syms(self: *ModelEnv, into: ModuleId, m: ModuleId, own: bool) Set
                 sym = .{ .kind = .builtin, .id = bi, .local = def.is_local, .hidden = hidden };
             }
         }
-        if (check_dup and !def.is_statement) try self.check_dup_sym(into, def.name);
+        if (check_dup and !def.is_statement) {
+            try self.check_dup_sym(into, def.name, sym.kind, @intCast(self.def_params(d).len));
+        }
         try self.put_new(into, def.name, sym);
         if (!hidden and sym.kind == .def) self.note_shadowed(into, def.name);
         if (own) {
@@ -159,13 +161,13 @@ pub fn add_own_syms(self: *ModelEnv, into: ModuleId, m: ModuleId, own: bool) Set
     }
     const vpos = AstStore.get_slice(u64, &self.store.var_pos, mod.var_pos);
     for (self.str_ids(mod.variables), 0..) |v, vi| {
-        if (check_dup) try self.check_dup_sym(into, v);
+        if (check_dup) try self.check_dup_sym(into, v, .variable, 0);
         const decl_pos: u64 = if (own and vi < vpos.len) vpos[vi] else 0;
         try self.put_new(into, v, .{ .kind = .variable, .id = v, .decl_pos = decl_pos });
     }
     for (AstStore.get_slice(ast.Param, &self.store.params, mod.constants)) |c| {
-        if (check_dup) try self.check_dup_sym(into, c.name);
-        try self.put_new(into, c.name, .{ .kind = .constant, .id = c.name });
+        if (check_dup) try self.check_dup_sym(into, c.name, .constant, c.arity);
+        try self.put_new(into, c.name, .{ .kind = .constant, .id = c.name, .arity = c.arity });
         self.note_shadowed(into, c.name);
     }
     for (AstStore.get_slice(InstId, &self.store.inst_ids, mod.insts)) |i| {

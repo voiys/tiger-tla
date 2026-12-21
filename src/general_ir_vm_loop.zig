@@ -130,6 +130,36 @@ pub inline fn start_loop_inst(
         self.start_loop(pool, s, slot, arity, is_forall, &st.lp);
 }
 
+inline fn release_loop_mark(
+    self: *VmExec,
+    pool: *ValuePool,
+    idx: usize,
+    comptime rewind: bool,
+    comptime pop: bool,
+    st: *VmState,
+) void {
+    assert(idx < max_vm_loops);
+    if (!self.loop_mark_active[idx]) return;
+    const mark = self.loop_marks[idx];
+    if (rewind and !self.loop_mark_tainted[idx]) {
+        const dirty = pool.arenas[1].entries.items.len != mark.entries or
+            pool.arenas[1].ids.items.len != mark.ids or
+            pool.scratch_enum_dirty.items.len != mark.dirty_len;
+        if (dirty) {
+            pool.rewind_scratch(mark);
+            st.call0_mask = 0;
+            st.call0_primed_mask = 0;
+        }
+    }
+    if (pop) {
+        pool.pop_scratch_mark(mark);
+        self.loop_mark_active[idx] = false;
+        self.loop_mark_tainted[idx] = false;
+        assert(self.loop_mark_count > 0);
+        self.loop_mark_count -= 1;
+    }
+}
+
 pub noinline fn exec_quant_init(
     self: *VmExec,
     inst: Inst,
@@ -138,8 +168,18 @@ pub noinline fn exec_quant_init(
 ) error{OutOfMemory}!StepStatus {
     const is_forall = (inst.flags & 1) != 0;
     const arity: u8 = (inst.flags & ~domain_loop_flag) >> 1;
+    const lp_before = st.lp;
     const res = try self.start_loop_inst(inst, pool, st, arity, is_forall);
-    return self.finish_loop_start(res, pool, inst, st, true, is_forall);
+    const status = self.finish_loop_start(res, pool, inst, st, true, is_forall);
+    if (status == .ok and st.lp > lp_before and self.quant_rewind_ok and st.cp == 0) {
+        assert(lp_before < max_vm_loops);
+        assert(!self.loop_mark_active[lp_before]);
+        self.loop_marks[lp_before] = pool.push_scratch_mark();
+        self.loop_mark_active[lp_before] = true;
+        self.loop_mark_tainted[lp_before] = false;
+        self.loop_mark_count += 1;
+    }
+    return status;
 }
 
 pub noinline fn exec_quant_init_bitset(
@@ -180,11 +220,13 @@ pub inline fn step_loop_next(
     const hit = if (is_choose) bv == value.true_id else (bv == value.true_id) != lf.is_forall;
     if (hit) {
         st.lp -= 1;
+        if (!is_choose) release_loop_mark(self, pool, st.lp, true, true, st);
         self.stack[st.sp] = if (is_choose) self.locals[st.local_base + inst.c] else bv;
         st.sp += 1;
         st.pc = st.base + inst.a;
         return .ok;
     }
+    if (!is_choose) release_loop_mark(self, pool, st.lp - 1, true, false, st);
     return switch (try self.advance_loop(pool, pctx, lf)) {
         .more => blk: {
             st.pc = st.base + inst.b;
@@ -192,13 +234,19 @@ pub inline fn step_loop_next(
         },
         .done => blk: {
             st.lp -= 1;
+            if (!is_choose) release_loop_mark(self, pool, st.lp, false, true, st);
             if (is_choose) break :blk .eval_failed;
             self.stack[st.sp] = pool.mk_bool(lf.is_forall);
             st.sp += 1;
             break :blk .ok;
         },
         .eval_failed => blk: {
-            if (is_choose) st.lp -= 1;
+            if (!is_choose) {
+                release_loop_mark(self, pool, st.lp - 1, false, true, st);
+                st.lp -= 1;
+            } else {
+                st.lp -= 1;
+            }
             break :blk .eval_failed;
         },
     };

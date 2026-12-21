@@ -40,7 +40,7 @@ export fn wasm_alloc(len: usize) ?[*]u8 {
 export fn wasm_free(ptr: ?[*]u8, len: usize) void {
     const bytes = ptr orelse return;
     if (len == 0) return;
-    assert(len <= std.math.maxInt(isize));
+    if (len > std.math.maxInt(isize)) @trap();
     allocator.free(bytes[0..len]);
 }
 
@@ -51,8 +51,7 @@ export fn wasm_result_len() usize {
 }
 
 fn publish(bytes: []u8) [*]u8 {
-    assert(bytes.len != 0);
-    assert(bytes.len <= std.math.maxInt(isize));
+    if (bytes.len == 0 or bytes.len > std.math.maxInt(isize)) @trap();
     result_len = bytes.len;
     return bytes.ptr;
 }
@@ -79,8 +78,8 @@ fn build_signed_parents(raw: []const u32) ![]i64 {
 }
 
 fn json(r: types.CheckResult) ?[*]u8 {
-    assert(r.distinct <= r.generated or r.generated == 0);
-    assert(r.init_distinct <= r.init_generated or r.init_generated == 0);
+    if ((r.generated != 0 and r.distinct > r.generated) or
+        (r.init_generated != 0 and r.init_distinct > r.init_generated)) @trap();
     var parents_buf: ?[]i64 = null;
     defer if (parents_buf) |buf| allocator.free(buf);
     var json_graph: ?JsonGraph = null;

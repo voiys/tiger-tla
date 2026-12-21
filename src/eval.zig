@@ -269,11 +269,22 @@ pub const ModelEnv = struct {
 
     /// The declarations of module `m` in the table of `into` (`own`: `m` is `into`; otherwise
     /// `into` extends `m` and LOCAL members are hidden).
-    pub fn check_dup_sym(self: *ModelEnv, into: ModuleId, name: StrId) SetupError!void {
+    /// Matches SANY `SymbolTable.java`: same-kind, same-arity duplicate `VARIABLE`/`CONSTANT`
+    /// declarations are accepted; kind/arity mismatches and operator redefinitions fail.
+    pub fn check_dup_sym(
+        self: *ModelEnv,
+        into: ModuleId,
+        name: StrId,
+        kind: et.SymKind,
+        arity: u8,
+    ) SetupError!void {
         assert(into < self.mod_syms.items.len);
         assert(name != invalid);
         if (self.mod_syms.items[into].get(name)) |prev| {
-            if (!prev.hidden) return self.parse_fail(
+            if (prev.hidden) return;
+            if ((kind == .variable or kind == .constant) and
+                prev.kind == kind and prev.arity == arity) return;
+            return self.parse_fail(
                 "Multiply-defined symbol {s}.",
                 .{self.name_text(name)},
             );

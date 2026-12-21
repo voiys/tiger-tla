@@ -8,6 +8,7 @@ const btor2_compile_state = @import("btor2_compile_state.zig");
 const btor2_schema = @import("btor2_schema.zig");
 const btor2_types = @import("btor2_types.zig");
 const eval = @import("eval.zig");
+const eval_persist = @import("eval_persist.zig");
 const intern = @import("intern.zig");
 
 const Allocator = std.mem.Allocator;
@@ -124,6 +125,8 @@ pub fn export_model(gpa: Allocator, env: *ModelEnv, opts: ExportOptions) BtorErr
     assert(opts.max_nodes >= 64);
     if (env.var_count() == 0 or env.var_count() > 64) return error.Unsupported;
     if (env.actions.items.len == 0) return error.Unsupported;
+    const pmark = eval_persist.mark_persist(env);
+    defer eval_persist.restore_persist(env, pmark);
     const arena = try gpa.create(std.heap.ArenaAllocator);
     errdefer gpa.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(gpa);

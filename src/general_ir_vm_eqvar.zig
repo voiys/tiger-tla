@@ -51,10 +51,7 @@ pub inline fn exec_stack_op(
             self.stack[sp.*] = self.locals[st.local_base + inst.a];
             sp.* += 1;
         },
-        .store_local => {
-            sp.* -= 1;
-            self.locals[st.local_base + inst.a] = self.stack[sp.*];
-        },
+        .store_local => store_local_val(self, rc.pool, st, inst.a),
         .clear_locals => {
             if (inst.b > 0) @memset(self.locals[st.local_base + inst.a ..][0..inst.b], none);
         },
@@ -94,6 +91,28 @@ pub inline fn exec_stack_op(
         else => unreachable,
     }
     return true;
+}
+
+/// Stores the top stack value into a local slot, tainting any enclosing quantifier scratch mark
+/// if a lazily evaluated outer thunk writes a post-mark scratch value outside that loop.
+inline fn store_local_val(self: *VmExec, pool: *const ValuePool, st: *VmState, local: u16) void {
+    assert(st.sp > 0);
+    st.sp -= 1;
+    const v = self.stack[st.sp];
+    const slot = st.local_base + local;
+    self.locals[slot] = v;
+    if (self.loop_mark_count == 0 or st.tp == 0 or !ValuePool.is_scratch(v)) return;
+    const vslot = pool.local_slot(v);
+    var k: usize = st.lp;
+    while (k > 0) {
+        k -= 1;
+        if (self.loop_mark_active[k] and
+            slot < self.loops[k].slot and
+            vslot >= self.loop_marks[k].entries)
+        {
+            self.loop_mark_tainted[k] = true;
+        }
+    }
 }
 
 pub fn packed_slots_eql(

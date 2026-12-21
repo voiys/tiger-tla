@@ -518,6 +518,12 @@ pub noinline fn run_interp(
         }
     }
     var st: VmState = .{ .base = entry, .pc = entry };
+    const prev_quant_rewind_ok = self.quant_rewind_ok;
+    self.quant_rewind_ok = rc.pool.shared_perm == null and
+        rc.rows == null and rc.acts == null and
+        !rc.enabled_plain and rc.enabled_vars == null and
+        rc.packed_ctx == null;
+    defer self.quant_rewind_ok = prev_quant_rewind_ok;
     defer self.cleanup_run(&rc, orig_cur_slots, st.n_assigned);
     var steps: u64 = 0;
     defer self.interp_steps += steps + 1;
