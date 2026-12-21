@@ -559,7 +559,7 @@ pub const LeafPredCache = struct {
 
     pub inline fn query(entry: *const LeafPredEntry, lid: packed_row.LeafId) u8 {
         assert(entry.allow.items.len <= packed_row.max_global_leaves);
-        if ((lid & packed_row.local_leaf_bit) != 0) return unknown;
+        if (!packed_row.is_base_leaf(lid)) return unknown;
         if (lid >= entry.allow.items.len) return unknown;
         return entry.allow.items[lid];
     }

@@ -55,6 +55,7 @@ pub const GeneralWorkerPool = struct {
     min_fail_parent: std.atomic.Value(u32) align(64) = .init(no_parent),
     min_level_fail_parent: std.atomic.Value(u32) align(64) = .init(no_parent),
     need_serial_flag: std.atomic.Value(bool) align(64) = .init(false),
+    leaf_grow_flag: std.atomic.Value(bool) align(64) = .init(false),
     oom_flag: std.atomic.Value(bool) align(64) = .init(false),
     dedup_store: ?*const disk_store.DiskFpStore = null,
     dedup_queries: []const disk_store.BatchQuery = &.{},
@@ -313,6 +314,7 @@ pub const GeneralWorkerPool = struct {
         const stride: usize = ck.packed_schema.total_slots;
         const raw = &ck.packed_schema.slot_is_raw;
         const w = &self.workers[cm.worker_id];
+        const use_remap = !ck.packed_leaves.sharded_active();
         const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
         var out_idx: usize = cm.dst_offset;
         for (ps_slice) |pp| {
@@ -321,7 +323,13 @@ pub const GeneralWorkerPool = struct {
                 if (ps.fp_slot == no_parent) continue;
                 const src = w.staged_packed.items[ps.row_start..][0..stride];
                 const dst = self.commit_next_packed[out_idx * stride ..][0..stride];
-                copy_remapped_packed(dst, src, raw, w.leaf_buf.remap.items, ps.has_local_leaf);
+                copy_remapped_packed(
+                    dst,
+                    src,
+                    raw,
+                    w.leaf_buf.remap.items,
+                    use_remap and ps.has_local_leaf,
+                );
                 if (save_accs) self.commit_next_accs[out_idx] = ps.acc;
                 self.commit_parent[out_idx] = pp.sid;
                 self.commit_step[out_idx] = ps.ordinal;
@@ -356,6 +364,7 @@ pub const GeneralWorkerPool = struct {
         const raw = &ck.packed_schema.slot_is_raw;
         var tmp: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
         const w = &self.workers[cm.worker_id];
+        const use_remap = !ck.packed_leaves.sharded_active();
         const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
         var out_idx: u32 = cm.dst_offset;
         for (ps_slice) |pp| {
@@ -364,7 +373,7 @@ pub const GeneralWorkerPool = struct {
                 if (ps.old_id != 1) continue;
                 const new_id = self.commit_state_base + out_idx;
                 const src = w.staged_packed.items[ps.row_start..][0..stride];
-                const row = if (!ps.has_local_leaf) src else blk: {
+                const row = if (!use_remap or !ps.has_local_leaf) src else blk: {
                     copy_remapped_packed(tmp[0..stride], src, raw, w.leaf_buf.remap.items, true);
                     break :blk tmp[0..stride];
                 };
@@ -458,6 +467,10 @@ pub const GeneralWorkerPool = struct {
                 self.oom_flag.store(true, .release);
                 return false;
             };
+            if (w.had_leaf_index_full) {
+                self.leaf_grow_flag.store(true, .release);
+                return false;
+            }
             if (w.packed_shape_mismatch) {
                 const lo: u32 = @truncate(w.packed_mismatch_mask);
                 const hi: u32 = @truncate(w.packed_mismatch_mask >> 32);
@@ -484,6 +497,9 @@ pub const GeneralWorkerPool = struct {
     }
 
     fn flush_worker_atomic_ins(self: *GeneralWorkerPool, w: *GeneralWorker) void {
+        if (self.packed_mode and self.checker.packed_leaves.sharded_active()) {
+            self.checker.packed_leaves.flush_worker_leaf_ins(&w.local_leaf_ins);
+        }
         if (w.local_atomic_ins == 0) return;
         const target: ?*std.atomic.Value(u32) = if (self.atomic_fast_fps) |ffps|
             &ffps.atomic_size
@@ -509,7 +525,8 @@ pub const GeneralWorkerPool = struct {
         const stop_lvl_only = self.packed_mode and (self.deadlock or self.fast_fps_reordered);
         while (true) {
             if (self.oom_flag.load(.acquire) or self.need_serial_flag.load(.acquire) or
-                self.shape_mismatch_flag.load(.acquire)) break;
+                self.shape_mismatch_flag.load(.acquire) or
+                self.leaf_grow_flag.load(.acquire)) break;
             dst_yield.yield_point(.pool_before_chunk_fetch);
             const cid = self.next_chunk.fetchAdd(1, .monotonic);
             if (cid >= self.num_chunks) break;

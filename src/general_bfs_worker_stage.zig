@@ -116,6 +116,8 @@ pub fn reset_level(self: *GeneralWorker) void {
     value.truncate_list(&self.failed_inserted_fps, 0);
     self.has_shallow = false;
     self.local_atomic_ins = 0;
+    self.local_leaf_ins = 0;
+    self.had_leaf_index_full = false;
     self.outdeg_count = 0;
     self.outdeg_sum = 0;
     if (self.outdeg.items.len > 0) @memset(self.outdeg.items, 0);

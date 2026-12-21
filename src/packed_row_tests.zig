@@ -3,6 +3,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
 const packed_row = @import("packed_row.zig");
+const pr_shard = @import("packed_row_leaf_shard.zig");
+const th = @import("general_bfs_test_helpers.zig");
+const types = @import("types.zig");
 const value = @import("value.zig");
 
 const testing = std.testing;
@@ -420,4 +423,306 @@ test "packed_row: 64-ternary-var GF(2) XOR collision pair gets distinct u128 fps
     const rf0 = slot_fp_full(&wide_schema, &leaves, &w0);
     const rf1 = slot_fp_full(&wide_schema, &leaves, &w1);
     try testing.expect(slot_fp_delta(&wide_schema, &leaves, null, &w0, &w1, rf0).acc.eql(rf1));
+}
+
+test "packed_row: sharded LeafId encoding, SlabList @clz, scratch promote, and delta fp" {
+    try testing.expect(packed_row.is_base_leaf(0));
+    try testing.expect(packed_row.is_base_leaf(0x00FF_FFFF));
+    try testing.expect(!packed_row.is_shard_leaf(0));
+    try testing.expect(!packed_row.is_ephem_leaf(0));
+    const s63_max = packed_row.make_shard_leaf(63, 0x00FF_FFFF);
+    try testing.expect(packed_row.is_shard_leaf(s63_max));
+    try testing.expect(!packed_row.is_ephem_leaf(s63_max));
+    try testing.expectEqual(@as(u6, 63), packed_row.leaf_shard_id(s63_max));
+    try testing.expectEqual(@as(u24, 0x00FF_FFFF), packed_row.leaf_shard_slot(s63_max));
+    const ep = packed_row.local_leaf_bit | packed_row.ephem_leaf_bit | 7;
+    try testing.expect(packed_row.is_ephem_leaf(ep));
+    try testing.expect(!packed_row.is_shard_leaf(ep));
+
+    try testing.expectEqual(@as(u5, 0), pr_shard.slab_loc(0).slab);
+    try testing.expectEqual(@as(u5, 0), pr_shard.slab_loc(255).slab);
+    try testing.expectEqual(@as(u5, 1), pr_shard.slab_loc(256).slab);
+    try testing.expectEqual(@as(usize, 0), pr_shard.slab_loc(256).inner);
+    try testing.expectEqual(@as(u5, 1), pr_shard.slab_loc(767).slab);
+    try testing.expectEqual(@as(u5, 2), pr_shard.slab_loc(768).slab);
+    try testing.expectEqual(@as(u5, 15), pr_shard.slab_loc(pr_shard.total_slab_cap - 1).slab);
+
+    const gpa = testing.allocator;
+    var strs: intern.StringPool = undefined;
+    try strs.init_in_place(gpa);
+    defer strs.deinit(gpa);
+    var pool: ValuePool = undefined;
+    try pool.init_in_place(gpa, &strs);
+    defer pool.deinit();
+
+    const fa = try strs.intern(gpa, "a");
+    const n1 = try pool.mk_int(1);
+    const n2 = try pool.mk_int(2);
+    const base_v = try pool.promote(n1);
+    const rec = try pool.mk_record_sorted(.scratch, &.{fa}, &.{n2});
+    const tup = try pool.mk_tuple_flags(.scratch, &.{ rec, n1 }, 0);
+    const tup_fp = try pool.value_fp(tup);
+
+    var leaves: PackedLeafPool = .empty;
+    defer leaves.deinit(gpa);
+    const l0 = try leaves.intern_perm(gpa, &pool, base_v);
+    try leaves.ensure_sharded(gpa, 2, 16);
+    var local_ins: u32 = 0;
+    const sl0 = try leaves.intern_sharded_worker(gpa, &pool, 1, tup, tup_fp, 2, &local_ins);
+    try testing.expect(packed_row.is_shard_leaf(sl0));
+    try testing.expectEqual(@as(u6, 1), packed_row.leaf_shard_id(sl0));
+    const sl_dup = try leaves.intern_sharded_worker(gpa, &pool, 2, tup, tup_fp, 2, &local_ins);
+    try testing.expectEqual(sl0, sl_dup);
+    leaves.flush_worker_leaf_ins(&local_ins);
+
+    var rc: LeafRangeCache = .empty;
+    defer rc.deinit(gpa);
+    rc.num_sets = 1;
+    try rc.rows[0].append(gpa, LeafRangeCache.is_member);
+    try testing.expectEqual(LeafRangeCache.is_member, rc.query(0, l0));
+    try testing.expectEqual(LeafRangeCache.unknown, rc.query(0, sl0));
+    try testing.expectEqual(LeafRangeCache.unknown, rc.query(0, ep));
+
+    try leaves.promote_new_shard_leaves(gpa, &pool);
+    try testing.expect(try pool.value_eq(tup, leaves.val_of(sl0)));
+    leaves.mark_var(sl0, 3);
+    try testing.expectEqual(@as(u64, 1) << 3, leaves.var_mask_of(sl0));
+
+    const schema: PackedSchema = .{ .active = true, .total_slots = 2, .view_var_mask = 3 };
+    const r0 = [_]LeafId{ l0, l0 };
+    const r1 = [_]LeafId{ l0, sl0 };
+    const f0 = slot_fp_full(&schema, &leaves, &r0);
+    const f1 = slot_fp_full(&schema, &leaves, &r1);
+    try testing.expect(slot_fp_delta(&schema, &leaves, null, &r0, &r1, f0).acc.eql(f1));
+    try testing.expect(slot_fp_delta(&schema, &leaves, null, &r1, &r0, f1).acc.eql(f0));
+    try testing.expect(try leaves.grow_sharded_index(gpa, 2));
+    const sl_after = try leaves.intern_sharded_worker(gpa, &pool, 0, tup, tup_fp, 2, &local_ins);
+    try testing.expectEqual(sl0, sl_after);
+}
+
+const ShardTestEnv = struct {
+    strs: intern.StringPool = undefined,
+    pool: ValuePool = undefined,
+    leaves: PackedLeafPool = .empty,
+
+    fn init(self: *ShardTestEnv, expected_new: u64) !void {
+        const gpa = testing.allocator;
+        try self.strs.init_in_place(gpa);
+        errdefer self.strs.deinit(gpa);
+        try self.pool.init_in_place(gpa, &self.strs);
+        errdefer self.pool.deinit();
+        self.leaves = .empty;
+        try self.leaves.ensure_sharded(gpa, 2, expected_new);
+    }
+
+    fn deinit(self: *ShardTestEnv) void {
+        self.leaves.deinit(testing.allocator);
+        self.pool.deinit();
+        self.strs.deinit(testing.allocator);
+    }
+
+    fn intern_w(self: *ShardTestEnv, sid: u6, vid: ValueId, local_ins: *u32) !LeafId {
+        const fp = try self.pool.value_fp(vid);
+        return self.leaves.intern_sharded_worker(
+            testing.allocator,
+            &self.pool,
+            sid,
+            vid,
+            fp,
+            2,
+            local_ins,
+        );
+    }
+};
+
+test "packed_row: serial_base_overflow rebuilds ensure_sharded when base leaves exceed max_load" {
+    if (comptime !pr_shard.can_atomic64) return;
+    const gpa = testing.allocator;
+    var env: ShardTestEnv = .{};
+    try env.init(16);
+    defer env.deinit();
+    const sh = env.leaves.sharded.?;
+    const max_l = sh.index.max_load();
+    try testing.expect(max_l >= 3072);
+    const n_base: usize = max_l + 64;
+    var first_v: ValueId = none;
+    var last_v: ValueId = none;
+    for (0..n_base) |i| {
+        const pv = try env.pool.promote(try env.pool.mk_int(@intCast(i)));
+        if (i == 0) first_v = pv;
+        last_v = pv;
+        _ = try env.leaves.intern_perm(gpa, &env.pool, pv);
+    }
+    try testing.expectEqual(@as(u32, 0), sh.index.size);
+    try env.leaves.ensure_sharded(gpa, 2, 16);
+    try testing.expect(sh.index.max_load() > max_l);
+    try testing.expect(@as(u64, sh.index.size) + 2 * (pr_shard.atomic_batch_sz + 1) <
+        sh.index.max_load());
+    try testing.expectEqual(@as(u32, @intCast(n_base)), sh.base_indexed);
+    try testing.expectEqual(@as(u32, @intCast(n_base)), sh.index.size);
+    try testing.expectEqual(@as(u32, @intCast(n_base)), sh.index.atomic_size.load(.monotonic));
+    const f0 = try env.pool.value_fp(first_v);
+    const f_last = try env.pool.value_fp(last_v);
+    try testing.expectEqual(
+        @as(?LeafId, 0),
+        try sh.lookup_master(&env.leaves, &env.pool, first_v, f0),
+    );
+    try testing.expectEqual(
+        @as(?LeafId, @intCast(n_base - 1)),
+        try sh.lookup_master(&env.leaves, &env.pool, last_v, f_last),
+    );
+}
+
+test "packed_row: serial_dup deduplicates intern_master and intern_perm against shards" {
+    if (comptime !pr_shard.can_atomic64) return;
+    const gpa = testing.allocator;
+    var env: ShardTestEnv = .{};
+    try env.init(16);
+    defer env.deinit();
+    const base_v = try env.pool.promote(try env.pool.mk_int(1));
+    _ = try env.leaves.intern_perm(gpa, &env.pool, base_v);
+    var local_ins: u32 = 0;
+
+    const p99 = try env.pool.promote(try env.pool.mk_int(99));
+    const sl_p = try env.intern_w(1, p99, &local_ins);
+    try testing.expect(packed_row.is_shard_leaf(sl_p));
+
+    const fa = try env.strs.intern(gpa, "a");
+    const rec = try env.pool.mk_record_sorted(.scratch, &.{fa}, &.{p99});
+    const sl_s = try env.intern_w(2, rec, &local_ins);
+    try testing.expect(packed_row.is_shard_leaf(sl_s));
+    env.leaves.flush_worker_leaf_ins(&local_ins);
+
+    const base_before = env.leaves.count();
+    try testing.expectEqual(sl_p, try env.leaves.intern_perm(gpa, &env.pool, p99));
+    try testing.expectEqual(sl_p, try env.leaves.intern_master(gpa, &env.pool, p99));
+    try testing.expectEqual(sl_s, try env.leaves.intern_master(gpa, &env.pool, rec));
+    const rec_p = try env.pool.promote(rec);
+    try testing.expectEqual(sl_s, try env.leaves.intern_perm(gpa, &env.pool, rec_p));
+    try testing.expectEqual(base_before, env.leaves.count());
+    for (env.leaves.perm_to_leaf.items) |entry| {
+        if (entry != packed_row.leaf_none) try testing.expect(packed_row.is_base_leaf(entry));
+    }
+}
+
+test "packed_row: set_eq_shard deduplicates cross-tag sets, empty intervals, and kc=0" {
+    if (comptime !pr_shard.can_atomic64) return;
+    const gpa = testing.allocator;
+    var env: ShardTestEnv = .{};
+    try env.init(32);
+    defer env.deinit();
+    var local_ins: u32 = 0;
+
+    // Raw scratch empty tuple and empty set exercise copy_entry with kc == 0.
+    const empty_tup = try env.pool.alloc(.scratch, .{ .tag = .tuple, .n = 0 }, &.{});
+    const sl_et = try env.intern_w(0, empty_tup, &local_ins);
+    try testing.expectEqual(sl_et, try env.leaves.intern_master(gpa, &env.pool, empty_tup));
+    const empty_set = try env.pool.alloc(.scratch, .{ .tag = .set_enum, .n = 0 }, &.{});
+    const sl_es = try env.intern_w(0, empty_set, &local_ins);
+    try testing.expectEqual(sl_es, try env.leaves.intern_master(gpa, &env.pool, empty_set));
+
+    // 1..5 interval vs explicit {1,2,3,4,5} set_enum (both insertion orders).
+    var elems: [5]ValueId = undefined;
+    for (0..5) |i| elems[i] = try env.pool.mk_int(@intCast(i + 1));
+    const iv_15 = try env.pool.mk_interval(1, 5);
+    const se_15 = try env.pool.mk_set_sorted(.scratch, &elems);
+    const sl_15 = try env.intern_w(1, iv_15, &local_ins);
+    try testing.expectEqual(sl_15, try env.intern_w(2, se_15, &local_ins));
+    try testing.expectEqual(sl_15, try env.leaves.intern_master(gpa, &env.pool, se_15));
+    try testing.expect(try env.intern_w(1, try env.pool.mk_interval(1, 4), &local_ins) != sl_15);
+
+    const se_13 = try env.pool.mk_set_sorted(.scratch, elems[0..3]);
+    const iv_13 = try env.pool.mk_interval(1, 3);
+    const sl_13 = try env.intern_w(1, se_13, &local_ins);
+    try testing.expectEqual(sl_13, try env.intern_w(2, iv_13, &local_ins));
+    const s1 = try env.pool.mk_set_sorted(.scratch, elems[0..1]);
+    const s2 = try env.pool.mk_set_sorted(.scratch, elems[1..2]);
+    const fc1 = try env.intern_w(1, try env.pool.mk_fcn_set(empty_set, s1), &local_ins);
+    try testing.expectEqual(
+        fc1,
+        try env.intern_w(2, try env.pool.mk_fcn_set(empty_set, s2), &local_ins),
+    );
+    const big = try env.pool.mk_int(2048);
+    const sl_big = try env.intern_w(1, big, &local_ins);
+    env.leaves.flush_worker_leaf_ins(&local_ins);
+    try env.leaves.promote_new_shard_leaves(gpa, &env.pool);
+    const pv_big = env.leaves.sharded.?.shards[packed_row.leaf_shard_id(sl_big)]
+        .get_acq(packed_row.leaf_shard_slot(sl_big)).val_id.load(.acquire);
+    try testing.expect(env.pool.get(pv_big).deep and env.pool.get(pv_big).prep);
+    try testing.expect(try env.pool.value_eq(iv_15, se_15));
+    try testing.expect(try env.pool.value_eq(se_13, iv_13));
+
+    // Each empty same-tag pair uses a fresh env so `empty_set` is never pre-interned.
+    const kinds = [_]enum { iv, fcn, cross, ksub, rec }{ .iv, .fcn, .cross, .ksub, .rec };
+    for (kinds) |k| {
+        var iso: ShardTestEnv = .{};
+        try iso.init(16);
+        defer iso.deinit();
+        var iso_ins: u32 = 0;
+        const es = try iso.pool.alloc(.scratch, .{ .tag = .set_enum, .n = 0 }, &.{});
+        const a1 = try iso.pool.mk_set_sorted(.scratch, &.{try iso.pool.mk_int(1)});
+        const a2 = try iso.pool.mk_set_sorted(.scratch, &.{try iso.pool.mk_int(2)});
+        const fa = try iso.strs.intern(gpa, "a");
+        const fb = try iso.strs.intern(gpa, "b");
+        const fz = try iso.strs.intern(gpa, "z");
+        const v1 = switch (k) {
+            .iv => try iso.pool.mk_interval(2, 1),
+            .fcn => try iso.pool.mk_fcn_set(a1, es),
+            .cross => try iso.pool.mk_cross(&.{ a1, es }),
+            .ksub => try iso.pool.mk_k_subset(2, a1),
+            .rec => try iso.pool.mk_rec_set(&.{ fa, fz }, &.{ a1, es }),
+        };
+        const v2 = switch (k) {
+            .iv => try iso.pool.mk_interval(5, 4),
+            .fcn => try iso.pool.mk_fcn_set(a2, es),
+            .cross => try iso.pool.mk_cross(&.{ a2, es }),
+            .ksub => try iso.pool.mk_k_subset(2, a2),
+            .rec => try iso.pool.mk_rec_set(&.{ fb, fz }, &.{ a1, es }),
+        };
+        const sl1 = try iso.intern_w(1, v1, &iso_ins);
+        try testing.expect(packed_row.is_shard_leaf(sl1));
+        try testing.expectEqual(sl1, try iso.intern_w(2, v2, &iso_ins));
+        try testing.expectEqual(sl1, try iso.leaves.intern_master(gpa, &iso.pool, es));
+        iso.leaves.flush_worker_leaf_ins(&iso_ins);
+    }
+}
+
+test "packed_row: grow_seen_inv retry invalidates seen_fp_cache (1w == 4w)" {
+    if (comptime !pr_shard.can_atomic64) return;
+    const spec =
+        \\---- MODULE GrowSeenInv ----
+        \\EXTENDS Naturals, Sequences
+        \\VARIABLES x, y, phase
+        \\Init == x \in 1..600 /\ y \in {<<>>, <<0>>} /\ phase = 0
+        \\S0 == phase = 0 /\ \E k \in 1..10 : x' = x /\ y' = <<y, k>> /\ phase' = 1
+        \\S1 == phase = 1 /\ ((\E m \in 1..3 : x' = x /\ y' = <<x, y, m>> /\ phase' = 2)
+        \\                    \/ (x' = 1 /\ y' = <<>> /\ phase' = 0))
+        \\S2 == phase = 2 /\ ((x = 1 /\ y = <<1, <<<<>>, 1>>, 1>> /\ x' = 1
+        \\                    /\ y' = <<999, 999>> /\ phase' = 3) \/ UNCHANGED <<x, y, phase>>)
+        \\Next == S0 \/ S1 \/ S2 \/ (phase = 3 /\ UNCHANGED <<x, y, phase>>)
+        \\Inv == phase # 3
+        \\====
+    ;
+    const cfgs = [_]struct { text: []const u8, want: types.CheckStatus }{
+        .{ .text = "INIT Init\nNEXT Next\nINVARIANT Inv\n", .want = .invariant },
+        .{ .text = "INIT Init\nNEXT Next\n", .want = .ok },
+    };
+    for (cfgs) |c| {
+        var m1: th.Model = undefined;
+        _ = try m1.init();
+        defer m1.deinit();
+        try th.parse_test_model(&m1, spec, c.text);
+        var r1 = try m1.check(.{ .workers = 1 });
+        defer r1.deinit(testing.allocator);
+        var m4: th.Model = undefined;
+        _ = try m4.init();
+        defer m4.deinit();
+        try th.parse_test_model(&m4, spec, c.text);
+        var r4 = try m4.check(.{ .workers = 4 });
+        defer r4.deinit(testing.allocator);
+        try testing.expectEqual(c.want, r1.status);
+        try testing.expectEqual(r1.status, r4.status);
+        try testing.expect(r1.distinct >= 40_000);
+        try testing.expectEqual(r1.distinct, r4.distinct);
+    }
 }

@@ -636,7 +636,7 @@ pub inline fn mix_fp_128(h: *value.Fp128, v: value.Fp128) void {
 pub inline fn packed_slot_is_shared(pc: *const PackedExecCtx, si: usize) bool {
     assert(si < pc.cur_slots.len);
     assert(si < pc.schema.slot_is_raw.len);
-    return pc.schema.slot_is_raw[si] or (pc.cur_slots[si] & packed_row.local_leaf_bit) == 0;
+    return pc.schema.slot_is_raw[si] or pc.leaves.is_shared_leaf(pc.cur_slots[si]);
 }
 
 /// Mixes the `cnt` packed slots from `start` into `h`, two shared ids per word.

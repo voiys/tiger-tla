@@ -11,6 +11,7 @@ const LeafPredCache = dispatch_mod.LeafPredCache;
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
 const gb_worker = @import("general_bfs_worker.zig");
+const gb_worker_succ = @import("general_bfs_worker_succ.zig");
 const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const BfsError = general_bfs.BfsError;
@@ -313,15 +314,31 @@ pub fn check_succ_preds_packed(
 
 pub fn promote_ephem_leaf(
     self: *GeneralWorker,
+    ck: *const Checker,
     lid: packed_row.LeafId,
 ) BfsError!?packed_row.LeafId {
-    assert((lid & packed_row.ephem_leaf_bit) != 0);
+    assert(packed_row.is_ephem_leaf(lid));
     const ei: usize = lid & packed_row.leaf_idx_mask;
     assert(ei < self.leaf_buf.ephem_live_vals.items.len);
     const prev = self.leaf_buf.ephem_promoted.items[ei];
     if (prev != packed_row.leaf_none) return prev;
     const live = self.leaf_buf.ephem_live_vals.items[ei];
     const vfp = self.leaf_buf.ephem_fps.items[ei];
+    if (ck.packed_leaves.sharded_active()) {
+        const committed = gb_worker_succ.intern_sharded_for_worker(
+            self,
+            &ck.packed_leaves,
+            &self.env.pool,
+            live,
+            vfp,
+        ) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (!self.had_leaf_index_full) self.env.pool.need_serial = true;
+            return null;
+        };
+        self.leaf_buf.ephem_promoted.items[ei] = committed;
+        return committed;
+    }
     const staged = self.stage_value(live) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         self.env.pool.need_serial = true;
@@ -356,18 +373,34 @@ pub fn stage_packed_succ(
     try self.staged_packed.appendSlice(self.gpa, t_slots);
     const dst = self.staged_packed.items[row_start..][0..t_slots.len];
     const raw = &ck.packed_schema.slot_is_raw;
+    const sharded = ck.packed_leaves.sharded_active();
     var has_local = false;
-    if (self.leaf_buf.vals.items.len > 0 or self.leaf_buf.ephem_fps.items.len > 0) {
+    if (sharded or self.leaf_buf.vals.items.len > 0 or self.leaf_buf.ephem_fps.items.len > 0) {
         for (0..4) |wi| {
             var w = dmask[wi];
             while (w != 0) {
                 const si = wi * 64 + @as(usize, @ctz(w));
                 w &= w - 1;
                 const lid = dst[si];
-                if (raw[si] or (lid & packed_row.local_leaf_bit) == 0) continue;
+                if (raw[si] or packed_row.is_base_leaf(lid)) continue;
+                if (sharded) {
+                    const glid = if (packed_row.is_ephem_leaf(lid))
+                        (try self.promote_ephem_leaf(ck, lid)) orelse {
+                            assert(self.had_leaf_index_full or self.env.pool.need_serial);
+                            self.staged_packed.shrinkRetainingCapacity(row_start);
+                            return false;
+                        }
+                    else
+                        lid;
+                    dst[si] = glid;
+                    if (packed_row.is_shard_leaf(glid)) {
+                        ck.packed_leaves.mark_var_atomic(glid, ck.packed_schema.slot_var_idx[si]);
+                    }
+                    continue;
+                }
                 has_local = true;
-                if ((lid & packed_row.ephem_leaf_bit) != 0) {
-                    dst[si] = (try self.promote_ephem_leaf(lid)) orelse {
+                if (packed_row.is_ephem_leaf(lid)) {
+                    dst[si] = (try self.promote_ephem_leaf(ck, lid)) orelse {
                         assert(self.env.pool.need_serial);
                         self.staged_packed.shrinkRetainingCapacity(row_start);
                         return false;

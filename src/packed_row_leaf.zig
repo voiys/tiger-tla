@@ -2,9 +2,11 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const dst_yield = @import("dst_yield.zig");
 const mem_util = @import("mem_util.zig");
 const pr_types = @import("packed_row_types.zig");
 const value = @import("value.zig");
+const pr_leaf_shard = @import("packed_row_leaf_shard.zig");
 
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
@@ -19,6 +21,7 @@ const max_global_leaves = pr_types.max_global_leaves;
 const max_local_leaves = pr_types.max_local_leaves;
 const max_vars = pr_types.max_vars;
 const PackError = pr_types.PackError;
+const ShardedLeafPool = pr_leaf_shard.ShardedLeafPool;
 
 // ==================================================================== leaf interning
 
@@ -75,31 +78,84 @@ pub const PackedLeafPool = struct {
     var_masks: std.ArrayList(u64) = .empty,
     perm_to_leaf: std.ArrayList(LeafId) = .empty,
     fp_table: FpBucketTable(LeafId, 256, max_global_leaves) = .{},
+    sharded: ?*ShardedLeafPool = null,
 
     pub const empty: PackedLeafPool = .{};
 
     pub fn deinit(self: *PackedLeafPool, gpa: std.mem.Allocator) void {
         assert(self.val_ids.items.len == self.val_fps.items.len);
         assert(self.val_ids.items.len == self.var_masks.items.len);
+        if (self.sharded) |sh| sh.deinit(gpa);
+        self.sharded = null;
         mem_util.deinit_fields(self, gpa);
         self.fp_table.deinit(gpa);
         self.* = .empty;
     }
 
+    pub inline fn sharded_active(self: *const PackedLeafPool) bool {
+        return self.sharded != null;
+    }
+
+    pub inline fn has_shard_leaves(self: *const PackedLeafPool) bool {
+        const sh = self.sharded orelse return false;
+        return sh.total_shard_leaves() > 0;
+    }
+
+    pub inline fn is_shared_leaf(self: *const PackedLeafPool, lid: LeafId) bool {
+        return (lid & local_leaf_bit) == 0 or
+            (self.sharded != null and !pr_types.is_ephem_leaf(lid));
+    }
+
     pub inline fn mark_var(self: *PackedLeafPool, lid: LeafId, vi: u16) void {
+        assert(vi < max_vars);
+        if (pr_types.is_shard_leaf(lid)) {
+            const sh = self.sharded.?;
+            sh.shards[pr_types.leaf_shard_id(lid)].mark_var_atomic(
+                pr_types.leaf_shard_slot(lid),
+                vi,
+            );
+            return;
+        }
         assert((lid & local_leaf_bit) == 0);
         assert(lid < self.var_masks.items.len);
-        assert(vi < max_vars);
         self.var_masks.items[lid] |= (@as(u64, 1) << @intCast(vi));
     }
 
+    pub inline fn mark_var_atomic(self: *const PackedLeafPool, lid: LeafId, vi: u16) void {
+        assert(vi < max_vars);
+        assert(pr_types.is_shard_leaf(lid));
+        const sh = self.sharded.?;
+        sh.shards[pr_types.leaf_shard_id(lid)].mark_var_atomic(
+            pr_types.leaf_shard_slot(lid),
+            vi,
+        );
+    }
+
     pub inline fn mark_var_mask(self: *PackedLeafPool, lid: LeafId, mask: u64) void {
+        if (pr_types.is_shard_leaf(lid)) {
+            const sh = self.sharded.?;
+            sh.shards[pr_types.leaf_shard_id(lid)].mark_var_mask_atomic(
+                pr_types.leaf_shard_slot(lid),
+                mask,
+            );
+            return;
+        }
         assert((lid & local_leaf_bit) == 0);
         assert(lid < self.var_masks.items.len);
         self.var_masks.items[lid] |= mask;
     }
 
     pub inline fn var_mask_of(self: *const PackedLeafPool, lid: LeafId) u64 {
+        if (pr_types.is_shard_leaf(lid)) {
+            const sh = self.sharded.?;
+            const e = sh.shards[pr_types.leaf_shard_id(lid)].get_acq(
+                pr_types.leaf_shard_slot(lid),
+            );
+            return if (comptime pr_leaf_shard.can_atomic64)
+                e.var_mask.load(.monotonic)
+            else
+                e.var_mask.raw;
+        }
         assert((lid & local_leaf_bit) == 0);
         assert(lid < self.var_masks.items.len);
         return self.var_masks.items[lid];
@@ -111,16 +167,169 @@ pub const PackedLeafPool = struct {
         return @intCast(self.val_ids.items.len);
     }
 
+    pub fn shard_val_or_none(self: *const PackedLeafPool, lid: LeafId) ValueId {
+        assert(pr_types.is_shard_leaf(lid));
+        const sh = self.sharded.?;
+        const e = sh.shards[pr_types.leaf_shard_id(lid)].get_acq(pr_types.leaf_shard_slot(lid));
+        return if (comptime pr_leaf_shard.can_atomic64) e.val_id.load(.acquire) else e.val_id.raw;
+    }
+
+    pub fn shard_fp_of(self: *const PackedLeafPool, lid: LeafId) Fp128 {
+        assert(pr_types.is_shard_leaf(lid));
+        const sh = self.sharded.?;
+        return sh.shards[pr_types.leaf_shard_id(lid)].get_acq(pr_types.leaf_shard_slot(lid)).fp;
+    }
+
     pub inline fn val_of(self: *const PackedLeafPool, lid: LeafId) ValueId {
+        if (pr_types.is_shard_leaf(lid)) {
+            const pv = self.shard_val_or_none(lid);
+            assert(pv != none);
+            return pv;
+        }
         assert((lid & local_leaf_bit) == 0);
         assert(lid < self.val_ids.items.len);
         return self.val_ids.items[lid];
     }
 
     pub inline fn fp_of(self: *const PackedLeafPool, lid: LeafId) Fp128 {
+        if (pr_types.is_shard_leaf(lid)) return self.shard_fp_of(lid);
         assert((lid & local_leaf_bit) == 0);
         assert(lid < self.val_fps.items.len);
         return self.val_fps.items[lid];
+    }
+
+    pub fn ensure_sharded(
+        self: *PackedLeafPool,
+        gpa: std.mem.Allocator,
+        wcount: u32,
+        expected_new: u64,
+    ) error{OutOfMemory}!void {
+        if (comptime !pr_leaf_shard.can_atomic64) return;
+        assert(wcount >= 1);
+        assert(wcount <= pr_types.max_leaf_shards);
+        if (self.sharded == null) self.sharded = try ShardedLeafPool.create(gpa);
+        const sh = self.sharded.?;
+        const guard: u64 = @as(u64, wcount) * (pr_leaf_shard.atomic_batch_sz + 1);
+        const n_base: u64 = self.val_fps.items.len;
+        const n_all: u64 = n_base + sh.total_shard_leaves();
+        const need: u64 = @max(guard * 2 + 16, n_all + expected_new + guard + 16);
+        if (sh.index.buckets.len == 0) {
+            try sh.rebuild_index(gpa, self.val_fps.items, @max(need, 4096));
+            return;
+        }
+        const max_l: u64 = sh.index.max_load();
+        if (max_l <= guard * 2 or n_all + expected_new + guard >= max_l) {
+            try sh.rebuild_index(gpa, self.val_fps.items, @max(need, max_l * 2));
+            return;
+        }
+        if (sh.base_indexed < n_base) {
+            var lid: u32 = sh.base_indexed;
+            while (lid < n_base) : (lid += 1) {
+                sh.index.place_empty(self.val_fps.items[lid], lid);
+            }
+            sh.base_indexed = @intCast(n_base);
+            sh.index.atomic_size.store(sh.index.size, .monotonic);
+            dst_yield.record_u32(&sh.index.atomic_size.raw, sh.index.size);
+        }
+    }
+
+    pub fn grow_sharded_index(
+        self: *PackedLeafPool,
+        gpa: std.mem.Allocator,
+        wcount: u32,
+    ) error{OutOfMemory}!bool {
+        const sh = self.sharded orelse return false;
+        const cur_cap: u64 = @as(u64, sh.index.buckets.len) * 4;
+        if (cur_cap > std.math.maxInt(u32) / 2) return false;
+        const guard: u64 = @as(u64, wcount) * (pr_leaf_shard.atomic_batch_sz + 1);
+        const n_all: u64 = self.val_fps.items.len + sh.total_shard_leaves();
+        const target: u64 = @max(@as(u64, sh.index.max_load()) * 2, n_all + guard * 2 + 256);
+        try sh.rebuild_index(gpa, self.val_fps.items, target);
+        return true;
+    }
+
+    pub fn promote_new_shard_leaves(
+        self: *PackedLeafPool,
+        gpa: std.mem.Allocator,
+        master_pool: *ValuePool,
+    ) value.Error!void {
+        const sh = self.sharded orelse return;
+        try sh.promote_new(gpa, master_pool);
+    }
+
+    pub fn value_eq_any(
+        self: *const PackedLeafPool,
+        pool: *ValuePool,
+        vid: ValueId,
+        lid: LeafId,
+    ) value.Error!bool {
+        if (pr_types.is_base_leaf(lid)) return pool.value_eq(vid, self.val_ids.items[lid]);
+        const sh = self.sharded.?;
+        const shard = &sh.shards[pr_types.leaf_shard_id(lid)];
+        const e = shard.get_acq(pr_types.leaf_shard_slot(lid));
+        const pv = if (comptime pr_leaf_shard.can_atomic64)
+            e.val_id.load(.acquire)
+        else
+            e.val_id.raw;
+        if (pv != none) return pool.value_eq(vid, pv);
+        return pr_leaf_shard.value_eq_shard(pool, vid, &shard.nodes, e.node_root);
+    }
+
+    pub fn intern_sharded_worker(
+        self: *const PackedLeafPool,
+        gpa: std.mem.Allocator,
+        pool: *ValuePool,
+        shard_id: u6,
+        vid: ValueId,
+        vfp: Fp128,
+        wcount: u32,
+        local_ins: *u32,
+    ) (PackError || error{IndexFull})!LeafId {
+        const sh = self.sharded.?;
+        const Ctx = struct {
+            leaves: *const PackedLeafPool,
+            sh: *ShardedLeafPool,
+
+            pub inline fn fp_of(c: @This(), lid: LeafId) Fp128 {
+                return c.leaves.fp_of(lid);
+            }
+            pub inline fn eql(c: @This(), p: *ValuePool, v: ValueId, lid: LeafId) value.Error!bool {
+                return c.leaves.value_eq_any(p, v, lid);
+            }
+            pub inline fn append(
+                c: @This(),
+                a: std.mem.Allocator,
+                p: *ValuePool,
+                v: ValueId,
+                fp: Fp128,
+                sid: u6,
+            ) PackError!LeafId {
+                return c.sh.shards[sid].append_value(a, p, v, fp, sid, &c.sh.total_rss_bytes);
+            }
+        };
+        return sh.index.get_or_insert(
+            gpa,
+            pool,
+            vid,
+            vfp,
+            shard_id,
+            wcount,
+            local_ins,
+            Ctx{ .leaves = self, .sh = sh },
+        );
+    }
+
+    pub fn flush_worker_leaf_ins(self: *const PackedLeafPool, local_ins: *u32) void {
+        const sh = self.sharded orelse return;
+        sh.index.flush_local_ins(local_ins);
+    }
+
+    pub fn finish_sharded_parallel(self: *const PackedLeafPool) void {
+        const sh = self.sharded orelse return;
+        sh.index.size = if (comptime pr_leaf_shard.can_atomic64)
+            sh.index.atomic_size.load(.acquire)
+        else
+            sh.index.atomic_size.raw;
     }
 
     pub inline fn fast_perm_leaf(self: *const PackedLeafPool, vid: ValueId) ?LeafId {
@@ -175,56 +384,32 @@ pub const PackedLeafPool = struct {
         return self.lookup_frozen_fp(pool, vid, vfp);
     }
 
-    /// Promotes `vid` to master permanent arena (`arenas[0]`) and interns its `LeafId`.
-    pub fn intern_master(
-        self: *PackedLeafPool,
-        gpa: std.mem.Allocator,
+    fn lookup_fp_table(
+        self: *const PackedLeafPool,
         pool: *ValuePool,
         vid: ValueId,
-    ) PackError!LeafId {
-        assert(vid != none);
-        assert(pool.shared_perm == null);
-        const ev = pool.get(vid);
-        if (!ev.fin or ev.tag == .lazy_fcn or ev.tag == .filter_set or ev.tag == .undef) {
-            return error.ShapeMismatch;
+        vfp: Fp128,
+    ) value.Error!?LeafId {
+        if (self.fp_table.buckets.len == 0) return null;
+        var slot: usize = @intCast(vfp.lo & self.fp_table.mask);
+        while (true) {
+            const lid = self.fp_table.buckets[slot];
+            if (lid == leaf_none) return null;
+            if (self.val_fps.items[lid].eql(vfp) and
+                try pool.value_eq(vid, self.val_ids.items[lid]))
+            {
+                return lid;
+            }
+            slot = (slot + 1) & self.fp_table.mask;
         }
-        if (!ValuePool.is_scratch(vid) and vid < self.perm_to_leaf.items.len) {
-            const existing = self.perm_to_leaf.items[vid];
-            if (existing != leaf_none) return existing;
-        }
-        const pvid = try pool.promote(vid);
-        return self.intern_perm(gpa, pool, pvid);
     }
 
-    /// Interns an already-permanent `ValueId` (in `master.arenas[0]`).
-    pub fn intern_perm(
+    fn insert_new_base_perm(
         self: *PackedLeafPool,
         gpa: std.mem.Allocator,
-        pool: *ValuePool,
         pvid: ValueId,
+        vfp: Fp128,
     ) PackError!LeafId {
-        assert(pvid != none);
-        assert(!ValuePool.is_scratch(pvid));
-        assert(pool.shared_perm == null);
-        if (pvid < self.perm_to_leaf.items.len) {
-            const existing = self.perm_to_leaf.items[pvid];
-            if (existing != leaf_none) return existing;
-        }
-        const vfp = try pool.value_fp(pvid);
-        if (self.fp_table.buckets.len > 0) {
-            var slot: usize = @intCast(vfp.lo & self.fp_table.mask);
-            while (true) {
-                const lid = self.fp_table.buckets[slot];
-                if (lid == leaf_none) break;
-                if (self.val_fps.items[lid].eql(vfp) and
-                    try pool.value_eq(pvid, self.val_ids.items[lid]))
-                {
-                    try self.set_perm_map(gpa, pvid, lid);
-                    return lid;
-                }
-                slot = (slot + 1) & self.fp_table.mask;
-            }
-        }
         if (self.val_ids.items.len >= max_global_leaves) return error.LeafTableFull;
         if (self.fp_table.buckets.len == 0 or
             (self.val_ids.items.len + 1) * 2 > self.fp_table.buckets.len)
@@ -241,6 +426,65 @@ pub const PackedLeafPool = struct {
         self.fp_table.insert(vfp, lid);
         try self.set_perm_map(gpa, pvid, lid);
         return lid;
+    }
+
+    /// Promotes `vid` to master permanent arena (`arenas[0]`) and interns its `LeafId`.
+    /// Checks `self.sharded` before promoting/allocating a base leaf, keeping `perm_to_leaf`
+    /// shard-0 pure for JIT `p2l_ptr`.
+    pub fn intern_master(
+        self: *PackedLeafPool,
+        gpa: std.mem.Allocator,
+        pool: *ValuePool,
+        vid: ValueId,
+    ) PackError!LeafId {
+        assert(vid != none);
+        assert(pool.shared_perm == null);
+        const ev = pool.get(vid);
+        if (!ev.fin or ev.tag == .lazy_fcn or ev.tag == .filter_set or ev.tag == .undef) {
+            return error.ShapeMismatch;
+        }
+        if (!ValuePool.is_scratch(vid) and vid < self.perm_to_leaf.items.len) {
+            const existing = self.perm_to_leaf.items[vid];
+            if (existing != leaf_none) return existing;
+        }
+        if (self.sharded) |sh| {
+            const vfp = try pool.value_fp(vid);
+            if (try self.lookup_fp_table(pool, vid, vfp)) |lid| {
+                if (!ValuePool.is_scratch(vid)) try self.set_perm_map(gpa, vid, lid);
+                return lid;
+            }
+            if (try sh.lookup_master(self, pool, vid, vfp)) |slid| return slid;
+            const pvid = try pool.promote(vid);
+            return self.insert_new_base_perm(gpa, pvid, vfp);
+        }
+        const pvid = try pool.promote(vid);
+        return self.intern_perm(gpa, pool, pvid);
+    }
+
+    /// Interns an already-permanent `ValueId` (in `master.arenas[0]`).
+    /// Never writes shard `LeafId`s into `perm_to_leaf` (kept shard-0 pure for JIT `p2l_ptr`).
+    pub fn intern_perm(
+        self: *PackedLeafPool,
+        gpa: std.mem.Allocator,
+        pool: *ValuePool,
+        pvid: ValueId,
+    ) PackError!LeafId {
+        assert(pvid != none);
+        assert(!ValuePool.is_scratch(pvid));
+        assert(pool.shared_perm == null);
+        if (pvid < self.perm_to_leaf.items.len) {
+            const existing = self.perm_to_leaf.items[pvid];
+            if (existing != leaf_none) return existing;
+        }
+        const vfp = try pool.value_fp(pvid);
+        if (try self.lookup_fp_table(pool, pvid, vfp)) |lid| {
+            try self.set_perm_map(gpa, pvid, lid);
+            return lid;
+        }
+        if (self.sharded) |sh| {
+            if (try sh.lookup_master(self, pool, pvid, vfp)) |slid| return slid;
+        }
+        return self.insert_new_base_perm(gpa, pvid, vfp);
     }
 
     fn set_perm_map(
@@ -279,6 +523,9 @@ pub const WorkerLeafBuf = struct {
     ephem_live_vals: std.ArrayList(ValueId) = .empty,
     ephem_fps: std.ArrayList(Fp128) = .empty,
     ephem_promoted: std.ArrayList(LeafId) = .empty,
+    /// Per-parent live ValueIds for unpromoted shard leaves touched during this parent.
+    live_shard_lids: std.ArrayList(LeafId) = .empty,
+    live_shard_vids: std.ArrayList(ValueId) = .empty,
 
     pub const empty: WorkerLeafBuf = .{};
 
@@ -309,9 +556,37 @@ pub const WorkerLeafBuf = struct {
     pub fn clear_ephem(self: *WorkerLeafBuf) void {
         assert(self.ephem_live_vals.items.len == self.ephem_fps.items.len);
         assert(self.ephem_live_vals.items.len == self.ephem_promoted.items.len);
+        assert(self.live_shard_lids.items.len == self.live_shard_vids.items.len);
         value.truncate_list(&self.ephem_live_vals, 0);
         value.truncate_list(&self.ephem_fps, 0);
         value.truncate_list(&self.ephem_promoted, 0);
+        value.truncate_list(&self.live_shard_lids, 0);
+        value.truncate_list(&self.live_shard_vids, 0);
+    }
+
+    pub fn record_live_shard(
+        self: *WorkerLeafBuf,
+        gpa: std.mem.Allocator,
+        lid: LeafId,
+        vid: ValueId,
+    ) error{OutOfMemory}!void {
+        assert(pr_types.is_shard_leaf(lid));
+        assert(vid != none);
+        for (self.live_shard_lids.items, 0..) |cur, i| {
+            if (cur == lid) {
+                self.live_shard_vids.items[i] = vid;
+                return;
+            }
+        }
+        try self.live_shard_lids.append(gpa, lid);
+        try self.live_shard_vids.append(gpa, vid);
+    }
+
+    pub inline fn find_live_shard(self: *const WorkerLeafBuf, lid: LeafId) ?ValueId {
+        for (self.live_shard_lids.items, 0..) |cur, i| {
+            if (cur == lid) return self.live_shard_vids.items[i];
+        }
+        return null;
     }
 
     pub fn next_parent(self: *WorkerLeafBuf) void {
@@ -325,7 +600,7 @@ pub const WorkerLeafBuf = struct {
         assert(self.cur_epoch != 0);
     }
 
-    /// Resolves a `LeafId` (global, worker-local, or parent-ephemeral) to its `Fp128`.
+    /// Resolves a `LeafId` (global, shard, worker-local, or parent-ephemeral) to its `Fp128`.
     pub inline fn fp_of(
         leaves: *const PackedLeafPool,
         wbuf: ?*const WorkerLeafBuf,
@@ -333,6 +608,9 @@ pub const WorkerLeafBuf = struct {
     ) Fp128 {
         assert(lid != leaf_none);
         if ((lid & local_leaf_bit) == 0) return leaves.fp_of(lid);
+        if (leaves.sharded_active() and !pr_types.is_ephem_leaf(lid)) {
+            return leaves.shard_fp_of(lid);
+        }
         const wb = wbuf.?;
         const li: usize = lid & leaf_idx_mask;
         if ((lid & ephem_leaf_bit) != 0) {
@@ -343,7 +621,7 @@ pub const WorkerLeafBuf = struct {
         return wb.fps.items[li];
     }
 
-    /// Resolves a `LeafId` (global, worker-local, or parent-ephemeral) to its live `ValueId`.
+    /// Resolves a `LeafId` (global, shard, worker-local, or parent-ephemeral) to live `ValueId`.
     pub inline fn val_of(
         leaves: *const PackedLeafPool,
         wbuf: ?*const WorkerLeafBuf,
@@ -351,6 +629,11 @@ pub const WorkerLeafBuf = struct {
     ) ValueId {
         assert(lid != leaf_none);
         if ((lid & local_leaf_bit) == 0) return leaves.val_of(lid);
+        if (leaves.sharded_active() and !pr_types.is_ephem_leaf(lid)) {
+            const pv = leaves.shard_val_or_none(lid);
+            if (pv != none) return pv;
+            return wbuf.?.find_live_shard(lid).?;
+        }
         const wb = wbuf.?;
         const li: usize = lid & leaf_idx_mask;
         if ((lid & ephem_leaf_bit) != 0) {
@@ -359,6 +642,29 @@ pub const WorkerLeafBuf = struct {
         }
         assert(li < wb.live_vals.items.len);
         assert(wb.live_epochs.items[li] == wb.cur_epoch);
+        return wb.live_vals.items[li];
+    }
+
+    pub inline fn val_of_opt(
+        leaves: *const PackedLeafPool,
+        wbuf: ?*const WorkerLeafBuf,
+        lid: LeafId,
+    ) ?ValueId {
+        if (lid == leaf_none) return null;
+        if ((lid & local_leaf_bit) == 0) return leaves.val_of(lid);
+        if (leaves.sharded_active() and !pr_types.is_ephem_leaf(lid)) {
+            const pv = leaves.shard_val_or_none(lid);
+            if (pv != none) return pv;
+            const wb = wbuf orelse return null;
+            return wb.find_live_shard(lid);
+        }
+        const wb = wbuf orelse return null;
+        const li: usize = lid & leaf_idx_mask;
+        if ((lid & ephem_leaf_bit) != 0) {
+            if (li >= wb.ephem_live_vals.items.len) return null;
+            return wb.ephem_live_vals.items[li];
+        }
+        if (li >= wb.live_epochs.items.len or wb.live_epochs.items[li] != wb.cur_epoch) return null;
         return wb.live_vals.items[li];
     }
 

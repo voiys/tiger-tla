@@ -570,6 +570,34 @@ pub inline fn append_worker_sym_orbit(
     }
 }
 
+pub fn intern_sharded_for_worker(
+    w: *GeneralWorker,
+    leaves: *const packed_row.PackedLeafPool,
+    pool: *value.ValuePool,
+    vid: ValueId,
+    vfp: value.Fp128,
+) packed_row.PackError!packed_row.LeafId {
+    const lid = leaves.intern_sharded_worker(
+        w.gpa,
+        pool,
+        w.shard_id,
+        vid,
+        vfp,
+        w.worker_count,
+        &w.local_leaf_ins,
+    ) catch |err| switch (err) {
+        error.IndexFull => {
+            w.had_leaf_index_full = true;
+            return error.LeafTableFull;
+        },
+        else => |e| return e,
+    };
+    if (packed_row.is_shard_leaf(lid) and leaves.shard_val_or_none(lid) == none) {
+        try w.leaf_buf.record_live_shard(w.gpa, lid, vid);
+    }
+    return lid;
+}
+
 pub fn intern_leaf_worker_cb(
     ctx_ptr: *anyopaque,
     pool: *value.ValuePool,
@@ -587,6 +615,13 @@ pub fn intern_leaf_worker_cb(
         return error.ShapeMismatch;
     }
     const vfp = try pool.value_fp(vid);
+    if (ctx.leaves.sharded_active()) {
+        if (try ctx.w.leaf_buf.find_ephem(pool, vid, vfp)) |lid| return lid;
+        if (value.ValuePool.is_scratch(vid) and ctx.w.leaf_buf.ephem_fps.items.len < 256) {
+            return ctx.w.leaf_buf.append_ephem(ctx.w.gpa, vid, vfp);
+        }
+        return intern_sharded_for_worker(ctx.w, ctx.leaves, pool, vid, vfp);
+    }
     if (try ctx.leaves.lookup_frozen_fp(pool, vid, vfp)) |lid| return lid;
     if (try ctx.w.leaf_buf.find_local(pool, &ctx.w.kept_arena, vid, vfp)) |lid| return lid;
     if (try ctx.w.leaf_buf.find_ephem(pool, vid, vfp)) |lid| return lid;

@@ -222,7 +222,7 @@ pub fn try_rec_memo_packed0(
     for (0..cnt) |k| {
         const si = st + k;
         const lid = cur_slots[si];
-        if (!pc.schema.slot_is_raw[si] and (lid & packed_row.local_leaf_bit) != 0) {
+        if (!pc.schema.slot_is_raw[si] and !pc.leaves.is_shared_leaf(lid)) {
             return .ineligible;
         }
         svals[k] = lid;

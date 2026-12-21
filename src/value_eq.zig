@@ -291,11 +291,12 @@ fn eq_sets(self: *ValuePool, a: ValueId, b: ValueId) Error!bool {
     const ka = self.known_size(a);
     const kb = self.known_size(b);
     if (ka >= 0 and kb >= 0 and ka != kb) return false;
+    if (ka == 0 and kb == 0) return true;
     if ((ea.tag == .k_subset and ea.b > 0 and eb.tag == .subset) or
         (eb.tag == .k_subset and eb.b > 0 and ea.tag == .subset)) return false;
     if (ea.tag == .k_subset and eb.tag == .k_subset and ea.b > 0 and eb.b > 0) {
         if (ea.b != eb.b and ka > 0 and kb > 0) return false;
-        if (ea.b == eb.b) {
+        if (ea.b == eb.b and ka > 0 and kb > 0) {
             try self.eq_stack.append(self.gpa, ea.a);
             try self.eq_stack.append(self.gpa, eb.a);
             return true;

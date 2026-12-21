@@ -778,3 +778,7 @@ test "dst: PortfolioCoord single winner, cancellation, and coverage soundness" {
     try testing.expect(!ext_coord.try_claim_bfs(testing.allocator, &res));
     try testing.expect(!ext_coord.is_done());
 }
+
+comptime {
+    _ = @import("dst_t436_tests.zig");
+}

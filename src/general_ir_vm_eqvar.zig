@@ -132,7 +132,9 @@ pub fn packed_slots_eql(
         const a = pctx.cur_slots[si];
         const b = ns[si];
         if (a == b) continue;
-        if (pctx.schema.slot_is_raw[si] or ((a | b) & packed_row.local_leaf_bit) == 0) {
+        if (pctx.schema.slot_is_raw[si] or
+            (pctx.leaves.is_shared_leaf(a) and pctx.leaves.is_shared_leaf(b)))
+        {
             return false;
         }
         const va = pctx.leaf_val(a);

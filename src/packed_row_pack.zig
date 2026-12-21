@@ -286,12 +286,18 @@ pub fn slot_fp_full(
     if (!schema.has_raw_slots) {
         for (slots, 0..) |lid, s| {
             if ((vmask & (@as(u64, 1) << @intCast(schema.slot_var_idx[s]))) == 0) continue;
-            acc +%= slot_term_u128(s, gfps[lid]);
+            const vf = if ((lid & pr_types.local_leaf_bit) == 0) gfps[lid] else leaves.fp_of(lid);
+            acc +%= slot_term_u128(s, vf);
         }
     } else {
         for (slots, 0..) |lid, s| {
             if ((vmask & (@as(u64, 1) << @intCast(schema.slot_var_idx[s]))) == 0) continue;
-            const vf = if (schema.slot_is_raw[s]) raw_word_fp(lid) else gfps[lid];
+            const vf = if (schema.slot_is_raw[s])
+                raw_word_fp(lid)
+            else if ((lid & pr_types.local_leaf_bit) == 0)
+                gfps[lid]
+            else
+                leaves.fp_of(lid);
             acc +%= slot_term_u128(s, vf);
         }
     }
@@ -386,10 +392,17 @@ inline fn apply_slot_delta(
     if (narrow) st.dirty |= (@as(u64, 1) << @intCast(s)) else slot_mask_set(&st.dirty, s);
     if ((ctx.schema.view_var_mask & vbit) == 0) return;
     const is_raw = raw and ctx.schema.slot_is_raw[s];
-    const of = if (is_raw) raw_word_fp(old_lid) else ctx.gfps[old_lid];
+    const of = if (is_raw)
+        raw_word_fp(old_lid)
+    else if ((old_lid & pr_types.local_leaf_bit) == 0)
+        ctx.gfps[old_lid]
+    else
+        ctx.leaves.fp_of(old_lid);
     const nf = if (is_raw)
         raw_word_fp(new_lid)
-    else if (ctx.has_local)
+    else if ((new_lid & pr_types.local_leaf_bit) == 0)
+        ctx.gfps[new_lid]
+    else if (ctx.has_local or ctx.leaves.sharded_active())
         WorkerLeafBuf.fp_of(ctx.leaves, ctx.wbuf, new_lid)
     else
         ctx.gfps[new_lid];

@@ -138,7 +138,9 @@ pub fn resolve_packed_leaf_val(
     assert(pctx.schema.active);
     assert(pctx.leaves.val_ids.items.len == pctx.leaves.val_fps.items.len);
     if (lid == packed_row.leaf_none) return null;
-    if ((lid & packed_row.local_leaf_bit) == 0) return pctx.leaves.val_of(lid);
+    if (pctx.leaves.is_shared_leaf(lid)) {
+        return packed_row.WorkerLeafBuf.val_of_opt(pctx.leaves, pctx.wbuf, lid);
+    }
     const wb = pctx.wbuf orelse return null;
     const li: usize = lid & packed_row.leaf_idx_mask;
     if ((lid & packed_row.ephem_leaf_bit) != 0) {

@@ -168,7 +168,7 @@ pub fn mix_imp_proj_fp(
             const ms = sv & it.word_mask;
             const mt = tv & it.word_mask;
             mix_fp_u64(h, @as(u64, ms) | (@as(u64, mt) << 32));
-        } else if (((sv | tv) & packed_row.local_leaf_bit) == 0) {
+        } else if (pctx.leaves.is_shared_leaf(sv) and pctx.leaves.is_shared_leaf(tv)) {
             mix_fp_u64(h, @as(u64, sv) | (@as(u64, tv) << 32));
         } else {
             if (sv == packed_row.leaf_none or tv == packed_row.leaf_none or pctx.wbuf == null) {

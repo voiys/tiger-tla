@@ -13,11 +13,13 @@ const Frontier = frontier_mod.Frontier;
 const max_general_workers = fpset_mod.max_general_workers;
 
 const gb_checker = @import("general_bfs_checker.zig");
+const gb_ck_par_commit = @import("general_bfs_ck_par_commit.zig");
 const gb_common = @import("general_bfs_common.zig");
 const gb_pool = @import("general_bfs_pool.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");
 const general_bfs = @import("general_bfs.zig");
+const pr_leaf_shard = @import("packed_row_leaf_shard.zig");
 
 pub fn prepare_parallel_packed_pool(
     self: *gb_checker.Checker,
@@ -35,11 +37,18 @@ pub fn prepare_parallel_packed_pool(
     const pool = self.worker_pool.?;
     const batch_len = batch_end - self.head;
     const per_w: usize = (batch_len + wcount - 1) / wcount;
-    for (pool.workers) |*w| {
+    const use_sharded = !self.packed_sym.active and pr_leaf_shard.can_atomic64 and wcount > 1;
+    if (use_sharded) {
+        const exp_new: u64 = @min(@as(u64, batch_len) * 2, 16_384);
+        try self.packed_leaves.ensure_sharded(self.gpa, wcount, exp_new);
+    }
+    for (pool.workers, 0..) |*w, wi| {
         w.reset_level();
+        w.shard_id = @intCast(wi);
         try w.reserve_packed_level(per_w, self.packed_schema.total_slots);
         try w.env.sync_worker(self.env, null);
     }
+    pool.leaf_grow_flag.store(false, .monotonic);
     if (self.fast_fps_active) {
         assert(!self.record);
         try self.fast_fps.prepare_atomic(self.gpa, batch_len, wcount);
@@ -91,23 +100,38 @@ pub fn run_parallel_level_packed(
     } else if (self.fast_fps_active) {
         try self.migrate_fast_fps_to_fps();
     }
-    const pool = try self.prepare_parallel_packed_pool(batch_end, level_end, deadlock);
-    try pool.ensure_threads();
-    pool.dispatch(.expand);
-    pool.packed_mode = false;
-    if (pool.atomic_fast_fps) |ffps| ffps.finish_parallel();
-    self.fold_worker_interp_steps(pool);
-    if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
-    if (pool.shape_mismatch_flag.load(.acquire) or pool.need_serial_flag.load(.acquire)) {
-        if (pool.shape_mismatch_flag.load(.acquire) and !pool.need_serial_flag.load(.acquire)) {
-            const lo: u64 = pool.mismatch_var_lo.load(.acquire);
-            const hi: u64 = pool.mismatch_var_hi.load(.acquire);
-            self.packed_mismatch_mask |= lo | (hi << 32);
+    const wcount: u32 = @min(self.opts.workers, max_general_workers);
+    var grow_retries: u8 = 0;
+    while (true) {
+        const pool = try self.prepare_parallel_packed_pool(batch_end, level_end, deadlock);
+        try pool.ensure_threads();
+        pool.dispatch(.expand);
+        pool.packed_mode = false;
+        if (pool.atomic_fast_fps) |ffps| ffps.finish_parallel();
+        if (self.packed_leaves.sharded_active()) self.packed_leaves.finish_sharded_parallel();
+        self.fold_worker_interp_steps(pool);
+        if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
+        if (pool.leaf_grow_flag.load(.acquire)) {
+            if (grow_retries >= 24 or
+                !try gb_ck_par_commit.handle_leaf_grow_retry(self, pool, wcount))
+            {
+                self.need_restart_unpacked = true;
+                return null;
+            }
+            grow_retries += 1;
+            continue;
         }
-        self.need_restart_unpacked = true;
-        return null;
+        if (pool.shape_mismatch_flag.load(.acquire) or pool.need_serial_flag.load(.acquire)) {
+            if (pool.shape_mismatch_flag.load(.acquire) and !pool.need_serial_flag.load(.acquire)) {
+                const lo: u64 = pool.mismatch_var_lo.load(.acquire);
+                const hi: u64 = pool.mismatch_var_hi.load(.acquire);
+                self.packed_mismatch_mask |= lo | (hi << 32);
+            }
+            self.need_restart_unpacked = true;
+            return null;
+        }
+        return self.commit_parallel_packed_level(pool, batch_end, level_end, lvl, deadlock);
     }
-    return self.commit_parallel_packed_level(pool, batch_end, level_end, lvl, deadlock);
 }
 
 pub fn mark_used_worker_leaves(
@@ -199,81 +223,19 @@ pub fn merge_worker_leaves(
     return true;
 }
 
-fn collect_uncommitted_fast_fps(
-    gpa: std.mem.Allocator,
-    pool: *const gb_pool.GeneralWorkerPool,
-    commit_stop: u32,
-    out: *std.AutoHashMapUnmanaged(value.Fp128, void),
-) error{OutOfMemory}!void {
-    assert(commit_stop != no_parent);
-    for (pool.workers) |*w| {
-        for (w.parents.items) |pp| {
-            if (pp.sid < commit_stop) continue;
-            const ss = w.packed_succs.items[pp.succ_start..][0..pp.succ_len];
-            for (ss) |ps| {
-                if (ps.fp_slot == gb_common.fast_fp_won) try out.put(gpa, ps.fp, {});
-            }
-        }
-        for (w.failed_inserted_fps.items) |fp| try out.put(gpa, fp, {});
-    }
-}
-
-fn finish_parallel_level_fail_packed(
+fn sync_parallel_leaves_before_commit(
     self: *gb_checker.Checker,
     pool: *gb_pool.GeneralWorkerPool,
     level_fail_sid: u32,
-    lvl: u32,
-    deadlock: bool,
-) general_bfs.BfsError!?gb_sym_util.Failure {
-    assert(self.packed_active);
-    assert(level_fail_sid != no_parent);
-    var uncommitted_fps: std.AutoHashMapUnmanaged(value.Fp128, void) = .empty;
-    defer uncommitted_fps.deinit(self.gpa);
-    if (self.fast_fps_active) {
-        try collect_uncommitted_fast_fps(self.gpa, pool, 0, &uncommitted_fps);
+) general_bfs.BfsError!bool {
+    if (self.packed_leaves.sharded_active()) {
+        self.packed_leaves.promote_new_shard_leaves(self.gpa, &self.env.pool) catch |err| {
+            return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        };
+        return true;
     }
-    for (pool.workers) |*w| {
-        w.reset_level();
-        w.invalidate_seen_cache();
-    }
-    if (pool.atomic_fps != null) try self.fps.strip_uncommitted(self.gpa);
-    defer self.env.reset_scratch();
-    if (self.fast_fps_active) self.replay_uncommitted_fps = &uncommitted_fps;
-    defer self.replay_uncommitted_fps = null;
-    self.direct_sym.orbit_parent_sid = no_parent;
-    self.head = level_fail_sid + 1;
-    self.sync_stats(lvl);
-    switch (try self.expand_packed(level_fail_sid, lvl, deadlock)) {
-        .failure => |f| return f,
-        .fallback_unpacked, .ok => {
-            self.need_restart_unpacked = true;
-            return null;
-        },
-    }
-}
-
-fn commit_parallel_packed_chunks(
-    self: *gb_checker.Checker,
-    pool: *gb_pool.GeneralWorkerPool,
-    commit_stop: u32,
-    lvl: u32,
-) general_bfs.BfsError!void {
-    if (self.record) {
-        if (commit_stop == no_parent and pool.workers.len > 1 and
-            self.can_parallel_commit_packed_record(pool))
-        {
-            try self.commit_chunks_packed_record_parallel(pool, lvl);
-        } else {
-            if (pool.atomic_fps != null) try self.fps.strip_uncommitted(self.gpa);
-            try self.commit_chunks_packed_record(pool, commit_stop, lvl);
-        }
-    } else if (commit_stop == no_parent and pool.workers.len > 1 and
-        self.can_parallel_commit_packed(pool))
-    {
-        try self.commit_chunks_packed_parallel(pool, lvl);
-    } else {
-        try self.commit_chunks_packed(pool, commit_stop, lvl);
-    }
+    if (level_fail_sid != no_parent) return true;
+    return self.merge_worker_leaves(pool);
 }
 
 pub fn commit_parallel_packed_level(
@@ -289,19 +251,29 @@ pub fn commit_parallel_packed_level(
     assert(batch_end <= level_end);
     const level_fail_sid = pool.min_level_fail_parent.load(.acquire);
     const fail_sid = pool.min_fail_parent.load(.acquire);
-    if (level_fail_sid != no_parent) {
-        return finish_parallel_level_fail_packed(self, pool, level_fail_sid, lvl, deadlock);
-    }
-    const merged = try self.merge_worker_leaves(pool);
-    if (!merged) {
+    if (!try sync_parallel_leaves_before_commit(self, pool, level_fail_sid)) {
         self.need_restart_unpacked = true;
         return null;
     }
-    try commit_parallel_packed_chunks(self, pool, fail_sid, lvl);
+    if (level_fail_sid != no_parent) {
+        return gb_ck_par_commit.finish_parallel_level_fail_packed(
+            self,
+            pool,
+            level_fail_sid,
+            lvl,
+            deadlock,
+        );
+    }
+    try gb_ck_par_commit.commit_parallel_packed_chunks(self, pool, fail_sid, lvl);
     var uncommitted_fps: std.AutoHashMapUnmanaged(value.Fp128, void) = .empty;
     defer uncommitted_fps.deinit(self.gpa);
     if (fail_sid != no_parent and self.fast_fps_active) {
-        try collect_uncommitted_fast_fps(self.gpa, pool, fail_sid, &uncommitted_fps);
+        try gb_ck_par_commit.collect_uncommitted_fast_fps(
+            self.gpa,
+            pool,
+            fail_sid,
+            &uncommitted_fps,
+        );
     }
     var any_full = false;
     for (pool.workers) |*w| {
@@ -319,14 +291,7 @@ pub fn commit_parallel_packed_level(
     }
     if (self.fast_fps_active and pool.workers.len > 1) self.fast_fps_reordered = true;
     assert(self.head == batch_end);
-    if (self.head == level_end) {
-        if (self.frontier) |*front| {
-            front.advance_packed(self.gpa, self.count());
-            self.direct_sym.begin_level();
-        } else {
-            self.advance_record_accs(level_end);
-        }
-    }
+    if (self.head == level_end) self.advance_packed_level_if_done(level_end);
     return null;
 }
 
@@ -396,7 +361,7 @@ pub inline fn commit_one_packed_succ(
         try self.fps.commit_or_put(self.gpa, ps.fp, sid, atomic_grew);
     if (!won) return false;
     const src = w.staged_packed.items[ps.row_start..][0..stride];
-    if (!ps.has_local_leaf) {
+    if (!ps.has_local_leaf or self.packed_leaves.sharded_active()) {
         front.next_packed.appendSliceAssumeCapacity(src);
     } else {
         for (src, 0..) |lid, si| {
@@ -480,7 +445,9 @@ pub fn reserve_record_state_scatter(
     assert(self.packed_active);
     assert(won > 0);
     assert(self.packed_all.count == self.count());
-    if (self.packed_leaves.count() > 0) {
+    if (self.packed_leaves.has_shard_leaves()) {
+        try self.packed_all.ensure_width(self.gpa, packed_row.shard_leaf_bit);
+    } else if (self.packed_leaves.count() > 0) {
         try self.packed_all.ensure_width(self.gpa, @intCast(self.packed_leaves.count() - 1));
     }
     const old_parent = self.parent.items.len;
@@ -763,7 +730,7 @@ pub inline fn remap_packed_row(
     assert(self.packed_active);
     assert(ps.row_start + stride <= w.staged_packed.items.len);
     const src = w.staged_packed.items[ps.row_start..][0..stride];
-    if (!ps.has_local_leaf) return src;
+    if (!ps.has_local_leaf or self.packed_leaves.sharded_active()) return src;
     for (src, 0..) |lid, si| {
         buf[si] = if (!self.packed_schema.slot_is_raw[si] and
             (lid & packed_row.local_leaf_bit) != 0)

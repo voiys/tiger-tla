@@ -19,10 +19,20 @@ const none = value.none;
 pub const LeafId = pr_types.LeafId;
 pub const leaf_none = pr_types.leaf_none;
 pub const local_leaf_bit = pr_types.local_leaf_bit;
+pub const shard_leaf_bit = pr_types.shard_leaf_bit;
 pub const ephem_leaf_bit = pr_types.ephem_leaf_bit;
+pub const leaf_tag_mask = pr_types.leaf_tag_mask;
 pub const leaf_idx_mask = pr_types.leaf_idx_mask;
 pub const max_global_leaves = pr_types.max_global_leaves;
 pub const max_local_leaves = pr_types.max_local_leaves;
+pub const max_leaf_shards = pr_types.max_leaf_shards;
+pub const max_shard_leaves = pr_types.max_shard_leaves;
+pub const is_base_leaf = pr_types.is_base_leaf;
+pub const is_shard_leaf = pr_types.is_shard_leaf;
+pub const is_ephem_leaf = pr_types.is_ephem_leaf;
+pub const make_shard_leaf = pr_types.make_shard_leaf;
+pub const leaf_shard_id = pr_types.leaf_shard_id;
+pub const leaf_shard_slot = pr_types.leaf_shard_slot;
 pub const max_leaf_cache_entries = pr_types.max_leaf_cache_entries;
 pub const max_flat_slots = pr_types.max_flat_slots;
 pub const SlotMask = pr_types.SlotMask;
@@ -192,7 +202,7 @@ pub const LeafRangeCache = struct {
 
     pub inline fn query(self: *const LeafRangeCache, cache_idx: u16, lid: LeafId) u8 {
         assert(self.num_sets <= max_range_caches);
-        if ((lid & local_leaf_bit) != 0) return unknown;
+        if (!pr_types.is_base_leaf(lid)) return unknown;
         if (cache_idx >= self.num_sets) return unknown;
         const row = self.rows[cache_idx].items;
         if (lid >= row.len) return unknown;

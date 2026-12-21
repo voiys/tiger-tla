@@ -14,10 +14,51 @@ const none = value.none;
 pub const LeafId = u32;
 pub const leaf_none: LeafId = 0xFFFF_FFFF;
 pub const local_leaf_bit: LeafId = 0x8000_0000;
+pub const shard_leaf_bit: LeafId = 0x8000_0000;
 pub const ephem_leaf_bit: LeafId = 0x4000_0000;
+pub const leaf_tag_mask: LeafId = 0xC000_0000;
 pub const leaf_idx_mask: LeafId = 0x3FFF_FFFF;
 pub const max_global_leaves: u32 = 1 << 24;
 pub const max_local_leaves: u32 = 1 << 20;
+pub const max_leaf_shards: usize = 64;
+pub const max_shard_leaves: u32 = 1 << 24;
+pub const shard_id_shift: u5 = 24;
+pub const shard_id_mask: LeafId = 0x3F;
+pub const shard_slot_mask: LeafId = 0x00FF_FFFF;
+
+comptime {
+    assert(shard_leaf_bit == local_leaf_bit);
+    assert(leaf_tag_mask == (shard_leaf_bit | ephem_leaf_bit));
+    assert(max_shard_leaves == (shard_slot_mask + 1));
+    assert(max_leaf_shards == (shard_id_mask + 1));
+    assert(max_global_leaves == max_shard_leaves);
+}
+
+pub inline fn is_base_leaf(lid: LeafId) bool {
+    return (lid & shard_leaf_bit) == 0;
+}
+
+pub inline fn is_shard_leaf(lid: LeafId) bool {
+    return (lid & leaf_tag_mask) == shard_leaf_bit;
+}
+
+pub inline fn is_ephem_leaf(lid: LeafId) bool {
+    return (lid & leaf_tag_mask) == leaf_tag_mask;
+}
+
+pub inline fn make_shard_leaf(sid: u6, slot_idx: u24) LeafId {
+    return shard_leaf_bit | (@as(LeafId, sid) << shard_id_shift) | @as(LeafId, slot_idx);
+}
+
+pub inline fn leaf_shard_id(lid: LeafId) u6 {
+    assert(is_shard_leaf(lid));
+    return @intCast((lid >> shard_id_shift) & shard_id_mask);
+}
+
+pub inline fn leaf_shard_slot(lid: LeafId) u24 {
+    assert(is_shard_leaf(lid));
+    return @intCast(lid & shard_slot_mask);
+}
 pub const max_leaf_cache_entries: u32 = 131_072;
 pub const max_flat_slots: u16 = 256;
 pub const SlotMask = [4]u64;

@@ -2,7 +2,7 @@
 
 Bounded exhaustive TLA+ models for Tiger-TLA's core parallel protocols, checked with `zig-out/bin/ttla`.
 
-All five specs exhaust cleanly with `status: "ok"` (`exit=0`) and `CHECK_DEADLOCK TRUE`. Negative mutants run in `/tmp/t432-mut` and `/tmp/t434-mut` (deleted after verification) confirm each core invariant catches real concurrency bugs.
+All six specs exhaust cleanly with `status: "ok"` (`exit=0`) and `CHECK_DEADLOCK TRUE`. Negative mutants run in `/tmp/t432-mut`, `/tmp/t434-mut`, and `/tmp/t436-1b-fix-mut` (deleted after verification) confirm each core invariant catches real concurrency bugs.
 
 ## Specs and Verification Results
 
@@ -16,6 +16,7 @@ Commands run from the repo root using `/Users/voiys/Desktop/code/tigerstyle-tla/
 | `WorkerPoolChaseLev.tla` | `WorkerPoolChaseLev.cfg` (`Tasks = {1,2}, Cap = 2`) | `./zig-out/bin/ttla -json -config proofs/tla/WorkerPoolChaseLev.cfg proofs/tla/WorkerPoolChaseLev.tla` | 3,695 | 1,874 | 31 | 0 |
 | `PortfolioCoord.tla` | `PortfolioCoord.cfg` (`IncludeIc3 = TRUE`) | `./zig-out/bin/ttla -json -config proofs/tla/PortfolioCoord.cfg proofs/tla/PortfolioCoord.tla` | 1,160 | 499 | 10 | 0 |
 | `FastFpSet128.tla` | `FastFpSet128.cfg` (`Workers = {1,2}, Lanes = {1,2}, SpecialCap = 2`) | `./zig-out/bin/ttla -json -config proofs/tla/FastFpSet128.cfg proofs/tla/FastFpSet128.tla` | 762,911 | 182,278 | 30 | 0 |
+| `ShardedLeafPool.tla` | `ShardedLeafPool.cfg` (`Workers = {1,2}, Keys = {1,2,3,4}, IdxCap = 4, BatchSz = 2, Guard = 6, Limit = 13, InitSize = 6`) | `./zig-out/bin/ttla -json -config proofs/tla/ShardedLeafPool.cfg proofs/tla/ShardedLeafPool.tla` | 44,680 | 23,288 | 35 | 0 |
 
 ## Verified Invariants
 
@@ -70,7 +71,18 @@ Models `src/general_bfs_fast_fpset.zig` (`FastFpSet128`): 2-sentinel `0=empty / 
 - `NoDuplicateMain` / `NoDuplicateSpecial` (no duplicate `(lo, hi)` across lanes/slots)
 - `KeysPresentAtDone` / `NoAliasZeroOne`
 
-## Negative Mutants (All Run in `/tmp/t432-mut` and `/tmp/t434-mut`, Then Deleted)
+### 6. `ShardedLeafPool.tla`
+Unified state machine modeling `src/packed_row_leaf_shard.zig`, `src/packed_row_leaf_arena.zig`, and `src/packed_row_leaf.zig` (`ShardedLeafPool` + `ShardedLeafIndex`): per-worker append-only shard slabs (`shard_len` `.release` / `.acquire`), 4-way slot publishing (`0 = empty`, `1 = claiming`, `>= 2 = encoded LeafId`), coupled `.monotonic` coherence capacity guard (`CheckGuard` / `IndexFull` checked strictly before `IndexCas`, `BatchSz = 2` batching, and `EarlyExitFlush` on normal, `IndexFull`, or error exit), `AbortClaim` recovery (`errdefer` restores `1 -> 0` `.release` without bumping `local_ins` or `actual_ins`, then retries or exits via `EarlyExitFlush`), `ObserveClaiming` (real observation of `Claiming` slots verifying `NoReadDuringClaiming` non-vacuously), and both `collide` (`<<1,2>>` vs `<<1,2>>`) and `disjoint` (`<<1,2>>` vs `<<3,4>>`) plans.
+- `TypeOK`
+- `NoCapacityOverflow` (`actual_ins <= Limit`)
+- `CounterNeverExceedsActual` (`atomic_size <= actual_ins`)
+- `NoReadDuringClaiming`
+- `NoDanglingShardRef` (every published slot points to a released, matching shard entry)
+- `UniqueLeafIdPerKey` (no duplicate keys across published slots, even after `AbortClaim`)
+- `FlushedAtDone` (`phase = "done" => atomic_size = actual_ins`)
+- `CHECK_DEADLOCK TRUE` (catches dropped `1 -> 0` reset on abort)
+
+## Negative Mutants (All Run in `/tmp/t432-mut`, `/tmp/t434-mut`, and `/tmp/t436-1b-fix-mut`, Then Deleted)
 
 | Mutant | Change | Exit | Caught By | Generated / Distinct | Depth |
 | --- | --- | ---: | --- | ---: | ---: |
@@ -91,6 +103,15 @@ Models `src/general_bfs_fast_fpset.zig` (`FastFpSet128`): 2-sentinel `0=empty / 
 | `FF_m2_skip_claim` | Skip past `Claiming = 1` in `MainProbe` | 12 | `NoDuplicateMain` | 6,096 / 2,194 | 8 |
 | `FF_m3_guard` | `Guard = 2`, `InitSize = 10` | 12 | `NoCapacityOverflow` | 4,990 / 1,827 | 9 |
 | `FF_m4_alias` | Map both `lo = 0` and `lo = 1` to `want == 2` | 12 | `KeysPresentAtDone` | 78,578 / 22,632 | 19 |
+| `SL_m1_guard` | `Guard = 2`, `InitSize = 10` | 12 | `NoCapacityOverflow` | 35,745 / 19,157 | 29 |
+| `SL_m2_skip_abort` | `SkipOnAbort = TRUE` (skip past aborted `0` lane) | 12 | `UniqueLeafIdPerKey` | 18,195 / 10,721 | 19 |
+| `SL_m3_publish_early` | `PublishEarly = TRUE` (publish `meta` before `shard_len`) | 12 | `NoDanglingShardRef` | 106 / 82 | 5 |
+| `SL_m4_drop_abort` | `DropAbortReset = TRUE` (leave `meta = 1` on abort) | 11 | `DEADLOCK` | 379 / 285 | 7 |
+| `SL_m5_claim_read` | `ReadDuringClaim = TRUE` (read payload while `slot_meta = Claiming`) | 12 | `NoReadDuringClaiming` | 106 / 82 | 5 |
+| `SL_m6_no_rel` | `UseRelease = FALSE` (drop `.release` on publish) | 12 | `NoDanglingShardRef` | 347 / 267 | 7 |
+| `SL_m7_no_exit_flush` | `DropExitFlush = TRUE` (skip `EarlyExitFlush`) | 12 | `FlushedAtDone` | 1,626 / 1,151 | 10 |
+| `SL_m8_bump_on_abort` | `BumpOnAbort = TRUE` (bump `local_ins` on `AbortClaim`) | 12 | `CounterNeverExceedsActual` | 216 / 174 | 6 |
+| `SL_m9_nonvac` | Add invariant `NeverSawClaiming == ~saw_claiming` | 12 | `NeverSawClaiming` (non-vacuity) | 106 / 82 | 5 |
 
 Note on `PC_m1_cancel_bfs`: both `try_claim_bug` and `try_claim_ic3` win `done.cmpxchgStrong` *before* calling `signal_stop_bfs()`. Therefore, against those two racers alone, removing `if (cancelled and res.status == .ok)` from `try_claim_bfs` still cannot produce a cancelled `.ok` winner. The check in `src/portfolio_coord.zig:175-182` acts as defense-in-depth against any external canceller setting `stop_bfs` without first transitioning `done` (verified by `PC_m1_ext_cancel`).
 

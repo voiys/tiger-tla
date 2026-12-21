@@ -39,6 +39,13 @@ pub const Tag = enum(u8) {
     fast_fps_before_publish_lo,
     fast_fps_spin_claiming,
     fast_fps_before_batch_flush,
+    // ShardedLeafPool (proofs/tla/ShardedLeafPool.tla)
+    leaf_idx_cap_guard,
+    leaf_idx_after_claim,
+    leaf_idx_before_publish,
+    leaf_idx_spin_claiming,
+    leaf_idx_abort_claim,
+    leaf_shard_publish,
     // SpinBarrier (proofs/tla/SpinBarrier.tla)
     barrier_after_load_gen,
     barrier_after_fetch_add,

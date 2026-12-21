@@ -246,6 +246,8 @@ const bfs_mods = [_][]const u8{
     "packed_row",
     "packed_row_builder",
     "packed_row_leaf",
+    "packed_row_leaf_arena",
+    "packed_row_leaf_shard",
     "packed_row_pack",
     "packed_row_schema",
     "packed_row_types",
