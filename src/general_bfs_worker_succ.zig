@@ -383,7 +383,12 @@ pub fn process_succ_atomic_fp(
         .miss => {},
     }
     if (!try self.check_succ_preds(s, t, ai, true)) return false;
-    return switch (afps.atomic_insert_level(key.fp, sid, &self.local_atomic_ins)) {
+    return switch (afps.atomic_insert_level(
+        key.fp,
+        sid,
+        self.worker_count,
+        &self.local_atomic_ins,
+    )) {
         .old_level => true,
         .cur_level => |cl| if (!cl.need_stage)
             true

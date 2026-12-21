@@ -5,16 +5,17 @@ const dispatch_mod = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
 const packed_row = @import("packed_row.zig");
 const value = @import("value.zig");
-const Pred = eval.Pred;
-const tally_outdegree = dispatch_mod.tally_outdegree;
 const PackedFpKey = dispatch_mod.PackedFpKey;
 const LeafPredCache = dispatch_mod.LeafPredCache;
 
 const gb_checker = @import("general_bfs_checker.zig");
+const gb_common = @import("general_bfs_common.zig");
 const gb_worker = @import("general_bfs_worker.zig");
 const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const BfsError = general_bfs.BfsError;
+const FastFpSet128 = @import("general_bfs_fast_fpset.zig").FastFpSet128;
+const no_parent = @import("general_bfs_fpset.zig").no_parent;
 const FpSet128 = general_bfs.FpSet128;
 const GeneralWorker = gb_worker.GeneralWorker;
 
@@ -163,10 +164,58 @@ pub inline fn check_fast_constraints(
     return true;
 }
 
+fn finish_fast_succ_packed(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    ffps: *FastFpSet128,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    key: PackedFpKey,
+    cm: u64,
+    dmask: packed_row.SlotMask,
+    ai: i32,
+    ordinal: u32,
+) value.Error!bool {
+    const res = ffps.atomic_insert(key.fp, self.worker_count, &self.local_atomic_ins);
+    const unseen = res == .inserted or res == .table_full;
+    if (res == .table_full) self.had_table_full = true;
+    if (!try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, unseen)) {
+        if (res == .inserted) try self.failed_inserted_fps.append(self.gpa, key.fp);
+        return false;
+    }
+    if (res != .table_full and ck.pure_state_constraints_only) self.seen_cache_put(key.fp);
+    return switch (res) {
+        .hit => true,
+        .inserted => blk: {
+            const ok = try self.stage_packed_succ(
+                ck,
+                t_slots,
+                dmask,
+                ai,
+                ordinal,
+                gb_common.fast_fp_won,
+                key,
+            );
+            if (!ok) try self.failed_inserted_fps.append(self.gpa, key.fp);
+            break :blk ok;
+        },
+        .table_full => self.stage_packed_succ(
+            ck,
+            t_slots,
+            dmask,
+            ai,
+            ordinal,
+            no_parent,
+            key,
+        ),
+    };
+}
+
 pub fn process_succ_packed(
     self: *GeneralWorker,
     ck: *const Checker,
-    afps: *FpSet128,
+    afps: ?*FpSet128,
+    afps_fast: ?*FastFpSet128,
     sid: u32,
     s_slots: []const packed_row.LeafId,
     t_slots: []const packed_row.LeafId,
@@ -179,13 +228,19 @@ pub fn process_succ_packed(
 ) value.Error!bool {
     assert(s_slots.len == ck.packed_schema.total_slots);
     assert(t_slots.len == ck.packed_schema.total_slots);
+    assert((afps != null) != (afps_fast != null));
     if (seen_cached) return true;
     if (ck.env.constraints.items.len > 0 and ck.pure_state_constraints_only and
         !ck.fast_constraints_only)
     {
-        if (try self.try_lookup_seen_before_constraints(
+        if (afps_fast) |ff| {
+            if (ff.atomic_lookup(key.fp) == .hit) {
+                self.seen_cache_put(key.fp);
+                return true;
+            }
+        } else if (try self.try_lookup_seen_before_constraints(
             ck,
-            afps,
+            afps.?,
             sid,
             t_slots,
             key,
@@ -202,10 +257,13 @@ pub fn process_succ_packed(
         (try self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask)) orelse
             return false;
     if (!in_model) return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true);
+    if (afps_fast) |ff| {
+        return finish_fast_succ_packed(self, ck, ff, s_slots, t_slots, key, cm, dmask, ai, ordinal);
+    }
     return self.finish_atomic_succ_packed(
         ck,
         false,
-        afps,
+        afps.?,
         sid,
         s_slots,
         t_slots,
@@ -231,7 +289,7 @@ pub fn check_succ_preds_packed(
     assert(s_slots.len == ck.packed_schema.total_slots);
     assert(t_slots.len == ck.packed_schema.total_slots);
     const env = self.env;
-    const invs: []const Pred = if (unseen) env.invariants.items else &.{};
+    const invs: []const eval.Pred = if (unseen) env.invariants.items else &.{};
     return self.eval_packed_pred_pair_ok(
         ck,
         s_slots,
@@ -265,10 +323,14 @@ pub fn promote_ephem_leaf(
     const live = self.leaf_buf.ephem_live_vals.items[ei];
     const vfp = self.leaf_buf.ephem_fps.items[ei];
     const staged = self.stage_value(live) catch |err| {
-        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        self.env.pool.need_serial = true;
+        return null;
     };
     const committed = self.leaf_buf.append_local(self.gpa, staged, live, vfp) catch |err| {
-        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        self.env.pool.need_serial = true;
+        return null;
     };
     if (self.direct_sym.small_m >= 2) {
         try self.local_sym.promote_ephem(self.gpa, ei, self.direct_sym.small_m);
@@ -306,6 +368,7 @@ pub fn stage_packed_succ(
                 has_local = true;
                 if ((lid & packed_row.ephem_leaf_bit) != 0) {
                     dst[si] = (try self.promote_ephem_leaf(lid)) orelse {
+                        assert(self.env.pool.need_serial);
                         self.staged_packed.shrinkRetainingCapacity(row_start);
                         return false;
                     };
@@ -329,5 +392,5 @@ pub fn record_outdeg_local(self: *GeneralWorker, fresh: u32) BfsError!void {
     assert(self.initialized);
     assert(fresh <= std.math.maxInt(u32));
     const out = &self.outdeg;
-    try tally_outdegree(self.gpa, out, &self.outdeg_count, &self.outdeg_sum, fresh);
+    try dispatch_mod.tally_outdegree(self.gpa, out, &self.outdeg_count, &self.outdeg_sum, fresh);
 }

@@ -2,7 +2,7 @@
 
 Bounded exhaustive TLA+ models for Tiger-TLA's core parallel protocols, checked with `zig-out/bin/ttla`.
 
-All four specs exhaust cleanly with `status: "ok"` (`exit=0`) and `CHECK_DEADLOCK TRUE`. Negative mutants run in `/tmp/t432-mut` (deleted after verification) confirm each core invariant catches real concurrency bugs.
+All five specs exhaust cleanly with `status: "ok"` (`exit=0`) and `CHECK_DEADLOCK TRUE`. Negative mutants run in `/tmp/t432-mut` and `/tmp/t434-mut` (deleted after verification) confirm each core invariant catches real concurrency bugs.
 
 ## Specs and Verification Results
 
@@ -15,6 +15,7 @@ Commands run from the repo root using `/Users/voiys/Desktop/code/tigerstyle-tla/
 | `SpinBarrier.tla` | `SpinBarrier.cfg` (`Threads = {1,2,3}, Rounds = 3, GenMod = 2`) | `./zig-out/bin/ttla -json -config proofs/tla/SpinBarrier.cfg proofs/tla/SpinBarrier.tla` | 95,596 | 34,500 | 56 | 0 |
 | `WorkerPoolChaseLev.tla` | `WorkerPoolChaseLev.cfg` (`Tasks = {1,2}, Cap = 2`) | `./zig-out/bin/ttla -json -config proofs/tla/WorkerPoolChaseLev.cfg proofs/tla/WorkerPoolChaseLev.tla` | 3,695 | 1,874 | 31 | 0 |
 | `PortfolioCoord.tla` | `PortfolioCoord.cfg` (`IncludeIc3 = TRUE`) | `./zig-out/bin/ttla -json -config proofs/tla/PortfolioCoord.cfg proofs/tla/PortfolioCoord.tla` | 1,160 | 499 | 10 | 0 |
+| `FastFpSet128.tla` | `FastFpSet128.cfg` (`Workers = {1,2}, Lanes = {1,2}, SpecialCap = 2`) | `./zig-out/bin/ttla -json -config proofs/tla/FastFpSet128.cfg proofs/tla/FastFpSet128.tla` | 762,911 | 182,278 | 30 | 0 |
 
 ## Verified Invariants
 
@@ -59,7 +60,17 @@ Models `RaceCoord` (`src/portfolio_coord.zig:112-249`) and `finish_outcome` (`sr
 - `Ic3NeverClaimsRuntimeError`
 - `StopFlagSetAfterBugOrIc3`
 
-## Negative Mutants (All Run in `/tmp/t432-mut`, Then Deleted)
+### 5. `FastFpSet128.tla`
+Models `src/general_bfs_fast_fpset.zig` (`FastFpSet128`): 2-sentinel `0=empty / 1=claiming / >=2=published` 64-bit-only release/acquire publishing for `fp.lo >= 2`, the `.monotonic` coherence capacity guard with `atomic_batch_sz` batching and end-of-worker flush, and the lossless lock-free `fp.lo <= 1` special table (`tag`: `0=empty, 1=claiming, 2=lo=0, 3=lo=1`).
+- `TypeOK`
+- `NoCapacityOverflow` (`actual_ins <= Limit`)
+- `CounterNeverExceedsActual` (`atomic_size <= actual_ins`)
+- `FlushedAtDone` (`phase = "done" => atomic_size = actual_ins`)
+- `NoTornRead` (no reader reads `hi` while `lo = 1` or before `hi` is stored)
+- `NoDuplicateMain` / `NoDuplicateSpecial` (no duplicate `(lo, hi)` across lanes/slots)
+- `KeysPresentAtDone` / `NoAliasZeroOne`
+
+## Negative Mutants (All Run in `/tmp/t432-mut` and `/tmp/t434-mut`, Then Deleted)
 
 | Mutant | Change | Exit | Caught By | Generated / Distinct | Depth |
 | --- | --- | ---: | --- | ---: | ---: |
@@ -76,6 +87,10 @@ Models `RaceCoord` (`src/portfolio_coord.zig:112-249`) and `finish_outcome` (`sr
 | `PC_m1_ext_cancel` | Same as `PC_m1_cancel_bfs`, plus external `ExtCancel` setting `stop_bfs` without updating `done` | 12 | `CancelledBfsNeverClaimsOk` | 900 / 405 | 6 |
 | `PC_m2_no_cas` | Drop `done = "running"` CAS check in `BfsCas` | 12 | `AtMostOneWinner` | 140 / 86 | 4 |
 | `PC_m3_ic3_cov` | Drop `/\ cov` from `valid_pass` in `Ic3Validate` | 12 | `SoundIc3Ok` | 482 / 247 | 6 |
+| `FF_m1_torn` | Publish `bkt_lo = MainLo` before `MainWriteHi` | 12 | `NoTornRead` | 25 / 24 | 3 |
+| `FF_m2_skip_claim` | Skip past `Claiming = 1` in `MainProbe` | 12 | `NoDuplicateMain` | 6,096 / 2,194 | 8 |
+| `FF_m3_guard` | `Guard = 2`, `InitSize = 10` | 12 | `NoCapacityOverflow` | 4,990 / 1,827 | 9 |
+| `FF_m4_alias` | Map both `lo = 0` and `lo = 1` to `want == 2` | 12 | `KeysPresentAtDone` | 78,578 / 22,632 | 19 |
 
 Note on `PC_m1_cancel_bfs`: both `try_claim_bug` and `try_claim_ic3` win `done.cmpxchgStrong` *before* calling `signal_stop_bfs()`. Therefore, against those two racers alone, removing `if (cancelled and res.status == .ok)` from `try_claim_bfs` still cannot produce a cancelled `.ok` winner. The check in `src/portfolio_coord.zig:175-182` acts as defense-in-depth against any external canceller setting `stop_bfs` without first transitioning `done` (verified by `PC_m1_ext_cancel`).
 

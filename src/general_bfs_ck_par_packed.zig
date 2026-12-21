@@ -5,6 +5,7 @@ const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
 const intern = @import("intern.zig");
 const packed_row = @import("packed_row.zig");
+const value = @import("value.zig");
 const invalid = intern.invalid_id;
 const no_parent = fpset_mod.no_parent;
 const ValueArena = frontier_mod.ValueArena;
@@ -25,7 +26,6 @@ pub fn prepare_parallel_packed_pool(
     deadlock: bool,
 ) general_bfs.BfsError!*gb_pool.GeneralWorkerPool {
     assert(self.packed_active);
-    assert(!self.fast_fps_active);
     assert(batch_end > self.head);
     assert(batch_end <= level_end);
     const wcount: u32 = @min(self.opts.workers, max_general_workers);
@@ -40,14 +40,23 @@ pub fn prepare_parallel_packed_pool(
         try w.reserve_packed_level(per_w, self.packed_schema.total_slots);
         try w.env.sync_worker(self.env, null);
     }
-    if (!self.record or self.can_use_atomic_record()) {
-        try self.fps.prepare_atomic(self.gpa, batch_len);
+    if (self.fast_fps_active) {
+        assert(!self.record);
+        try self.fast_fps.prepare_atomic(self.gpa, batch_len, wcount);
+        pool.atomic_fast_fps = &self.fast_fps;
+        pool.atomic_fps = null;
+        try pool.level_set.prepare(self.gpa, batch_len, false);
+    } else if (!self.record or self.can_use_atomic_record()) {
+        try self.fps.prepare_atomic(self.gpa, batch_len, wcount);
         pool.atomic_fps = &self.fps;
+        pool.atomic_fast_fps = null;
         try pool.level_set.prepare(self.gpa, batch_len, false);
     } else {
         pool.atomic_fps = null;
+        pool.atomic_fast_fps = null;
         try pool.level_set.prepare(self.gpa, batch_len, true);
     }
+    pool.fast_fps_reordered = self.fast_fps_reordered;
     const min_chunk: u32 = if (batch_len >= wcount * 64) 32 else 8;
     try self.setup_pool_batch(
         pool,
@@ -77,11 +86,16 @@ pub fn run_parallel_level_packed(
         self.need_restart_unpacked = true;
         return null;
     }
-    if (self.fast_fps_active) try self.migrate_fast_fps_to_fps();
+    if (!self.record and !self.dense_active and self.can_use_fast_fps()) {
+        try self.ensure_fast_fps_mode(true);
+    } else if (self.fast_fps_active) {
+        try self.migrate_fast_fps_to_fps();
+    }
     const pool = try self.prepare_parallel_packed_pool(batch_end, level_end, deadlock);
     try pool.ensure_threads();
     pool.dispatch(.expand);
     pool.packed_mode = false;
+    if (pool.atomic_fast_fps) |ffps| ffps.finish_parallel();
     self.fold_worker_interp_steps(pool);
     if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
     if (pool.shape_mismatch_flag.load(.acquire) or pool.need_serial_flag.load(.acquire)) {
@@ -185,6 +199,83 @@ pub fn merge_worker_leaves(
     return true;
 }
 
+fn collect_uncommitted_fast_fps(
+    gpa: std.mem.Allocator,
+    pool: *const gb_pool.GeneralWorkerPool,
+    commit_stop: u32,
+    out: *std.AutoHashMapUnmanaged(value.Fp128, void),
+) error{OutOfMemory}!void {
+    assert(commit_stop != no_parent);
+    for (pool.workers) |*w| {
+        for (w.parents.items) |pp| {
+            if (pp.sid < commit_stop) continue;
+            const ss = w.packed_succs.items[pp.succ_start..][0..pp.succ_len];
+            for (ss) |ps| {
+                if (ps.fp_slot == gb_common.fast_fp_won) try out.put(gpa, ps.fp, {});
+            }
+        }
+        for (w.failed_inserted_fps.items) |fp| try out.put(gpa, fp, {});
+    }
+}
+
+fn finish_parallel_level_fail_packed(
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
+    level_fail_sid: u32,
+    lvl: u32,
+    deadlock: bool,
+) general_bfs.BfsError!?gb_sym_util.Failure {
+    assert(self.packed_active);
+    assert(level_fail_sid != no_parent);
+    var uncommitted_fps: std.AutoHashMapUnmanaged(value.Fp128, void) = .empty;
+    defer uncommitted_fps.deinit(self.gpa);
+    if (self.fast_fps_active) {
+        try collect_uncommitted_fast_fps(self.gpa, pool, 0, &uncommitted_fps);
+    }
+    for (pool.workers) |*w| {
+        w.reset_level();
+        w.invalidate_seen_cache();
+    }
+    if (pool.atomic_fps != null) try self.fps.strip_uncommitted(self.gpa);
+    defer self.env.reset_scratch();
+    if (self.fast_fps_active) self.replay_uncommitted_fps = &uncommitted_fps;
+    defer self.replay_uncommitted_fps = null;
+    self.direct_sym.orbit_parent_sid = no_parent;
+    self.head = level_fail_sid + 1;
+    self.sync_stats(lvl);
+    switch (try self.expand_packed(level_fail_sid, lvl, deadlock)) {
+        .failure => |f| return f,
+        .fallback_unpacked, .ok => {
+            self.need_restart_unpacked = true;
+            return null;
+        },
+    }
+}
+
+fn commit_parallel_packed_chunks(
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
+    commit_stop: u32,
+    lvl: u32,
+) general_bfs.BfsError!void {
+    if (self.record) {
+        if (commit_stop == no_parent and pool.workers.len > 1 and
+            self.can_parallel_commit_packed_record(pool))
+        {
+            try self.commit_chunks_packed_record_parallel(pool, lvl);
+        } else {
+            if (pool.atomic_fps != null) try self.fps.strip_uncommitted(self.gpa);
+            try self.commit_chunks_packed_record(pool, commit_stop, lvl);
+        }
+    } else if (commit_stop == no_parent and pool.workers.len > 1 and
+        self.can_parallel_commit_packed(pool))
+    {
+        try self.commit_chunks_packed_parallel(pool, lvl);
+    } else {
+        try self.commit_chunks_packed(pool, commit_stop, lvl);
+    }
+}
+
 pub fn commit_parallel_packed_level(
     self: *gb_checker.Checker,
     pool: *gb_pool.GeneralWorkerPool,
@@ -196,27 +287,21 @@ pub fn commit_parallel_packed_level(
     assert(self.packed_active);
     assert(batch_end > self.head);
     assert(batch_end <= level_end);
+    const level_fail_sid = pool.min_level_fail_parent.load(.acquire);
     const fail_sid = pool.min_fail_parent.load(.acquire);
+    if (level_fail_sid != no_parent) {
+        return finish_parallel_level_fail_packed(self, pool, level_fail_sid, lvl, deadlock);
+    }
     const merged = try self.merge_worker_leaves(pool);
     if (!merged) {
         self.need_restart_unpacked = true;
         return null;
     }
-    if (self.record) {
-        if (fail_sid == no_parent and pool.workers.len > 1 and
-            self.can_parallel_commit_packed_record(pool))
-        {
-            try self.commit_chunks_packed_record_parallel(pool, lvl);
-        } else {
-            if (pool.atomic_fps != null) try self.fps.strip_uncommitted(self.gpa);
-            try self.commit_chunks_packed_record(pool, fail_sid, lvl);
-        }
-    } else if (fail_sid == no_parent and pool.workers.len > 1 and
-        self.can_parallel_commit_packed(pool))
-    {
-        try self.commit_chunks_packed_parallel(pool, lvl);
-    } else {
-        try self.commit_chunks_packed(pool, fail_sid, lvl);
+    try commit_parallel_packed_chunks(self, pool, fail_sid, lvl);
+    var uncommitted_fps: std.AutoHashMapUnmanaged(value.Fp128, void) = .empty;
+    defer uncommitted_fps.deinit(self.gpa);
+    if (fail_sid != no_parent and self.fast_fps_active) {
+        try collect_uncommitted_fast_fps(self.gpa, pool, fail_sid, &uncommitted_fps);
     }
     var any_full = false;
     for (pool.workers) |*w| {
@@ -227,9 +312,12 @@ pub fn commit_parallel_packed_level(
         for (pool.workers) |*w| w.invalidate_seen_cache();
     }
     if (fail_sid != no_parent) {
-        if (!self.record) try self.fps.strip_uncommitted(self.gpa);
+        if (!self.record and !self.fast_fps_active) try self.fps.strip_uncommitted(self.gpa);
+        if (self.fast_fps_active) self.replay_uncommitted_fps = &uncommitted_fps;
+        defer self.replay_uncommitted_fps = null;
         return self.finish_parallel_fail_sid_packed(fail_sid, level_end, lvl, deadlock);
     }
+    if (self.fast_fps_active and pool.workers.len > 1) self.fast_fps_reordered = true;
     assert(self.head == batch_end);
     if (self.head == level_end) {
         if (self.frontier) |*front| {
@@ -267,6 +355,7 @@ pub fn finish_parallel_fail_sid_packed(
             },
         }
     }
+    if (self.fast_fps_active) self.need_restart_unpacked = true;
     return null;
 }
 
@@ -294,7 +383,11 @@ pub inline fn commit_one_packed_succ(
 ) general_bfs.BfsError!bool {
     assert(self.packed_active);
     assert(sid < self.head);
-    const won = if (ps.fp_slot != no_parent)
+    const won = if (self.fast_fps_active) blk: {
+        if (ps.fp_slot == gb_common.fast_fp_won) break :blk true;
+        assert(ps.fp_slot == no_parent);
+        break :blk !(try self.fast_fps.put(self.gpa, ps.fp));
+    } else if (ps.fp_slot != no_parent)
         (if (atomic_grew.*)
             self.fps.commit_by_fp(ps.fp, sid)
         else
@@ -520,6 +613,50 @@ pub fn merge_worker_outdegrees(
     assert(self.outdeg_count <= self.head);
 }
 
+fn sum_fast_commit_chunks(
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
+) u32 {
+    assert(self.fast_fps_active);
+    var won: u32 = 0;
+    var gen: u64 = 0;
+    var parents: u32 = 0;
+    for (pool.chunks.items) |*cm| {
+        if (cm.parent_count == 0) continue;
+        const w = &pool.workers[cm.worker_id];
+        const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
+        var chunk_won: u32 = 0;
+        var chunk_gen: u64 = 0;
+        for (ps_slice) |pp| {
+            chunk_gen += pp.gen_count;
+            chunk_won += pp.succ_len;
+        }
+        cm.won_count = chunk_won;
+        cm.gen_count = chunk_gen;
+        cm.dst_offset = won;
+        won += chunk_won;
+        gen += chunk_gen;
+        parents += cm.parent_count;
+    }
+    self.head += parents;
+    self.generated += gen;
+    return won;
+}
+
+fn record_fast_outdegrees(
+    self: *gb_checker.Checker,
+    pool: *const gb_pool.GeneralWorkerPool,
+) general_bfs.BfsError!void {
+    assert(self.fast_fps_active);
+    for (pool.chunks.items) |cm| {
+        if (cm.parent_count == 0) continue;
+        const w = &pool.workers[cm.worker_id];
+        const ps_slice = w.parents.items[cm.parent_start..][0..cm.parent_count];
+        for (ps_slice) |pp| try self.record_outdegree(pp.succ_len);
+    }
+    assert(self.outdeg_count <= self.head);
+}
+
 pub fn commit_chunks_packed_parallel(
     self: *gb_checker.Checker,
     pool: *gb_pool.GeneralWorkerPool,
@@ -528,8 +665,15 @@ pub fn commit_chunks_packed_parallel(
     assert(self.packed_active);
     assert(!self.record);
     assert(pool.num_chunks == pool.chunks.items.len);
-    const total_won = (try self.dispatch_and_sum_commit_chunks(pool, .commit_count_packed)).won;
-    if (total_won == 0) return;
+    const is_fast = pool.atomic_fast_fps != null;
+    const total_won = if (is_fast)
+        sum_fast_commit_chunks(self, pool)
+    else
+        (try self.dispatch_and_sum_commit_chunks(pool, .commit_count_packed)).won;
+    if (total_won == 0) {
+        if (is_fast) try record_fast_outdegrees(self, pool);
+        return;
+    }
     const front = &(self.frontier.?);
     const stride: usize = self.packed_schema.total_slots;
     const old_next = front.next_packed.items.len / stride;
@@ -547,9 +691,11 @@ pub fn commit_chunks_packed_parallel(
     pool.commit_next_packed = front.next_packed.items[old_next * stride ..];
     pool.commit_parent = self.parent.items[old_parent..];
     pool.commit_step = self.step.items[old_step..];
-    self.fps.size += total_won;
+    if (!is_fast) self.fps.size += total_won;
     self.total_distinct += total_won;
     self.depth = @max(self.depth, lvl + 1);
+    // Record outdegrees only after parent/step resize and total_distinct update keep count() valid.
+    if (is_fast) try record_fast_outdegrees(self, pool);
     pool.dispatch(.commit_scatter_packed);
 }
 
@@ -589,7 +735,7 @@ pub fn commit_chunks_packed(
             const ss = w.packed_succs.items[pp.succ_start..][0..pp.succ_len];
             for (ss, 0..) |ps, s_idx| {
                 const pf_idx = pp.succ_start + s_idx + 24;
-                if (pf_idx < end_s and !atomic_grew) {
+                if (pf_idx < end_s and !atomic_grew and !self.fast_fps_active) {
                     self.prefetch_packed_slot(w.packed_succs.items[pf_idx].fp_slot);
                 }
                 if (try self.commit_one_packed_succ(

@@ -95,7 +95,7 @@ test "ordered parallel general BFS matches w=1 across w=2,4,8 (ok, inv, deadlock
         for ([_]u32{ 2, 4, 8 }) |w| {
             var rw = try th.run_checker(&m, .{ .workers = w }, 4);
             defer rw.deinit(testing.allocator);
-            try th.expect_results_exact(&r1, &rw);
+            try th.expect_results_fast_fp(&r1, &rw);
         }
     }
 }
@@ -375,14 +375,14 @@ test "GeneralWorkerPool: lazy thread spawn and work-aware parallel frontier thre
         defer ck.deinit();
         const pool = try GeneralWorkerPool.create(gpa, &ck, 4);
         defer pool.deinit();
-        try testing.expectEqual(@as(u32, 0), pool.thread_count);
+        try testing.expectEqual(@as(u32, 0), pool.team.thread_count);
         try pool.ensure_threads();
         if (comptime builtin.target.os.tag != .freestanding) {
-            try testing.expectEqual(@as(u32, 3), pool.thread_count);
+            try testing.expectEqual(@as(u32, 3), pool.team.thread_count);
         }
         try pool.ensure_threads();
         if (comptime builtin.target.os.tag != .freestanding) {
-            try testing.expectEqual(@as(u32, 3), pool.thread_count);
+            try testing.expectEqual(@as(u32, 3), pool.team.thread_count);
         }
     }
 
@@ -418,7 +418,7 @@ test "GeneralWorkerPool: lazy thread spawn and work-aware parallel frontier thre
     try testing.expectEqual(types.CheckStatus.ok, f4p.status);
     try testing.expect(c4p.worker_pool != null);
     if (comptime builtin.target.os.tag != .freestanding) {
-        try testing.expectEqual(@as(u32, 3), c4p.worker_pool.?.thread_count);
+        try testing.expectEqual(@as(u32, 3), c4p.worker_pool.?.team.thread_count);
     }
     try testing.expectEqual(c1.count(), c4p.count());
     try testing.expectEqual(c1.generated, c4p.generated);
@@ -576,4 +576,420 @@ test "v014: 64-ternary-var GF(2) XOR collision pair gets distinct u128 fps and e
     const kf = try ck.fingerprint_full(&t_row, 0);
     try testing.expectEqual(kf.acc, kd.acc);
     try testing.expectEqual(kf.fp, kd.fp);
+}
+
+const PairResults = struct { r1: types.CheckResult, r4: types.CheckResult };
+
+fn check_t434_pair(
+    src: []const u8,
+    cfg: []const u8,
+    opts_a: types.CheckOptions,
+    opts_b: types.CheckOptions,
+    want_status: types.CheckStatus,
+    want_depth: u32,
+) !PairResults {
+    var m: th.Model = undefined;
+    try th.open_model(&m, src, cfg);
+    defer m.deinit();
+    var r1 = try m.check(opts_a);
+    errdefer r1.deinit(testing.allocator);
+    var r4 = try m.check(opts_b);
+    errdefer r4.deinit(testing.allocator);
+    try testing.expectEqual(want_status, r1.status);
+    try testing.expectEqual(want_status, r4.status);
+    try testing.expectEqual(want_depth, r1.depth);
+    try testing.expectEqual(want_depth, r4.depth);
+    return .{ .r1 = r1, .r4 = r4 };
+}
+
+test "t434: high-fanout fast_fps record_outdegree updates total_distinct first" {
+    const src =
+        \\---- MODULE HighFanoutFastFp ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x \in 1..32768
+        \\Next == IF x = 1 THEN x' \in 32769..65537 ELSE x' = x
+        \\====
+    ;
+    var p = try check_t434_pair(
+        src,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        .{ .workers = 1, .check_deadlock = false },
+        .{ .workers = 4, .check_deadlock = false },
+        .ok,
+        2,
+    );
+    defer p.r1.deinit(testing.allocator);
+    defer p.r4.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 65537), p.r1.distinct);
+    try testing.expectEqual(@as(u64, 65537), p.r4.distinct);
+}
+
+test "t434: parallel packed prioritizes level-lvl deadlock over lvl+1 inv violation" {
+    const src =
+        \\---- MODULE DeadlockVsInv ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x \in 1..32768
+        \\Next == \/ /\ x = 1 /\ x' \in 1..1024
+        \\        \/ /\ x \in {1,257} /\ x' = 0
+        \\        \/ /\ x = 2 /\ x' = 32769
+        \\        \/ /\ x = 32769 /\ x' = 32770
+        \\        \/ /\ x \in 3..32768 /\ x' = x
+        \\Inv == x <= 32769
+        \\====
+    ;
+    var p = try check_t434_pair(
+        src,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        .{ .workers = 1 },
+        .{ .workers = 4 },
+        .deadlock,
+        2,
+    );
+    defer p.r1.deinit(testing.allocator);
+    defer p.r4.deinit(testing.allocator);
+    var p_exact = try check_t434_pair(
+        src,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        .{ .workers = 1 },
+        .{ .workers = 1, .exact_keys = true },
+        .deadlock,
+        2,
+    );
+    defer p_exact.r1.deinit(testing.allocator);
+    defer p_exact.r4.deinit(testing.allocator);
+    try testing.expectEqual(p_exact.r4.queue, p_exact.r1.queue);
+}
+
+test "t434: uncommitted_fps rollback log keeps depth and queue_adjust exact" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    const o1: types.CheckOptions = .{ .workers = 1, .check_deadlock = false };
+    const o4: types.CheckOptions = .{ .workers = 4, .check_deadlock = false };
+    const div_src =
+        \\---- MODULE InvDivZeroReplay ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x \in 0..32767 /\ y = 0
+        \\Next == y = 0 /\ y' = 1 /\ x' = x
+        \\Inv == (y = 0) \/ (1 \div (y - 1) = 0)
+        \\====
+    ;
+    var d = try check_t434_pair(div_src, cfg, o1, o4, .runtime_error, 2);
+    defer d.r1.deinit(testing.allocator);
+    defer d.r4.deinit(testing.allocator);
+
+    const inv_src =
+        \\---- MODULE InvZeroColReplay ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x \in 0..32767 /\ y = 0
+        \\Next == y = 0 /\ y' = 1 /\ x' = x
+        \\Inv == y = 0
+        \\====
+    ;
+    var v = try check_t434_pair(inv_src, cfg, o1, o4, .invariant, 2);
+    defer v.r1.deinit(testing.allocator);
+    defer v.r4.deinit(testing.allocator);
+    try testing.expectEqual(v.r1.distinct - 2, v.r1.queue);
+    try testing.expectEqual(v.r1.queue, v.r4.queue);
+    try testing.expectEqual(@as(u64, 32767), v.r4.queue);
+}
+
+test "t434: 1w action-property violation on seen state keeps depth == 1" {
+    const src =
+        \\---- MODULE ActPropSeenDepth ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x \in {0, 1}
+        \\Next == x = 1 /\ x' = 0
+        \\ActProp == [][x' > x]_<<x>>
+        \\====
+    ;
+    var p = try check_t434_pair(
+        src,
+        "INIT Init\nNEXT Next\nPROPERTY ActProp\nCHECK_DEADLOCK FALSE\n",
+        .{ .workers = 1, .check_deadlock = false },
+        .{ .workers = 1, .exact_keys = true, .check_deadlock = false },
+        .action_property,
+        1,
+    );
+    defer p.r1.deinit(testing.allocator);
+    defer p.r4.deinit(testing.allocator);
+}
+
+fn count_trace_states(trace_opt: ?[]const u8) usize {
+    const txt = trace_opt orelse return 0;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, txt, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "State ")) count += 1;
+    }
+    return count;
+}
+
+test "t434-r2 #1: parallel Next div-zero and Assert(FALSE) beat later deadlock" {
+    const cases = [_]struct {
+        src: []const u8,
+        want: types.CheckStatus,
+        eval_code: u16,
+    }{
+        .{
+            .src =
+            \\---- MODULE AdvNextDivZero ----
+            \\EXTENDS Naturals
+            \\VARIABLE x
+            \\Init == x \in 1..32768
+            \\Next == (x = 1 /\ x' = 1 \div (x - 1)) \/ (x \in 2..32767 /\ x' = x)
+            \\====
+            ,
+            .want = .runtime_error,
+            .eval_code = types.eval_code_spec,
+        },
+        .{
+            .src =
+            \\---- MODULE AdvAssertFalse ----
+            \\EXTENDS Naturals, TLC
+            \\VARIABLE x
+            \\Init == x \in 1..32768
+            \\Next == (x = 1 /\ Assert(FALSE, "boom") /\ x' = 0) \/ (x \in 2..32767 /\ x' = x)
+            \\====
+            ,
+            .want = .assertion,
+            .eval_code = 0,
+        },
+    };
+    for (cases) |tc| {
+        var p = try check_t434_pair(
+            tc.src,
+            "INIT Init\nNEXT Next\n",
+            .{ .workers = 1 },
+            .{ .workers = 4 },
+            tc.want,
+            1,
+        );
+        defer p.r1.deinit(testing.allocator);
+        defer p.r4.deinit(testing.allocator);
+        try testing.expectEqual(tc.eval_code, p.r1.eval_code);
+        try testing.expectEqual(tc.eval_code, p.r4.eval_code);
+    }
+}
+
+test "t434-r2 #2: serial level scan after parallel fast_fps catches shorter deadlock" {
+    const body =
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x \in 1..32768
+        \\Next == \/ (x = 1 /\ x' = 200000)
+        \\        \/ (x \in 2..24 /\ x' = 100000 + x)
+        \\        \/ (x \in 25..32768 /\ x' = x)
+        \\        \/ (x \in 100002..100024 /\ x' = x + 100000)
+        \\Con == x >= 0
+        \\Inv == x < 200002
+        \\====
+    ;
+    const cases = [_]struct { name: []const u8, cfg: []const u8 }{
+        .{ .name = "AdvDeadlockVsInv17b", .cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n" },
+        .{
+            .name = "AdvDeadlockVsInvCon",
+            .cfg = "INIT Init\nNEXT Next\nCONSTRAINT Con\nINVARIANT Inv\n",
+        },
+    };
+    for (cases) |tc| {
+        const src = try std.fmt.allocPrint(
+            testing.allocator,
+            "---- MODULE {s} ----\n{s}",
+            .{ tc.name, body },
+        );
+        defer testing.allocator.free(src);
+        var p = try check_t434_pair(
+            src,
+            tc.cfg,
+            .{ .workers = 1 },
+            .{ .workers = 4 },
+            .deadlock,
+            2,
+        );
+        defer p.r1.deinit(testing.allocator);
+        defer p.r4.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), count_trace_states(p.r1.trace_text));
+        try testing.expectEqual(@as(usize, 2), count_trace_states(p.r4.trace_text));
+    }
+}
+
+test "t434-r2 #3/#4/#5: actprop seen depth, wide par deadlock, and batch depth" {
+    const act_src =
+        \\---- MODULE AdvActPropSeenDepthPar ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x \in 0..32767
+        \\Next == (x = 1 /\ x' = 0) \/ (x # 1 /\ x' = x)
+        \\ActProp == [][x' >= x]_<<x>>
+        \\====
+    ;
+    var ap = try check_t434_pair(
+        act_src,
+        "INIT Init\nNEXT Next\nPROPERTY ActProp\nCHECK_DEADLOCK FALSE\n",
+        .{ .workers = 1, .check_deadlock = false },
+        .{ .workers = 4, .check_deadlock = false },
+        .action_property,
+        1,
+    );
+    defer ap.r1.deinit(testing.allocator);
+    defer ap.r4.deinit(testing.allocator);
+
+    const wide_cases = [_]struct { name: []const u8, branch: []const u8, only_4w: bool }{
+        .{ .name = "AdvDeadlockVsInvWidePar3", .branch = "32770..40960", .only_4w = false },
+        .{ .name = "AdvDeadlockVsInvWideParLate", .branch = "32769..40959", .only_4w = true },
+    };
+    for (wide_cases) |wc| {
+        const src = try std.fmt.allocPrint(
+            testing.allocator,
+            "---- MODULE {s} ----\nEXTENDS Naturals\nVARIABLE x\n" ++
+                "Init == x \\in 1..32768\nNext == (x = 1 /\\ x' \\in 32769..40960) \\/ " ++
+                "(x \\in 2..32768 /\\ x' = x) \\/ (x \\in {s} /\\ x' = x + 100000)\n" ++
+                "Inv == x < 200000\n====\n",
+            .{ wc.name, wc.branch },
+        );
+        defer testing.allocator.free(src);
+        var p = try check_t434_pair(
+            src,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            .{ .workers = if (wc.only_4w) 4 else 1 },
+            .{ .workers = 4 },
+            .deadlock,
+            2,
+        );
+        defer p.r1.deinit(testing.allocator);
+        defer p.r4.deinit(testing.allocator);
+    }
+
+    const batch_cases = [_]struct { name: []const u8, cfg: []const u8, want: types.CheckStatus }{
+        .{
+            .name = "AdvBatchDepthRollback2",
+            .cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            .want = .invariant,
+        },
+        .{ .name = "AdvBatchDeadlockQueue", .cfg = "INIT Init\nNEXT Next\n", .want = .deadlock },
+    };
+    for (batch_cases) |bc| {
+        const src = try std.fmt.allocPrint(
+            testing.allocator,
+            "---- MODULE {s} ----\nEXTENDS Naturals\nVARIABLE x\n" ++
+                "Init == x \\in 0..19999\nNext == (x = 0 /\\ x' = 20000) \\/ " ++
+                "(x = 1 /\\ x' = 20001) \\/ (x \\in 3..19999 /\\ x' = x)\n" ++
+                "Inv == x < 20001\n====\n",
+            .{bc.name},
+        );
+        defer testing.allocator.free(src);
+        var p = try check_t434_pair(
+            src,
+            bc.cfg,
+            .{ .workers = 1 },
+            .{ .workers = 1, .exact_keys = true },
+            bc.want,
+            2,
+        );
+        defer p.r1.deinit(testing.allocator);
+        defer p.r4.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 20002), p.r1.distinct);
+        try testing.expectEqual(@as(u64, 20002), p.r4.distinct);
+        try testing.expectEqual(p.r4.queue, p.r1.queue);
+    }
+}
+
+test "t434-r3: scan_level_for_shorter_failure handles -deadlock, extra_row, and depth" {
+    const base_no_dl =
+        \\---- MODULE AdvSerialDivZeroNoDeadlockFlag ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x \in 1..32768
+        \\Next == \/ (x \in 1..200 /\ (\E k \in 0..100 : k = 100) /\ x' = x)
+        \\        \/ (x = 201 /\ x' = 200000) \/ (x \in 202..224 /\ x' = 99800 + x)
+        \\        \/ (x \in 225..256 /\ x' = x) \/ (x \in 257..32768 /\ x' = 200000)
+        \\        \/ (x \in 100002..100024 /\ x' = x + 100000)
+        \\        \/ (x = 200000 /\ x' = 1 \div (x - 200000))
+        \\Inv == x < 200002
+        \\====
+    ;
+    var nd = try check_t434_pair(
+        base_no_dl,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        .{ .workers = 1, .check_deadlock = false },
+        .{ .workers = 4, .check_deadlock = false },
+        .runtime_error,
+        2,
+    );
+    defer nd.r1.deinit(testing.allocator);
+    defer nd.r4.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), count_trace_states(nd.r1.trace_text));
+    try testing.expectEqual(@as(usize, 2), count_trace_states(nd.r4.trace_text));
+
+    const extra_cases = [_]struct { name: []const u8, prop: []const u8, cfg: []const u8 }{
+        .{
+            .name = "AdvInvAssertVsDeadlock",
+            .prop = "Inv == IF x >= 200002 THEN Assert(FALSE, \"inv\") ELSE TRUE",
+            .cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        },
+        .{
+            .name = "AdvConDivZeroVsDeadlock",
+            .prop = "Con == IF x >= 200002 THEN (1 \\div 0 = 0) ELSE x >= 0",
+            .cfg = "INIT Init\nNEXT Next\nCONSTRAINT Con\n",
+        },
+        .{
+            .name = "AdvActPropDivZeroVsDeadlock",
+            .prop = "Act == [][IF x' >= 200002 THEN (1 \\div 0 = 0) ELSE TRUE]_<<x>>",
+            .cfg = "INIT Init\nNEXT Next\nPROPERTY Act\n",
+        },
+    };
+    for (extra_cases) |ec| {
+        const src = try std.fmt.allocPrint(
+            testing.allocator,
+            "---- MODULE {s} ----\nEXTENDS Naturals, TLC\nVARIABLE x\n" ++
+                "Init == x \\in 1..32768\n" ++
+                "Next == \\/ (x \\in 1..200 /\\ (\\E k \\in 0..100 : k = 100) /\\ x' = x)\n" ++
+                "\\/ (x = 201 /\\ x' = 200000) \\/ (x \\in 202..224 /\\ x' = 99800 + x)\n" ++
+                "\\/ (x \\in 225..256 /\\ x' = x) \\/ (x \\in 257..32768 /\\ x' = 200000)\n" ++
+                "\\/ (x \\in 100002..100024 /\\ x' = x + 100000)\n{s}\n====\n",
+            .{ ec.name, ec.prop },
+        );
+        defer testing.allocator.free(src);
+        var ep = try check_t434_pair(
+            src,
+            ec.cfg,
+            .{ .workers = 1 },
+            .{ .workers = 4 },
+            .deadlock,
+            2,
+        );
+        defer ep.r1.deinit(testing.allocator);
+        defer ep.r4.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), count_trace_states(ep.r4.trace_text));
+    }
+
+    const rb_src =
+        \\---- MODULE AdvScanDepthRollbackEarlierBatch ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\Init == x \in 1..32768
+        \\Next == \/ (x \in 1..20 /\ x' = 32768 + x)
+        \\        \/ (x \in 21..200 /\ (\E k \in 0..100 : k = 100) /\ x' = x)
+        \\        \/ (x = 201 /\ x' = 0) \/ (x = 202 /\ x' = 32789)
+        \\        \/ (x \in 203..256 /\ x' = x) \/ (x \in 257..32768 /\ x' = 0)
+        \\        \/ (x \in 32769..32788 /\ x' = x + 100000) \/ (x = 32789 /\ x' = 999999)
+        \\Inv == x < 999999
+        \\====
+    ;
+    var rb = try check_t434_pair(
+        rb_src,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        .{ .workers = 1 },
+        .{ .workers = 4 },
+        .deadlock,
+        3,
+    );
+    defer rb.r1.deinit(testing.allocator);
+    defer rb.r4.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), count_trace_states(rb.r1.trace_text));
+    try testing.expectEqual(@as(usize, 2), count_trace_states(rb.r4.trace_text));
 }

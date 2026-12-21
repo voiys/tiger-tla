@@ -12,7 +12,7 @@ pub const BfsError = error{OutOfMemory};
 
 pub const no_parent: u32 = std.math.maxInt(u32);
 pub const disk_seen_id: u32 = no_parent - 1;
-pub const max_general_workers: u32 = 16;
+pub const max_general_workers: u32 = 64;
 
 pub const group_width: usize = 16;
 pub const ctrl_empty: u8 = 0x00;
@@ -394,10 +394,13 @@ pub const FpSet128 = struct {
         self: *FpSet128,
         gpa: std.mem.Allocator,
         batch_len: u32,
+        wcount: u32,
     ) BfsError!void {
         assert(self.groups.len == self.group_mask + 1);
         assert(self.ids.len == 0 or self.ids.len == self.capacity());
-        const guard: usize = max_general_workers * (atomic_batch_sz + 1);
+        assert(wcount >= 1);
+        assert(wcount <= max_general_workers);
+        const guard: usize = @as(usize, wcount) * (atomic_batch_sz + 1);
         const headroom: usize = @min(@as(usize, batch_len) * 2, 131072) + guard;
         while (self.max_load() <= guard * 2 or
             @as(usize, self.size) + headroom >= self.max_load())
@@ -479,12 +482,15 @@ pub const FpSet128 = struct {
         self: *FpSet128,
         fp: value.Fp128,
         sid: u32,
+        wcount: u32,
         local_ins: *u32,
     ) AtomicInsertResult {
         assert(self.groups.len == self.group_mask + 1);
         assert(self.owner_sids.len == self.capacity());
+        assert(wcount >= 1);
+        assert(wcount <= max_general_workers);
         const limit = self.max_load();
-        const guard: usize = max_general_workers * (atomic_batch_sz + 1);
+        const guard: usize = @as(usize, wcount) * (atomic_batch_sz + 1);
         const tag = tag_byte(fp);
         var g: usize = @intCast(fp.lo & self.group_mask);
         var step: usize = 0;

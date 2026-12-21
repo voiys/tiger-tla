@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const eval = @import("eval.zig");
 const disk_store = @import("disk_store.zig");
 const eval_cold = @import("eval_cold.zig");
+const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
 const por = @import("por.zig");
@@ -127,6 +128,8 @@ pub fn init_in_place(
         needs_retained_trace(env);
     var fp_cfg = try init_fp_cfg(gpa, env, opts, retain_rows, save_ids);
     errdefer if (fp_cfg.trace_log) |*tl| tl.deinit(gpa);
+    const want_sig = opts.checkpoint_dir != null or opts.recover_dir != null;
+    const ms = general_ir.VmExec.memo_shift_for_workers(@max(opts.workers, 1), opts.fp_mem_mib > 0);
     self.* = .{
         .gpa = gpa,
         .env = env,
@@ -158,15 +161,13 @@ pub fn init_in_place(
         .acts = .empty,
         .possible_hits = possible_hits,
         .hooks = hooks,
+        .vm = .{ .memo_scale_shift = ms },
         .por_plan = por_plan,
         .fp_budget = fp_cfg.budget,
         .fp_spill_limit = fp_cfg.spill_limit,
         .disk_fp_dir = fp_cfg.fp_dir,
         .trace_log = fp_cfg.trace_log,
-        .content_sig = if (opts.checkpoint_dir != null or opts.recover_dir != null)
-            content_signature(env)
-        else
-            0,
+        .content_sig = if (want_sig) content_signature(env) else 0,
     };
 }
 

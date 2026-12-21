@@ -8,6 +8,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 const dst_yield = @import("dst_yield.zig");
+const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const compact_mod = @import("general_bfs_compact_tbl.zig");
 const pool_mod = @import("general_bfs_pool.zig");
@@ -17,11 +18,14 @@ const barrier_mod = @import("spin_barrier.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
 const th = @import("general_bfs_test_helpers.zig");
+const worker_pool_mod = @import("worker_pool.zig");
 
 const is_free = builtin.target.cpu.arch == .wasm32 or builtin.target.os.tag == .freestanding;
 const seeds = [_]u64{ 0x1A2B_3C4D, 0x5E6F_7081, 0x92A3_B4C5, 0xD6E7_F809 };
 const CompactIdTable = compact_mod.CompactIdTable;
+const FastFpSet128 = fast_fpset_mod.FastFpSet128;
 const FpSet128 = fpset_mod.FpSet128;
+const WorkerPool = worker_pool_mod.WorkerPool;
 const SpinBarrier = barrier_mod.SpinBarrier;
 const ThreadGate = barrier_mod.ThreadGate;
 const RaceCoord = coord_mod.RaceCoord;
@@ -124,10 +128,10 @@ test "dst: SpinBarrier multi-seed spin and forced-futex zero lost wakeups" {
 // ---- 2 & 3. CompactIdTable & FpSet128 (proofs/tla/CompactTableGuard.tla) ----
 
 const TableAdapter = struct {
-    pub fn compact_insert(t: *CompactIdTable, id: u64, sid: u32, loc: *u32) TableRes {
+    pub fn compact_insert(t: *CompactIdTable, id: u64, sid: u32, w: u32, loc: *u32) TableRes {
         assert(id > 0);
         assert(sid < 1024);
-        return switch (t.atomic_insert_level(@intCast(id), sid, loc)) {
+        return switch (t.atomic_insert_level(@intCast(id), sid, w, loc)) {
             .inserted => |slot| .{ .inserted = slot },
             .cur_level => |cl| .{ .cur = .{ .slot = cl.slot, .need = cl.need_stage } },
             .old_level => .old,
@@ -141,10 +145,10 @@ const TableAdapter = struct {
         return t.commit_slot_parallel(slot, @intCast(key_idx + 1), sid);
     }
 
-    pub fn fpset_insert(s: *FpSet128, id: u64, sid: u32, loc: *u32) TableRes {
+    pub fn fpset_insert(s: *FpSet128, id: u64, sid: u32, w: u32, loc: *u32) TableRes {
         assert(id > 0);
         assert(sid < 1024);
-        return switch (s.atomic_insert_level(test_fp(id), sid, loc)) {
+        return switch (s.atomic_insert_level(test_fp(id), sid, w, loc)) {
             .inserted => |slot| .{ .inserted = slot },
             .cur_level => |cl| .{ .cur = .{ .slot = cl.slot, .need = cl.need_stage } },
             .old_level => .old,
@@ -156,6 +160,15 @@ const TableAdapter = struct {
         assert(slot < s.capacity());
         assert(sid > 0);
         return s.commit_slot_parallel(slot, sid);
+    }
+
+    pub fn fast_fps_insert(s: *FastFpSet128, id: u64, _: u32, w: u32, loc: *u32) TableRes {
+        assert(id > 0);
+        return switch (s.atomic_insert(.{ .lo = id + 2, .hi = id *% 17 }, w, loc)) {
+            .inserted => .{ .inserted = 0 },
+            .hit => .old,
+            .table_full => .full,
+        };
     }
 };
 
@@ -172,6 +185,7 @@ fn GuardRunner(T: type, comptime insert_fn: anytype) type {
     return struct {
         const Ctx = struct {
             tid: u32,
+            wcount: u32,
             base: u64,
             n_keys: u64,
             tbl: *T,
@@ -186,7 +200,7 @@ fn GuardRunner(T: type, comptime insert_fn: anytype) type {
             var my_ins: u32 = 0;
             var k: u64 = 0;
             while (k < ctx.n_keys) : (k += 1) {
-                const res = insert_fn(ctx.tbl, ctx.base + k, ctx.tid, &local_ins);
+                const res = insert_fn(ctx.tbl, ctx.base + k, ctx.tid, ctx.wcount, &local_ins);
                 if (res == .inserted) {
                     my_ins += 1;
                 } else if (res == .full) {
@@ -206,6 +220,7 @@ fn GuardRunner(T: type, comptime insert_fn: anytype) type {
             for (0..n_threads) |t| {
                 threads[t] = try std.Thread.spawn(.{}, worker, .{Ctx{
                     .tid = @intCast(t),
+                    .wcount = @intCast(n_threads),
                     .base = 100_000 + @as(u64, t) * 2048,
                     .n_keys = 1024,
                     .tbl = tbl,
@@ -227,6 +242,7 @@ fn WinRunner(T: type, comptime ins: anytype, comptime com: anytype, comptime chk
         const Ctx = struct {
             tid: u32,
             sid: u32,
+            wcount: u32,
             tbl: *T,
             barrier: *SpinBarrier,
             staged: []WinRec,
@@ -244,7 +260,7 @@ fn WinRunner(T: type, comptime ins: anytype, comptime com: anytype, comptime chk
             var k: usize = 0;
             while (k < n_keys) : (k += 1) {
                 const ki = (k + ctx.tid) % n_keys;
-                switch (ins(ctx.tbl, ki + 1, ctx.sid, &local_ins)) {
+                switch (ins(ctx.tbl, ki + 1, ctx.sid, ctx.wcount, &local_ins)) {
                     .inserted => |slot| {
                         ctx.staged[n_staged] = .{ .slot = slot, .key_idx = ki, .sid = ctx.sid };
                         n_staged += 1;
@@ -285,6 +301,7 @@ fn WinRunner(T: type, comptime ins: anytype, comptime com: anytype, comptime chk
                 threads[t] = try std.Thread.spawn(.{}, worker, .{Ctx{
                     .tid = @intCast(t),
                     .sid = sid,
+                    .wcount = @intCast(n_threads),
                     .tbl = tbl,
                     .barrier = &barrier,
                     .staged = staged_buf[t * n_keys ..][0..n_keys],
@@ -318,19 +335,20 @@ test "dst: CompactIdTable guard overflow and min-sid winner election" {
     if (comptime is_free or !dst_yield.enabled) return;
     defer dst_yield.reset();
     const gpa = testing.allocator;
-    const guard: usize = fpset_mod.max_general_workers * (compact_mod.atomic_batch_sz + 1);
     for (seeds) |seed| {
         for ([_]usize{ 2, 4, 8 }) |n| {
+            const w: u32 = @intCast(n);
+            const guard: usize = n * (compact_mod.atomic_batch_sz + 1);
             dst_yield.init_run(seed ^ n);
             var tbl = (try CompactIdTable.init_for_inits(gpa, 1, true, 1000, 1024)).?;
             defer tbl.deinit(gpa);
-            try tbl.prepare_atomic(gpa, 1024);
+            try tbl.prepare_atomic(gpa, 1024, w);
             const prefill: u32 = @intCast(tbl.max_load() - guard - 320);
             var i: u32 = 0;
             while (i < prefill) : (i += 1) {
                 assert((try tbl.put_serial(gpa, i + 1, i)) == .inserted);
             }
-            try tbl.prepare_atomic(gpa, 512);
+            try tbl.prepare_atomic(gpa, 512, w);
             try CompactGuard.run(&tbl, prefill, n);
 
             inline for (.{ false, true }) |direct_mode| {
@@ -345,7 +363,7 @@ test "dst: CompactIdTable guard overflow and min-sid winner election" {
                     n_inits,
                 )).?;
                 defer wt.deinit(gpa);
-                try wt.prepare_atomic(gpa, 1024);
+                try wt.prepare_atomic(gpa, 1024, w);
                 try CompactWin.run(&wt, n);
             }
         }
@@ -356,9 +374,10 @@ test "dst: FpSet128 guard overflow, claiming visibility, and min-sid winner" {
     if (comptime is_free or !dst_yield.enabled) return;
     defer dst_yield.reset();
     const gpa = testing.allocator;
-    const guard: usize = fpset_mod.max_general_workers * (128 + 1);
     for (seeds) |seed| {
         for ([_]usize{ 2, 4, 8 }) |n| {
+            const w: u32 = @intCast(n);
+            const guard: usize = n * (128 + 1);
             dst_yield.init_run(seed ^ n);
             var set = try FpSet128.init_mode(gpa, 8192, false);
             defer set.deinit(gpa);
@@ -367,14 +386,140 @@ test "dst: FpSet128 guard overflow, claiming visibility, and min-sid winner" {
             while (i < prefill) : (i += 1) {
                 try testing.expect((try set.put(gpa, test_fp(i + 1), 0)) == null);
             }
-            try set.prepare_atomic(gpa, 512);
+            try set.prepare_atomic(gpa, 512, w);
             try FpGuard.run(&set, prefill, n);
 
             dst_yield.init_run(seed ^ (n * 43));
             var ws = try FpSet128.init_mode(gpa, 8192, false);
             defer ws.deinit(gpa);
-            try ws.prepare_atomic(gpa, 1024);
+            try ws.prepare_atomic(gpa, 1024, w);
             try FpWin.run(&ws, n);
+        }
+    }
+}
+
+const FastGuard = GuardRunner(FastFpSet128, TableAdapter.fast_fps_insert);
+
+const FastRaceCtx = struct {
+    tid: u32,
+    wcount: u32,
+    set: *FastFpSet128,
+    keys: []const value.Fp128,
+    ins_counts: []std.atomic.Value(u32),
+    bad_lookup: *std.atomic.Value(u32),
+    full_hits: *std.atomic.Value(u32),
+};
+
+fn fast_race_worker(ctx: FastRaceCtx) void {
+    assert(ctx.keys.len > 0);
+    assert(ctx.wcount >= 2);
+    dst_yield.init_thread(ctx.tid + 1);
+    var local_ins: u32 = 0;
+    var i: usize = 0;
+    while (i < ctx.keys.len) : (i += 1) {
+        const ki = (i + ctx.tid) % ctx.keys.len;
+        const fp = ctx.keys[ki];
+        switch (ctx.set.atomic_insert(fp, ctx.wcount, &local_ins)) {
+            .inserted => _ = ctx.ins_counts[ki].fetchAdd(1, .acq_rel),
+            .hit => {},
+            .table_full => {
+                _ = ctx.full_hits.fetchAdd(1, .acq_rel);
+                continue;
+            },
+        }
+        if (ctx.set.atomic_lookup(fp) != .hit) _ = ctx.bad_lookup.fetchAdd(1, .acq_rel);
+    }
+    if (local_ins > 0) flush_atomic_size(&ctx.set.atomic_size, &local_ins);
+}
+
+fn run_fast_fps_race(seed: u64, n: usize, keys: []const value.Fp128, allow_full: bool) !void {
+    assert(n >= 2);
+    assert(n <= max_workers);
+    const gpa = testing.allocator;
+    dst_yield.init_run(seed);
+    var set = try FastFpSet128.init(gpa, 8192);
+    defer set.deinit(gpa);
+    try set.prepare_atomic(gpa, 512, @intCast(n));
+    const ins_counts = try gpa.alloc(std.atomic.Value(u32), keys.len);
+    defer gpa.free(ins_counts);
+    for (ins_counts) |*c| c.* = .init(0);
+    var bad_lookup: std.atomic.Value(u32) = .init(0);
+    var full_hits: std.atomic.Value(u32) = .init(0);
+    var threads: [max_workers]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |*th_h| th_h.join();
+    for (0..n) |t| {
+        threads[t] = try std.Thread.spawn(.{}, fast_race_worker, .{FastRaceCtx{
+            .tid = @intCast(t),
+            .wcount = @intCast(n),
+            .set = &set,
+            .keys = keys,
+            .ins_counts = ins_counts,
+            .bad_lookup = &bad_lookup,
+            .full_hits = &full_hits,
+        }});
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |*th_h| th_h.join();
+    set.finish_parallel();
+    try testing.expectEqual(@as(u32, 0), bad_lookup.load(.seq_cst));
+    if (!allow_full) {
+        try testing.expectEqual(@as(u32, 0), full_hits.load(.seq_cst));
+        for (ins_counts) |*c| try testing.expectEqual(@as(u32, 1), c.load(.seq_cst));
+        try testing.expectEqual(@as(u32, @intCast(keys.len)), set.count());
+        for (keys) |fp| try testing.expect(set.contains(fp));
+    } else {
+        try testing.expect(full_hits.load(.seq_cst) > 0);
+        for (ins_counts, keys) |*c, fp| {
+            try testing.expect(c.load(.seq_cst) <= 1);
+            if (c.load(.seq_cst) == 1) try testing.expect(set.contains(fp));
+            _ = try set.put(gpa, fp);
+        }
+        try testing.expectEqual(@as(u32, @intCast(keys.len)), set.count());
+        for (keys) |fp| try testing.expect(set.contains(fp));
+    }
+    try require_active_hooks(false);
+}
+
+test "dst: FastFpSet128 guard, 2-sentinel publish, special lo<=1, and grow" {
+    if (comptime is_free or !dst_yield.enabled) return;
+    defer dst_yield.reset();
+    const gpa = testing.allocator;
+    const race_keys = [_]value.Fp128{
+        .{ .lo = 0, .hi = 0 },
+        .{ .lo = 0, .hi = 42 },
+        .{ .lo = 1, .hi = 0 },
+        .{ .lo = 1, .hi = 42 },
+        .{ .lo = 2, .hi = 100 },
+        .{ .lo = 2, .hi = 200 },
+        .{ .lo = 2, .hi = 300 },
+        .{ .lo = 2, .hi = 400 },
+        .{ .lo = 18, .hi = 11 },
+        .{ .lo = 18, .hi = 22 },
+        .{ .lo = 999, .hi = 77 },
+        .{ .lo = 999, .hi = 88 },
+    };
+    var special_overflow: [20]value.Fp128 = undefined;
+    for (0..10) |i| {
+        special_overflow[i] = .{ .lo = 0, .hi = i * 13 };
+        special_overflow[i + 10] = .{ .lo = 1, .hi = i * 17 };
+    }
+    for (seeds) |seed| {
+        for ([_]usize{ 2, 4, 8 }) |n| {
+            const w: u32 = @intCast(n);
+            const guard: usize = n * (fast_fpset_mod.atomic_batch_sz + 1);
+            dst_yield.init_run(seed ^ n);
+            var set = try FastFpSet128.init(gpa, 8192);
+            defer set.deinit(gpa);
+            const prefill: u32 = @intCast(set.max_load() - guard - 320);
+            var i: u32 = 0;
+            while (i < prefill) : (i += 1) {
+                try testing.expect(!(try set.put(gpa, .{ .lo = i + 2, .hi = i * 31 })));
+            }
+            try set.prepare_atomic(gpa, 512, w);
+            try FastGuard.run(&set, prefill, n);
+            try run_fast_fps_race(seed ^ (n * 71), n, &race_keys, false);
+            try run_fast_fps_race(seed ^ (n * 101), n, &special_overflow, true);
         }
     }
 }
@@ -452,6 +597,41 @@ fn run_pool_dispatch_case(seed: u64, n_threads: usize) !void {
     try require_active_hooks(false);
 }
 
+const PoolRoundCtx = struct {
+    round: u32 = 0,
+    hits: []std.atomic.Value(u32),
+};
+
+fn pool_round_cb(ctx_ptr: *anyopaque, id: u32) void {
+    const ctx: *PoolRoundCtx = @ptrCast(@alignCast(ctx_ptr));
+    assert(id < ctx.hits.len);
+    dst_yield.init_thread(id + 1);
+    _ = ctx.hits[id].fetchAdd(ctx.round, .acq_rel);
+}
+
+test "dst: WorkerPool persistent dispatch across rounds with real owned Io" {
+    if (comptime is_free or !dst_yield.enabled) return;
+    defer dst_yield.reset();
+    const gpa = testing.allocator;
+    for (seeds) |seed| {
+        for ([_]u32{ 2, 4, 8 }) |n| {
+            dst_yield.init_run(seed ^ n);
+            var wp = try WorkerPool.init(gpa, n, null, worker_pool_mod.default_stack_size);
+            defer wp.deinit();
+            try wp.ensure_threads();
+            var hits: [max_workers]std.atomic.Value(u32) = @splat(.init(0));
+            var ctx: PoolRoundCtx = .{ .hits = hits[0..n] };
+            var r: u32 = 1;
+            while (r <= 12) : (r += 1) {
+                ctx.round = r;
+                wp.dispatch(@ptrCast(&ctx), pool_round_cb);
+            }
+            for (hits[0..n]) |*h| try testing.expectEqual(@as(u32, 78), h.load(.seq_cst));
+            try require_active_hooks(false);
+        }
+    }
+}
+
 test "dst: GeneralWorkerPool gate cancel, chunk dispatch, and parallel BFS parity" {
     if (comptime is_free or !dst_yield.enabled) return;
     defer dst_yield.reset();
@@ -469,9 +649,13 @@ test "dst: GeneralWorkerPool gate cancel, chunk dispatch, and parallel BFS parit
     defer r1.deinit(testing.allocator);
     for (seeds[0..2]) |seed| {
         dst_yield.init_run(seed);
-        var rw = try th.run_checker(&m, .{ .workers = 4 }, 4);
+        var ck = try th.init_checker(&m, .{ .workers = 4 });
+        defer ck.deinit();
+        ck.parallel_min_frontier = 4;
+        var rw = try ck.result(try ck.run());
         defer rw.deinit(testing.allocator);
-        try th.expect_results_exact(&r1, &rw);
+        try th.expect_results_fast_fp(&r1, &rw);
+        if (ck.packed_active and ck.can_use_fast_fps()) try testing.expect(ck.fast_fps_active);
         try require_active_hooks(false);
     }
     _ = pool_mod.GeneralWorkerPool;

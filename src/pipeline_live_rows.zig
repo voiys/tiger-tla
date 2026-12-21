@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const eval = @import("eval.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
 const general_bfs = @import("general_bfs.zig");
 const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
@@ -16,11 +17,14 @@ const pipe_base = @import("pipeline_base.zig");
 const types = @import("types.zig");
 const pipe_lowered = @import("pipeline_lowered.zig");
 const value = @import("value.zig");
+const worker_pool_mod = @import("worker_pool.zig");
 const pipe_live_ctx = @import("pipeline_live_ctx.zig");
 const pipe_live_report = @import("pipeline_live_report.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
+const WorkerPool = worker_pool_mod.WorkerPool;
+const max_general_workers = fpset_mod.max_general_workers;
 const invalid = intern.invalid_id;
 const OomError = pipe_base.OomError;
 const set_failure = pipe_base.set_failure;
@@ -55,14 +59,16 @@ pub fn check_temporal_graph(
             if (packed_graph) |pg| &pg.schema else null,
         );
     }
-    var atom_bits = try build_live_atom_bits(run, low, graph, rows, packed_graph);
+    var pool: ?WorkerPool = null;
+    defer if (pool) |*p| p.deinit();
+    var atom_bits = try build_live_atom_bits(run, low, graph, rows, packed_graph, &pool);
     defer if (!run.opts.skip_teardown) atom_bits.deinit(run.gpa);
     if (low.safety_mon != null and !use_online_safety_mon(run, low)) {
         try check_safety_graph_ext(run, low, graph, rows, packed_graph, atom_bits.slices, r);
         if (r.status != .ok) return;
     }
     if (low.norm.branch_count() > 0) {
-        try check_rows_with_bits(run, low, graph, rows, packed_graph, atom_bits.slices, r);
+        try check_rows_with_bits(run, low, graph, rows, packed_graph, atom_bits.slices, &pool, r);
     }
 }
 
@@ -111,6 +117,7 @@ const LiveAtomJob = struct {
     state_count: u32,
     words: u32,
     n_threads: u32,
+    memo_shift: u3,
     eligible: []const u32,
     slices: [][]u64,
     atom_failed: []std.atomic.Value(bool),
@@ -275,7 +282,7 @@ fn live_atom_worker(job: *LiveAtomJob, tid: u32) void {
         error.OutOfMemory => return job.record_oom(),
     };
     defer w_env.deinit_worker();
-    var vm: general_ir.VmExec = .{};
+    var vm: general_ir.VmExec = .{ .memo_scale_shift = job.memo_shift };
     defer vm.deinit(job.gpa);
     var wbuf: packed_row.WorkerLeafBuf = .{};
     defer wbuf.deinit(job.gpa);
@@ -284,38 +291,43 @@ fn live_atom_worker(job: *LiveAtomJob, tid: u32) void {
     };
 }
 
-/// Runs the atom job on all threads; `false` when it was abandoned for a non-memory reason
-/// (thread limits), in which case atoms are evaluated lazily instead.
-fn run_live_atom_job(job: *LiveAtomJob) OomError!bool {
+fn live_atom_worker_cb(ctx_ptr: *anyopaque, tid: u32) void {
+    const job: *LiveAtomJob = @ptrCast(@alignCast(ctx_ptr));
+    if (tid >= job.n_threads) return;
+    live_atom_worker(job, tid);
+}
+
+fn ensure_live_pool(
+    gpa: Allocator,
+    io: ?std.Io,
+    pool_opt: *?WorkerPool,
+    want: u32,
+) OomError!bool {
+    assert(want >= 2);
+    assert(want <= max_general_workers);
+    if (pool_opt.* == null) {
+        pool_opt.* = try WorkerPool.init(gpa, want, io, worker_pool_mod.default_stack_size);
+    }
+    const active = try pool_opt.*.?.ensure_threads_best_effort();
+    return active >= 1;
+}
+
+/// Runs the atom job on the shared `WorkerPool`; `false` when abandoned for non-memory limits.
+fn run_live_atom_job(job: *LiveAtomJob, pool_opt: *?WorkerPool) OomError!bool {
     assert(job.n_threads >= 1);
-    assert(job.n_threads <= 16);
+    assert(job.n_threads <= max_general_workers);
     assert(job.words > 0);
     assert(job.eligible.len > 0);
-    var threads: [15]std.Thread = undefined;
-    var spawned: usize = 0;
-    while (spawned + 1 < job.n_threads) : (spawned += 1) {
-        threads[spawned] = std.Thread.spawn(
-            .{},
-            live_atom_worker,
-            .{ job, @as(u32, @intCast(spawned + 1)) },
-        ) catch |err| {
-            job.aborted.store(true, .release);
-            for (threads[0..spawned]) |t| t.join();
-            switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.ThreadQuotaExceeded,
-                error.SystemResources,
-                error.LockedMemoryLimitExceeded,
-                error.Unexpected,
-                => {
-                    if (job.oom.load(.acquire)) return error.OutOfMemory;
-                    return false;
-                },
-            }
-        };
+    if (job.n_threads == 1) {
+        live_atom_worker(job, 0);
+    } else {
+        if (!try ensure_live_pool(job.gpa, job.master_env.ctx.io, pool_opt, job.n_threads)) {
+            return false;
+        }
+        const pool = &(pool_opt.*.?);
+        job.n_threads = @min(job.n_threads, pool.worker_count);
+        pool.dispatch(@ptrCast(job), live_atom_worker_cb);
     }
-    live_atom_worker(job, 0);
-    for (threads[0..spawned]) |t| t.join();
     if (job.oom.load(.acquire)) return error.OutOfMemory;
     return !job.aborted.load(.acquire);
 }
@@ -326,6 +338,7 @@ fn build_live_atom_bits(
     graph: *const types.CsrGraph,
     rows: []const ValueId,
     packed_graph: ?*const general_bfs.PackedGraph,
+    pool_opt: *?WorkerPool,
 ) OomError!LiveAtomBits {
     assert(packed_graph != null or rows.len == @as(usize, run.env.var_count()) * graph.state_count);
     assert(run.env.frozen);
@@ -360,7 +373,13 @@ fn build_live_atom_bits(
     defer run.gpa.free(atom_failed);
     for (atom_failed) |*f| f.* = .init(false);
     run.env.reset_scratch();
-    const n_threads: u32 = @intCast(@min(@as(u32, run.opts.workers), @min(words, 16)));
+    const n_threads: u32 = @intCast(
+        @min(@as(u32, run.opts.workers), @min(words, max_general_workers)),
+    );
+    const memo_shift = general_ir.VmExec.memo_shift_for_workers(
+        n_threads,
+        run.opts.fp_mem_mib > 0,
+    );
     var job: LiveAtomJob = .{
         .gpa = run.gpa,
         .master_env = run.env,
@@ -371,11 +390,12 @@ fn build_live_atom_bits(
         .state_count = graph.state_count,
         .words = words,
         .n_threads = n_threads,
+        .memo_shift = memo_shift,
         .eligible = eligible.items,
         .slices = bits.slices,
         .atom_failed = atom_failed,
     };
-    if (!try run_live_atom_job(&job)) {
+    if (!try run_live_atom_job(&job, pool_opt)) {
         bits.deinit(run.gpa);
         return .{};
     }
@@ -416,6 +436,8 @@ const LiveGroupJob = struct {
     packed_graph: ?*const general_bfs.PackedGraph,
     atom_bits: []const []const u64,
     n_vars: u32,
+    memo_shift: u3,
+    active_threads: u32,
     diameter: i64,
     next_group: std.atomic.Value(u32) = .init(0),
     best_group: std.atomic.Value(u32) = .init(invalid),
@@ -475,7 +497,7 @@ fn live_group_worker(job: *LiveGroupJob) void {
         return;
     };
     defer w_env.deinit_worker();
-    var vm: general_ir.VmExec = .{};
+    var vm: general_ir.VmExec = .{ .memo_scale_shift = job.memo_shift };
     defer vm.deinit(job.gpa);
     var err_text: std.ArrayList(u8) = .empty;
     defer err_text.deinit(job.gpa);
@@ -523,23 +545,10 @@ fn live_group_worker(job: *LiveGroupJob) void {
     }
 }
 
-/// Spawns one group worker. Out-of-memory stops and joins the `running` workers (they hold
-/// `job`) and propagates; thread-limit refusals yield null (fewer workers, same result).
-fn spawn_group_worker(job: *LiveGroupJob, running: []std.Thread) OomError!?std.Thread {
-    assert(running.len < 15);
-    assert(job.n_vars == job.master_env.var_count());
-    return std.Thread.spawn(.{}, live_group_worker, .{job}) catch |err| switch (err) {
-        error.OutOfMemory => {
-            job.best_group.store(0, .release);
-            for (running) |t| t.join();
-            return error.OutOfMemory;
-        },
-        error.ThreadQuotaExceeded,
-        error.SystemResources,
-        error.LockedMemoryLimitExceeded,
-        error.Unexpected,
-        => null,
-    };
+fn live_group_worker_cb(ctx_ptr: *anyopaque, tid: u32) void {
+    const job: *LiveGroupJob = @ptrCast(@alignCast(ctx_ptr));
+    if (tid >= job.active_threads) return;
+    live_group_worker(job);
 }
 
 fn check_rows_parallel(
@@ -551,6 +560,7 @@ fn check_rows_parallel(
     atom_bits: []const []const u64,
     main_ctx: *const LiveCtx,
     err_text: *std.ArrayList(u8),
+    pool_opt: *?WorkerPool,
     r: *types.CheckResult,
 ) OomError!void {
     assert(r.status == .ok);
@@ -573,9 +583,13 @@ fn check_rows_parallel(
         pre.precheck_enabled() catch |err| return live_failure(gpa, err, err_text.items, r);
     }
     run.env.reset_scratch();
-    const n_threads: usize = @min(
+    const n_threads: u32 = @intCast(@min(
         @as(usize, run.opts.workers),
-        @min(low.norm.groups.items.len, 16),
+        @min(low.norm.groups.items.len, max_general_workers),
+    ));
+    const memo_shift = general_ir.VmExec.memo_shift_for_workers(
+        n_threads,
+        run.opts.fp_mem_mib > 0,
     );
     var job: LiveGroupJob = .{
         .gpa = gpa,
@@ -587,16 +601,19 @@ fn check_rows_parallel(
         .packed_graph = packed_graph,
         .atom_bits = atom_bits,
         .n_vars = run.env.var_count(),
+        .memo_shift = memo_shift,
+        .active_threads = n_threads,
         .diameter = main_ctx.diameter,
     };
     defer job.deinit();
-    var threads: [15]std.Thread = undefined;
-    var spawned: usize = 0;
-    while (spawned + 1 < n_threads) : (spawned += 1) {
-        threads[spawned] = try spawn_group_worker(&job, threads[0..spawned]) orelse break;
+    if (n_threads <= 1) {
+        live_group_worker(&job);
+    } else {
+        _ = try ensure_live_pool(gpa, run.env.ctx.io, pool_opt, n_threads);
+        const pool = &(pool_opt.*.?);
+        job.active_threads = @min(n_threads, pool.worker_count);
+        pool.dispatch(@ptrCast(&job), live_group_worker_cb);
     }
-    live_group_worker(&job);
-    for (threads[0..spawned]) |t| t.join();
     if (job.win_err) |err| return live_failure(gpa, err, job.win_err_text, r);
     if (job.win_cx) |*cx| try report_violation(run, main_ctx, cx, r);
 }
@@ -610,9 +627,16 @@ pub fn check_rows(
     r: *types.CheckResult,
 ) OomError!void {
     if (graph.state_count >= 512) try low.live_ir.ensure_jit(run.gpa, &run.env.pool, null);
-    var atom_bits = try build_live_atom_bits(run, low, graph, rows, null);
+    var pool: ?WorkerPool = null;
+    defer if (pool) |*p| p.deinit();
+    var atom_bits = try build_live_atom_bits(run, low, graph, rows, null, &pool);
     defer if (!run.opts.skip_teardown) atom_bits.deinit(run.gpa);
-    try check_rows_with_bits(run, low, graph, rows, null, atom_bits.slices, r);
+    try check_rows_with_bits(run, low, graph, rows, null, atom_bits.slices, &pool, r);
+}
+
+fn init_live_vm(opts: types.CheckOptions) general_ir.VmExec {
+    const ms = general_ir.VmExec.memo_shift_for_workers(@max(opts.workers, 1), opts.fp_mem_mib > 0);
+    return .{ .memo_scale_shift = ms };
 }
 
 fn check_rows_with_bits(
@@ -622,6 +646,7 @@ fn check_rows_with_bits(
     rows: []const ValueId,
     packed_graph: ?*const general_bfs.PackedGraph,
     atom_bits: []const []const u64,
+    pool_opt: *?WorkerPool,
     r: *types.CheckResult,
 ) OomError!void {
     assert(r.status == .ok);
@@ -635,7 +660,7 @@ fn check_rows_with_bits(
     defer if (has_view and !run.opts.skip_teardown) steps.deinit();
     var max_lvl: u32 = 0;
     for (graph.level) |lv| max_lvl = @max(max_lvl, lv);
-    var vm: general_ir.VmExec = .{};
+    var vm = init_live_vm(run.opts);
     defer if (!run.opts.skip_teardown) vm.deinit(gpa);
     var unch_cache: UnchFpCache = .{};
     defer if (!run.opts.skip_teardown) unch_cache.deinit(gpa);
@@ -655,25 +680,22 @@ fn check_rows_with_bits(
         .packed_graph = packed_graph,
         .unch_cache = &unch_cache,
     };
-    if (comptime !(builtin.target.cpu.arch == .wasm32 or builtin.target.os.tag == .freestanding)) {
-        if (run.opts.workers > 1 and low.norm.groups.items.len > 1 and !run.env.is_worker and
-            run.env.compiled.parallel_safe and !has_view)
-        {
-            return check_rows_parallel(
-                run,
-                low,
-                graph,
-                rows,
-                packed_graph,
-                atom_bits,
-                &ctx,
-                &err_text,
-                r,
-            );
-        }
+    if (can_check_rows_parallel(run, low, has_view)) {
+        return check_rows_parallel(
+            run,
+            low,
+            graph,
+            rows,
+            packed_graph,
+            atom_bits,
+            &ctx,
+            &err_text,
+            pool_opt,
+            r,
+        );
     }
-    const eval_fns = ctx.evaluator();
-    const verdict = liveness.check_liveness(gpa, &low.pool, &low.norm, graph, eval_fns) catch |err|
+    const ev = ctx.evaluator();
+    const verdict = liveness.check_liveness(gpa, &low.pool, &low.norm, graph, ev) catch |err|
         return live_failure(gpa, err, err_text.items, r);
     switch (verdict) {
         .satisfied => return,
@@ -683,4 +705,14 @@ fn check_rows_with_bits(
             try report_violation(run, &ctx, &cx, r);
         },
     }
+}
+
+fn can_check_rows_parallel(run: Run, low: *const Lowered, has_view: bool) bool {
+    assert(run.env.frozen);
+    assert(run.opts.workers >= 1);
+    if (comptime (builtin.target.cpu.arch == .wasm32 or builtin.target.os.tag == .freestanding)) {
+        return false;
+    }
+    return run.opts.workers > 1 and low.norm.groups.items.len > 1 and !run.env.is_worker and
+        run.env.compiled.parallel_safe and !has_view;
 }

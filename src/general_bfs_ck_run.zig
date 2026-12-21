@@ -6,6 +6,8 @@ const disk_store = @import("disk_store.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
 const live_obs_mod = @import("live_dom_obs.zig");
+const packed_row = @import("packed_row.zig");
+const types = @import("types.zig");
 const value = @import("value.zig");
 const ValueId = value.ValueId;
 const no_parent = fpset_mod.no_parent;
@@ -77,11 +79,7 @@ pub fn run_once(self: *Checker) BfsError!Failure {
             if (try self.maybe_periodic_live()) |f| return f;
             continue;
         }
-        if (self.can_fast_serial_batch(level_end)) {
-            if (try self.step_serial_packed_batch(lvl, level_end, deadlock)) |f| return f;
-            continue;
-        }
-        if (try self.step_serial_state(lvl, level_end, deadlock)) |f| return f;
+        if (try run_serial_step(self, lvl, level_end, deadlock)) |f| return f;
         if (self.need_restart_unpacked) return self.finish_ok();
         if (self.live_obs) |obs| {
             if (obs.disabled and obs.promoted_declined == null) {
@@ -94,6 +92,20 @@ pub fn run_once(self: *Checker) BfsError!Failure {
     if (self.packed_active) self.env.reset_scratch();
     self.sync_stats(self.depth);
     return self.finish_ok();
+}
+
+fn run_serial_step(
+    self: *Checker,
+    lvl: u32,
+    level_end: u32,
+    deadlock: bool,
+) BfsError!?Failure {
+    const raw = if (self.can_fast_serial_batch(level_end))
+        try self.step_serial_packed_batch(lvl, level_end, deadlock)
+    else
+        try self.step_serial_state(lvl, level_end, deadlock);
+    const f = raw orelse return null;
+    return scan_level_for_shorter_failure(self, f, lvl, level_end, deadlock);
 }
 
 pub fn active_jit_tried(self: *const Checker) bool {
@@ -212,6 +224,103 @@ fn record_obs_delta(self: *Checker, vm0: u64, fb0: u64, gen0: u64) void {
         self.eval_fallbacks -| fb0,
         self.generated -| gen0,
     );
+}
+
+fn free_failure_owned(gpa: std.mem.Allocator, f: Failure) void {
+    if (f.name) |nm| gpa.free(nm);
+    if (f.message) |m| gpa.free(m);
+    if (f.custom_trace) |ct| gpa.free(ct);
+}
+
+fn probe_sid_level_fail(
+    self: *Checker,
+    sid: u32,
+    interner: packed_row.LeafInterner,
+    deadlock: bool,
+) BfsError!union(enum) { none, fail: Failure, restart } {
+    self.maybe_reset_packed_scratch();
+    const raw_cur = self.read_packed_row(sid, &self.packed_cur_buf);
+    if (raw_cur.ptr != &self.packed_cur_buf) {
+        @memcpy(self.packed_cur_buf[0..raw_cur.len], raw_cur);
+    }
+    const cur_slots = self.packed_cur_buf[0..raw_cur.len];
+    value.truncate_list(&self.packed_rows, 0);
+    value.truncate_list(&self.acts, 0);
+    if (!try self.sync_leaf_range_cache()) return .restart;
+    var stutter_count: u32 = 0;
+    const exp_res = try self.expand_actions_packed_master(
+        sid,
+        cur_slots,
+        interner,
+        &stutter_count,
+        null,
+        false,
+    );
+    return switch (exp_res) {
+        .ok => if (self.acts.items.len + stutter_count == 0 and deadlock)
+            .{ .fail = .{
+                .status = .deadlock,
+                .message = try self.gpa.dupe(u8, "Deadlock reached."),
+                .trace_to = sid,
+            } }
+        else
+            .none,
+        .eval_err => |ef| .{ .fail = ef },
+        .shape_mismatch => .restart,
+        .stream_fail, .defer_single => unreachable,
+    };
+}
+
+fn scan_level_for_shorter_failure(
+    self: *Checker,
+    f: Failure,
+    lvl: u32,
+    level_end: u32,
+    deadlock: bool,
+) BfsError!?Failure {
+    const is_next_lvl_fail = f.status == .invariant or
+        f.status == .action_property or
+        f.eval_code == types.eval_code_invariant or
+        f.extra_row != null;
+    if (!is_next_lvl_fail or !self.fast_fps_reordered or
+        self.opts.continue_on_error or self.head >= level_end)
+    {
+        return f;
+    }
+    errdefer free_failure_owned(self.gpa, f);
+    assert(self.packed_active);
+    const saved_head = self.head;
+    const saved_fb = self.eval_fallbacks;
+    defer self.env.reset_scratch();
+    var mctx: Checker.MasterInternCtx = .{ .ck = self };
+    const interner: packed_row.LeafInterner = .{
+        .ctx = @ptrCast(&mctx),
+        .leaves = &self.packed_leaves,
+        .intern_fn = Checker.intern_leaf_master_cb,
+    };
+    var sid = saved_head;
+    while (sid < level_end) : (sid += 1) {
+        switch (try probe_sid_level_fail(self, sid, interner, deadlock)) {
+            .none => {},
+            .fail => |sf| {
+                free_failure_owned(self.gpa, f);
+                if (self.total_distinct <= @as(u64, level_end) + @intFromBool(f.stored_extra)) {
+                    self.depth = lvl;
+                }
+                self.head = sid + 1;
+                self.sync_stats(lvl);
+                return sf;
+            },
+            .restart => {
+                free_failure_owned(self.gpa, f);
+                self.need_restart_unpacked = true;
+                return null;
+            },
+        }
+    }
+    self.head = saved_head;
+    self.eval_fallbacks = saved_fb;
+    return f;
 }
 
 pub fn step_serial_state(

@@ -58,12 +58,16 @@ test "aot table sizing, 62.5% load factor, byte-capped growth, and lazy out cap"
     const s1 = aot.table_slots(1, 0);
     const s4 = aot.table_slots(4, 1000);
     try testing.expect(std.math.isPowerOfTwo(s1) and s1 >= 1 << 16);
-    try testing.expect(s4 >= 4 * 5 * aot.reserve_block);
+    try testing.expect(s4 >= @as(u64, 1) << 16);
+    try testing.expectEqual(@as(u64, 1 << 16), aot.table_slots(4, 1000));
+    try testing.expect(aot.table_slots(16, 1000) >= 16 * aot.reserve_block * 2);
     try testing.expect(aot.table_slots(1, 1 << 20) >= 4 << 20);
     try testing.expectEqual(@as(u64, 32768), aot.grow_limit(1 << 16, 1));
     try testing.expectEqual(@as(u64, 10485760), aot.grow_limit(1 << 24, 1));
     try testing.expectEqual(@as(u64, 10485760), aot.grow_limit(1 << 24, 2));
-    try testing.expectEqual(@as(u64, 4), aot.grow_factor(8 * 1024 * 1024));
+    try testing.expectEqual(@as(u64, 4), aot.grow_factor(2 * 1024 * 1024));
+    try testing.expectEqual(@as(u64, 2), aot.grow_factor(4 * 1024 * 1024));
+    try testing.expectEqual(@as(u64, 2), aot.grow_factor(8 * 1024 * 1024));
     try testing.expectEqual(@as(u64, 2), aot.grow_factor(16 * 1024 * 1024));
     try testing.expectEqual(@as(u64, 2), aot.grow_factor(256 * 1024 * 1024));
     try testing.expectEqual(@as(u64, 8192), aot.next_out_cap(0, 8192, 4));
@@ -111,7 +115,7 @@ test "aot lazy worker out reservation and streaming 8 MiB chunked rehash" {
     try eng.prepare_round(&tiny_front, active);
     try testing.expect(eng.outs[0].len > 0);
     for (eng.outs[1..]) |o| try testing.expectEqual(@as(usize, 0), o.len);
-    // Grow from 4 MiB -> 16 MiB (4x), then 16 MiB -> 32 MiB (2x) via streaming 2 MiB chunks.
+    // Grow from 2 MiB -> 8 MiB (4x), then 8 MiB -> 16 MiB (2x) via streaming 2 MiB chunks.
     MockLib.rehash_slots.store(0, .monotonic);
     const s0 = eng.slots();
     try eng.grow();

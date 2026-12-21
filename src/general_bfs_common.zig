@@ -229,6 +229,7 @@ pub const PermFrame = struct {
 };
 
 pub const max_flat_curr_stage: u32 = 4_000_000;
+pub const fast_fp_won: u32 = no_parent - 2;
 
 pub const WorkerThread = if (builtin.target.os.tag == .freestanding) void else std.Thread;
 

@@ -27,7 +27,8 @@ pub const cur_level_bit: u32 = 0x8000_0000;
 pub const claimed_val: u32 = 0x8000_0000;
 pub const max_state_id: u32 = 0x7FFF_FFFD;
 pub const atomic_batch_sz: u32 = 128;
-const atomic_guard: usize = max_general_workers * (atomic_batch_sz + 1);
+const rehash_chunk_bytes: usize = 4 * 1024 * 1024;
+const rehash_dontneed_min_bytes: usize = 16 * 1024 * 1024;
 const can_mmap = builtin.target.os.tag == .linux or builtin.target.os.tag == .macos;
 const can_atomic64 =
     builtin.target.cpu.arch != .wasm32 and builtin.target.os.tag != .freestanding;
@@ -326,33 +327,65 @@ pub const CompactIdTable = struct {
         const buf = try alloc_zero_words(u64, gpa, @intCast(cap));
         const old = self.entries;
         const old_mmap = self.mmap_len;
+        const old_bytes = old.len * @sizeOf(u64);
         self.entries = buf.slice;
         self.mmap_len = buf.mmap_len;
         self.mask = @intCast(cap - 1);
         self.size = 0;
-        for (old) |e| {
-            const v: u32 = @truncate(e);
-            if (v == 0) continue;
-            self.place_hash_empty(@truncate(e >> 32), v);
+        const stream = old_mmap > 0 and old_bytes >= rehash_dontneed_min_bytes;
+        if (stream) {
+            self.rehash_hash_chunked(old, old_bytes);
+        } else {
+            for (old) |e| {
+                const v: u32 = @truncate(e);
+                if (v == 0) continue;
+                self.place_hash_empty(@truncate(e >> 32), v);
+            }
         }
         free_words(u64, gpa, old, old_mmap);
         self.table_grows += 1;
+    }
+
+    fn rehash_hash_chunked(self: *CompactIdTable, old: []u64, old_bytes: usize) void {
+        assert(old_bytes >= rehash_dontneed_min_bytes);
+        assert(old_bytes % rehash_chunk_bytes == 0);
+        const chunk_words = rehash_chunk_bytes / @sizeOf(u64);
+        var off: usize = 0;
+        while (off < old.len) : (off += chunk_words) {
+            const end = @min(old.len, off + chunk_words);
+            for (old[off..end]) |e| {
+                const v: u32 = @truncate(e);
+                if (v == 0) continue;
+                self.place_hash_empty(@truncate(e >> 32), v);
+            }
+            if (comptime builtin.target.os.tag == .linux) {
+                const base: [*]u8 = @ptrCast(old.ptr);
+                const ptr: [*]align(std.heap.page_size_min) u8 = @alignCast(
+                    base + off * @sizeOf(u64),
+                );
+                _ = std.os.linux.madvise(ptr, rehash_chunk_bytes, std.os.linux.MADV.DONTNEED);
+            }
+        }
     }
 
     pub fn prepare_atomic(
         self: *CompactIdTable,
         gpa: std.mem.Allocator,
         batch_len: u32,
+        wcount: u32,
     ) BfsError!void {
         assert(self.n_slots >= 1);
         assert(batch_len > 0);
+        assert(wcount >= 1);
+        assert(wcount <= max_general_workers);
         if (self.mode == .direct) {
             self.atomic_size.store(self.size, .monotonic);
             dst_yield.record_u32(&self.atomic_size.raw, self.size);
             return;
         }
-        const headroom: usize = @min(@as(usize, batch_len) * 2, 131_072) + atomic_guard;
-        while (self.max_load() <= atomic_guard * 2 or
+        const guard: usize = @as(usize, wcount) * (atomic_batch_sz + 1);
+        const headroom: usize = @min(@as(usize, batch_len) * 2, 131_072) + guard;
+        while (self.max_load() <= guard * 2 or
             @as(usize, self.size) + headroom >= self.max_load())
         {
             try self.grow_hash(gpa);
@@ -365,12 +398,15 @@ pub const CompactIdTable = struct {
         self: *CompactIdTable,
         key: u32,
         sid: u32,
+        wcount: u32,
         local_ins: *u32,
     ) AtomicInsert {
         assert(sid <= max_state_id);
         assert(self.n_slots >= 1);
+        assert(wcount >= 1);
+        assert(wcount <= max_general_workers);
         if (self.mode == .direct) return self.atomic_insert_direct(key, sid);
-        return self.atomic_insert_hash(key, sid, local_ins);
+        return self.atomic_insert_hash(key, sid, wcount, local_ins);
     }
 
     inline fn atomic_insert_direct(self: *CompactIdTable, key: u32, sid: u32) AtomicInsert {
@@ -424,6 +460,7 @@ pub const CompactIdTable = struct {
         idx: usize,
         want_e: u64,
         limit: usize,
+        guard: usize,
         local_ins: *u32,
         cur_out: *u64,
     ) ?AtomicInsert {
@@ -438,7 +475,7 @@ pub const CompactIdTable = struct {
                 self.atomic_size.load(.monotonic),
                 .non_decreasing,
             );
-            if (limit <= atomic_guard or @as(usize, seen_sz) >= limit - atomic_guard) {
+            if (limit <= guard or @as(usize, seen_sz) >= limit - guard) {
                 return .table_full;
             }
             const prev: ?u64 = if (comptime can_atomic64)
@@ -469,17 +506,27 @@ pub const CompactIdTable = struct {
         self: *CompactIdTable,
         key: u32,
         sid: u32,
+        wcount: u32,
         local_ins: *u32,
     ) AtomicInsert {
         assert(self.mode == .hash64);
         assert(sid <= max_state_id);
+        assert(wcount >= 1);
         const limit = self.max_load();
+        const guard: usize = @as(usize, wcount) * (atomic_batch_sz + 1);
         const want_e: u64 = (@as(u64, key) << 32) | (cur_level_bit | (sid + 1));
         var idx: usize = @as(usize, hash32(key)) & self.mask;
         var step: usize = 0;
         while (step <= self.mask) : (step += 1) {
             var cur: u64 = 0;
-            if (self.claim_empty_hash_slot(idx, want_e, limit, local_ins, &cur)) |done| return done;
+            if (self.claim_empty_hash_slot(
+                idx,
+                want_e,
+                limit,
+                guard,
+                local_ins,
+                &cur,
+            )) |done| return done;
             if (@as(u32, @truncate(cur >> 32)) == key) {
                 return self.match_hash_slot(idx, cur, want_e, sid);
             }

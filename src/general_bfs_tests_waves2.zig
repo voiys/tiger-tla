@@ -406,13 +406,13 @@ test "wave22: parallel packed record commit matches 1w exact states, edges, and 
     const fp1: value.Fp128 = .{ .lo = 0x101, .hi = 0x202 };
     const fp2: value.Fp128 = .{ .lo = 0x303, .hi = 0x404 };
     try testing.expect(try fps.put(gpa, fp1, 7) == null);
-    try fps.prepare_atomic(gpa, 8);
+    try fps.prepare_atomic(gpa, 8, 2);
     var local_ins: u32 = 0;
     try testing.expectEqual(
         AtomicInsertResult{ .old_level = 7 },
-        fps.atomic_insert_level(fp1, 1, &local_ins),
+        fps.atomic_insert_level(fp1, 1, 2, &local_ins),
     );
-    try testing.expect(fps.atomic_insert_level(fp2, 1, &local_ins) == .inserted);
+    try testing.expect(fps.atomic_insert_level(fp2, 1, 2, &local_ins) == .inserted);
     try fps.strip_uncommitted(gpa);
     try testing.expectEqual(@as(?u32, 7), fps.get(fp1));
     try testing.expectEqual(@as(?u32, null), fps.get(fp2));

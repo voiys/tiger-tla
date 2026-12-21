@@ -33,6 +33,12 @@ pub const Tag = enum(u8) {
     fpset_before_publish_ctrl,
     fpset_before_owner_min,
     fpset_commit_slot,
+    // FastFpSet128 (proofs/tla/FastFpSet128.tla)
+    fast_fps_cap_guard,
+    fast_fps_after_claim_lo,
+    fast_fps_before_publish_lo,
+    fast_fps_spin_claiming,
+    fast_fps_before_batch_flush,
     // SpinBarrier (proofs/tla/SpinBarrier.tla)
     barrier_after_load_gen,
     barrier_after_fetch_add,

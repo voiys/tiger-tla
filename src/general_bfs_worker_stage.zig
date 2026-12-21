@@ -49,6 +49,10 @@ pub fn init_in_place(
         self.direct_sym = try DirectSym.clone_config(&ck.direct_sym, gpa);
     }
     self.local_sym.flat_mode = ck.packed_sym.flat_active;
+    self.vm.memo_scale_shift = general_ir.VmExec.memo_shift_for_workers(
+        @max(ck.opts.workers, 1),
+        ck.opts.fp_mem_mib > 0,
+    );
     self.initialized = true;
 }
 
@@ -108,6 +112,8 @@ pub fn reset_level(self: *GeneralWorker) void {
     self.packed_mismatch_mask = 0;
     self.had_table_full = false;
     self.had_high_deg = false;
+    self.hit_level_fail = false;
+    value.truncate_list(&self.failed_inserted_fps, 0);
     self.has_shallow = false;
     self.local_atomic_ins = 0;
     self.outdeg_count = 0;

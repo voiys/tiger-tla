@@ -1,15 +1,13 @@
 //! Parallel worker runner for compact record-mode BFS over `CompactIdTable`.
 //!
-//! Reuses `Checker.worker_pool`'s `GeneralWorker` buffers without spawning `GeneralWorkerPool`'s
-//! own threads, keeping one persistent thread team across all BFS levels with zero `owner_sids`.
-const builtin = @import("builtin");
+//! Reuses `Checker.worker_pool`'s `GeneralWorker` buffers and `WorkerPool` team directly across
+//! all BFS levels with zero duplicate threads and zero `owner_sids`.
 const std = @import("std");
 const assert = std.debug.assert;
 const dispatch_mod = @import("general_bfs_dispatch.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
-const spin_barrier = @import("spin_barrier.zig");
 const value = @import("value.zig");
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
@@ -29,13 +27,9 @@ const GeneralWorkerPool = gb_pool.GeneralWorkerPool;
 const LeafId = packed_row.LeafId;
 const PackedFpKey = dispatch_mod.PackedFpKey;
 const SharedEval = gb_shared_eval.SharedEval;
-const SpinBarrier = spin_barrier.SpinBarrier;
-const ThreadGate = spin_barrier.ThreadGate;
-const WorkerThread = gb_common.WorkerThread;
 const max_general_workers = fpset_mod.max_general_workers;
 const maybe_reset_packed_scratch_env = gb_common.maybe_reset_packed_scratch_env;
 const no_parent = fpset_mod.no_parent;
-const worker_spin_limit = gb_common.worker_spin_limit;
 
 const ParTask = enum(u8) { expand, commit_count, commit_scatter_states, commit_scatter_edges };
 
@@ -46,12 +40,6 @@ pub const CompactParRunner = struct {
     pool: *GeneralWorkerPool,
     ck: *const Checker,
     tbl: *CompactIdTable,
-    threads: [max_general_workers - 1]WorkerThread = undefined,
-    thread_count: u32 = 0,
-    thread_gate: std.atomic.Value(ThreadGate) = .init(.pending),
-    start: SpinBarrier,
-    done: SpinBarrier,
-    stopping: bool = false,
     task: ParTask = .expand,
     level_start: u32 = 0,
     level_end: u32 = 0,
@@ -61,9 +49,9 @@ pub const CompactParRunner = struct {
     has_invs: bool = false,
     has_imp: bool = false,
     chunks: std.ArrayList(ChunkMeta) = .empty,
-    next_chunk: std.atomic.Value(u32) = .init(0),
-    min_fail_parent: std.atomic.Value(u32) = .init(no_parent),
-    overflow_flag: std.atomic.Value(bool) = .init(false),
+    next_chunk: std.atomic.Value(u32) align(64) = .init(0),
+    min_fail_parent: std.atomic.Value(u32) align(64) = .init(no_parent),
+    overflow_flag: std.atomic.Value(bool) align(64) = .init(false),
     high_deg_flag: std.atomic.Value(bool) = .init(false),
     mismatch_flag: std.atomic.Value(bool) = .init(false),
     mismatch_var_lo: std.atomic.Value(u32) = .init(0),
@@ -88,88 +76,33 @@ pub const CompactParRunner = struct {
             ck.worker_pool = try GeneralWorkerPool.create(ck.gpa, ck, wcount);
         }
         const pool = ck.worker_pool.?;
-        assert(pool.thread_count == 0);
         const self = try ck.gpa.create(CompactParRunner);
         self.* = .{
             .gpa = ck.gpa,
             .pool = pool,
             .ck = ck,
             .tbl = tbl,
-            .start = SpinBarrier.init(@intCast(pool.workers.len), ck.env.ctx.io),
-            .done = SpinBarrier.init(@intCast(pool.workers.len), ck.env.ctx.io),
         };
-        self.start.spin_limit = worker_spin_limit;
-        self.done.spin_limit = worker_spin_limit;
         return self;
     }
 
     pub fn deinit(self: *CompactParRunner) void {
         assert(self.pool.workers.len >= 1);
         assert(self.pool.workers.len <= max_general_workers);
-        self.stop_threads();
         self.chunks.deinit(self.gpa);
         const gpa = self.gpa;
         gpa.destroy(self);
     }
 
-    fn ensure_threads(self: *CompactParRunner) BfsError!void {
-        assert(self.pool.workers.len >= 1);
-        assert(!self.stopping);
-        if (comptime builtin.target.os.tag == .freestanding) return;
-        if (self.pool.workers.len <= 1 or self.thread_count > 0) return;
-        self.thread_gate.store(.pending, .monotonic);
-        errdefer {
-            self.thread_gate.store(.cancelled, .release);
-            for (self.threads[0..self.thread_count]) |t| t.join();
-            self.thread_count = 0;
-        }
-        while (self.thread_count + 1 < self.pool.workers.len) : (self.thread_count += 1) {
-            const id: u32 = self.thread_count + 1;
-            self.threads[self.thread_count] = std.Thread.spawn(
-                .{},
-                thread_main,
-                .{ self, id },
-            ) catch return error.OutOfMemory;
-        }
-        self.thread_gate.store(.running, .release);
-    }
-
-    fn stop_threads(self: *CompactParRunner) void {
-        if (comptime builtin.target.os.tag == .freestanding) return;
-        if (self.thread_count == 0) return;
-        assert(self.thread_count + 1 == self.pool.workers.len);
-        assert(!self.stopping);
-        self.stopping = true;
-        self.start.wait();
-        for (self.threads[0..self.thread_count]) |t| t.join();
-        self.thread_count = 0;
-    }
-
-    fn thread_main(self: *CompactParRunner, id: u32) void {
-        if (comptime builtin.target.os.tag == .freestanding) return;
-        assert(id > 0);
-        assert(id < self.pool.workers.len);
-        while (self.thread_gate.load(.acquire) == .pending) std.atomic.spinLoopHint();
-        if (self.thread_gate.load(.acquire) == .cancelled) return;
-        while (true) {
-            self.start.wait();
-            if (self.stopping) return;
-            self.run_task(id);
-            self.done.wait();
-        }
+    fn run_task_cb(ctx: *anyopaque, id: u32) void {
+        const self: *CompactParRunner = @ptrCast(@alignCast(ctx));
+        self.run_task(id);
     }
 
     pub fn dispatch(self: *CompactParRunner, task: ParTask) void {
         assert(self.pool.workers.len >= 1);
-        assert(!self.stopping);
         self.task = task;
-        if (self.pool.workers.len > 1) {
-            self.start.wait();
-            self.run_task(0);
-            self.done.wait();
-        } else {
-            self.run_task(0);
-        }
+        self.pool.team.dispatch(@ptrCast(self), run_task_cb);
     }
 
     fn run_task(self: *CompactParRunner, id: u32) void {
@@ -200,7 +133,7 @@ pub const CompactParRunner = struct {
             try w.reserve_packed_level(per_w, ck.packed_schema.total_slots);
             try w.env.sync_worker(ck.env, null);
         }
-        try self.tbl.prepare_atomic(ck.gpa, level_len);
+        try self.tbl.prepare_atomic(ck.gpa, level_len, wcount);
         const target_chunks = wcount * 16;
         const per_chunk = (level_len + target_chunks - 1) / target_chunks;
         const chunk_size: u32 = @intCast(@max(64, @min(1024, per_chunk)));
@@ -237,7 +170,7 @@ pub const CompactParRunner = struct {
         assert(level_start < level_end);
         assert(ck.head == level_start);
         try self.prepare_level(ck, level_start, level_end, deadlock);
-        try self.ensure_threads();
+        try self.pool.ensure_threads();
         self.dispatch(.expand);
         ck.fold_worker_interp_steps(self.pool);
         if (self.oom_flag.load(.acquire)) return error.OutOfMemory;
@@ -293,6 +226,9 @@ pub const CompactParRunner = struct {
         const w = &self.pool.workers[id];
         defer w.env.reset_scratch();
         var local_ins: u32 = 0;
+        defer if (local_ins > 0) {
+            _ = self.tbl.atomic_size.fetchAdd(local_ins, .monotonic);
+        };
         while (true) {
             if (self.stop_expand()) break;
             if (self.ck.is_cancelled()) {
@@ -313,7 +249,6 @@ pub const CompactParRunner = struct {
                 .parent_count = p_count,
             };
         }
-        if (local_ins > 0) _ = self.tbl.atomic_size.fetchAdd(local_ins, .monotonic);
     }
 
     fn expand_chunk(
@@ -483,7 +418,7 @@ pub const CompactParRunner = struct {
             self.overflow_flag.store(true, .release);
             return false;
         };
-        const res = self.tbl.atomic_insert_level(key, sid, local_ins);
+        const res = self.tbl.atomic_insert_level(key, sid, w.worker_count, local_ins);
         if (res == .table_full) {
             self.overflow_flag.store(true, .release);
             return false;
@@ -507,7 +442,7 @@ pub const CompactParRunner = struct {
                 }
             }
         }
-        return self.stage_succ_res(
+        const ok = self.stage_succ_res(
             w,
             t_slots,
             key,
@@ -517,7 +452,12 @@ pub const CompactParRunner = struct {
             ordinal,
             succ_start,
             old_start,
-        );
+        ) catch |err| return self.handle_worker_err(w, sid, err);
+        if (!ok) {
+            if (w.env.pool.need_serial) self.mismatch_flag.store(true, .release);
+            return false;
+        }
+        return true;
     }
 
     fn stage_succ_res(

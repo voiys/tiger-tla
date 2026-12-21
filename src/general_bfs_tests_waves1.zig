@@ -148,18 +148,18 @@ test "waveE: FpSet128 atomic_insert_level, strip_uncommitted, and mid-commit gro
         const fp: value.Fp128 = .{ .lo = i *% 0x9e3779b97f4a7c15, .hi = i *% 0xbf58476d1ce4e5b9 };
         try testing.expect(try fps.put(gpa, fp, @intCast(i - 1)) == null);
     }
-    try fps.prepare_atomic(gpa, 16);
+    try fps.prepare_atomic(gpa, 16, 4);
     var local_ins: u32 = 0;
     const fp_new: value.Fp128 = .{ .lo = 0x1111222233334444, .hi = 0x5555666677778888 };
-    const r1 = fps.atomic_insert_level(fp_new, 10, &local_ins);
+    const r1 = fps.atomic_insert_level(fp_new, 10, 4, &local_ins);
     try testing.expect(r1 == .inserted);
-    const r2 = fps.atomic_insert_level(fp_new, 5, &local_ins);
+    const r2 = fps.atomic_insert_level(fp_new, 5, 4, &local_ins);
     try testing.expect(r2 == .cur_level and r2.cur_level.need_stage);
-    const r3 = fps.atomic_insert_level(fp_new, 12, &local_ins);
+    const r3 = fps.atomic_insert_level(fp_new, 12, 4, &local_ins);
     try testing.expect(r3 == .cur_level and !r3.cur_level.need_stage);
     try fps.strip_uncommitted(gpa);
     try testing.expectEqual(@as(u32, 20), fps.size);
-    try fps.prepare_atomic(gpa, 16);
+    try fps.prepare_atomic(gpa, 16, 4);
     try testing.expect(fps.atomic_lookup(fp_new, 1) == .miss);
     var grew = false;
     try testing.expect(try fps.commit_or_put(gpa, fp_new, 5, &grew));

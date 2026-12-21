@@ -15,9 +15,9 @@ pub const SpinBarrier = struct {
     total: u32,
     io: ?std.Io = null,
     spin_limit: u32 = 256,
-    arrived: std.atomic.Value(u32) = .init(0),
-    generation: std.atomic.Value(u32) = .init(0),
-    waiters: std.atomic.Value(u32) = .init(0),
+    arrived: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    generation: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    waiters: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
 
     pub fn init(total: u32, io: ?std.Io) SpinBarrier {
         assert(total > 0);

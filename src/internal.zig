@@ -98,6 +98,7 @@ pub const eval_tests_b = @import("eval_tests_b.zig");
 pub const test_support = @import("test_support.zig");
 pub const dst_yield = @import("dst_yield.zig");
 pub const spin_barrier = @import("spin_barrier.zig");
+pub const worker_pool = @import("worker_pool.zig");
 pub const json_doc = @import("json_doc.zig");
 pub const json_parse = @import("json_parse.zig");
 pub const json_match = @import("json_match.zig");

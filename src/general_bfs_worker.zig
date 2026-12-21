@@ -38,7 +38,7 @@ const gb_worker_packed = @import("general_bfs_worker_packed.zig");
 const gb_worker_packed_succ = @import("general_bfs_worker_packed_succ.zig");
 
 pub const GeneralWorker = struct {
-    gpa: std.mem.Allocator,
+    gpa: std.mem.Allocator align(64),
     env_storage: ModelEnv,
     env: *ModelEnv,
     n: u32,
@@ -94,8 +94,11 @@ pub const GeneralWorker = struct {
     packed_mismatch_mask: u64 = 0,
     had_table_full: bool = false,
     had_high_deg: bool = false,
+    hit_level_fail: bool = false,
+    failed_inserted_fps: std.ArrayList(value.Fp128) = .empty,
     has_shallow: bool = false,
     local_atomic_ins: u32 = 0,
+    worker_count: u32 = 1,
     eval_fallbacks: u64 = 0,
     initialized: bool = false,
     cur_slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined,
@@ -212,3 +215,8 @@ pub const GeneralWorker = struct {
     pub const stage_packed_succ = gb_worker_packed_succ.stage_packed_succ;
     pub const record_outdeg_local = gb_worker_packed_succ.record_outdeg_local;
 };
+
+comptime {
+    std.debug.assert(@alignOf(GeneralWorker) == 64);
+    std.debug.assert(@sizeOf(GeneralWorker) % 64 == 0);
+}

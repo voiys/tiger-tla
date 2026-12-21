@@ -336,6 +336,7 @@ pub noinline fn exec_eval_enabled(
     if (st.sp - arity >= max_vm_stack) return .fallback;
     const nvm = try self.nested_vm_acquire(rc);
     nvm.disable_jit = self.disable_jit;
+    nvm.memo_scale_shift = self.memo_scale_shift;
     const n_vars: u32 = if (rc.packed_ctx) |p| p.schema.n_vars else @intCast(rc.cur.len);
     var sub_pctx: PackedExecCtx = undefined;
     var sub_pctx_ptr: ?*PackedExecCtx = null;

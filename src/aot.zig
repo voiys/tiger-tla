@@ -12,9 +12,9 @@ const gpu_jit_x64 = @import("gpu_jit_x64.zig");
 const gpu_lower = @import("gpu_lower.zig");
 const host_rt = @import("gpu_host_rt.zig");
 const simulate = @import("simulate.zig");
-const SpinBarrier = @import("spin_barrier.zig").SpinBarrier;
 const types = @import("types.zig");
 const wasm_pool = @import("aot_wasm_pool.zig");
+const WorkerPool = @import("worker_pool.zig").WorkerPool;
 
 const Allocator = std.mem.Allocator;
 const is_wasm_or_freestanding = builtin.target.cpu.arch == .wasm32 or
@@ -366,7 +366,7 @@ pub fn run_jit_program(
 
 const Job = enum { work, rehash };
 
-const grow_quad_max_bytes: u64 = 16 * 1024 * 1024;
+const grow_quad_max_bytes: u64 = 4 * 1024 * 1024;
 const rehash_chunk_bytes: u64 = 2 * 1024 * 1024;
 const rehash_dontneed_min_bytes: u64 = 8 * 1024 * 1024;
 const out_double_max_bytes: u64 = 4 * 1024 * 1024;
@@ -438,7 +438,7 @@ pub const Engine = struct {
             w.check_deadlock = @intFromBool(deadlock);
             w.worker_id = @intCast(wid);
         }
-        try self.pool.init(self, workers);
+        try self.pool.init(gpa, workers);
     }
 
     pub fn deinit(self: *Engine) void {
@@ -594,7 +594,7 @@ pub const Engine = struct {
                 self.run_job(0);
             } else {
                 self.shared.single_worker = 0;
-                try self.pool.run(.work);
+                try self.pool.run(self, .work);
             }
             if (self.round_failure()) |why| return .{ .declined = why };
             if (active == 1) {
@@ -700,7 +700,7 @@ pub const Engine = struct {
         self.rehash_failed.store(0, .monotonic);
         if (parallel) {
             self.shared.single_worker = 0;
-            try self.pool.run(.rehash);
+            try self.pool.run(self, .rehash);
         } else {
             self.shared.single_worker = 1;
             self.job = .rehash;
@@ -888,8 +888,8 @@ fn release_old_chunk(old_tab: []u64, chunk_idx: u64) void {
 pub fn table_slots(workers: u32, n_init: usize) u64 {
     assert(workers >= 1);
     assert(n_init <= gpu_ir.max_init_states);
-    const per_worker: u64 = @as(u64, workers) * 5 * reserve_block;
-    const need = @max(@as(u64, 1) << 16, per_worker, @as(u64, n_init) * 4);
+    const per_worker: u64 = @as(u64, workers) * reserve_block * 2;
+    const need = @max(@as(u64, 1) << 16, @as(u64, n_init) * 4, per_worker);
     const slots = std.math.ceilPowerOfTwo(u64, need) catch unreachable;
     assert(slots >= need);
     return slots;
@@ -897,90 +897,37 @@ pub fn table_slots(workers: u32, n_init: usize) u64 {
 
 // ====================================================================== worker pool
 
-const worker_stack_size: usize = 8 * 1024 * 1024;
+const worker_stack_size: usize = 2 * 1024 * 1024;
 
-/// `workers - 1` persistent threads plus the calling thread; one job per `run`.
-const Pool = if (is_wasm_or_freestanding) struct {
-    fn init(_: *@This(), _: *Engine, workers: u32) Error!void {
-        assert(workers == 1);
-    }
-    fn ensure_spawned(_: *@This()) Error!void {}
-    fn deinit(_: *@This()) void {}
-    fn run(_: *@This(), _: Job) Error!void {
-        unreachable;
-    }
-} else struct {
-    eng: *Engine,
-    threads: []std.Thread,
-    start: SpinBarrier,
-    done: SpinBarrier,
-    spawned: bool = false,
-    quit: bool = false,
+const Pool = struct {
+    team: WorkerPool,
 
-    fn init(self: *Pool, eng: *Engine, workers: u32) Error!void {
+    fn init(self: *Pool, gpa: Allocator, workers: u32) Error!void {
         assert(workers >= 1);
         assert(workers <= workers_max);
-        self.* = .{
-            .eng = eng,
-            .threads = try eng.gpa.alloc(std.Thread, workers - 1),
-            .start = .init(workers, null),
-            .done = .init(workers, null),
-        };
+        self.* = .{ .team = try WorkerPool.init(gpa, workers, null, worker_stack_size) };
     }
 
     fn ensure_spawned(self: *Pool) Error!void {
-        assert(!self.quit);
-        assert(self.threads.len + 1 == self.start.total);
-        if (self.spawned or self.threads.len == 0) return;
-        var count: usize = 0;
-        errdefer {
-            self.quit = true;
-            if (count > 0) {
-                const missing: u32 = @intCast(self.threads.len - count);
-                _ = self.start.arrived.fetchAdd(missing, .acq_rel);
-                self.start.wait();
-            }
-            for (self.threads[0..count]) |t| t.join();
-        }
-        while (count < self.threads.len) : (count += 1) {
-            const id: u32 = @intCast(count + 1);
-            const cfg: std.Thread.SpawnConfig = .{ .stack_size = worker_stack_size };
-            self.threads[count] = std.Thread.spawn(cfg, thread_main, .{ self, id }) catch
-                return error.OutOfMemory;
-        }
-        self.spawned = true;
+        assert(self.team.worker_count >= 1);
+        try self.team.ensure_threads();
     }
 
     fn deinit(self: *Pool) void {
-        assert(!self.quit);
-        assert(self.threads.len + 1 == self.start.total);
-        self.quit = true;
-        if (self.spawned and self.threads.len > 0) {
-            self.start.wait();
-            for (self.threads) |t| t.join();
-        }
-        self.eng.gpa.free(self.threads);
+        assert(self.team.worker_count >= 1);
+        self.team.deinit();
     }
 
-    fn run(self: *Pool, job: Job) Error!void {
-        assert(!self.quit);
-        assert(self.start.total == self.done.total);
+    fn run_cb(ctx: *anyopaque, id: u32) void {
+        const eng: *Engine = @ptrCast(@alignCast(ctx));
+        eng.run_job(id);
+    }
+
+    fn run(self: *Pool, eng: *Engine, job: Job) Error!void {
+        assert(self.team.worker_count >= 1);
         try self.ensure_spawned();
-        self.eng.job = job;
-        if (self.threads.len > 0) self.start.wait();
-        self.eng.run_job(0);
-        if (self.threads.len > 0) self.done.wait();
-    }
-
-    fn thread_main(self: *Pool, id: u32) void {
-        assert(id > 0);
-        assert(id < self.start.total);
-        while (true) {
-            self.start.wait();
-            if (self.quit) return;
-            self.eng.run_job(id);
-            self.done.wait();
-        }
+        eng.job = job;
+        self.team.dispatch(@ptrCast(eng), run_cb);
     }
 };
 

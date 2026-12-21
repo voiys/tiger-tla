@@ -287,6 +287,35 @@ pub fn expect_results_exact(a: *const types.CheckResult, b: *const types.CheckRe
     }
 }
 
+/// FastFpSet128 parallel BFS has non-deterministic CAS winner order within a level:
+/// status, depth, message, and trace length match always; counts, queue, and avg outdegree
+/// match exactly on `.ok` (on violations, `sid' > fail_sid` may have already inserted siblings
+/// because FastFpSet128 has no `owner_sids` rollback).
+pub fn expect_results_fast_fp(a: *const types.CheckResult, b: *const types.CheckResult) !void {
+    assert(a.distinct <= a.generated or a.status != .ok);
+    assert(b.distinct <= b.generated or b.status != .ok);
+    try testing.expectEqual(a.status, b.status);
+    try testing.expectEqual(a.depth, b.depth);
+    if (a.status == .ok) {
+        try testing.expectEqual(a.generated, b.generated);
+        try testing.expectEqual(a.distinct, b.distinct);
+        try testing.expectEqual(a.queue, b.queue);
+        try testing.expectEqual(a.outdegree.avg, b.outdegree.avg);
+    }
+    if (a.trace_text) |ta| {
+        const na = std.mem.count(u8, ta, "\nState ");
+        const nb = std.mem.count(u8, b.trace_text.?, "\nState ");
+        try testing.expectEqual(na, nb);
+    } else {
+        try testing.expectEqual(@as(?[]const u8, null), b.trace_text);
+    }
+    if (a.message) |ma| {
+        try testing.expectEqualStrings(ma, b.message.?);
+    } else {
+        try testing.expectEqual(@as(?[]const u8, null), b.message);
+    }
+}
+
 pub fn run_packed_check(
     m: *Model,
     workers: u32,
@@ -329,7 +358,7 @@ pub fn expect_packed_parity(m: *Model, expect_masks: bool) !types.CheckResult {
     var p4 = try run_packed_check(m, 4, false, true, expect_masks);
     errdefer p4.deinit(testing.allocator);
     try expect_results_exact(&ref, &p1);
-    try expect_results_exact(&ref, &p4);
+    try expect_results_fast_fp(&ref, &p4);
     return p4;
 }
 

@@ -58,7 +58,7 @@ pub fn commit_serial_packed_succs(
         try self.record_outdegree(fresh);
         return .ok;
     }
-    if (!self.record and
+    if (!self.record and self.replay_uncommitted_fps == null and
         env.constraints.items.len == 0 and env.action_constraints.items.len == 0 and
         env.implied_actions.items.len == 0)
     {
@@ -234,6 +234,16 @@ pub fn sync_packed_one_leaves(self: *Checker, t_slots: []const packed_row.LeafId
     return self.sync_leaf_range_cache();
 }
 
+fn put_serial_packed_fp(self: *Checker, fp: value.Fp128) BfsError!?u32 {
+    if (self.replay_uncommitted_fps) |u| {
+        if (u.fetchRemove(fp) != null) return null;
+    }
+    if (self.fast_fps_active) {
+        return if (try self.fast_fps.put(self.gpa, fp)) 0 else null;
+    }
+    return try self.fps.put(self.gpa, fp, self.total_distinct);
+}
+
 pub fn process_serial_packed_one(
     self: *Checker,
     sid: u32,
@@ -267,14 +277,11 @@ pub fn process_serial_packed_one(
     var unseen = true;
     if (in_model) {
         if (!self.record) try self.ensure_recent_fps();
-        if (!self.record and self.recent_fp_hit(key.fp)) {
+        if (!self.record and self.replay_uncommitted_fps == null and self.recent_fp_hit(key.fp)) {
             unseen = false;
         } else {
-            const hit_id: ?u32 = if (self.fast_fps_active)
-                (if (try self.fast_fps.put(self.gpa, key.fp)) 0 else null)
-            else
-                try self.fps.put(self.gpa, key.fp, self.total_distinct);
-            if (!self.record) self.recent_fp_insert(key.fp);
+            const hit_id = try put_serial_packed_fp(self, key.fp);
+            if (!self.record and self.replay_uncommitted_fps == null) self.recent_fp_insert(key.fp);
             unseen = hit_id == null;
             const dst_id = if (unseen) blk: {
                 fresh.* += 1;
@@ -323,13 +330,17 @@ pub fn check_serial_packed_implied(
         null,
         std.math.maxInt(u64),
         &which,
-    ) catch |err| return try self.packed_eval_err(
-        err,
-        "Evaluating action property failed.\n",
-        sid,
-        t_slots,
-        ai,
-    );
+    ) catch |err| {
+        var f = try self.packed_eval_err(
+            err,
+            "Evaluating action property failed.\n",
+            sid,
+            t_slots,
+            ai,
+        );
+        f.stored_extra = in_model and unseen;
+        return f;
+    };
     if (bad) |p| {
         return try self.packed_violation(
             .action_property,
@@ -370,16 +381,20 @@ pub fn check_serial_packed_preds(
             s_slots,
             changed_mask,
             &which,
-        ) catch |err| return try self.packed_inv_err(
-            err,
-            sid,
-            lvl,
-            s_slots,
-            t_slots,
-            ai,
-            in_model,
-        );
+        ) catch |err| {
+            return try self.packed_inv_err(
+                err,
+                sid,
+                lvl,
+                s_slots,
+                t_slots,
+                ai,
+                unseen,
+                in_model,
+            );
+        };
         if (bad) |p| {
+            if (in_model) self.depth = @max(self.depth, lvl + 1);
             var f = try self.packed_violation(
                 .invariant,
                 p,
@@ -516,6 +531,7 @@ pub noinline fn packed_inv_err(
     s_slots: []const packed_row.LeafId,
     t_slots: []const packed_row.LeafId,
     ai: i32,
+    was_stored: bool,
     in_model: bool,
 ) BfsError!Failure {
     assert(self.packed_active);
@@ -537,12 +553,15 @@ pub noinline fn packed_inv_err(
             break;
         };
     }
-    return self.invariant_failure(
+    var f = try self.invariant_failure(
         err,
         failing,
         .{ .sid = sid, .lvl = lvl, .s = s_row, .t = t_row, .ai = ai },
         in_model,
     );
+    if (!was_stored) f.queue_adjust = 0;
+    f.stored_extra = in_model and was_stored;
+    return f;
 }
 
 pub noinline fn packed_violation(
@@ -552,14 +571,16 @@ pub noinline fn packed_violation(
     sid: u32,
     t_slots: []const packed_row.LeafId,
     ai: i32,
-    unseen: bool,
+    was_stored: bool,
     in_model: bool,
 ) BfsError!Failure {
     assert(self.packed_active);
     assert(t_slots.len == self.packed_schema.total_slots);
     const t_row = try self.materialize_extra_row(t_slots);
-    const new_id: u32 = if (in_model and unseen) self.count() - 1 else no_parent;
-    return self.violation_at(status, p, sid, new_id, t_row, ai, in_model and unseen);
+    const new_id: u32 = if (in_model and was_stored) self.count() - 1 else no_parent;
+    var f = try self.violation_at(status, p, sid, new_id, t_row, ai, in_model and was_stored);
+    f.stored_extra = in_model and was_stored;
+    return f;
 }
 
 pub inline fn can_use_atomic_record(self: *const Checker) bool {
@@ -599,6 +620,7 @@ pub fn setup_pool_batch(
     pool.deadlock = deadlock;
     pool.next_chunk.store(0, .monotonic);
     pool.min_fail_parent.store(no_parent, .monotonic);
+    pool.min_level_fail_parent.store(no_parent, .monotonic);
     pool.need_serial_flag.store(false, .monotonic);
     if (packed_mode) {
         pool.shape_mismatch_flag.store(false, .monotonic);

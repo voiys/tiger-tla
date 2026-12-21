@@ -180,10 +180,19 @@ pub const VmExec = struct {
     err_node: NodeId = invalid,
     disable_jit: bool = false,
     skip_top_rec_memo: bool = false,
+    memo_scale_shift: u3 = 0,
     interp_steps: u64 = 0,
     jit_ctx: jit_rt.JitCtx = .{},
     jit_st: VmState = .{},
     jit_rc: RunCtx = undefined,
+
+    pub fn memo_shift_for_workers(wcount: u32, fp_mem_limited: bool) u3 {
+        assert(wcount >= 1);
+        if (fp_mem_limited or wcount >= 17) return 3;
+        if (wcount >= 9) return 2;
+        if (wcount >= 5) return 1;
+        return 0;
+    }
 
     pub const deinit = ir_vm_entry.deinit;
 

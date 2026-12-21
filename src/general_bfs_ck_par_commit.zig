@@ -170,7 +170,7 @@ pub fn run_parallel_level(
         (!self.has_symmetry() or self.direct_sym.active()) and
         !self.exact_keys_active() and !self.record and !self.por_plan.active() and
         self.fp_spill_limit == 0 and !self.has_spilled_fps() and self.hooks == null;
-    if (use_atomic_fp) try self.fps.prepare_atomic(self.gpa, batch_len);
+    if (use_atomic_fp) try self.fps.prepare_atomic(self.gpa, batch_len, wcount);
     const use_lset = !use_atomic_fp and self.env.view == null and
         (!self.has_symmetry() or (self.direct_sym.active() and !self.record)) and
         !self.exact_keys_active() and !self.por_plan.active();
@@ -287,14 +287,16 @@ pub fn commit_parallel_chunks_phase(
 ) BfsError!?Failure {
     assert(pool.num_chunks == pool.chunks.items.len);
     if (self.frontier) |*front| {
-        var entry_bases: [max_general_workers]u32 = @splat(0);
+        const entry_bases = try self.gpa.alloc(u32, pool.workers.len);
+        defer self.gpa.free(entry_bases);
+        @memset(entry_bases, 0);
         defer {
             for (pool.workers) |*w| w.reset_level();
             self.env.pool.pro_map.clear();
             front.temp_remap.clear();
         }
-        try self.bulk_merge_worker_arenas(front, pool, &entry_bases);
-        self.commit_chunks(pool, fail_sid, lvl, &entry_bases) catch |err| {
+        try self.bulk_merge_worker_arenas(front, pool, entry_bases);
+        self.commit_chunks(pool, fail_sid, lvl, entry_bases) catch |err| {
             return try self.store_failure("Disk store write failed", err);
         };
     } else {
@@ -386,11 +388,12 @@ pub fn bulk_merge_worker_arenas(
     self: *Checker,
     front: *Frontier,
     pool: *GeneralWorkerPool,
-    entry_bases: *[max_general_workers]u32,
+    entry_bases: []u32,
 ) BfsError!void {
     assert(!self.exact_keys_active());
     assert(!self.record);
     assert(pool.workers.len <= max_general_workers);
+    assert(entry_bases.len == pool.workers.len);
     const next = &front.next_level_arena;
     var total_entries: usize = next.entries.items.len;
     var total_ids: usize = next.ids.items.len;
@@ -454,7 +457,7 @@ pub fn commit_chunks(
     pool: *GeneralWorkerPool,
     fail_sid: u32,
     lvl: u32,
-    bulk_bases: ?*const [max_general_workers]u32,
+    bulk_bases: ?[]const u32,
 ) disk_store.StoreError!void {
     assert(pool.num_chunks == pool.chunks.items.len);
     assert((bulk_bases != null) == (self.frontier != null));

@@ -1,21 +1,21 @@
 //! Parallel BFS worker pool: thread gates, level tasks and chunked commits.
-const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const disk_store = @import("disk_store.zig");
 const dst_yield = @import("dst_yield.zig");
+const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
 const intern = @import("intern.zig");
 const packed_row = @import("packed_row.zig");
-const spin_barrier = @import("spin_barrier.zig");
 const value = @import("value.zig");
+const worker_pool_mod = @import("worker_pool.zig");
 const invalid = intern.invalid_id;
 const no_parent = fpset_mod.no_parent;
 const max_general_workers = fpset_mod.max_general_workers;
-const ThreadGate = spin_barrier.ThreadGate;
-const SpinBarrier = spin_barrier.SpinBarrier;
+const FastFpSet128 = fast_fpset_mod.FastFpSet128;
 const AtomicLevelSet = frontier_mod.AtomicLevelSet;
+const WorkerPool = worker_pool_mod.WorkerPool;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
@@ -24,7 +24,6 @@ const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const ChunkMeta = gb_common.ChunkMeta;
 const PoolTask = gb_common.PoolTask;
-const WorkerThread = gb_common.WorkerThread;
 const encode_store_err = gb_common.encode_store_err;
 const worker_spin_limit = gb_common.worker_spin_limit;
 const BfsError = general_bfs.BfsError;
@@ -33,18 +32,14 @@ const GeneralWorker = gb_worker.GeneralWorker;
 
 pub const GeneralWorkerPool = struct {
     gpa: std.mem.Allocator,
-    workers: []GeneralWorker,
-    threads: [max_general_workers - 1]WorkerThread = undefined,
-    thread_count: u32 = 0,
-    thread_gate: std.atomic.Value(ThreadGate) = .init(.pending),
-    start: SpinBarrier,
-    done: SpinBarrier,
-    stopping: bool = false,
+    workers: []align(64) GeneralWorker,
+    team: WorkerPool,
     task: PoolTask = .expand,
     checker: *const Checker = undefined,
     atomic_fps: ?*FpSet128 = null,
+    atomic_fast_fps: ?*FastFpSet128 = null,
     packed_mode: bool = false,
-    shape_mismatch_flag: std.atomic.Value(bool) = .init(false),
+    shape_mismatch_flag: std.atomic.Value(bool) align(64) = .init(false),
     mismatch_var_lo: std.atomic.Value(u32) = .init(0),
     mismatch_var_hi: std.atomic.Value(u32) = .init(0),
     level_start: u32 = 0,
@@ -53,17 +48,19 @@ pub const GeneralWorkerPool = struct {
     chunk_size: u32 = 32,
     num_chunks: u32 = 0,
     deadlock: bool = false,
+    fast_fps_reordered: bool = false,
     chunks: std.ArrayList(ChunkMeta) = .empty,
     level_set: AtomicLevelSet = .{},
-    next_chunk: std.atomic.Value(u32) = .init(0),
-    min_fail_parent: std.atomic.Value(u32) = .init(no_parent),
-    need_serial_flag: std.atomic.Value(bool) = .init(false),
-    oom_flag: std.atomic.Value(bool) = .init(false),
+    next_chunk: std.atomic.Value(u32) align(64) = .init(0),
+    min_fail_parent: std.atomic.Value(u32) align(64) = .init(no_parent),
+    min_level_fail_parent: std.atomic.Value(u32) align(64) = .init(no_parent),
+    need_serial_flag: std.atomic.Value(bool) align(64) = .init(false),
+    oom_flag: std.atomic.Value(bool) align(64) = .init(false),
     dedup_store: ?*const disk_store.DiskFpStore = null,
     dedup_queries: []const disk_store.BatchQuery = &.{},
     dedup_starts: [disk_store.fp_num_partitions + 1]usize = @splat(0),
     dedup_hits: []bool = &.{},
-    next_part: std.atomic.Value(u32) = .init(0),
+    next_part: std.atomic.Value(u32) align(64) = .init(0),
     dedup_err: std.atomic.Value(u8) = .init(0),
     commit_next_packed: []packed_row.LeafId = &.{},
     commit_next_accs: []value.Fp128 = &.{},
@@ -87,36 +84,42 @@ pub const GeneralWorkerPool = struct {
         assert(count <= max_general_workers);
         assert(ck.env.frozen);
         const pool = try gpa.create(GeneralWorkerPool);
-        errdefer gpa.destroy(pool);
-        const workers = try gpa.alloc(GeneralWorker, count);
-        errdefer gpa.free(workers);
+        var owned_by_pool = false;
+        errdefer if (!owned_by_pool) gpa.destroy(pool);
+        const workers = try gpa.alignedAlloc(GeneralWorker, .@"64", count);
+        errdefer if (!owned_by_pool) gpa.free(workers);
         for (workers) |*w| w.initialized = false;
+        var team = try WorkerPool.init(
+            gpa,
+            count,
+            ck.env.ctx.io,
+            worker_pool_mod.default_stack_size,
+        );
+        team.set_spin_limit(worker_spin_limit);
         pool.* = .{
             .gpa = gpa,
             .workers = workers,
-            .start = SpinBarrier.init(count, ck.env.ctx.io),
-            .done = SpinBarrier.init(count, ck.env.ctx.io),
+            .team = team,
         };
-        pool.start.spin_limit = worker_spin_limit;
-        pool.done.spin_limit = worker_spin_limit;
+        owned_by_pool = true;
         errdefer pool.deinit();
-        for (pool.workers) |*w| try w.init_in_place(gpa, ck);
+        for (pool.workers) |*w| {
+            try w.init_in_place(gpa, ck);
+            w.worker_count = count;
+        }
         return pool;
     }
 
     pub fn ensure_threads(self: *GeneralWorkerPool) BfsError!void {
         assert(self.workers.len >= 1);
         assert(self.workers.len <= max_general_workers);
-        assert(!self.stopping);
-        if (comptime builtin.target.os.tag == .freestanding) return;
-        if (self.workers.len <= 1 or self.thread_count > 0) return;
-        try self.start_threads();
+        try self.team.ensure_threads();
     }
 
     pub fn deinit(self: *GeneralWorkerPool) void {
         assert(self.workers.len >= 1);
         assert(self.workers.len <= max_general_workers);
-        self.stop_threads();
+        self.team.deinit();
         for (self.workers) |*w| w.deinit();
         const gpa = self.gpa;
         self.level_set.deinit(gpa);
@@ -125,72 +128,19 @@ pub const GeneralWorkerPool = struct {
         gpa.destroy(self);
     }
 
-    pub fn start_threads(self: *GeneralWorkerPool) BfsError!void {
-        assert(self.thread_count == 0);
-        assert(self.workers.len >= 1);
-        if (comptime builtin.target.os.tag == .freestanding) return;
-        if (self.workers.len == 1) return;
-        self.stopping = false;
-        self.thread_gate.store(.pending, .monotonic);
-        errdefer {
-            dst_yield.yield_point(.pool_before_gate_cancel);
-            self.thread_gate.store(.cancelled, .release);
-            for (self.threads[0..self.thread_count]) |t| t.join();
-            self.thread_count = 0;
-        }
-        while (self.thread_count + 1 < self.workers.len) : (self.thread_count += 1) {
-            const id: u32 = self.thread_count + 1;
-            self.threads[self.thread_count] = std.Thread.spawn(
-                .{},
-                thread_main,
-                .{ self, id },
-            ) catch return error.OutOfMemory;
-        }
-        dst_yield.yield_point(.pool_after_spawn);
-        self.thread_gate.store(.running, .release);
+    pub fn stop_threads(self: *GeneralWorkerPool) void {
+        self.team.stop_threads();
     }
 
-    pub fn stop_threads(self: *GeneralWorkerPool) void {
-        if (comptime builtin.target.os.tag == .freestanding) return;
-        if (self.thread_count == 0) return;
-        assert(self.thread_count + 1 == self.workers.len);
-        assert(!self.stopping);
-        self.stopping = true;
-        self.start.wait();
-        for (self.threads[0..self.thread_count]) |t| t.join();
-        self.thread_count = 0;
+    fn run_task_cb(ctx: *anyopaque, id: u32) void {
+        const self: *GeneralWorkerPool = @ptrCast(@alignCast(ctx));
+        self.run_task(id);
     }
 
     pub fn dispatch(self: *GeneralWorkerPool, task: PoolTask) void {
         assert(self.workers.len >= 1);
-        assert(!self.stopping);
-        if (comptime builtin.target.os.tag != .freestanding) {
-            assert(self.workers.len == 1 or self.thread_count + 1 == self.workers.len);
-        }
         self.task = task;
-        if (self.workers.len > 1) {
-            self.start.wait();
-            self.run_task(0);
-            self.done.wait();
-        } else {
-            self.run_task(0);
-        }
-    }
-
-    pub fn thread_main(self: *GeneralWorkerPool, id: u32) void {
-        if (comptime builtin.target.os.tag == .freestanding) return;
-        assert(id > 0);
-        assert(id < self.workers.len);
-        while (self.thread_gate.load(.acquire) == .pending) std.atomic.spinLoopHint();
-        dst_yield.yield_point(.pool_worker_after_gate);
-        if (self.thread_gate.load(.acquire) == .cancelled) return;
-        while (true) {
-            dst_yield.yield_point(.pool_worker_before_start);
-            self.start.wait();
-            if (self.stopping) return;
-            self.run_task(id);
-            self.done.wait();
-        }
+        self.team.dispatch(@ptrCast(self), run_task_cb);
     }
 
     pub fn run_task(self: *GeneralWorkerPool, id: u32) void {
@@ -467,6 +417,13 @@ pub const GeneralWorkerPool = struct {
         }
     }
 
+    fn worker_stop_sid(self: *const GeneralWorkerPool, stop_lvl_only: bool) u32 {
+        if (!self.packed_mode) return self.min_fail_parent.load(.acquire);
+        const lvl_stop = self.min_level_fail_parent.load(.acquire);
+        if (stop_lvl_only) return lvl_stop;
+        return @min(lvl_stop, self.min_fail_parent.load(.acquire));
+    }
+
     pub fn run_worker_chunk(
         self: *GeneralWorkerPool,
         w: *GeneralWorker,
@@ -476,11 +433,19 @@ pub const GeneralWorkerPool = struct {
     ) bool {
         assert(p_start <= p_end);
         assert(w.initialized);
+        const stop_lvl_only = self.packed_mode and (self.deadlock or self.fast_fps_reordered);
         var sid = p_start;
         while (sid < p_end) : (sid += 1) {
-            if (sid >= self.min_fail_parent.load(.acquire)) break;
+            if (sid >= self.worker_stop_sid(stop_lvl_only)) break;
             const ok = (if (self.packed_mode)
-                w.process_parent_packed(ck, self.atomic_fps, &self.level_set, sid, self.deadlock)
+                w.process_parent_packed(
+                    ck,
+                    self.atomic_fps,
+                    self.atomic_fast_fps,
+                    &self.level_set,
+                    sid,
+                    self.deadlock,
+                )
             else
                 w.process_parent(
                     ck,
@@ -506,11 +471,32 @@ pub const GeneralWorkerPool = struct {
                 return false;
             }
             if (!ok) {
+                if (self.packed_mode and w.hit_level_fail) {
+                    w.hit_level_fail = false;
+                    _ = self.min_level_fail_parent.fetchMin(sid, .acq_rel);
+                    break;
+                }
                 _ = self.min_fail_parent.fetchMin(sid, .acq_rel);
-                break;
+                if (!stop_lvl_only) break;
             }
         }
         return true;
+    }
+
+    fn flush_worker_atomic_ins(self: *GeneralWorkerPool, w: *GeneralWorker) void {
+        if (w.local_atomic_ins == 0) return;
+        const target: ?*std.atomic.Value(u32) = if (self.atomic_fast_fps) |ffps|
+            &ffps.atomic_size
+        else if (self.atomic_fps) |afps|
+            &afps.atomic_size
+        else
+            null;
+        if (target) |sz| {
+            dst_yield.yield_point(.pool_before_final_flush);
+            const old_sz = sz.fetchAdd(w.local_atomic_ins, .monotonic);
+            dst_yield.record_u32(&sz.raw, old_sz +% w.local_atomic_ins);
+            w.local_atomic_ins = 0;
+        }
     }
 
     pub fn run_worker(self: *GeneralWorkerPool, id: u32) void {
@@ -518,7 +504,9 @@ pub const GeneralWorkerPool = struct {
         assert(self.chunk_size > 0);
         const w = &self.workers[id];
         defer w.env.reset_scratch();
+        defer self.flush_worker_atomic_ins(w);
         const ck = self.checker;
+        const stop_lvl_only = self.packed_mode and (self.deadlock or self.fast_fps_reordered);
         while (true) {
             if (self.oom_flag.load(.acquire) or self.need_serial_flag.load(.acquire) or
                 self.shape_mismatch_flag.load(.acquire)) break;
@@ -527,7 +515,7 @@ pub const GeneralWorkerPool = struct {
             if (cid >= self.num_chunks) break;
             const p_start = self.level_start + cid * self.chunk_size;
             const p_end = @min(self.level_end, p_start + self.chunk_size);
-            if (p_start >= self.min_fail_parent.load(.acquire)) break;
+            if (p_start >= self.worker_stop_sid(stop_lvl_only)) break;
             const parent_start: u32 = @intCast(w.parents.items.len);
             if (!self.run_worker_chunk(w, ck, p_start, p_end)) return;
             const p_count: u32 = @as(u32, @intCast(w.parents.items.len)) - parent_start;
@@ -536,14 +524,6 @@ pub const GeneralWorkerPool = struct {
                 .parent_start = parent_start,
                 .parent_count = p_count,
             };
-        }
-        if (self.atomic_fps) |afps| {
-            if (w.local_atomic_ins > 0) {
-                dst_yield.yield_point(.pool_before_final_flush);
-                const old_sz = afps.atomic_size.fetchAdd(w.local_atomic_ins, .monotonic);
-                dst_yield.record_u32(&afps.atomic_size.raw, old_sz +% w.local_atomic_ins);
-                w.local_atomic_ins = 0;
-            }
         }
     }
 };

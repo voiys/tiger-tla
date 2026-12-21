@@ -18,11 +18,9 @@ const PackedExecCtx = general_ir.PackedExecCtx;
 const max_mask_vars = general_ir.max_mask_vars;
 const max_vm_stack = general_ir.max_vm_stack;
 const ir_common = @import("general_ir_common.zig");
-const inv_memo_mask = ir_common.inv_memo_mask;
 const inv_memo_sites = ir_common.inv_memo_sites;
 const inv_memo_size = ir_common.inv_memo_size;
 const max_rec_defs = ir_common.max_rec_defs;
-const rec_memo_mask = ir_common.rec_memo_mask;
 const rec_memo_size = ir_common.rec_memo_size;
 const ir_packed = @import("general_ir_packed.zig");
 const PackedCode = ir_packed.PackedCode;
@@ -128,7 +126,10 @@ pub fn ensure_rec_memo(self: *VmExec, rc: *const RunCtx) error{OutOfMemory}!void
         @memset(&self.rec_memo_hits, 0);
     }
     if (self.rec_memo.len == 0) {
-        const mem = try rc.pool.gpa.alloc(RecMemoSlot, rec_memo_size);
+        const want_len = rec_memo_size >> self.memo_scale_shift;
+        assert(want_len > 0);
+        assert(std.math.isPowerOfTwo(want_len));
+        const mem = try rc.pool.gpa.alloc(RecMemoSlot, want_len);
         @memset(mem, .{});
         self.rec_memo = mem;
         self.rec_memo_gpa = rc.pool.gpa;
@@ -235,7 +236,9 @@ pub fn try_rec_memo_packed0(
         return .{ .hit = res };
     }
     const key_fp = hash_packed0_slots(def_id, svals[0..cnt]);
-    const s0: usize = @intCast(key_fp.lo & rec_memo_mask);
+    assert(self.rec_memo.len > 0);
+    assert(std.math.isPowerOfTwo(self.rec_memo.len));
+    const s0: usize = @intCast(key_fp.lo & (self.rec_memo.len - 1));
     for ([_]usize{ s0, s0 ^ 1 }) |idx| {
         const slot = &self.rec_memo[idx];
         if (slot.gen != gen or slot.def_id != def_id or !slot.key_fp.eql(key_fp)) continue;
@@ -296,11 +299,31 @@ pub inline fn bump_rec_memo_hit(self: *VmExec, def_id: u16) void {
 pub inline fn rec_memo_ready(self: *const VmExec, rc: *const RunCtx, def_id: u16) bool {
     assert(def_id < max_rec_defs);
     assert(rc.pool.empty_set != none);
-    if (self.rec_memo.len != rec_memo_size or self.rec_memo_model != rc.model) return false;
+    const want_len = rec_memo_size >> self.memo_scale_shift;
+    if (self.rec_memo.len != want_len or self.rec_memo_model != rc.model) return false;
     const perm_ptr: *const value.Arena = rc.pool.shared_perm orelse &rc.pool.arenas[0];
     if (self.rec_memo_perm != perm_ptr) return false;
     const probes = self.rec_memo_probes[def_id];
     return !(probes >= 64 and @as(u32, self.rec_memo_hits[def_id]) * 6 < probes);
+}
+
+fn lookup_rec_memo_slot(
+    self: *VmExec,
+    def_id: u16,
+    key_fp: value.Fp128,
+    s0: usize,
+) ?*RecMemoSlot {
+    assert(s0 < self.rec_memo.len);
+    assert((s0 ^ 1) < self.rec_memo.len);
+    for ([_]usize{ s0, s0 ^ 1 }) |idx| {
+        const slot = &self.rec_memo[idx];
+        if (slot.gen == self.rec_memo_gen and slot.def_id == def_id and
+            slot.key_fp.eql(key_fp))
+        {
+            return slot;
+        }
+    }
+    return null;
 }
 
 pub noinline fn try_rec_memo_hit_jit(
@@ -335,23 +358,16 @@ pub noinline fn try_rec_memo_hit_jit(
     const args = self.stack[sp.* - arity .. sp.*];
     const key_fp = (try compute_def_memo_key(rc, def_id, def.read_cur_mask, args)) orelse
         return null;
-    const s0: usize = @intCast(key_fp.lo & rec_memo_mask);
-    const s1 = s0 ^ 1;
-    for ([_]usize{ s0, s1 }) |idx| {
-        const slot = &self.rec_memo[idx];
-        if (slot.gen != self.rec_memo_gen or slot.def_id != def_id or
-            !slot.key_fp.eql(key_fp))
-        {
-            continue;
-        }
-        const res = (try self.fetch_rec_memo_slot(rc.pool, slot)) orelse return null;
-        self.bump_rec_memo_hit(def_id);
-        sp.* -= arity;
-        self.stack[sp.*] = res;
-        sp.* += 1;
-        return res;
-    }
-    return null;
+    assert(self.rec_memo.len > 0);
+    assert(std.math.isPowerOfTwo(self.rec_memo.len));
+    const s0: usize = @intCast(key_fp.lo & (self.rec_memo.len - 1));
+    const slot = lookup_rec_memo_slot(self, def_id, key_fp, s0) orelse return null;
+    const res = (try self.fetch_rec_memo_slot(rc.pool, slot)) orelse return null;
+    self.bump_rec_memo_hit(def_id);
+    sp.* -= arity;
+    self.stack[sp.*] = res;
+    sp.* += 1;
+    return res;
 }
 
 pub noinline fn try_rec_memo_hit_jit_primed(
@@ -418,45 +434,19 @@ pub fn probe_rec_memo(
     if (probes >= 64 and @as(u32, self.rec_memo_hits[def_id]) * 6 < probes) return null;
     const key_fp = (try compute_def_memo_key(rc, def_id, read_mask, args)) orelse return null;
     self.rec_memo_probes[def_id] += 1;
-    const s0: usize = @intCast(key_fp.lo & rec_memo_mask);
-    const s1 = s0 ^ 1;
-    for ([_]usize{ s0, s1 }) |idx| {
-        const slot = &self.rec_memo[idx];
-        if (slot.gen == self.rec_memo_gen and slot.def_id == def_id and
-            slot.key_fp.eql(key_fp))
-        {
-            if (slot.is_perm) {
-                self.rec_memo_hits[def_id] += 1;
-                return slot.result;
-            }
-            if (slot.local_epoch == rc.pool.scratch_epoch and slot.local_pool == rc.pool and
-                slot.local_result != none)
-            {
-                self.rec_memo_hits[def_id] += 1;
-                return slot.local_result;
-            }
-            const mp = self.rec_memo_pool orelse return null;
-            const err_len = rc.pool.err_msg.items.len;
-            const local_res = rc.pool.clone_to_scratch_from(mp, slot.result) catch |err|
-                switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.EvalFailed => {
-                        rc.pool.restore_err_len(err_len);
-                        return null;
-                    },
-                };
-            slot.local_epoch = rc.pool.scratch_epoch;
-            slot.local_pool = rc.pool;
-            slot.local_result = local_res;
-            self.rec_memo_hits[def_id] += 1;
-            return local_res;
-        }
+    assert(self.rec_memo.len > 0);
+    assert(std.math.isPowerOfTwo(self.rec_memo.len));
+    const s0: usize = @intCast(key_fp.lo & (self.rec_memo.len - 1));
+    if (lookup_rec_memo_slot(self, def_id, key_fp, s0)) |slot| {
+        const local_res = (try self.fetch_rec_memo_slot(rc.pool, slot)) orelse return null;
+        self.rec_memo_hits[def_id] += 1;
+        return local_res;
     }
     const victim = pick_memo_victim(
         self.rec_memo,
         self.rec_memo_gen,
         s0,
-        s1,
+        s0 ^ 1,
         self.rec_memo_probes[def_id],
     );
     memo_active_out.* = true;
@@ -491,7 +481,10 @@ pub fn ensure_inv_memo(
         self.inv_memo_pcode = pcode;
     }
     if (self.inv_memo.len == 0) {
-        const mem = try pool.gpa.alloc(InvMemoSlot, inv_memo_size);
+        const want_len = inv_memo_size >> self.memo_scale_shift;
+        assert(want_len > 0);
+        assert(std.math.isPowerOfTwo(want_len));
+        const mem = try pool.gpa.alloc(InvMemoSlot, want_len);
         @memset(mem, .{});
         self.inv_memo = mem;
         self.inv_memo_gpa = pool.gpa;
@@ -533,7 +526,9 @@ pub inline fn lookup_inv_memo(
     };
     if (!try mix_state_mask_fp(pool, cur, pctx, read_mask, &key)) return .skip;
     self.inv_memo_probes[site] += 1;
-    const s0: usize = @intCast(key.lo & inv_memo_mask);
+    assert(self.inv_memo.len > 0);
+    assert(std.math.isPowerOfTwo(self.inv_memo.len));
+    const s0: usize = @intCast(key.lo & (self.inv_memo.len - 1));
     const s1 = s0 ^ 1;
     for ([_]usize{ s0, s1 }) |idx| {
         const sl = &self.inv_memo[idx];
