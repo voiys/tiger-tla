@@ -7,5 +7,52 @@
     "stack-escape-engine",
     "divide-by-zero-engine"
   ],
-  "use_widening": true
+  "use_widening": true,
+  "resource_models": [
+    {
+      "method_name": "init_in_place",
+      "receiver_type": "ValuePool",
+      "kind": "alloc"
+    },
+    {
+      "method_name": "init_worker",
+      "receiver_type": "ValuePool",
+      "kind": "alloc"
+    },
+    {
+      "method_name": "deinit",
+      "receiver_type": "ValuePool",
+      "kind": "free_owned"
+    },
+    {
+      "method_name": "deinit_worker",
+      "receiver_type": "ValuePool",
+      "kind": "free_owned"
+    },
+    {
+      "method_name": "init_for_inits",
+      "receiver_type": "CompactIdTable",
+      "kind": "alloc"
+    },
+    {
+      "method_name": "deinit",
+      "receiver_type": "CompactIdTable",
+      "kind": "free_owned"
+    },
+    {
+      "method_name": "deinit",
+      "receiver_type": "SchemaPool",
+      "kind": "free_owned"
+    },
+    {
+      "method_name": "alloc",
+      "receiver_type": "aot_wasm_pool",
+      "kind": "alloc"
+    },
+    {
+      "method_name": "free",
+      "receiver_type": "aot_wasm_pool",
+      "kind": "free"
+    }
+  ]
 }

@@ -98,9 +98,12 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
   after `assert(len > 0)`), `swallowed-error` (flags `catch null` / `catch continue`),
   `stack-escape-engine` (taints scalar returns from bounded stack worklists), and
   `divide-by-zero-engine` (doesn't model `testing.expect(x > 0)`).
-- **Custom `resource_models` opportunity:** `store-violations-engine` currently models stdlib
-  alloc/free/open/close; adding our internal pools/arenas unlocks real leak/double-free coverage in
-  wide sweeps.
+- **Custom `resource_models` configured in `.zwanzig.json`:** `zwanzig v0.18.0` supports and strictly
+  validates `resource_models` (`method_name`, `receiver_type`, `kind`, optional `return_type`).
+  Models for `ValuePool`, `CompactIdTable`, `SchemaPool`, and `aot_wasm_pool` are registered in
+  `.zwanzig.json` (`store-violations-engine` runs in wide sweeps; `0` FPs on the pool modules).
+  Note: `open`/`close` only tracks handle-returning initializers (void-returning `init_in_place`
+  would emit bogus `close without tracked open`), so pools use `alloc` + `free_owned` / `free`.
 
 ### `jscpd` (`5.4.4`) + Native `ast-clones` (Zig AST Type-3)
 - **`--max-size 10mb` is mandatory:** default `1mb` silently skips `src/general_ir.zig` (`1.28 MB`).
@@ -159,9 +162,10 @@ cached in `.zig-cache/tools/` (`zwanzig`), and host CLIs (`ast-grep`, `jscpd`).
    `zig-assert-false`, `zig-raw-mod-syms`, and `zig-no-pipeline-cycle` are pre-commit `error`
    gates, and `zigmax` (`tools/lint/runner/zigmax.zig`) forbids brand-new non-Zig code outside
    explicit justified boundaries with a shrink-only legacy burn-down table.
-4. **Legacy recursion ratchet burn-down (`137` pinned intra-file cycles):** convert recursive AST /
-   inference walkers to explicit bounded stack worklists and tighten `tiger_no_recursion.zig`
-   ratchet entries as each cycle is eliminated.
+4. **Legacy recursion ratchet burn-down (`0` remaining — down from `137` pinned intra-file cycles):**
+   all 137 legacy pins in `tiger_no_recursion.zig` are burned down to zero (`tiger_file_length.zig`
+   and `tiger_max_nesting.zig` are also at `0` legacy pins). Keep all three ratchet tables empty;
+   any new recursion or monolith fails pre-commit immediately.
 5. **Legacy monolith & clone burn-down (`~8k–14k` LOC remaining ROI after deleting `aot_c_emit`, `bitpack_bfs`, and `bitpack_infer`):**
    - `jit_a64.zig` <-> `jit_x64.zig` (`~2.5k` Type-2 prod dup lines)
    - `gpu_jit_a64.zig` <-> `gpu_jit_x64.zig` (`~1.7k` Type-2 prod dup lines)

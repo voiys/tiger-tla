@@ -17,6 +17,8 @@ pub const usage =
     \\  --mode zigmax                                    whole-repo non-Zig language policy
     \\  --mode fix [--staged | --files FILE ...]         run ast-grep -U, zlinter --fix, zig fmt
     \\  --mode xfile-recursion                           cross-file call-cycle check (src/tools)
+    \\  --mode xfile-layers                              layer DAG + ast.zig import fence (src)
+    \\  --mode arch-rules                                zero-alloc hot loops + monotonic CAS list
     \\
 ;
 
@@ -33,6 +35,8 @@ const Mode = enum {
     zigmax,
     fix,
     xfile_recursion,
+    xfile_layers,
+    arch_rules,
 };
 const JscpdAction = enum { precommit, sweep, update_baseline };
 pub const default_history_range = "origin/main..HEAD";
@@ -153,6 +157,8 @@ fn parseMode(text: []const u8) ?Mode {
         .{ .text = "zigmax", .mode = .zigmax },
         .{ .text = "fix", .mode = .fix },
         .{ .text = "xfile-recursion", .mode = .xfile_recursion },
+        .{ .text = "xfile-layers", .mode = .xfile_layers },
+        .{ .text = "arch-rules", .mode = .arch_rules },
     };
     for (names) |n| {
         if (std.mem.eql(u8, n.text, text)) return n.mode;

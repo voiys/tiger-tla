@@ -1,0 +1,20 @@
+id: zig-no-lock-in-hot-engine
+language: zig
+severity: error
+message: "Do not use mutexes, RwLock, or spin_lock in hot BFS/AOT/barrier modules."
+note: "Hot parallel BFS/AOT/barrier code must stay lock-free; coordinate via atomics or spin_barrier phases instead."
+files:
+  - "src/general_bfs*.zig"
+  - "src/aot*.zig"
+  - "src/spin_barrier.zig"
+ignores:
+  - "tools/ast-grep/**"
+rule:
+  any:
+    - pattern: "std.atomic.Mutex"
+    - pattern: "std.Thread.Mutex"
+    - pattern: "Thread.Mutex"
+    - pattern: "std.Thread.RwLock"
+    - pattern: "Thread.RwLock"
+    - kind: identifier
+      regex: "^(RwLock|spin_lock)$"

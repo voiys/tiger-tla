@@ -1,0 +1,23 @@
+id: zig-no-lock-in-hot-engine
+valid:
+  - |
+    pub fn step(x: *u32) void {
+        _ = @atomicLoad(u32, x, .acquire);
+    }
+  - |
+    const note = "never use std.atomic.Mutex here";
+invalid:
+  - |
+    const Lock = std.atomic.Mutex;
+  - |
+    const Lock = std.Thread.Mutex;
+  - |
+    const Lock = Thread.Mutex;
+  - |
+    const Lock = std.Thread.RwLock;
+  - |
+    const Lock = RwLock;
+  - |
+    pub fn lock(m: *u32) void {
+        spin_lock(m);
+    }

@@ -25,6 +25,8 @@ const selftest = @import("selftest.zig");
 const zigmax = @import("zigmax.zig");
 const fix = @import("fix.zig");
 const xfile_recursion = @import("xfile_recursion.zig");
+const xfile_layers = @import("xfile_layers.zig");
+const arch_rules = @import("arch_rules.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Job = proc.Job;
@@ -81,6 +83,8 @@ fn dispatch(a: Allocator, ctx: *const proc.Ctx, parsed: cli.Cli) !u8 {
         .zigmax => modeZigmax(&job),
         .fix => modeFix(&job, parsed),
         .xfile_recursion => modeXfileRecursion(&job),
+        .xfile_layers => modeXfileLayers(&job),
+        .arch_rules => modeArchRules(&job),
     };
     return result catch |err| {
         if (err != error.ToolFailure) return err;
@@ -177,6 +181,26 @@ fn runXfilePrecommit(job: *Job, args: *const Args) anyerror!bool {
 fn runXfileSweep(job: *Job, args: *const Args) anyerror!bool {
     assert(args.files.len == 0);
     return xfile_recursion.run(job, job.ctx.root);
+}
+
+fn runLayersPrecommit(job: *Job, args: *const Args) anyerror!bool {
+    assert(args.files.len > 0);
+    return xfile_layers.run(job, args.work_root);
+}
+
+fn runLayersSweep(job: *Job, args: *const Args) anyerror!bool {
+    assert(args.files.len == 0);
+    return xfile_layers.run(job, job.ctx.root);
+}
+
+fn runArchPrecommit(job: *Job, args: *const Args) anyerror!bool {
+    assert(args.files.len > 0);
+    return arch_rules.run(job, args.work_root);
+}
+
+fn runArchSweep(job: *Job, args: *const Args) anyerror!bool {
+    assert(args.files.len == 0);
+    return arch_rules.run(job, job.ctx.root);
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +334,8 @@ fn precommitTasks(a: Allocator, ctx: *const proc.Ctx, g: Groups, work_root: []co
         .{ .name = "zwanzig", .run = runZwanzig, .files = g.zig },
         .{ .name = "jscpd-ratchet", .run = runJscpdPrecommit, .files = g.src_zig },
         .{ .name = "xfile-recursion", .run = runXfilePrecommit, .files = g.zig },
+        .{ .name = "xfile-layers", .run = runLayersPrecommit, .files = g.src_zig },
+        .{ .name = "arch-rules", .run = runArchPrecommit, .files = g.src_zig },
     };
     for (specs) |spec| {
         if (spec.files.len == 0) continue;
@@ -367,6 +393,8 @@ fn modeSweep(a: Allocator, ctx: *const proc.Ctx) !u8 {
         .{ .name = "suppression-audit", .run = runSuppressionSweep },
         .{ .name = "zigmax", .run = runZigmaxSweep },
         .{ .name = "xfile-recursion", .run = runXfileSweep },
+        .{ .name = "xfile-layers", .run = runLayersSweep },
+        .{ .name = "arch-rules", .run = runArchSweep },
     };
     const tasks = try a.alloc(Task, specs.len);
     for (specs, tasks) |spec, *slot| slot.* = Task.init(ctx, spec.name, spec.run, empty);
@@ -462,6 +490,20 @@ fn modeFix(job: *Job, parsed: cli.Cli) !u8 {
 fn modeXfileRecursion(job: *Job) !u8 {
     assert(std.fs.path.isAbsolute(job.ctx.root));
     const ok = try xfile_recursion.run(job, job.ctx.root);
+    try proc.printOut(job.ctx.io, "{s}\n", .{std.mem.trimEnd(u8, job.out.items, "\n")});
+    return if (ok) 0 else 1;
+}
+
+fn modeXfileLayers(job: *Job) !u8 {
+    assert(std.fs.path.isAbsolute(job.ctx.root));
+    const ok = try xfile_layers.run(job, job.ctx.root);
+    try proc.printOut(job.ctx.io, "{s}\n", .{std.mem.trimEnd(u8, job.out.items, "\n")});
+    return if (ok) 0 else 1;
+}
+
+fn modeArchRules(job: *Job) !u8 {
+    assert(std.fs.path.isAbsolute(job.ctx.root));
+    const ok = try arch_rules.run(job, job.ctx.root);
     try proc.printOut(job.ctx.io, "{s}\n", .{std.mem.trimEnd(u8, job.out.items, "\n")});
     return if (ok) 0 else 1;
 }
@@ -564,4 +606,7 @@ test "every runner module is reachable from the test root" {
     _ = @import("xfile_ast.zig");
     _ = @import("xfile_recursion.zig");
     _ = @import("xfile_scc.zig");
+    _ = @import("ast_fence_pins.zig");
+    _ = @import("xfile_layers.zig");
+    _ = @import("arch_rules.zig");
 }
