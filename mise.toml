@@ -102,3 +102,11 @@ run = "zig build perf-gate -- --tier gpu"
 [tasks.perf-scale]
 description = "Run multicore scaling invariance check (1/4/8 workers)"
 run = "zig build perf-gate -- --tier scale"
+
+[tasks.publish-skill-dry]
+description = "Preview TanStack Source profile skill changes (skills/tiger-tla)"
+run = 'SRC="${SRC_BIN:-$(command -v src || echo "$HOME/.source/bin/src")}"; "$SRC" skill publish ./skills/tiger-tla --dry-run'
+
+[tasks.publish-skill]
+description = "Publish skills/tiger-tla to TanStack Source profile (voiys/tiger-tla)"
+run = 'SRC="${SRC_BIN:-$(command -v src || echo "$HOME/.source/bin/src")}"; "$SRC" skill publish ./skills/tiger-tla'

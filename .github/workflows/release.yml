@@ -447,3 +447,11 @@ jobs:
       - name: Publish tiger-tla CLI
         working-directory: packaging/npm
         run: npm publish --provenance
+
+# Post-release (TanStack Source profile skill):
+#   Local: run `src skill publish ./skills/tiger-tla` (or `mise run publish-skill`)
+#     to sync https://source.tanstack.com/skills/voiys/tiger-tla (use --dry-run to preview).
+#   Optional CI automation (not wired; requires minting a TanStack Source token):
+#     push the contents of `skills/tiger-tla` to
+#     https://source.tanstack.com/skills/voiys/tiger-tla.git on `main` (no force-push).
+#   See docs/RELEASING.md for the full checklist.
