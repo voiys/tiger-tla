@@ -33,9 +33,12 @@ const LowerReq = ana.LowerReq;
 
 pub const DesugarError = res_mod.ResError;
 
+pub const ExtraExpr = forms.ExtraExpr;
+
 pub const DesugarOpts = struct {
     sym_int_consts: []const StrId = &.{},
     include_assumes: bool = false,
+    extra: []const ExtraExpr = &.{},
 };
 
 const DefTask = struct {
@@ -189,7 +192,7 @@ const Desugar = struct {
         return self.out.pop().?;
     }
 
-    fn ensure_def(
+    pub fn ensure_def(
         self: *Desugar,
         def_id: DefId,
         scope: u32,
@@ -241,7 +244,8 @@ const Desugar = struct {
                     return error.Unresolved;
                 };
                 const sym_id = self.res.cell_view(c).a;
-                if (req.phase == .nxt) self.ir.syms.items[sym_id].nxt_phase_lost = true;
+                const si = &self.ir.syms.items[sym_id];
+                if (req.phase == .nxt and !si.def_in_nxt) si.nxt_phase_lost = true;
                 try self.emit_push(.local_ref, sym_id, 0, 0, loc);
             },
             .ident => |i| try self.lower_name(
@@ -366,7 +370,7 @@ const Desugar = struct {
                 try self.push_lowers(args, env_ref, phase);
             },
             else => {
-                const ck = map_op(kind) orelse return error.Unsupported;
+                const ck = forms.map_op(kind) orelse return error.Unsupported;
                 try self.push_w(.{ .finish_op = .{
                     .kind = ck,
                     .count = @intCast(args.len),
@@ -418,9 +422,9 @@ const Desugar = struct {
         const ua = args[r.skip..];
         switch (r.kind) {
             .sym_val => {
-                const sk = self.ir.syms.items[r.sym_id].kind;
-                if (phase == .nxt and sk != .binder) {
-                    self.ir.syms.items[r.sym_id].nxt_phase_lost = true;
+                const si = &self.ir.syms.items[r.sym_id];
+                if (phase == .nxt and si.kind != .binder and !si.def_in_nxt) {
+                    si.nxt_phase_lost = true;
                 }
                 if (ua.len == 0) {
                     try self.emit_push(.local_ref, r.sym_id, 0, 0, loc);
@@ -437,7 +441,9 @@ const Desugar = struct {
                 try self.emit_push(.const_val, try self.add_env_const(r.val), 0, 0, loc);
             },
             .at_val => {
-                if (phase == .nxt) self.ir.syms.items[r.sym_id].nxt_phase_lost = true;
+                if (phase == .nxt and !self.ir.syms.items[r.sym_id].def_in_nxt) {
+                    self.ir.syms.items[r.sym_id].nxt_phase_lost = true;
+                }
                 try self.emit_push(.local_ref, r.sym_id, 0, 0, loc);
             },
             .thunk, .expr => try self.push_lowers(&.{r.node}, r.env, phase),
@@ -453,15 +459,8 @@ const Desugar = struct {
                 try self.push_lowers(ua, env_ref, phase);
                 try self.push_lowers(&.{r.node}, r.env, phase);
             },
-            .builtin => {
-                try self.push_w(.{ .finish_builtin = .{
-                    .bi = r.builtin,
-                    .count = @intCast(ua.len),
-                    .loc = loc,
-                } });
-                try self.push_lowers(ua, env_ref, phase);
-            },
-            .sym => try self.lower_sym(r, ua, env_ref, phase, loc),
+            .builtin => try forms.lower_builtin_call(self, r.builtin, ua, env_ref, phase, loc),
+            .sym => try self.lower_sym(r, alias != invalid or r.skip > 0, ua, env_ref, phase, loc),
             .missing => return error.Unresolved,
         }
     }
@@ -469,6 +468,7 @@ const Desugar = struct {
     fn lower_sym(
         self: *Desugar,
         r: res_mod.Res,
+        qualified: bool,
         ua: []const NodeId,
         env_ref: u32,
         phase: Phase,
@@ -482,7 +482,7 @@ const Desugar = struct {
             }
         }
         if (r.scope != invalid) {
-            if (self.res.res_override_in(r, self.res.scope_of(env_ref), r.skip > 0)) |ov| {
+            if (self.res.res_override_in(r, self.res.scope_of(env_ref), qualified)) |ov| {
                 return self.lower_ov(ov, ua, env_ref, phase, loc);
             }
         }
@@ -503,12 +503,14 @@ const Desugar = struct {
                     if (self.scope_captures_local(r.scope)) return error.Unsupported;
                 }
                 const sym = try self.ensure_def(r.sym.id, r.scope, root, phase);
+                const d = self.env.store.defs.items[r.sym.id];
+                const prms = AstStore.get_slice(ast.Param, &self.env.store.params, d.params);
                 try self.push_w(.{ .finish_op_call = .{
                     .sym = sym,
                     .count = @intCast(ua.len),
                     .loc = loc,
                 } });
-                try self.push_lowers(ua, env_ref, phase);
+                try forms.push_call_args_ho(self, prms, ua, env_ref, phase, loc);
             },
             .constant => {
                 const ov = self.env.const_vals.get(r.name) orelse return error.Unresolved;
@@ -682,26 +684,21 @@ const Desugar = struct {
     }
 };
 
-fn map_op(k: ast.OpKind) ?CoreOp {
-    const info = @typeInfo(ast.OpKind).@"enum";
-    inline for (info.field_names, info.field_values) |name, val| {
-        const ok: ast.OpKind = @fromBackingInt(val);
-        if (comptime @hasField(CoreOp, name)) {
-            if (k == ok) return @field(CoreOp, name);
-        }
-    }
-    return switch (k) {
-        .and_op => .and_,
-        .or_op => .or_,
-        else => null,
-    };
-}
-
 pub fn desugar_model(
     gpa: std.mem.Allocator,
     env: *const eval.ModelEnv,
 ) DesugarError!core_ir.CoreModel {
     return desugar_model_opts(gpa, env, .{});
+}
+
+pub fn desugar_exprs(
+    gpa: std.mem.Allocator,
+    env: *const eval.ModelEnv,
+    extra: []const ExtraExpr,
+) DesugarError!core_ir.CoreModel {
+    assert(env.frozen);
+    assert(extra.len > 0);
+    return desugar_model_opts(gpa, env, .{ .extra = extra });
 }
 
 pub fn desugar_model_opts(
@@ -722,8 +719,12 @@ pub fn desugar_model_opts(
     d.ir.const_pool = core_ir_const.init_const_pool(gpa, env.strings) catch |e| {
         return if (e == error.OutOfMemory) error.OutOfMemory else error.Unsupported;
     };
-    try ana.collect_groups(&d, env);
-    if (opts.include_assumes) try d.collect_assumes();
+    if (opts.extra.len > 0) {
+        try forms.collect_extra(&d, opts.extra);
+    } else {
+        try ana.collect_groups(&d, env);
+        if (opts.include_assumes) try d.collect_assumes();
+    }
     try d.drain_defs();
     const vc: u16 = @intCast(env.vars.items.len);
     var model: core_ir.CoreModel = .{

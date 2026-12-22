@@ -169,6 +169,7 @@ pub const SymInfo = struct {
     /// Set by `core_desugar` when a non-`.binder` symbol is referenced under `.nxt` phase, where
     /// CoreIR cannot preserve primed evaluation (`LET v == x IN v' = 1`, `SetOne(v) == v' = 1`).
     nxt_phase_lost: bool = false,
+    def_in_nxt: bool = false,
     def_idx: u32 = invalid_id,
 };
 
@@ -378,6 +379,51 @@ pub const CoreIr = struct {
         assert(id < self.tags.len);
         assert(self.tags[id] == .op);
         return @fromBackingInt(@intCast(@as(u8, @intCast(self.a[id]))));
+    }
+
+    pub fn op_from_text(text: []const u8) ?CoreOp {
+        if (text.len == 0) return null;
+        if (text.len == 1) return switch (text[0]) {
+            '+' => .add,
+            '-' => .sub,
+            '*' => .mul,
+            '%' => .mod_op,
+            '^' => .pow_op,
+            '#' => .ne,
+            '/' => .div_real,
+            '=' => .eq,
+            '<' => .lt,
+            '>' => .gt,
+            '\\' => .set_diff,
+            else => null,
+        };
+        if (text[0] == '\\') return op_from_backslash(text);
+        if (std.mem.eql(u8, text, "@@")) return .fcn_combine;
+        if (std.mem.eql(u8, text, ":>")) return .fcn_single;
+        if (std.mem.eql(u8, text, "/=")) return .ne;
+        if (std.mem.eql(u8, text, "/\\")) return .and_;
+        if (std.mem.eql(u8, text, "=<") or std.mem.eql(u8, text, "<=")) return .le;
+        if (std.mem.eql(u8, text, ">=")) return .ge;
+        if (std.mem.eql(u8, text, "=>")) return .imp;
+        if (std.mem.eql(u8, text, "<=>")) return .eqv;
+        return null;
+    }
+
+    fn op_from_backslash(text: []const u8) ?CoreOp {
+        assert(text.len > 1);
+        assert(text[0] == '\\');
+        if (std.mem.eql(u8, text, "\\div")) return .div_floor;
+        if (std.mem.eql(u8, text, "\\leq")) return .le;
+        if (std.mem.eql(u8, text, "\\geq")) return .ge;
+        if (std.mem.eql(u8, text, "\\cup") or std.mem.eql(u8, text, "\\union")) return .cup;
+        if (std.mem.eql(u8, text, "\\cap") or std.mem.eql(u8, text, "\\intersect")) return .cap;
+        if (std.mem.eql(u8, text, "\\subseteq")) return .subseteq;
+        if (std.mem.eql(u8, text, "\\in")) return .in_set;
+        if (std.mem.eql(u8, text, "\\notin")) return .not_in_set;
+        if (std.mem.eql(u8, text, "\\o") or std.mem.eql(u8, text, "\\circ")) return .seq_cat;
+        if (std.mem.eql(u8, text, "\\land")) return .and_;
+        if (std.mem.eql(u8, text, "\\/") or std.mem.eql(u8, text, "\\lor")) return .or_;
+        return null;
     }
 
     pub fn verify_invariants(self: *const CoreIr) void {

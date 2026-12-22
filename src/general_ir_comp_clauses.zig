@@ -1,61 +1,51 @@
-//! Compiler invariant clause matching and bounded set upper bounds.
+//! CoreIR compiler invariant clause matching and bounded set upper bounds.
+//! Zero imports of `ast.zig` or `eval.zig`.
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const AstStore = ast.AstStore;
-const NodeId = ast.NodeId;
-const intern = @import("intern.zig");
-const StrId = intern.StrId;
-const invalid = intern.invalid_id;
-const value = @import("value.zig");
-const ValueId = value.ValueId;
-const ValuePool = value.ValuePool;
-const none = value.none;
+const core_ir = @import("core_ir.zig");
+const general_ir = @import("general_ir.zig");
+const ir_comp = @import("general_ir_comp.zig");
+const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
 const ir_types = @import("general_ir_types.zig");
 const packed_row = @import("packed_row.zig");
-const invalid_pc = ir_types.invalid_pc;
+const value = @import("value.zig");
+
+const Compiler = ir_comp.Compiler;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
+const CoreOp = core_ir.CoreOp;
+const ValueId = value.ValueId;
+const ValuePool = value.ValuePool;
 const CompiledInvClause = ir_types.CompiledInvClause;
 const CompiledPred = ir_types.CompiledPred;
-const general_ir = @import("general_ir.zig");
+const ClauseItem = ir_comp_ctx.ClauseItem;
+const SeenClause = ir_comp_ctx.SeenClause;
+const invalid = core_ir.invalid_id;
+const invalid_pc = ir_types.invalid_pc;
+const none = value.none;
 const max_mask_vars = general_ir.max_mask_vars;
-const ir_comp = @import("general_ir_comp.zig");
-const Compiler = ir_comp.Compiler;
-const ir_comp_model = @import("general_ir_comp_model.zig");
-const ClauseItem = ir_comp_model.ClauseItem;
-const SeenClause = ir_comp_model.SeenClause;
-const ir_mask = @import("general_ir_mask.zig");
-const MaskAnalyzer = ir_mask.MaskAnalyzer;
-const has_seen_clause = Compiler.has_seen_clause;
-const init = Compiler.init;
 
 pub fn compile_one_clause_item(
     self: *Compiler,
     it: ClauseItem,
     any_special: *bool,
 ) error{OutOfMemory}!?CompiledInvClause {
-    assert(it.node != invalid);
+    assert(it.expr < self.ir().tags.len);
     assert(it.q_arity <= 2);
     const cmi = if (it.q_arity > 0)
-        self.note_mask(MaskAnalyzer.analyze_with_bounds(
-            self.env,
-            it.node,
-            it.env,
-            false,
-            it.q_names[0..it.q_arity],
-        ))
+        self.analyze_mask_bounds(it.expr, false, it.q_syms[0..it.q_arity])
     else
-        self.note_mask(MaskAnalyzer.analyze(self.env, it.node, it.env, false));
+        self.analyze_mask(it.expr, false);
     if (!cmi.parallel_safe or !cmi.closed or !cmi.pure_total) return null;
     const centry = if (it.q_arity > 0)
         try self.compile_unit_forall_const(
-            it.node,
-            it.env,
-            it.q_names[0..it.q_arity],
+            it.expr,
+            it.q_syms[0..it.q_arity],
             it.q_doms[0..it.q_arity],
             it.q_span,
         )
     else
-        try self.compile_unit_expr(it.node, it.env, false, true);
+        try self.compile_unit_expr(it.expr, false, true);
     if (centry == invalid_pc) return null;
     const clen: u32 = @as(u32, @intCast(self.code.items.len)) - centry;
     var cl: CompiledInvClause = .{
@@ -68,9 +58,9 @@ pub fn compile_one_clause_item(
     if (it.q_arity > 0) {
         if (try self.match_forall_parts_clause(
             &cl,
-            .{ .node = it.node, .env = it.env },
+            it.expr,
             it.q_arity,
-            it.q_names,
+            it.q_syms,
             it.q_doms[0],
             it.q_doms[1],
         )) any_special.* = true;
@@ -89,21 +79,20 @@ pub fn compile_one_clause_item(
 pub fn compile_pred_clauses(
     self: *Compiler,
     cp: *CompiledPred,
-    root: NodeId,
-    root_env: u32,
+    root: ExprId,
     seen: ?*std.ArrayList(SeenClause),
 ) error{OutOfMemory}!void {
     assert(cp.entry != invalid_pc);
     assert(cp.masks_closed);
     assert(cp.is_pure_total);
     var items: [32]ClauseItem = undefined;
-    const n = (try self.expand_pred_items(root, root_env, &items)) orelse return;
+    const n = (try self.expand_pred_items(root, &items)) orelse return;
     const base = self.inv_clauses.items.len;
     var any_special = false;
     var skipped: usize = 0;
     for (items[0..n]) |it| {
         if (seen) |sv| {
-            if (it.q_arity == 0 and has_seen_clause(sv.items, it.node, it.env)) {
+            if (it.q_arity == 0 and Compiler.has_seen_clause(sv.items, it.expr)) {
                 skipped += 1;
                 continue;
             }
@@ -117,9 +106,9 @@ pub fn compile_pred_clauses(
     if (seen) |sv| {
         for (items[0..n]) |it| {
             if (it.q_arity == 0 and sv.items.len < 1024 and
-                !has_seen_clause(sv.items, it.node, it.env))
+                !Compiler.has_seen_clause(sv.items, it.expr))
             {
-                try sv.append(self.gpa, .{ .node = it.node, .env = it.env });
+                try sv.append(self.gpa, .{ .expr = it.expr });
             }
         }
     }
@@ -137,25 +126,20 @@ pub fn compile_pred_clauses(
 }
 
 pub fn match_clause_var_bin(
-    self: *Compiler,
+    self: *const Compiler,
     it: ClauseItem,
     allow_subseteq: bool,
-) error{OutOfMemory}!?struct { vi: u16, kind: ast.OpKind, rhs: NodeId } {
-    assert(it.node != invalid);
-    assert(it.env < self.env.cells.items.len);
-    const e = self.env.node(it.node);
-    if (e != .op or (e.op.kind != .in_set and (!allow_subseteq or e.op.kind != .subseteq))) {
-        return null;
-    }
-    const args = self.env.node_ids(e.op.args);
+) ?struct { vi: u16, op: CoreOp, rhs: ExprId } {
+    const ci = self.ir();
+    assert(it.expr < ci.tags.len);
+    if (ci.tags[it.expr] != .op) return null;
+    const op = ci.op_of(it.expr);
+    if (op != .in_set and (!allow_subseteq or op != .subseteq)) return null;
+    const args = ci.ids_slice(ci.b[it.expr], ci.c[it.expr]);
     if (args.len != 2) return null;
-    const lhs = try self.unwrap_pure_node(args[0], it.env);
-    const le = self.env.node(lhs.node);
-    if (le != .ident) return null;
-    const vi = (try self.resolve_var_id(le.ident.name, le.ident.module_alias, lhs.env)) orelse
-        return null;
+    const vi = self.as_cur_var_id(args[0]) orelse return null;
     if (vi >= max_mask_vars) return null;
-    return .{ .vi = @intCast(vi), .kind = e.op.kind, .rhs = args[1] };
+    return .{ .vi = @intCast(vi), .op = op, .rhs = args[1] };
 }
 
 pub fn match_fcn_set_clause(
@@ -163,22 +147,20 @@ pub fn match_fcn_set_clause(
     cl: *CompiledInvClause,
     it: ClauseItem,
 ) error{OutOfMemory}!bool {
+    const ci = self.ir();
     assert(cl.entry != invalid_pc);
-    assert(it.node != invalid);
-    const m = (try self.match_clause_var_bin(it, false)) orelse return false;
-    const rhs = try self.unwrap_pure_node(m.rhs, it.env);
-    const re = self.env.node(rhs.node);
-    if (re != .op or re.op.kind != .fcn_set) return false;
-    const fargs = self.env.node_ids(re.op.args);
+    const m = self.match_clause_var_bin(it, false) orelse return false;
+    const rhs = self.unwrap_pure_expr(m.rhs);
+    if (ci.tags[rhs] != .op or ci.op_of(rhs) != .fcn_set) return false;
+    const fargs = ci.ids_slice(ci.b[rhs], ci.c[rhs]);
     if (fargs.len != 2) return false;
-    const dom1 = (try self.eval_promoted_const(fargs[0], rhs.env)) orelse return false;
-    const inner = try self.unwrap_pure_node(fargs[1], rhs.env);
-    const ie = self.env.node(inner.node);
-    if (ie == .op and ie.op.kind == .fcn_set) {
-        const f2 = self.env.node_ids(ie.op.args);
+    const dom1 = (try self.eval_promoted_const(fargs[0])) orelse return false;
+    const inner = self.unwrap_pure_expr(fargs[1]);
+    if (ci.tags[inner] == .op and ci.op_of(inner) == .fcn_set) {
+        const f2 = ci.ids_slice(ci.b[inner], ci.c[inner]);
         if (f2.len == 2) {
-            if (try self.eval_promoted_const(f2[0], inner.env)) |dom2| {
-                if (try self.eval_promoted_const(f2[1], inner.env)) |rset| {
+            if (try self.eval_promoted_const(f2[0])) |dom2| {
+                if (try self.eval_promoted_const(f2[1])) |rset| {
                     cl.kind = .fcn_set2;
                     cl.target_var = m.vi;
                     cl.dom1 = dom1;
@@ -190,7 +172,7 @@ pub fn match_fcn_set_clause(
             }
         }
     }
-    const rset = (try self.eval_promoted_const(fargs[1], rhs.env)) orelse return false;
+    const rset = (try self.eval_promoted_const(fargs[1])) orelse return false;
     cl.kind = .fcn_set1;
     cl.target_var = m.vi;
     cl.dom1 = dom1;
@@ -220,12 +202,9 @@ pub fn product_set_upper(pool: *const ValuePool, id: ValueId, cap: u64) ?u64 {
     return prod;
 }
 
-/// Explicit-stack walk of a set-algebra tree (`cup`, `diff`, `cap`, `union_set`) that
-/// yields its leaf sets; the sum of their sizes bounds the tree's cardinality.
 const SetLeafWalk = struct {
     stk: [64]ValueId = undefined,
     sp: usize = 1,
-    /// Stack slots and pops this walk may use; exceeding either sets `overflow`.
     cap_sp: usize,
     max_steps: u32,
     steps: u32 = 0,
@@ -241,15 +220,12 @@ const SetLeafWalk = struct {
 
     pub fn push(w: *SetLeafWalk, id: ValueId) void {
         assert(w.sp < w.cap_sp);
-        assert(w.cap_sp <= w.stk.len);
         w.stk[w.sp] = id;
         w.sp += 1;
     }
 
-    /// The next leaf set, or null when the walk ends (check `overflow` then).
     pub fn next(w: *SetLeafWalk, pool: *const ValuePool) ?ValueId {
         assert(w.sp <= w.cap_sp);
-        assert(w.cap_sp <= w.stk.len);
         while (w.sp > 0) {
             if (w.steps >= w.max_steps) break;
             w.steps += 1;
@@ -280,7 +256,6 @@ const SetLeafWalk = struct {
     }
 };
 
-/// Known size of a non-algebra leaf set, or null when it is unknown.
 pub fn leaf_set_upper(pool: *const ValuePool, id: ValueId) ?u64 {
     assert(id != none);
     assert(pool.consistent());
@@ -291,8 +266,6 @@ pub fn leaf_set_upper(pool: *const ValuePool, id: ValueId) ?u64 {
     return @as(u64, @intCast(sz));
 }
 
-/// Upper bound on the cardinality of a set-algebra tree, or null when it exceeds `cap`;
-/// also bounds `rec_set` / `cross` leaves through `product_set_upper`.
 pub fn set_upper_impl(pool: *const ValuePool, root: ValueId, cap: u64) ?u64 {
     assert(root != none);
     assert(cap > 0);
@@ -310,7 +283,6 @@ pub fn set_upper_impl(pool: *const ValuePool, root: ValueId, cap: u64) ?u64 {
     return if (w.overflow) null else total;
 }
 
-/// `set_upper_impl` without product leaves: the bound `product_set_upper` uses per factor.
 pub fn flat_set_upper(pool: *const ValuePool, root: ValueId, cap: u64) ?u64 {
     assert(root != none);
     assert(cap > 0);
@@ -330,228 +302,107 @@ pub fn bounded_set_upper(pool: *const ValuePool, root: ValueId, cap: u64) ?u64 {
     return set_upper_impl(pool, root, cap);
 }
 
-pub fn eval_promoted_const_set(
-    self: *Compiler,
-    node: NodeId,
-    env_id: u32,
-    max_elems: u16,
-) error{OutOfMemory}!?ValueId {
-    assert(node != invalid);
-    assert(env_id < self.env.cells.items.len);
-    const raw = (try self.eval_pure_const_node(node, env_id)) orelse return null;
-    if (!self.env.pool.is_set(raw) or !self.env.pool.enumerable(raw)) return null;
-    const ub = bounded_set_upper(&self.env.pool, raw, max_elems) orelse return null;
-    if (ub == 0) return null;
-    const en = self.env.pool.elems(raw) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => {
-            self.env.pool.err_msg.clearRetainingCapacity();
-            return null;
-        },
-    };
-    const cnt = self.env.pool.elem_count(en);
-    if (cnt == 0 or cnt > max_elems) return null;
-    return self.promote_const_or_null(en);
-}
-
 pub fn match_subset_univ_clause(
     self: *Compiler,
     cl: *CompiledInvClause,
     it: ClauseItem,
 ) error{OutOfMemory}!bool {
+    const ci = self.ir();
     assert(cl.entry != invalid_pc);
-    assert(it.node != invalid);
-    const m = (try self.match_clause_var_bin(it, true)) orelse return false;
-    var u_node = m.rhs;
-    var u_env = it.env;
-    if (m.kind == .in_set) {
-        const rhs = try self.unwrap_pure_node(m.rhs, it.env);
-        const re = self.env.node(rhs.node);
-        if (re != .op or re.op.kind != .powerset) return false;
-        const pargs = self.env.node_ids(re.op.args);
+    const m = self.match_clause_var_bin(it, true) orelse return false;
+    var u_expr = m.rhs;
+    if (m.op == .in_set) {
+        const rhs = self.unwrap_pure_expr(m.rhs);
+        if (ci.tags[rhs] != .op or ci.op_of(rhs) != .powerset) return false;
+        const pargs = ci.ids_slice(ci.b[rhs], ci.c[rhs]);
         if (pargs.len != 1) return false;
-        u_node = pargs[0];
-        u_env = rhs.env;
+        u_expr = pargs[0];
     }
-    const u_set = (try self.eval_promoted_const_set(
-        u_node,
-        u_env,
-        packed_row.max_bitset_elems,
-    )) orelse return false;
+    const u_set = (try self.eval_promoted_const_set(u_expr, packed_row.max_bitset_elems)) orelse
+        return false;
     cl.kind = .subset_univ;
     cl.target_var = m.vi;
     cl.range_set = u_set;
     const prev = self.var_subset_univ[m.vi];
-    if (prev == none or self.env.pool.get(u_set).n < self.env.pool.get(prev).n) {
+    if (prev == none or self.pool.get(u_set).n < self.pool.get(prev).n) {
         self.var_subset_univ[m.vi] = u_set;
     }
     return true;
 }
 
-const QuantParts = struct {
+pub const QuantParts = struct {
     arity: u8,
-    names: [2]StrId,
-    sets: [2]ClauseItem,
-    body: ClauseItem,
+    syms: [2]SymId,
+    sets: [2]ExprId,
+    body: ExprId,
 };
 
-pub fn extract_forall_parts(
-    self: *Compiler,
-    it: ClauseItem,
-) error{OutOfMemory}!?QuantParts {
-    assert(it.node != invalid);
-    assert(it.env < self.env.cells.items.len);
-    const e = self.env.node(it.node);
-    if (e != .quant or !e.quant.is_forall) return null;
-    const bs = AstStore.get_slice(ast.Bound, &self.env.store.bounds, e.quant.bounds);
-    if (bs.len == 1) {
-        const b = bs[0];
-        if (b.is_tuple or b.set_node == invalid) return null;
-        const nms = self.env.str_ids(b.names);
-        if (nms.len == 2) {
-            if (nms[0] == nms[1]) return null;
-            return .{
-                .arity = 2,
-                .names = .{ nms[0], nms[1] },
-                .sets = .{
-                    .{ .node = b.set_node, .env = it.env },
-                    .{ .node = b.set_node, .env = it.env },
-                },
-                .body = .{ .node = e.quant.body, .env = it.env },
-            };
-        }
-        if (nms.len != 1) return null;
-        const b2 = try self.unwrap_pure_node(e.quant.body, it.env);
-        const e2 = self.env.node(b2.node);
-        if (e2 == .quant and e2.quant.is_forall) {
-            const bs2 = AstStore.get_slice(ast.Bound, &self.env.store.bounds, e2.quant.bounds);
-            if (bs2.len == 1 and !bs2[0].is_tuple and bs2[0].set_node != invalid) {
-                const nms2 = self.env.str_ids(bs2[0].names);
-                if (nms2.len == 1 and nms2[0] != nms[0]) {
-                    return .{
-                        .arity = 2,
-                        .names = .{ nms[0], nms2[0] },
-                        .sets = .{
-                            .{ .node = b.set_node, .env = it.env },
-                            .{ .node = bs2[0].set_node, .env = b2.env },
-                        },
-                        .body = .{ .node = e2.quant.body, .env = b2.env },
-                    };
-                }
-            }
-        }
-        return .{
-            .arity = 1,
-            .names = .{ nms[0], invalid },
-            .sets = .{ .{ .node = b.set_node, .env = it.env }, .{ .node = invalid, .env = 0 } },
-            .body = .{ .node = e.quant.body, .env = it.env },
-        };
-    }
-    if (bs.len == 2) {
-        if (bs[0].is_tuple or bs[1].is_tuple or
-            bs[0].set_node == invalid or bs[1].set_node == invalid) return null;
-        const n0 = self.env.str_ids(bs[0].names);
-        const n1 = self.env.str_ids(bs[1].names);
-        if (n0.len != 1 or n1.len != 1 or n0[0] == n1[0]) return null;
+pub fn extract_forall_parts(self: *const Compiler, it: ClauseItem) ?QuantParts {
+    const ci = self.ir();
+    assert(it.expr < ci.tags.len);
+    const e1 = self.unwrap_pure_expr(it.expr);
+    if (ci.tags[e1] != .quant_all) return null;
+    const s1 = ci.a[e1];
+    const set1 = ci.b[e1];
+    const body1 = ci.c[e1];
+    const e2 = self.unwrap_pure_expr(body1);
+    if (ci.tags[e2] == .quant_all) {
         return .{
             .arity = 2,
-            .names = .{ n0[0], n1[0] },
-            .sets = .{
-                .{ .node = bs[0].set_node, .env = it.env },
-                .{ .node = bs[1].set_node, .env = it.env },
-            },
-            .body = .{ .node = e.quant.body, .env = it.env },
+            .syms = .{ s1, ci.a[e2] },
+            .sets = .{ set1, ci.b[e2] },
+            .body = ci.c[e2],
         };
     }
-    return null;
-}
-
-pub fn promote_small_enum_set(self: *Compiler, raw: ValueId, cap: u32) error{OutOfMemory}!?ValueId {
-    assert(raw != none);
-    assert(cap > 0);
-    const pool = &self.env.pool;
-    if (!pool.is_set(raw) or !pool.enumerable(raw)) return null;
-    const ub = bounded_set_upper(pool, raw, cap) orelse return null;
-    if (ub == 0) return null;
-    const en = pool.elems(raw) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => {
-            pool.err_msg.clearRetainingCapacity();
-            return null;
-        },
-    };
-    const cnt = pool.elem_count(en);
-    if (cnt == 0 or cnt > cap) return null;
-    return pool.promote(en) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => blk: {
-            pool.err_msg.clearRetainingCapacity();
-            break :blk null;
-        },
+    return .{
+        .arity = 1,
+        .syms = .{ s1, invalid },
+        .sets = .{ set1, invalid },
+        .body = body1,
     };
 }
 
 pub fn match_forall_parts_clause(
     self: *Compiler,
     cl: *CompiledInvClause,
-    body: ClauseItem,
+    body: ExprId,
     arity: u8,
-    in_names: [2]StrId,
-    in_dom1: ValueId,
-    in_dom2: ValueId,
+    syms: [2]SymId,
+    dom1: ValueId,
+    dom2: ValueId,
 ) error{OutOfMemory}!bool {
-    assert(cl.entry != invalid_pc);
-    assert(body.node != invalid);
-    assert(arity == 1 or arity == 2);
-    const tgt = (try self.find_indexed_target(body, arity, in_names)) orelse return false;
-    var names = in_names;
-    var dom1 = in_dom1;
-    var dom2 = in_dom2;
-    if (arity == 2 and tgt.is_pair) {
-        const d1 = (try self.promote_small_enum_set(dom1, 32)) orelse return false;
-        const d2 = (try self.promote_small_enum_set(dom2, 32)) orelse return false;
-        if (@as(u32, self.env.pool.get(d1).n) * @as(u32, self.env.pool.get(d2).n) < 25) {
-            return false;
-        }
-        const single = try self.compile_unit_expr_with_locals(body.node, body.env, names[0..2]);
-        if (single == invalid_pc) return false;
-        cl.kind = .forall_pair;
-        cl.single_entry = single;
-        cl.single_len = @as(u32, @intCast(self.code.items.len)) - single;
-        cl.target_var = tgt.var_idx;
-        cl.target_mask = tgt.target_mask;
-        cl.target_mask2 = tgt.target_mask2;
-        cl.other_read_mask = cl.read_cur_mask & ~(tgt.target_mask | tgt.target_mask2);
-        cl.dom1 = d1;
-        cl.dom2 = d2;
-        cl.value_only = false;
-        return true;
-    }
-    if (arity == 2 and tgt.swapped) {
-        const tn = names[0];
-        names[0] = names[1];
-        names[1] = tn;
-        const td = dom1;
-        dom1 = dom2;
-        dom2 = td;
-    }
-    if (arity == 1 and @popCount(tgt.target_mask) > 1) {
-        const ub = bounded_set_upper(&self.env.pool, dom1, 64) orelse 0;
-        if (ub < 5) return false;
-    }
-    const single = try self.compile_unit_expr_with_locals(body.node, body.env, names[0..arity]);
-    if (single == invalid_pc) return false;
-    cl.kind = if (arity == 1) .forall_fcn1 else .forall_fcn2;
-    cl.single_entry = single;
-    cl.single_len = @as(u32, @intCast(self.code.items.len)) - single;
+    assert(arity >= 1);
+    assert(arity <= 2);
+    assert(body < self.ir().tags.len);
+    const tgt = self.find_indexed_target(body, syms[0..arity]) orelse return false;
+    const se = try self.compile_unit_expr_with_locals(body, syms[0..arity]);
+    if (se == invalid_pc) return false;
+    cl.kind = if (arity == 2) (if (tgt.is_pair) .forall_pair else .forall_fcn2) else .forall_fcn1;
+    cl.single_entry = se;
+    cl.single_len = @as(u32, @intCast(self.code.items.len)) - se;
     cl.target_var = tgt.var_idx;
-    const tmask = if (arity == 1) tgt.target_mask else (@as(u64, 1) << @intCast(tgt.var_idx));
-    cl.target_mask = tmask;
-    cl.other_read_mask = cl.read_cur_mask & ~tmask;
+    cl.target_mask = tgt.target_mask;
     cl.dom1 = dom1;
     cl.dom2 = dom2;
-    cl.value_only = tgt.value_only and cl.other_read_mask == 0 and @popCount(tmask) == 1;
+    cl.value_only = tgt.value_only;
     return true;
+}
+
+pub fn eval_forall_doms(
+    self: *Compiler,
+    sets: [2]ExprId,
+    arity: u8,
+) error{OutOfMemory}!?[2]ValueId {
+    assert(arity >= 1);
+    assert(arity <= 2);
+    const dom1 = (try self.eval_promoted_const(sets[0])) orelse return null;
+    if (!self.pool.is_set(dom1) or !self.pool.enumerable(dom1)) return null;
+    var dom2: ValueId = none;
+    if (arity == 2) {
+        dom2 = (try self.eval_promoted_const(sets[1])) orelse return null;
+        if (!self.pool.is_set(dom2) or !self.pool.enumerable(dom2)) return null;
+    }
+    return .{ dom1, dom2 };
 }
 
 pub fn match_forall_fcn_clause(
@@ -560,54 +411,69 @@ pub fn match_forall_fcn_clause(
     it: ClauseItem,
 ) error{OutOfMemory}!bool {
     assert(cl.entry != invalid_pc);
-    assert(it.node != invalid);
-    const qp = (try self.extract_forall_parts(it)) orelse return false;
-    const dom1 = (try self.eval_promoted_const(qp.sets[0].node, qp.sets[0].env)) orelse
-        return false;
-    var dom2: ValueId = none;
-    if (qp.arity == 2) {
-        dom2 = (try self.eval_promoted_const(qp.sets[1].node, qp.sets[1].env)) orelse
-            return false;
-    }
-    return self.match_forall_parts_clause(cl, qp.body, qp.arity, qp.names, dom1, dom2);
+    const qp = self.extract_forall_parts(it) orelse return false;
+    const doms = (try eval_forall_doms(self, qp.sets, qp.arity)) orelse return false;
+    return self.match_forall_parts_clause(cl, qp.body, qp.arity, qp.syms, doms[0], doms[1]);
 }
 
-pub fn body_is_mono_wrt_vars(
-    self: *Compiler,
-    body: NodeId,
-    env_id: u32,
-    bound_name: StrId,
-    other_mask: u64,
-) error{OutOfMemory}!bool {
-    assert(body != invalid);
-    assert(env_id < self.env.cells.items.len);
-    assert(bound_name != invalid);
-    assert(self.env.frozen);
-    if (other_mask == 0) return true;
-    var items: [32]ClauseItem = undefined;
-    const n = (try self.collect_pred_conjuncts(body, env_id, &items)) orelse return false;
-    for (items[0..n]) |c| {
-        const mi = self.note_mask(
-            MaskAnalyzer.analyze_with_bound(self.env, c.node, c.env, bound_name),
-        );
-        if (!mi.closed or !mi.pure_total) return false;
-        if ((mi.read_cur & other_mask) == 0) continue;
-        const ce = self.env.node(c.node);
-        if (ce != .op or (ce.op.kind != .subseteq and ce.op.kind != .in_set)) return false;
-        const ca = self.env.node_ids(ce.op.args);
-        if (ca.len != 2) return false;
-        const lmi = self.note_mask(
-            MaskAnalyzer.analyze_with_bound(self.env, ca[0], c.env, bound_name),
-        );
-        if (!lmi.closed or (lmi.read_cur & other_mask) != 0) return false;
-        const rhs = try self.unwrap_pure_node(ca[1], c.env);
-        const re = self.env.node(rhs.node);
-        if (re != .ident) return false;
-        const wvi = (try self.resolve_var_id(re.ident.name, re.ident.module_alias, rhs.env)) orelse
-            return false;
-        if (wvi >= max_mask_vars) return false;
+pub fn body_is_mono_wrt_vars(self: *const Compiler, root: ExprId, var_mask: u64) bool {
+    const ci = self.ir();
+    assert(root < ci.tags.len);
+    if (var_mask == 0) return false;
+    var stk: [64]struct { expr: ExprId, neg: bool } = undefined;
+    var sp: usize = 1;
+    stk[0] = .{ .expr = root, .neg = false };
+    var saw_var = false;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 256) : (steps += 1) {
+        sp -= 1;
+        const cur = stk[sp];
+        const e = cur.expr;
+        switch (ci.tags[e]) {
+            .bool_lit, .int_lit, .str_lit, .const_val, .local_ref => {},
+            .state_var => {
+                const bit = @as(u64, 1) << @intCast(ci.a[e] & 63);
+                if ((var_mask & bit) != 0) {
+                    if (!cur.neg) return false;
+                    saw_var = true;
+                }
+            },
+            .op => {
+                const op = ci.op_of(e);
+                const args = ci.ids_slice(ci.b[e], ci.c[e]);
+                switch (op) {
+                    .and_, .or_ => {
+                        if (sp + args.len > stk.len) return false;
+                        for (args) |a| {
+                            stk[sp] = .{ .expr = a, .neg = cur.neg };
+                            sp += 1;
+                        }
+                    },
+                    .in_set, .subseteq => {
+                        if (args.len != 2 or cur.neg) return false;
+                        if ((self.analyze_mask(args[0], false).read_cur & var_mask) != 0)
+                            return false;
+                        if (sp >= stk.len) return false;
+                        stk[sp] = .{ .expr = args[1], .neg = true };
+                        sp += 1;
+                    },
+                    .eq => {
+                        if (self.analyze_mask(e, false).read_cur & var_mask != 0) return false;
+                    },
+                    else => {
+                        if (self.analyze_mask(e, false).read_cur & var_mask != 0) return false;
+                    },
+                }
+            },
+            .tuple_proj => {
+                if (self.analyze_mask(e, false).read_cur & var_mask != 0) return false;
+            },
+            else => {
+                if (self.analyze_mask(e, false).read_cur & var_mask != 0) return false;
+            },
+        }
     }
-    return true;
+    return sp == 0 and saw_var;
 }
 
 pub fn match_forall_set_grow_clause(
@@ -615,46 +481,26 @@ pub fn match_forall_set_grow_clause(
     cl: *CompiledInvClause,
     it: ClauseItem,
 ) error{OutOfMemory}!bool {
+    const ci = self.ir();
     assert(cl.entry != invalid_pc);
-    assert(it.node != invalid);
-    const qp = (try self.extract_forall_parts(it)) orelse return false;
-    if (qp.arity != 1) return false;
-    const sn = try self.unwrap_pure_node(qp.sets[0].node, qp.sets[0].env);
-    var vi: u32 = invalid;
-    var excl: ValueId = none;
-    switch (self.env.node(sn.node)) {
-        .ident => |id| {
-            vi = (try self.resolve_var_id(id.name, id.module_alias, sn.env)) orelse return false;
-        },
-        .op => |o| {
-            if (o.kind != .set_diff) return false;
-            const da = self.env.node_ids(o.args);
-            if (da.len != 2) return false;
-            const lhs = try self.unwrap_pure_node(da[0], sn.env);
-            const le = self.env.node(lhs.node);
-            if (le != .ident) return false;
-            vi = (try self.resolve_var_id(le.ident.name, le.ident.module_alias, lhs.env)) orelse
-                return false;
-            excl = (try self.eval_promoted_const(da[1], sn.env)) orelse return false;
-        },
-        else => return false,
-    }
+    const e = self.unwrap_pure_expr(it.expr);
+    if (ci.tags[e] != .quant_all) return false;
+    const sym = ci.a[e];
+    const set_expr = ci.b[e];
+    const body = ci.c[e];
+    const vi = self.as_cur_var_id(set_expr) orelse return false;
     if (vi >= max_mask_vars) return false;
-    const other = cl.read_cur_mask & ~(@as(u64, 1) << @intCast(vi));
-    if (!try self.body_is_mono_wrt_vars(qp.body.node, qp.body.env, qp.names[0], other)) {
-        return false;
-    }
-    const single = try self.compile_unit_expr_with_locals(
-        qp.body.node,
-        qp.body.env,
-        qp.names[0..1],
-    );
-    if (single == invalid_pc) return false;
+    const vbit = @as(u64, 1) << @intCast(vi);
+    const other_mask = cl.read_cur_mask & ~vbit;
+    if (other_mask == 0) return false;
+    if (!self.body_is_mono_wrt_vars(body, other_mask)) return false;
+    const se = try self.compile_unit_expr_with_locals(body, &.{sym});
+    if (se == invalid_pc) return false;
     cl.kind = .forall_set_grow;
-    cl.single_entry = single;
-    cl.single_len = @as(u32, @intCast(self.code.items.len)) - single;
+    cl.single_entry = se;
+    cl.single_len = @as(u32, @intCast(self.code.items.len)) - se;
     cl.target_var = @intCast(vi);
-    cl.other_read_mask = other;
-    cl.dom1 = excl;
+    cl.target_mask = vbit;
+    cl.other_read_mask = other_mask;
     return true;
 }

@@ -12,6 +12,9 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
+const core_desugar = @import("core_desugar.zig");
+const core_eval = @import("core_eval.zig");
+const core_ir_const = @import("core_ir_const.zig");
 const NodeId = ast.NodeId;
 const intern = @import("intern.zig");
 const StrId = intern.StrId;
@@ -32,8 +35,6 @@ const ir_types = @import("general_ir_types.zig");
 const free_slice_fields = ir_common.free_slice_fields;
 const ir_comp = @import("general_ir_comp.zig");
 const Compiler = ir_comp.Compiler;
-const ir_mask = @import("general_ir_mask.zig");
-const MaskAnalyzer = ir_mask.MaskAnalyzer;
 const ir_packed = @import("general_ir_packed.zig");
 const ir_vm = @import("general_ir_vm.zig");
 
@@ -138,9 +139,25 @@ pub const CompiledModel = struct {
     pub fn build(gpa: std.mem.Allocator, env: *ModelEnv) error{OutOfMemory}!CompiledModel {
         assert(env.frozen);
         assert(env.pool.consistent());
-        var c = Compiler.init(gpa, env);
+        var cm = core_desugar.desugar_model(gpa, env) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => try empty_model_for_env(gpa, env),
+        };
+        defer cm.deinit(gpa);
+        const iso_pool = core_ir_const.init_const_pool(gpa, env.strings) catch |err| {
+            return if (err == error.OutOfMemory)
+                error.OutOfMemory
+            else
+                try empty_model_for_env(gpa, env);
+        };
+        defer core_ir_const.destroy_const_pool(gpa, iso_pool);
+        var c = Compiler.init(gpa, &cm, iso_pool, env.strings);
         defer c.deinit();
-        return c.compile_model();
+        var out = try c.compile_model();
+        errdefer out.deinit(gpa);
+        try copy_compiled_values(gpa, &env.pool, iso_pool, &out);
+        attach_source_nodes(env, &out);
+        return out;
     }
 
     pub fn build_host_exprs(
@@ -151,9 +168,31 @@ pub const CompiledModel = struct {
     ) error{OutOfMemory}!CompiledModel {
         assert(env.frozen);
         assert(preds.len == allow_nxt.len);
-        var c = Compiler.init(gpa, env);
+        if (preds.len == 0) return .empty;
+        const extras = try gpa.alloc(core_desugar.ExtraExpr, preds.len);
+        defer gpa.free(extras);
+        for (preds, extras) |p, *dst| {
+            dst.* = .{ .node = p.node, .env = p.env, .kind = .invariant, .name = p.name };
+        }
+        var cm = core_desugar.desugar_exprs(gpa, env, extras) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => .empty,
+        };
+        defer cm.deinit(gpa);
+        const iso_pool = core_ir_const.init_const_pool(gpa, env.strings) catch |err| {
+            return if (err == error.OutOfMemory) error.OutOfMemory else .empty;
+        };
+        defer core_ir_const.destroy_const_pool(gpa, iso_pool);
+        var c = Compiler.init(gpa, &cm, iso_pool, env.strings);
         defer c.deinit();
-        return c.compile_host_exprs(preds, allow_nxt);
+        var out = try c.compile_host_exprs(allow_nxt);
+        errdefer out.deinit(gpa);
+        try copy_compiled_values(gpa, &env.pool, iso_pool, &out);
+        if (out.invariants.len == preds.len) {
+            const invs: []CompiledPred = @constCast(out.invariants);
+            for (invs, preds) |*cp, p| cp.source_node = p.node;
+        }
+        return out;
     }
 
     pub fn ensure_jit(
@@ -246,9 +285,46 @@ pub const LiveCompiled = struct {
         assert(env.frozen);
         assert(env.pool.consistent());
         if (specs.len == 0 or env.any_shadowed_ops != 0) return .empty;
-        var c = Compiler.init(gpa, env);
+        const extras = try gpa.alloc(core_desugar.ExtraExpr, specs.len);
+        defer gpa.free(extras);
+        const kinds = try gpa.alloc(LiveAtomKind, specs.len);
+        defer gpa.free(kinds);
+        const orig_idx = try gpa.alloc(usize, specs.len);
+        defer gpa.free(orig_idx);
+        var valid_n: usize = 0;
+        for (specs, 0..) |sp, i| {
+            if (sp.kind == .skip or sp.node == invalid or sp.env >= env.cells.items.len) continue;
+            extras[valid_n] = .{ .node = sp.node, .env = sp.env, .kind = .invariant };
+            kinds[valid_n] = sp.kind;
+            orig_idx[valid_n] = i;
+            valid_n += 1;
+        }
+        const plans = try gpa.alloc(LiveAtomPlan, specs.len);
+        errdefer gpa.free(plans);
+        @memset(plans, .{});
+        if (valid_n == 0) return .{ .model = .empty, .atoms = plans };
+        var cm = core_desugar.desugar_exprs(gpa, env, extras[0..valid_n]) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => .{ .model = .empty, .atoms = plans },
+            };
+        };
+        defer cm.deinit(gpa);
+        const iso_pool = core_ir_const.init_const_pool(gpa, env.strings) catch |err| {
+            return if (err == error.OutOfMemory)
+                error.OutOfMemory
+            else
+                .{ .model = .empty, .atoms = plans };
+        };
+        defer core_ir_const.destroy_const_pool(gpa, iso_pool);
+        var c = Compiler.init(gpa, &cm, iso_pool, env.strings);
         defer c.deinit();
-        return c.compile_live_atoms(specs);
+        var res = try c.compile_live_atoms(kinds[0..valid_n]);
+        errdefer res.model.deinit(gpa);
+        defer gpa.free(res.atoms);
+        try copy_compiled_values(gpa, &env.pool, iso_pool, &res.model);
+        for (res.atoms, 0..) |p, k| plans[orig_idx[k]] = p;
+        return .{ .model = res.model, .atoms = plans };
     }
 
     pub fn invalidate_packed(self: *LiveCompiled, gpa: std.mem.Allocator) void {
@@ -310,51 +386,150 @@ pub const LiveCompiled = struct {
 /// Compiles and evaluates a level-0 constant AST node (e.g., a heavy constant `set_filter` or
 /// `set_map` definition during `Init`) in the bytecode VM without touching `env`'s active
 /// evaluator stacks or resetting scratch. Returns `null` to fall back to `ModelEnv`.
+fn copy_one_val(
+    gpa: std.mem.Allocator,
+    dst: *ValuePool,
+    src: *const ValuePool,
+    map: *std.AutoHashMapUnmanaged(ValueId, ValueId),
+    v: ValueId,
+) error{OutOfMemory}!ValueId {
+    if (v == none) return none;
+    if (map.get(v)) |cached| return cached;
+    const saved_err = dst.err_msg.items.len;
+    const copied = core_ir_const.copy_value_into(gpa, dst, src, v) catch |err| {
+        dst.restore_err_len(saved_err);
+        return if (err == error.OutOfMemory) error.OutOfMemory else none;
+    };
+    const prom = dst.promote(copied) catch |err| {
+        dst.restore_err_len(saved_err);
+        return if (err == error.OutOfMemory) error.OutOfMemory else none;
+    };
+    try map.put(gpa, v, prom);
+    return prom;
+}
+
+fn copy_compiled_values(
+    gpa: std.mem.Allocator,
+    dst: *ValuePool,
+    src: *const ValuePool,
+    m: *CompiledModel,
+) error{OutOfMemory}!void {
+    assert(dst.consistent());
+    assert(src.consistent());
+    var map: std.AutoHashMapUnmanaged(ValueId, ValueId) = .empty;
+    defer map.deinit(gpa);
+    const consts: []ValueId = @constCast(m.consts);
+    for (consts) |*cv| cv.* = try copy_one_val(gpa, dst, src, &map, cv.*);
+    const rsets: []ValueId = @constCast(m.range_sets);
+    for (rsets) |*rv| rv.* = try copy_one_val(gpa, dst, src, &map, rv.*);
+    for (&m.var_subset_univ) |*uv| uv.* = try copy_one_val(gpa, dst, src, &map, uv.*);
+    const clauses: []CompiledInvClause = @constCast(m.inv_clauses);
+    for (clauses) |*cl| {
+        cl.dom1 = try copy_one_val(gpa, dst, src, &map, cl.dom1);
+        cl.dom2 = try copy_one_val(gpa, dst, src, &map, cl.dom2);
+        cl.range_set = try copy_one_val(gpa, dst, src, &map, cl.range_set);
+    }
+    const acts: []CompiledAction = @constCast(m.actions);
+    for (acts) |*a| {
+        a.index_key = try copy_one_val(gpa, dst, src, &map, a.index_key);
+        a.index_key2 = try copy_one_val(gpa, dst, src, &map, a.index_key2);
+        a.index_val = try copy_one_val(gpa, dst, src, &map, a.index_val);
+        a.index_head_val = try copy_one_val(gpa, dst, src, &map, a.index_head_val);
+    }
+    const pfs: []PowersetFilter = @constCast(m.ps_filters);
+    for (pfs) |*pf| {
+        for (pf.univ_elems[0..pf.univ_len]) |*ue| {
+            ue.* = try copy_one_val(gpa, dst, src, &map, ue.*);
+        }
+    }
+}
+
+fn empty_model_for_env(
+    gpa: std.mem.Allocator,
+    env: *const ModelEnv,
+) error{OutOfMemory}!CompiledModel {
+    const invs = try gpa.alloc(CompiledPred, env.invariants.items.len);
+    errdefer gpa.free(invs);
+    @memset(invs, .{});
+    const cons = try gpa.alloc(CompiledPred, env.constraints.items.len);
+    errdefer gpa.free(cons);
+    @memset(cons, .{});
+    const acons = try gpa.alloc(CompiledPred, env.action_constraints.items.len);
+    errdefer gpa.free(acons);
+    @memset(acons, .{});
+    const imps = try gpa.alloc(CompiledPred, env.implied_actions.items.len);
+    errdefer gpa.free(imps);
+    @memset(imps, .{});
+    const acts = try gpa.alloc(CompiledAction, env.actions.items.len);
+    errdefer gpa.free(acts);
+    for (acts, 0..) |*a, i| a.* = .{ .action_id = @intCast(i) };
+    var out: CompiledModel = .{
+        .invariants = invs,
+        .constraints = cons,
+        .action_constraints = acons,
+        .implied_actions = imps,
+        .actions = acts,
+        .view = if (env.view != null) .{} else null,
+        .parallel_safe = false,
+    };
+    attach_source_nodes(env, &out);
+    return out;
+}
+
+fn attach_source_nodes(env: *const ModelEnv, m: *CompiledModel) void {
+    const invs: []CompiledPred = @constCast(m.invariants);
+    for (invs, env.invariants.items) |*cp, p| cp.source_node = p.node;
+    const cons: []CompiledPred = @constCast(m.constraints);
+    for (cons, env.constraints.items) |*cp, p| cp.source_node = p.node;
+    const acons: []CompiledPred = @constCast(m.action_constraints);
+    for (acons, env.action_constraints.items) |*cp, p| cp.source_node = p.node;
+    const imps: []CompiledPred = @constCast(m.implied_actions);
+    for (imps, env.implied_actions.items) |*cp, p| cp.source_node = p.node;
+    if (m.view) |*v| {
+        if (env.view) |ev| v.source_node = ev.node;
+    }
+}
+
 pub fn eval_const_node(env: *ModelEnv, node: NodeId, env_id: u32) error{OutOfMemory}!?ValueId {
     assert(env.frozen);
     assert(node != invalid);
     assert(env_id < env.cells.items.len);
     if (env.any_shadowed_ops != 0) return null;
-    const saved_frames = env.frames.items.len;
-    const saved_vstack = env.vstack.items.len;
-    const mark = env.mark_scratch();
-    errdefer env.restore_scratch_env(mark);
-    const mi = MaskAnalyzer.analyze(env, node, env_id, false);
-    if (mi.oom) return error.OutOfMemory;
-    if (!mi.parallel_safe or !mi.closed or mi.read_cur != 0 or mi.read_nxt != 0) {
-        env.restore_scratch_env(mark);
-        return null;
-    }
-    var c = Compiler.init(env.gpa, env);
-    defer c.deinit();
-    c.allow_const_fold = false;
-    c.preserve_env_scratch = true;
-    const entry = try c.compile_unit_expr(node, env_id, false, false);
-    if (entry == invalid_pc) {
-        env.restore_scratch_env(mark);
-        return null;
-    }
-    try c.compile_pending_rec_defs();
-    env.restore_scratch_env(mark);
-    for (c.rec_defs.items) |rd| {
-        if (rd.entry == invalid_pc) return null;
-    }
-    const cm: CompiledModel = .{
-        .code = c.code.items,
-        .spans = c.spans.items,
-        .consts = c.consts.items,
-        .def_keys = c.def_keys.items,
-        .field_names = c.field_names.items,
-        .rec_defs = c.rec_defs.items,
+    const extras = [_]core_desugar.ExtraExpr{.{ .node = node, .env = env_id, .kind = .invariant }};
+    var cm = core_desugar.desugar_exprs(env.gpa, env, &extras) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
     };
-    var vm: VmExec = .{};
-    defer vm.deinit(env.gpa);
-    const res = try vm.eval_val(&cm, entry, env, &.{}, null);
-    assert(env.frames.items.len == saved_frames);
-    assert(env.vstack.items.len == saved_vstack);
-    if (res == .ok) return res.ok;
-    env.pool.err_msg.clearRetainingCapacity();
-    return null;
+    defer cm.deinit(env.gpa);
+    if (cm.groups.len != 1) return null;
+    const g = cm.groups[0];
+    if (g.impure or !g.closed or g.read_cur != 0 or g.read_nxt != 0) return null;
+    const iso_pool = core_ir_const.init_const_pool(env.gpa, env.strings) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    };
+    defer core_ir_const.destroy_const_pool(env.gpa, iso_pool);
+    var std_ctx: @import("stdlib.zig").Ctx = .{ .gpa = env.gpa, .pool = iso_pool };
+    const raw = (core_eval.eval_const_bounded(
+        env.gpa,
+        &cm,
+        iso_pool,
+        &std_ctx,
+        g.root,
+        ir_common.const_fold_budget,
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.MayErrorSoundnessViolation => null,
+    }) orelse return null;
+    const saved_err = env.pool.err_msg.items.len;
+    const copied = core_ir_const.copy_value_into(env.gpa, &env.pool, iso_pool, raw) catch |err| {
+        env.pool.restore_err_len(saved_err);
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    };
+    const prom = env.pool.promote(copied) catch |err| {
+        env.pool.restore_err_len(saved_err);
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    };
+    return prom;
 }
 
 // ==================================================================== stack-allocated VM
