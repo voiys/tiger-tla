@@ -112,7 +112,11 @@ fn translate_with_map_impl(
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const prefix = try unique_prefix(a, source[0..span.replace_from], source[span.replace_to..]);
+    const prefix = try emit.unique_prefix(
+        a,
+        source[0..span.replace_from],
+        source[span.replace_to..],
+    );
     var algorithm = try parser.parse(a, try lx.tokenize(a, comment.content));
     try expand.expand(&algorithm);
     const graph = try trans.lower(&algorithm);
@@ -151,17 +155,6 @@ fn gen_start_line(src: []const u8, span: Markers) u32 {
     assert(src.len <= lx.source_max);
     const base_line: u32 = @intCast(1 + std.mem.count(u8, src[0..span.replace_from], "\n"));
     return if (span.insert) base_line + 2 else base_line;
-}
-
-fn unique_prefix(a: Allocator, pre: []const u8, post: []const u8) TranslateError![]const u8 {
-    assert(pre.len > 0);
-    assert(pre.len + post.len <= lx.source_max);
-    for (0..lx.source_max) |i| {
-        const candidate = try std.fmt.allocPrint(a, "pcalInternal{d}_", .{i});
-        if (std.mem.indexOf(u8, pre, candidate) == null and
-            std.mem.indexOf(u8, post, candidate) == null) return candidate;
-    }
-    return error.TranslationLimit;
 }
 
 fn marker(line: []const u8, keyword: []const u8) bool {

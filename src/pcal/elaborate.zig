@@ -721,7 +721,8 @@ pub fn elaborate_source(
     var algorithm = try parser.parse(a, try lx.tokenize(a, comment.content));
     try expand.expand(&algorithm);
     const graph = try trans.lower(&algorithm);
-    const m = try model.create(&graph, "pcalInternal0_");
+    const prefix = try emit.unique_prefix(a, source, "");
+    const m = try model.create(&graph, prefix);
     const Strings = @TypeOf(strings.*);
     const Store = @TypeOf(store.*);
     const mod_name_id = try strings.intern(gpa, module_name);

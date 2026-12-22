@@ -611,6 +611,27 @@ test "pcal elaborate matches parse(translate) BFS state counts and verdicts" {
             .cfg = "INIT Init\nNEXT Next\n",
             .ext = &.{ "Naturals", "Sequences" },
         },
+        .{
+            .name = "Collide",
+            .src = "---- MODULE Collide ----\n" ++
+                "(* --algorithm Collide {\n" ++
+                "  variable pcalInternal0_x = 0;\n" ++
+                "  { L: pcalInternal0_x := 1; }\n" ++
+                "} *)\n====\n",
+            .cfg = "INIT Init\nNEXT Next\n",
+            .ext = &.{},
+        },
+        .{
+            .name = "Capture",
+            .src = "---- MODULE Capture ----\nEXTENDS Naturals\n" ++
+                "(* --algorithm Capture {\n" ++
+                "  variable x = 0;\n" ++
+                "  define { pcalInternal0_1 == 99 Ok == x \\in {0, 100, 101} }\n" ++
+                "  { L: with (v \\in {1, 2}) { x := v + pcalInternal0_1; } }\n" ++
+                "} *)\n====\n",
+            .cfg = "INIT Init\nNEXT Next\nINVARIANT Ok\n",
+            .ext = &.{"Naturals"},
+        },
     };
     for (cases) |c| {
         var p1: intern.StringPool = undefined;

@@ -62,6 +62,17 @@ pub fn comment_base_pos(source: []const u8, comment: lx.Comment) BasePos {
     return .{ .line = line, .col = @intCast(offset - line_start + 1) };
 }
 
+pub fn unique_prefix(a: lx.Allocator, pre: []const u8, post: []const u8) lx.Error![]const u8 {
+    assert(pre.len > 0);
+    assert(pre.len + post.len <= lx.source_max);
+    for (0..lx.source_max) |i| {
+        const candidate = try std.fmt.allocPrint(a, "pcalInternal{d}_", .{i});
+        if (std.mem.indexOf(u8, pre, candidate) == null and
+            std.mem.indexOf(u8, post, candidate) == null) return candidate;
+    }
+    return error.TranslationLimit;
+}
+
 pub const Text = struct {
     a: lx.Allocator,
     bytes: std.ArrayList(u8) = .empty,
