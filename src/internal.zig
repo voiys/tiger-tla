@@ -606,3 +606,5 @@ pub const dap_step = @import("dap_step.zig");
 pub const dap_types = @import("dap_types.zig");
 pub const dap_util = @import("dap_util.zig");
 pub const dap_vars = @import("dap_vars.zig");
+pub const conformance_tlaps_tests = @import("conformance_tlaps_tests.zig");
+pub const bitpack_bijection_tests = @import("bitpack_bijection_tests.zig");

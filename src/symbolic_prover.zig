@@ -65,6 +65,7 @@ pub const Prover = struct {
             .{ .sym_int_consts = self.sym_const_ids.items, .include_assumes = true },
             &self.rt,
         );
+        const hints = if (self.env.var_type_hints) |*h| h else null;
         self.var_schemas = try infer_var_schemas(
             self.gpa,
             &self.rt.model,
@@ -74,6 +75,7 @@ pub const Prover = struct {
             &self.enums,
             &self.schemas,
             self.sym_const_ids.items,
+            hints,
         );
     }
 

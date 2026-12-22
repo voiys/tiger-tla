@@ -10,6 +10,7 @@ const core_eval = @import("core_eval.zig");
 const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
+const typecheck = @import("typecheck.zig");
 const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
@@ -58,6 +59,7 @@ pub fn fallback_infer_schema(
     pool: *value.ValuePool,
     std_ctx: *stdlib.Ctx,
     strings: *const intern.StringPool,
+    type_hints: ?*const typecheck.TypedHints,
 ) BtorError!ModelSchema {
     const n = model.var_count;
     assert(n > 0);
@@ -72,6 +74,7 @@ pub fn fallback_infer_schema(
     };
     const hints = try arena.alloc(FallbackHint, n);
     @memset(hints, .{});
+    if (type_hints) |th| seed_fallback_hints(model.var_names, th, hints);
     for (model.defs) |d| {
         if (d.params.len == 0 and std.mem.eql(u8, strings.get(d.name), "TypeOK")) {
             try scan_domain_hints(fc, hints, d.body);
@@ -85,6 +88,23 @@ pub fn fallback_infer_schema(
         }
     }
     return finalize_fallback_hints(fc, hints);
+}
+
+fn seed_fallback_hints(
+    var_names: []const StrId,
+    th: *const typecheck.TypedHints,
+    hints: []FallbackHint,
+) void {
+    assert(var_names.len == hints.len);
+    assert(hints.len > 0);
+    for (var_names, hints) |vname, *h| {
+        const tid = th.var_type_of(vname) orelse continue;
+        switch (th.node_at(tid)) {
+            .bool_t => h.seen_bool = true,
+            .int => h.saw_arith = true,
+            else => {},
+        }
+    }
 }
 
 fn eval_const_soft(fc: FallbackCtx, id: ExprId) BtorError!?ValueId {
@@ -407,6 +427,11 @@ fn finalize_fallback_hints(fc: FallbackCtx, hints: []const FallbackHint) BtorErr
     for (hints, 0..) |h, i| {
         const vname = fc.model.var_names[i];
         if (h.exact) |vm| {
+            const bool_conflict = h.seen_bool and
+                (vm.kind != .scalar or vm.scalar.kind != .boolean);
+            const int_conflict = h.saw_arith and
+                (vm.kind != .scalar or vm.scalar.kind != .integer);
+            if (bool_conflict or int_conflict) return error.Unsupported;
             vars[i] = vm;
             note_var_mag(vm, &max_mag);
             continue;

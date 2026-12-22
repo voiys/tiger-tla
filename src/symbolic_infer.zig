@@ -7,6 +7,7 @@ const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
 const schema_mod = @import("symbolic_schema.zig");
 const stdlib = @import("stdlib.zig");
+const typecheck = @import("typecheck.zig");
 const value = @import("value.zig");
 
 const lookup_bind_entry = @import("symbolic_types.zig").lookup_bind_entry;
@@ -57,6 +58,7 @@ pub const SchemaInfer = struct {
     schemas: *SchemaPool,
     var_schemas: []u32,
     sym_int_consts: []const StrId = &.{},
+    type_hints: ?*const typecheck.TypedHints = null,
     binds: std.ArrayList(InferBind) = .empty,
     changed: bool = false,
     in_invariant: bool = false,
@@ -123,6 +125,7 @@ pub const SchemaInfer = struct {
         assert(self.var_schemas.len == self.model.var_count);
         assert(!self.enums.frozen);
         try self.scan_constants();
+        try self.seed_type_hints();
         try self.scan_group_list(self.groups.assumes);
         var round: u32 = 0;
         while (round < max_schema_rounds) : (round += 1) {
@@ -142,6 +145,49 @@ pub const SchemaInfer = struct {
         if (self.changed or self.hint_conflict or !self.all_inferred()) return error.Unsupported;
         try self.verify_all_closure();
         self.enums.freeze();
+    }
+
+    fn seed_type_hints(self: *SchemaInfer) SymError!void {
+        assert(self.var_schemas.len == self.model.var_count);
+        assert(!self.enums.frozen);
+        const hints = self.type_hints orelse return;
+        for (self.model.var_names, 0..) |vname, vi| {
+            const tid = hints.var_type_of(vname) orelse continue;
+            switch (hints.node_at(tid)) {
+                .bool_t => {
+                    const sid = try self.schemas.add_prim(self.gpa, .bool_t);
+                    try self.record_var_schema(@intCast(vi), sid, true);
+                },
+                .record => |rec| {
+                    if (rec.row_tail != typecheck.none_type) continue;
+                    const fields = hints.ts.get_fields(rec.fields);
+                    if (fields.len == 0 or fields.len > schema_mod.max_fcn_dom) continue;
+                    var sfields: [schema_mod.max_fcn_dom]schema_mod.SchemaField = undefined;
+                    var all_closed = true;
+                    for (fields, 0..) |f, fi| {
+                        const pk: ?schema_mod.SchemaKind = switch (hints.node_at(f.ty)) {
+                            .bool_t => .bool_t,
+                            .int => .int,
+                            .str => .enum_t,
+                            else => null,
+                        };
+                        if (pk) |k| {
+                            sfields[fi] = .{
+                                .name = f.name,
+                                .schema = try self.schemas.add_prim(self.gpa, k),
+                            };
+                        } else {
+                            all_closed = false;
+                            break;
+                        }
+                    }
+                    if (!all_closed) continue;
+                    const sid = try self.schemas.add_record(self.gpa, sfields[0..fields.len]);
+                    try self.record_var_schema(@intCast(vi), sid, true);
+                },
+                else => {},
+            }
+        }
     }
 
     fn all_inferred(self: *const SchemaInfer) bool {
@@ -535,6 +581,7 @@ pub fn infer_var_schemas(
     enums: *EnumTable,
     schemas: *SchemaPool,
     sym_int_consts: []const StrId,
+    type_hints: ?*const typecheck.TypedHints,
 ) SymError![]u32 {
     assert(pool.consistent());
     const var_schemas = try gpa.alloc(u32, model.var_count);
@@ -554,6 +601,7 @@ pub fn infer_var_schemas(
         .schemas = schemas,
         .var_schemas = var_schemas,
         .sym_int_consts = sym_int_consts,
+        .type_hints = type_hints,
     };
     defer inf.deinit();
     try inf.run();

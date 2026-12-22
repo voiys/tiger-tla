@@ -11,6 +11,7 @@ const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const module_loader = @import("module_loader.zig");
 const pipe_base = @import("pipeline_base.zig");
+const typecheck = @import("typecheck.zig");
 const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -97,9 +98,12 @@ fn load_file(
     var loaded: module_loader.Loaded = undefined;
     var diag: module_loader.LoadDiagnostic = .{};
     defer diag.deinit(gpa);
+    var local_sources: std.ArrayList(module_loader.SourceSlice) = .empty;
+    defer module_loader.free_sources(gpa, &local_sources);
+    const active_sources = sources_opt orelse &local_sources;
     module_loader.load_diag_opts(gpa, io, &m.strings, &m.store, spec_path, &loaded, &diag, .{
         .library_dirs = opts.library_dirs,
-        .record_sources = sources_opt,
+        .record_sources = active_sources,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const mod_label = diag.module_name orelse spec_path;
@@ -124,8 +128,43 @@ fn load_file(
     };
     defer loaded.deinit(gpa);
     m.root = loaded.root;
+    try attach_var_type_hints(gpa, m, loaded.modules.items, active_sources.items);
     assert(m.root < m.store.modules.items.len);
     return null;
+}
+
+/// Computes optional Snowcat variable type hints from loaded module sources.
+/// Leaves `m.var_type_hints` as `null` when untyped or typecheck reports errors.
+pub fn attach_var_type_hints(
+    gpa: Allocator,
+    m: *Model,
+    mod_ids: []const ast.ModuleId,
+    sources: []const module_loader.SourceSlice,
+) OomError!void {
+    assert(m.root < m.store.modules.items.len);
+    assert(m.var_type_hints == null);
+    if (mod_ids.len == 0 or sources.len == 0) return;
+    const mod_srcs = try gpa.alloc([]const u8, mod_ids.len);
+    defer gpa.free(mod_srcs);
+    for (mod_ids, 0..) |mid, i| {
+        const mname = m.strings.get(m.store.modules.items[mid].name);
+        var found: []const u8 = "";
+        for (sources) |s| {
+            if (std.mem.eql(u8, s.name, mname)) {
+                found = s.bytes;
+                break;
+            }
+        }
+        mod_srcs[i] = found;
+    }
+    m.var_type_hints = try typecheck.infer_var_types(
+        gpa,
+        &m.strings,
+        &m.store,
+        mod_ids,
+        mod_srcs,
+        m.root,
+    );
 }
 
 fn cfg_read_failure(gpa: Allocator, path: []const u8, err: anyerror) OomError!types.CheckResult {
@@ -234,6 +273,8 @@ pub fn init_env(
     res catch |err| {
         return try setup_failure(gpa, err, text.items);
     };
+    m.env.var_type_hints = m.var_type_hints;
+    m.var_type_hints = null;
     m.env_ready = true;
     assert(m.env.frozen);
     return null;

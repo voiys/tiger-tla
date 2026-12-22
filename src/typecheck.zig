@@ -111,6 +111,80 @@ pub const Diagnostic = struct {
     message: []u8,
 };
 
+pub const GpuDomKindHint = enum(u8) {
+    boolean,
+    integer,
+    record,
+    function,
+    sequence,
+    set_t,
+    other,
+};
+
+/// Retained Snowcat variable type hints attached to `ModelEnv` when a spec has
+/// `@type:` / `@typeAlias:` annotations and zero typechecker errors.
+pub const TypedHints = struct {
+    ts: TypeStore = .{},
+    var_names: []StrId = &.{},
+    var_type_ids: []TypeId = &.{},
+
+    pub fn deinit(self: *TypedHints, gpa: Allocator) void {
+        assert(self.var_names.len == self.var_type_ids.len);
+        assert(self.var_type_ids.len <= 1 << 16);
+        if (self.var_names.len > 0) gpa.free(self.var_names);
+        if (self.var_type_ids.len > 0) gpa.free(self.var_type_ids);
+        self.ts.deinit(gpa);
+        self.* = .{};
+    }
+
+    pub fn var_type_of(self: *const TypedHints, name: StrId) ?TypeId {
+        assert(self.var_names.len == self.var_type_ids.len);
+        assert(name != intern.invalid_id);
+        for (self.var_names, self.var_type_ids) |vn, tid| {
+            if (vn == name) return self.ts.find_const(tid);
+        }
+        return null;
+    }
+
+    pub fn node_at(self: *const TypedHints, tid: TypeId) TypeNode {
+        assert(tid < self.ts.nodes.items.len);
+        const root = self.ts.find_const(tid);
+        assert(root < self.ts.nodes.items.len);
+        return self.ts.nodes.items[root];
+    }
+
+    /// Returns the field slice only for non-empty closed records (`row_tail == none_type`).
+    pub fn closed_record_fields(self: *const TypedHints, name: StrId) ?[]const TypeField {
+        assert(self.var_names.len == self.var_type_ids.len);
+        assert(name != intern.invalid_id);
+        const tid = self.var_type_of(name) orelse return null;
+        return switch (self.node_at(tid)) {
+            .record => |rec| if (rec.row_tail == none_type) blk: {
+                const fs = self.ts.get_fields(rec.fields);
+                break :blk if (fs.len > 0) fs else null;
+            } else null,
+            else => null,
+        };
+    }
+
+    /// Coarse domain-kind hint ready for `gpu_lower_program.zig` without inventing bounds.
+    pub fn gpu_dom_kind_hint(self: *const TypedHints, name: StrId) ?GpuDomKindHint {
+        assert(self.var_names.len == self.var_type_ids.len);
+        assert(name != intern.invalid_id);
+        const tid = self.var_type_of(name) orelse return null;
+        return switch (self.node_at(tid)) {
+            .bool_t => .boolean,
+            .int => .integer,
+            .record => .record,
+            .fun => .function,
+            .seq => .sequence,
+            .set => .set_t,
+            .any, .meta_var, .type_var => null,
+            else => .other,
+        };
+    }
+};
+
 pub const NamedType = struct {
     name: []u8,
     type_str: []u8,
@@ -304,6 +378,140 @@ fn load_module_source(
     }
     assert(owned.items.len <= 1 << 16);
     return bundled.get(mod_name) orelse "";
+}
+
+fn has_annotation_marker(mod_srcs: []const []const u8) bool {
+    assert(mod_srcs.len <= 1 << 16);
+    var found = false;
+    for (mod_srcs) |src| {
+        if (std.mem.indexOf(u8, src, "@type:") != null or
+            std.mem.indexOf(u8, src, "@typeAlias:") != null)
+        {
+            found = true;
+            break;
+        }
+    }
+    assert(!found or mod_srcs.len > 0);
+    return found;
+}
+
+fn free_mod_annots(gpa: Allocator, mod_annots: *std.ArrayList(std.ArrayList(RawAnnotation))) void {
+    assert(mod_annots.items.len <= 1 << 16);
+    for (mod_annots.items) |*list| {
+        for (list.items) |*a| a.deinit(gpa);
+        list.deinit(gpa);
+    }
+    mod_annots.deinit(gpa);
+    mod_annots.* = .empty;
+}
+
+/// Infers Snowcat variable type hints for a parsed module graph.
+/// Returns `null` immediately when zero `@type:` / `@typeAlias:` annotations exist
+/// or when typechecking produces any error diagnostic.
+pub fn infer_var_types(
+    gpa: Allocator,
+    strings: *intern.StringPool,
+    store: *const AstStore,
+    mod_ids: []const ModuleId,
+    mod_srcs: []const []const u8,
+    root_id: ModuleId,
+) !?TypedHints {
+    assert(mod_ids.len == mod_srcs.len);
+    assert(root_id < store.modules.items.len);
+    if (!has_annotation_marker(mod_srcs)) return null;
+
+    var ts: TypeStore = .{};
+    errdefer ts.deinit(gpa);
+    var diags: std.ArrayList(Diagnostic) = .empty;
+    defer {
+        for (diags.items) |d| gpa.free(d.message);
+        diags.deinit(gpa);
+    }
+    var aliases: std.StringHashMapUnmanaged(AliasEntry) = .empty;
+    defer aliases.deinit(gpa);
+    var mod_annots: std.ArrayList(std.ArrayList(RawAnnotation)) = .empty;
+    defer free_mod_annots(gpa, &mod_annots);
+
+    var annot_total: usize = 0;
+    for (mod_ids, mod_srcs) |mid, src| {
+        const list = try extract_annotations(gpa, src);
+        annot_total += list.items.len;
+        try collect_aliases(gpa, list.items, mid == root_id, &aliases, &diags);
+        try mod_annots.append(gpa, list);
+    }
+    if (annot_total == 0) {
+        ts.deinit(gpa);
+        return null;
+    }
+    try resolve_all_aliases(gpa, strings, &ts, &aliases, &diags);
+
+    var root_annot_slice: []const RawAnnotation = &.{};
+    for (mod_ids, 0..) |mid, k| {
+        if (mid == root_id) root_annot_slice = mod_annots.items[k].items;
+    }
+    var checker: Checker = .{
+        .gpa = gpa,
+        .strings = strings,
+        .store = store,
+        .ts = &ts,
+        .aliases = &aliases,
+        .annots = root_annot_slice,
+        .diags = &diags,
+    };
+    defer checker.deinit();
+    for (mod_ids, 0..) |mid, k| {
+        if (mid == root_id) continue;
+        checker.annots = mod_annots.items[k].items;
+        try checker.declare_module(mid);
+    }
+    checker.annots = root_annot_slice;
+    try checker.declare_module(root_id);
+    _ = try checker.check_module_defs(root_id);
+    for (diags.items) |d| {
+        if (d.severity == .err) {
+            ts.deinit(gpa);
+            return null;
+        }
+    }
+    return try build_typed_hints(gpa, store, &ts, &checker.globals, root_id);
+}
+
+fn build_typed_hints(
+    gpa: Allocator,
+    store: *const AstStore,
+    ts: *TypeStore,
+    globals: *const std.AutoHashMapUnmanaged(StrId, ScopeBinding),
+    root_id: ModuleId,
+) !?TypedHints {
+    const mod = store.modules.items[root_id];
+    assert(root_id < store.modules.items.len);
+    const vars = AstStore.get_slice(StrId, &store.str_ids, mod.variables);
+    if (vars.len == 0) {
+        ts.deinit(gpa);
+        return null;
+    }
+    const var_names = try gpa.alloc(StrId, vars.len);
+    errdefer gpa.free(var_names);
+    const var_type_ids = try gpa.alloc(TypeId, vars.len);
+    errdefer gpa.free(var_type_ids);
+    var count: usize = 0;
+    for (vars) |vid| {
+        if (globals.get(vid)) |b| {
+            var_names[count] = vid;
+            var_type_ids[count] = ts.find_const(b.ty);
+            count += 1;
+        }
+    }
+    if (count == 0) {
+        gpa.free(var_names);
+        gpa.free(var_type_ids);
+        ts.deinit(gpa);
+        return null;
+    }
+    const final_names = try gpa.realloc(var_names, count);
+    const final_ids = try gpa.realloc(var_type_ids, count);
+    assert(final_names.len == final_ids.len);
+    return .{ .ts = ts.*, .var_names = final_names, .var_type_ids = final_ids };
 }
 
 fn run_typecheck(

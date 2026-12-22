@@ -104,6 +104,7 @@ pub const Driver = struct {
         assert(self.env.frozen);
         try init_core_runtime(self.gpa, self.env, .{ .include_assumes = true }, &self.rt);
         const pool = self.rt.pool.?;
+        const hints = if (self.env.var_type_hints) |*h| h else null;
         self.var_schemas = try infer_var_schemas(
             self.gpa,
             &self.rt.model,
@@ -113,6 +114,7 @@ pub const Driver = struct {
             &self.enums,
             &self.schemas,
             &.{},
+            hints,
         );
         self.bmc = try Lowerer.init(
             self.gpa,
