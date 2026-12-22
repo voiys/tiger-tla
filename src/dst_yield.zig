@@ -63,6 +63,13 @@ pub const Tag = enum(u8) {
     pool_before_chunk_fetch,
     pool_before_final_flush,
     pool_before_commit_slot,
+    // ChaseLevDeque (proofs/tla/WorkerPoolChaseLev.tla)
+    cl_push_before_bottom,
+    cl_grow_before_publish,
+    cl_pop_after_fence,
+    cl_pop_before_cas,
+    cl_steal_after_top,
+    cl_steal_before_cas,
     // PortfolioCoord (proofs/tla/PortfolioCoord.tla)
     coord_bug_before_cas,
     coord_bug_before_stop,

@@ -563,6 +563,29 @@ pub fn can_parallel_level(self: *const Checker, frontier_len: u32) bool {
     return self.parallel_work_ready(frontier_len);
 }
 
+pub fn can_relaxed_level(self: *const Checker, frontier_len: u32) bool {
+    assert(self.metadata_valid());
+    assert(self.opts.workers >= 1);
+    if (comptime !build_options.enable_threads) return false;
+    if (!self.can_parallel_base() or self.opts.workers <= 1) return false;
+    if (!self.can_delta_fp()) return false;
+    if (!self.packed_active or self.record or self.env.view != null) return false;
+    if (self.has_symmetry() or self.packed_sym.active) return false;
+    if (self.env.live_props.items.len > 0 or self.hooks != null) return false;
+    if (self.por_plan.active() or self.disk_frontier_active()) return false;
+    if (self.fp_spill_limit > 0 or self.opts.exact_keys) return false;
+    if (self.opts.continue_on_error or self.env.loaded_trace_len > 0) return false;
+    if (self.opts.dfid_depth > 0 or self.opts.max_states > 0) return false;
+    if (self.opts.cancel_flag != null) return false;
+    if (self.max_distinct_cap > 0 or self.frontier == null or self.dense_active) return false;
+    const front = &self.frontier.?;
+    if (self.head != front.first or front.next_packed.items.len != 0) return false;
+    if (self.narrow_streak < gb_common.relaxed_narrow_streak_min) return false;
+    if (frontier_len >= gb_common.relaxed_narrow_per_worker * self.opts.workers) return false;
+    return self.count() >= gb_common.relaxed_min_states or
+        self.vm.interp_steps >= gb_common.relaxed_min_vm_steps;
+}
+
 pub inline fn read_packed_row(
     self: *const Checker,
     sid: u32,

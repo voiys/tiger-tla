@@ -161,6 +161,14 @@ pub const parallel_packed_large_level: u32 = 8_192;
 
 pub const parallel_commit_min_staged: usize = 4096;
 
+pub const relaxed_narrow_streak_min: u32 = 4;
+
+pub const relaxed_narrow_per_worker: u32 = 32;
+
+pub const relaxed_min_states: u32 = 1024;
+
+pub const relaxed_min_vm_steps: u64 = 50_000;
+
 pub const PendingSucc = struct {
     ordinal: u32,
     ai: i32,

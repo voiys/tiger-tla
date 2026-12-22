@@ -166,6 +166,21 @@ fn leaf_worker_main(run: *SharedRun, tid: u6) void {
     }
 }
 
+fn spawn_leaf_workers(run: *SharedRun, n_workers: usize) !void {
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |t| t.join();
+    while (spawned < n_workers) : (spawned += 1) {
+        threads[spawned] = try std.Thread.spawn(
+            .{},
+            leaf_worker_main,
+            .{ run, @as(u6, @intCast(spawned)) },
+        );
+    }
+    for (threads[0..spawned]) |t| t.join();
+    spawned = 0;
+}
+
 fn exec_shared_case(
     seed: u64,
     n_workers: usize,
@@ -199,11 +214,7 @@ fn exec_shared_case(
         .abort_per_w = abort_per_w,
         .scratch_mode = scratch_mode,
     };
-    var threads: [8]std.Thread = undefined;
-    for (0..n_workers) |i| {
-        threads[i] = try std.Thread.spawn(.{}, leaf_worker_main, .{ &run, @as(u6, @intCast(i)) });
-    }
-    for (0..n_workers) |i| threads[i].join();
+    try spawn_leaf_workers(&run, n_workers);
     try testing.expectEqual(@as(u8, 0), run.err_flag.load(.acquire));
     if (scratch_mode) try fix.leaves.promote_new_shard_leaves(testing.allocator, &fix.master);
     const expected_mask: u64 = (@as(u64, 1) << @intCast(n_workers)) - 1;
@@ -292,27 +303,30 @@ fn run_cap_guard_case(seed: u64) !void {
     const wcount: u32 = 4;
     const sh = try ShardedLeafPool.create(testing.allocator);
     defer sh.deinit(testing.allocator);
-    sh.index = try pr_shard.ShardedLeafIndex.alloc_buckets(1024, testing.allocator);
+    sh.index = try pr_shard.ShardedLeafIndex.alloc_buckets(2048, testing.allocator);
     const guard: u32 = wcount * (pr_shard.atomic_batch_sz + 1);
-    const init_sz: u32 = sh.index.max_load() - guard - 1;
+    const init_sz: u32 = sh.index.max_load() - guard - 256;
     sh.index.size = init_sz;
     sh.index.atomic_size.store(init_sz, .monotonic);
     dst_yield.record_u32(&sh.index.atomic_size.raw, init_sz);
     var inserted: std.atomic.Value(u32) = .init(0);
     var saw_full: std.atomic.Value(bool) = .init(false);
     var threads: [4]std.Thread = undefined;
-    for (0..wcount) |i| {
-        threads[i] = try std.Thread.spawn(.{}, cap_worker, .{CapWorkerCtx{
-            .tid = @intCast(i),
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |t| t.join();
+    while (spawned < wcount) : (spawned += 1) {
+        threads[spawned] = try std.Thread.spawn(.{}, cap_worker, .{CapWorkerCtx{
+            .tid = @intCast(spawned),
             .wcount = wcount,
             .sh = sh,
-            .base_key = @as(u64, i) * 1000 + 1,
+            .base_key = @as(u64, spawned) * 1000 + 1,
             .n_keys = 400,
             .inserted = &inserted,
             .saw_full = &saw_full,
         }});
     }
-    for (0..wcount) |i| threads[i].join();
+    for (threads[0..spawned]) |t| t.join();
+    spawned = 0;
     try testing.expect(saw_full.load(.acquire));
     const total = init_sz + inserted.load(.acquire);
     try testing.expectEqual(total, sh.index.atomic_size.load(.acquire));
@@ -366,4 +380,118 @@ test "dst: ShardedLeafPool enforces pool-wide RSS ceiling across shards" {
     );
     try testing.expectEqual(limit - 1, sh.total_rss_bytes.load(.monotonic));
     sh.total_rss_bytes.store(0, .monotonic);
+}
+
+const chase_lev = @import("chase_lev_deque.zig");
+
+const ClStressCtx = struct {
+    dq: *chase_lev.ChaseLevDeque,
+    seen: []std.atomic.Value(u32),
+    n_items: u32,
+    start_gate: std.atomic.Value(bool) = .init(false),
+    done_push: std.atomic.Value(bool) = .init(false),
+    bad_item: std.atomic.Value(bool) = .init(false),
+    oom: std.atomic.Value(bool) = .init(false),
+};
+
+fn cl_record_item(ctx: *ClStressCtx, item: chase_lev.Item) void {
+    const want_depth = item.sid ^ 0x5A5A_1234;
+    if (item.sid >= ctx.n_items or item.depth != want_depth) {
+        ctx.bad_item.store(true, .release);
+        return;
+    }
+    _ = ctx.seen[item.sid].fetchAdd(1, .acq_rel);
+}
+
+fn cl_thief_main(ctx: *ClStressCtx, tid: u32) void {
+    dst_yield.init_thread(tid);
+    while (!ctx.start_gate.load(.acquire)) {
+        if (ctx.done_push.load(.acquire)) return;
+        std.Thread.yield() catch std.atomic.spinLoopHint();
+    }
+    var empty_streak: u32 = 0;
+    while (true) {
+        switch (ctx.dq.steal()) {
+            .item => |it| {
+                empty_streak = 0;
+                cl_record_item(ctx, it);
+            },
+            .abort => empty_streak = 0,
+            .empty => {
+                if (ctx.done_push.load(.acquire)) {
+                    empty_streak += 1;
+                    if (empty_streak >= 16) return;
+                }
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            },
+        }
+    }
+}
+
+fn run_chase_lev_case(seed: u64, n_items: u32, single_race: bool) !void {
+    dst_yield.init_run_opts(seed, 40, 25, 0);
+    var dq = try chase_lev.ChaseLevDeque.init(testing.allocator, 64);
+    defer dq.deinit();
+    const seen = try testing.allocator.alloc(std.atomic.Value(u32), n_items);
+    defer testing.allocator.free(seen);
+    @memset(std.mem.sliceAsBytes(seen), 0);
+    var ctx: ClStressCtx = .{ .dq = &dq, .seen = seen, .n_items = n_items };
+    var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        ctx.done_push.store(true, .release);
+        ctx.start_gate.store(true, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
+    while (spawned < 4) : (spawned += 1) {
+        threads[spawned] = try std.Thread.spawn(
+            .{},
+            cl_thief_main,
+            .{ &ctx, @as(u32, @intCast(spawned + 1)) },
+        );
+    }
+    dst_yield.init_thread(0);
+    const pre_push: u32 = @min(n_items, 72);
+    var i: u32 = 0;
+    while (i < pre_push) : (i += 1) {
+        dq.push(.{ .sid = i, .depth = i ^ 0x5A5A_1234 }) catch {
+            ctx.oom.store(true, .release);
+            break;
+        };
+    }
+    const grew = dq.buf.raw.prev != null;
+    ctx.start_gate.store(true, .release);
+    while (i < n_items and !ctx.oom.load(.acquire)) : (i += 1) {
+        dq.push(.{ .sid = i, .depth = i ^ 0x5A5A_1234 }) catch {
+            ctx.oom.store(true, .release);
+            break;
+        };
+        const do_pop = single_race or (i % 3 == 0);
+        if (do_pop) {
+            if (dq.pop()) |it| cl_record_item(&ctx, it);
+        }
+    }
+    while (dq.pop()) |it| cl_record_item(&ctx, it);
+    ctx.done_push.store(true, .release);
+    for (threads[0..spawned]) |t| t.join();
+    spawned = 0;
+    try testing.expect(!ctx.oom.load(.acquire));
+    try testing.expect(grew and dq.buf.raw.prev != null);
+    try testing.expect(!ctx.bad_item.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), dq.approx_len());
+    for (seen) |*slot| try testing.expectEqual(@as(u32, 1), slot.load(.acquire));
+    try testing.expect(dst_yield.stats().yields > 0);
+}
+
+test "dst: ChaseLevDeque item packing and multi-seed grow/steal exact-once" {
+    const hi = chase_lev.Item{ .sid = std.math.maxInt(u32), .depth = 0x1234_5678 };
+    const rt = chase_lev.Item.from_u64(hi.to_u64());
+    try testing.expectEqual(hi.sid, rt.sid);
+    try testing.expectEqual(hi.depth, rt.depth);
+    if (comptime is_free or !dst_yield.enabled) return;
+    defer dst_yield.reset();
+    for (seeds) |seed| {
+        try run_chase_lev_case(seed, 512, false);
+        try run_chase_lev_case(seed ^ 0x9E37_79B9, 256, true);
+    }
 }

@@ -99,6 +99,10 @@ pub fn compile_model(self: *Compiler) error{OutOfMemory}!CompiledModel {
         const mi = self.note_mask(MaskAnalyzer.analyze(env, ip.node, ip.env, true));
         if (!mi.parallel_safe) parallel_safe = false;
     }
+    for (env.implied_inits.items) |ip| {
+        const mi = self.note_mask(MaskAnalyzer.analyze(env, ip.node, ip.env, false));
+        if (!mi.parallel_safe) parallel_safe = false;
+    }
     try self.compile_pending_rec_defs();
     return self.finish_model(invs, cons, acons, imps, view_c, acts, parallel_safe);
 }

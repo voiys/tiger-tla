@@ -117,6 +117,7 @@ fn split_mods(
 
 const bfs_mods = [_][]const u8{
     "dst_yield",
+    "chase_lev_deque",
     "spin_barrier",
     "worker_pool",
     "general_ir",
@@ -196,7 +197,6 @@ const bfs_mods = [_][]const u8{
     "general_bfs",
     "general_bfs_checker",
     "general_bfs_ck_checks",
-    "general_bfs_ck_ckpt_load",
     "general_bfs_ck_expand",
     "general_bfs_ck_init",
     "general_bfs_ck_packed_batch",
@@ -284,7 +284,9 @@ const bfs_mods = [_][]const u8{
     "cache_types",
     "cache_tests_a",
     "cache_tests_b",
-} ++ split_mods("general_bfs_compact_", "init par par_commit rec tbl");
+} ++ split_mods("general_bfs_compact_", "init par par_commit rec tbl") ++
+    split_mods("general_bfs_ck_", "ckpt_load ckpt_save par_init relaxed relaxed_store") ++
+    split_mods("general_bfs_tests_", "relaxed");
 
 const gpu_mods = [_][]const u8{
     "bitpack_ir",

@@ -14,6 +14,7 @@ const invalid = intern.invalid_id;
 const no_parent = fpset_mod.no_parent;
 
 const gb_checker = @import("general_bfs_checker.zig");
+const gb_ck_par_init = @import("general_bfs_ck_par_init.zig");
 const gb_common = @import("general_bfs_common.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");
@@ -484,6 +485,9 @@ pub fn initial(self: *Checker) BfsError!?Failure {
     const n = self.n;
     assert(self.rows.items.len % @max(n, 1) == 0);
     const total = if (n == 0) 0 else self.rows.items.len / n;
+    if (gb_ck_par_init.can_parallel_init(self, total)) {
+        return gb_ck_par_init.parallel_initial(self, total);
+    }
     var k: usize = 0;
     while (k < total) : (k += 1) {
         const r = self.rows.items[k * n .. (k + 1) * n];

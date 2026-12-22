@@ -49,15 +49,15 @@ comptime {
     assert(@alignOf(LeafIdxBucket) == 64);
 }
 
-const ld_acq = pr_arena.ld_acq;
-const st_rel = pr_arena.st_rel;
-inline fn ld_mono(T: type, v: *const std.atomic.Value(T)) T {
+pub const ld_acq = pr_arena.ld_acq;
+pub const st_rel = pr_arena.st_rel;
+pub inline fn ld_mono(T: type, v: *const std.atomic.Value(T)) T {
     return if (comptime can_atomic64) v.load(.monotonic) else v.raw;
 }
-inline fn st_mono(T: type, v: *std.atomic.Value(T), val: T) void {
+pub inline fn st_mono(T: type, v: *std.atomic.Value(T), val: T) void {
     if (comptime can_atomic64) v.store(val, .monotonic) else v.raw = val;
 }
-inline fn cas_claim(v: *std.atomic.Value(u64)) bool {
+pub inline fn cas_claim(v: *std.atomic.Value(u64)) bool {
     if (comptime !can_atomic64) {
         if (v.raw != slot_empty) return false;
         v.raw = slot_claiming;
