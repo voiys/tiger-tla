@@ -95,13 +95,17 @@ run = "zig build perf-gate -- --tier arena --allow-fetch"
 description = "Run Ring 3 pinned external wild-spec holdout gate"
 run = "zig build perf-gate -- --tier wild --allow-fetch"
 
+[tasks.perf-wild-jail]
+description = "Run Ring 3 wild-spec gate under 512 MB RSS ceiling"
+run = "zig build perf-gate -- --tier wild --allow-fetch --max-rss-mb 512"
+
 [tasks.perf-gpu]
 description = "Run Metal GPU anti-regression gate (macOS Apple Silicon)"
 run = "zig build perf-gate -- --tier gpu"
 
 [tasks.perf-scale]
-description = "Run multicore scaling invariance check (1/4/8 workers)"
-run = "zig build perf-gate -- --tier scale"
+description = "Run multicore scaling invariance check (1/2/4/8 workers, enforced)"
+run = "zig build perf-gate -- --tier scale --enforce-scale"
 
 [tasks.publish-skill-dry]
 description = "Preview TanStack Source profile skill changes (skills/tiger-tla)"

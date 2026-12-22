@@ -33,7 +33,22 @@ jobs:
             --tier canary \
             --holdout-only \
             --structural-only \
+            --max-rss-mb 512 \
             --wasm zig-out/bin/tiger-tla-core.wasm
+          zig build perf-gate -- \
+            --tier canary \
+            --allow-fetch \
+            --structural-only \
+            --max-rss-mb 512
+          zig build perf-gate -- \
+            --tier wild \
+            --allow-fetch \
+            --structural-only \
+            --max-rss-mb 512
+          zig build perf-gate -- \
+            --tier scale \
+            --workers-list 1,2,4 \
+            --enforce-scale
 
       - name: Run DST online oracle benchmark (3 trials) and enforce throughput floor
         id: bench

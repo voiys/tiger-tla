@@ -13,6 +13,8 @@ const Ctx = proc.Ctx;
 const WorkloadClass = scale_report.WorkloadClass;
 const WorkerPoint = scale_report.WorkerPoint;
 const CaseReport = scale_report.CaseReport;
+const RawPoint = scale_report.RawPoint;
+const BaseAnchor = scale_report.BaseAnchor;
 
 const default_workers = [_]u32{ 1, 2, 4, 8, 16, 32 };
 const jail_rlimit_kb_str = "512000";
@@ -20,6 +22,7 @@ const bytes_per_mb: f64 = 1024.0 * 1024.0;
 
 pub const Options = struct {
     bin: []const u8,
+    base_bin: ?[]const u8 = null,
     holdout: []const u8,
     examples_dir: ?[]const u8 = null,
     cache_dir: ?[]const u8 = null,
@@ -120,17 +123,12 @@ pub fn resolveWorkers(a: Allocator, override: ?[]const u32, host_cpus: usize) ![
     return list.items;
 }
 
-fn rssCapKb(rss_1w_kb: u64, workers: u32) f64 {
-    std.debug.assert(workers >= 1);
-    const extra: f64 = @floatFromInt(workers - 1);
-    return scale_report.rss_cap_factor * @as(f64, @floatFromInt(rss_1w_kb)) +
-        scale_report.rss_per_extra_worker_kb * extra;
+fn isBadStatus(status: []const u8) bool {
+    return scale_report.isBadStatus(status);
 }
 
-fn isBadStatus(status: []const u8) bool {
-    return std.mem.eql(u8, status, "timeout") or
-        std.mem.eql(u8, status, "crash") or
-        std.mem.eql(u8, status, "runtime_error");
+fn isEarlyStopStatus(status: []const u8) bool {
+    return scale_report.isEarlyStopStatus(status);
 }
 
 fn rlimitAsMode() []const u8 {
@@ -204,23 +202,6 @@ fn resolveWorkloads(ctx: *const Ctx, o: Options) !struct {
     };
 }
 
-const RawPoint = struct {
-    status: []const u8,
-    distinct: ?i64,
-    generated: ?i64,
-    depth: ?i64,
-    init_distinct: ?i64,
-    subtier: []const u8,
-    wall_ms: f64,
-    cpu_ms: f64,
-    user_ms: f64,
-    sys_ms: f64,
-    peak_rss_kb: u64,
-    rss_mb: f64,
-    timed_out: bool,
-    pmu: ?proc.Pmu,
-};
-
 fn runOne(
     ctx: *const Ctx,
     bin: []const u8,
@@ -274,46 +255,7 @@ fn runOne(
 }
 
 /// Evaluate a worker point against the 1-worker anchor.
-pub fn evalPoint(base: RawPoint, cur: RawPoint, workers: u32) WorkerPoint {
-    std.debug.assert(workers >= 1);
-    const speedup = if (cur.wall_ms > 0.0 and base.wall_ms > 0.0)
-        base.wall_ms / cur.wall_ms
-    else
-        0.0;
-    const eff = speedup / @as(f64, @floatFromInt(workers));
-    const cpu_ratio: ?f64 = if (workers == 1)
-        1.0
-    else if (base.user_ms > 0.0)
-        cur.user_ms / base.user_ms
-    else
-        null;
-    const cap_kb = rssCapKb(base.peak_rss_kb, workers);
-    const rss_ok = workers == 1 or @as(f64, @floatFromInt(cur.peak_rss_kb)) <= cap_kb;
-    const cpu_ok = workers == 1 or cpu_ratio == null or
-        cpu_ratio.? <= scale_report.cpu_inflation_max;
-    return .{
-        .workers = workers,
-        .status = cur.status,
-        .distinct = cur.distinct,
-        .generated = cur.generated,
-        .depth = cur.depth,
-        .init_distinct = cur.init_distinct,
-        .subtier = cur.subtier,
-        .wall_ms = cur.wall_ms,
-        .cpu_ms = cur.cpu_ms,
-        .user_ms = cur.user_ms,
-        .sys_ms = cur.sys_ms,
-        .peak_rss_kb = cur.peak_rss_kb,
-        .rss_mb = cur.rss_mb,
-        .speedup_vs_1w = speedup,
-        .efficiency = eff,
-        .cpu_inflation_ratio = cpu_ratio,
-        .rss_cap_kb = cap_kb,
-        .rss_within_cap = rss_ok,
-        .cpu_within_cap = cpu_ok,
-        .pmu = cur.pmu,
-    };
-}
+pub const evalPoint = scale_report.evalPoint;
 
 fn formatPmuTag(a: Allocator, maybe_pmu: ?proc.Pmu) ![]const u8 {
     const p = maybe_pmu orelse return "";
@@ -324,14 +266,17 @@ fn formatPmuTag(a: Allocator, maybe_pmu: ?proc.Pmu) ![]const u8 {
     return buf.items;
 }
 
+fn recordUnique(a: Allocator, list: *std.ArrayList(i64), val: i64) !void {
+    if (std.mem.indexOfScalar(i64, list.items, val) == null) try list.append(a, val);
+}
+
 fn checkParityPoint(
     a: Allocator,
     name: []const u8,
     w: u32,
     anchor: RawPoint,
     raw: RawPoint,
-    seen_distinct: *std.ArrayList(i64),
-    seen_generated: *std.ArrayList(i64),
+    seen: *ParitySeen,
     hard_fails: *Fails,
 ) !bool {
     var ok = true;
@@ -345,26 +290,29 @@ fn checkParityPoint(
         });
     }
     if (raw.distinct) |d| {
-        if (std.mem.indexOfScalar(i64, seen_distinct.items, d) == null) {
-            try seen_distinct.append(a, d);
-        }
+        try recordUnique(a, &seen.distinct, d);
     } else {
         ok = false;
         try addFail(a, hard_fails, "{s} w={d}: missing distinct count", .{ name, w });
     }
     if (raw.generated) |g| {
-        if (std.mem.indexOfScalar(i64, seen_generated.items, g) == null) {
-            try seen_generated.append(a, g);
-        }
+        try recordUnique(a, &seen.generated, g);
     } else {
         ok = false;
         try addFail(a, hard_fails, "{s} w={d}: missing generated count", .{ name, w });
+    }
+    if (raw.depth) |dp| {
+        try recordUnique(a, &seen.depth, dp);
+    } else {
+        ok = false;
+        try addFail(a, hard_fails, "{s} w={d}: missing depth", .{ name, w });
     }
     return ok;
 }
 
 fn checkScaleCaps(
     a: Allocator,
+    class: WorkloadClass,
     name: []const u8,
     pt: WorkerPoint,
     enforce: bool,
@@ -372,6 +320,11 @@ fn checkScaleCaps(
     advisory_fails: *Fails,
 ) !void {
     const sink = if (enforce) hard_fails else advisory_fails;
+    if (!pt.eff_within_floor) {
+        try addFail(a, sink, "{s} w={d}: efficiency={d:.2} < floor {d:.2} (class={s})", .{
+            name, pt.workers, pt.efficiency, pt.min_efficiency, class.text(),
+        });
+    }
     if (!pt.cpu_within_cap) {
         try addFail(a, sink, "{s} w={d}: cpu_inflation={d:.2}x > {d:.2}x", .{
             name, pt.workers, pt.cpu_inflation_ratio.?, scale_report.cpu_inflation_max,
@@ -404,11 +357,20 @@ fn printPointLine(ctx: *const Ctx, pt: WorkerPoint) !void {
 fn checkParitySummary(
     a: Allocator,
     name: []const u8,
+    anchor_status: []const u8,
     seen_distinct: []const i64,
     seen_generated: []const i64,
+    seen_depth: []const i64,
     hard_fails: *Fails,
 ) !bool {
     var ok = true;
+    if (seen_depth.len != 1) {
+        ok = false;
+        try addFail(a, hard_fails, "{s}: depth varied across workers: {s}", .{
+            name, try setRepr(a, seen_depth),
+        });
+    }
+    if (isEarlyStopStatus(anchor_status)) return ok;
     if (seen_distinct.len != 1) {
         ok = false;
         try addFail(a, hard_fails, "{s}: distinct varied across workers: {s}", .{
@@ -423,6 +385,8 @@ fn checkParitySummary(
     }
     return ok;
 }
+
+const checkBaseAnchor = scale_report.checkBaseAnchor;
 
 fn checkJailPoint(
     a: Allocator,
@@ -441,6 +405,40 @@ fn checkJailPoint(
     return !isBadStatus(raw.status);
 }
 
+fn formatBaseTag(a: Allocator, ba: BaseAnchor) ![]const u8 {
+    const bw = ba.wall_ms orelse return "";
+    const ratio_s = if (ba.ratio) |r|
+        try std.fmt.allocPrint(a, "{d:.2}x", .{r})
+    else
+        "n/a";
+    return std.fmt.allocPrint(a, "  base_1w={d:.1}ms ({s}) base_rss={d:.1}MB", .{
+        bw, ratio_s, ba.rss_mb orelse 0.0,
+    });
+}
+
+const ParitySeen = struct {
+    distinct: std.ArrayList(i64) = .empty,
+    generated: std.ArrayList(i64) = .empty,
+    depth: std.ArrayList(i64) = .empty,
+};
+
+fn printCaseSummary(
+    ctx: *const Ctx,
+    cost_workers: ?u32,
+    parity_ok: bool,
+    jail_ok: bool,
+    ba: BaseAnchor,
+) !void {
+    const a = ctx.a;
+    const cost_s = if (cost_workers) |cw| try std.fmt.allocPrint(a, "{d}w", .{cw}) else "none";
+    try proc.out(ctx, "    COST(vs 1w)={s}  parity={s}  jail_500MB={s}{s}\n", .{
+        cost_s,
+        if (parity_ok) "ok" else "FAIL",
+        if (jail_ok) "ok" else "FAIL",
+        try formatBaseTag(a, ba),
+    });
+}
+
 fn runCase(
     ctx: *const Ctx,
     o: Options,
@@ -453,58 +451,52 @@ fn runCase(
 ) !CaseReport {
     const a = ctx.a;
     var points: std.ArrayList(WorkerPoint) = .empty;
-    var seen_distinct: std.ArrayList(i64) = .empty;
-    var seen_generated: std.ArrayList(i64) = .empty;
+    var seen: ParitySeen = .{};
     var base: ?RawPoint = null;
+    var ba: BaseAnchor = .{};
     var parity_ok = true;
     var jail_ok = true;
     var cost_workers: ?u32 = null;
 
     try proc.out(ctx, "  [{s}] {s} (source={s})\n", .{ c.class.text(), c.name, c.source });
     for (workers) |w| {
-        const is_jail = (w == 1);
-        const raw = try runOne(ctx, o.bin, c, w, o.timeout_s, is_jail, pmu_ok);
-        if (is_jail) {
+        const raw = try runOne(ctx, o.bin, c, w, o.timeout_s, w == 1, pmu_ok);
+        if (w == 1) {
             base = raw;
             if (!try checkJailPoint(a, c.name, raw, hard_fails, max_jail_rss_kb)) jail_ok = false;
+            if (o.base_bin) |bb| {
+                const b_raw = try runOne(ctx, bb, c, 1, o.timeout_s, true, false);
+                ba = try checkBaseAnchor(a, c.name, b_raw, raw, hard_fails);
+            }
         }
-        const anchor = base.?;
-        if (!try checkParityPoint(
-            a,
-            c.name,
-            w,
-            anchor,
-            raw,
-            &seen_distinct,
-            &seen_generated,
-            hard_fails,
-        )) parity_ok = false;
-        const pt = evalPoint(anchor, raw, w);
-        if (w > 1 and cost_workers == null and pt.wall_ms < anchor.wall_ms) cost_workers = w;
-        try checkScaleCaps(a, c.name, pt, o.enforce_scale, hard_fails, advisory_fails);
+        const ok = try checkParityPoint(a, c.name, w, base.?, raw, &seen, hard_fails);
+        parity_ok = parity_ok and ok;
+        const pt = evalPoint(c.class, base.?, raw, w);
+        if (w > 1 and cost_workers == null and pt.wall_ms < base.?.wall_ms) cost_workers = w;
+        try checkScaleCaps(a, c.class, c.name, pt, o.enforce_scale, hard_fails, advisory_fails);
         try points.append(a, pt);
         try printPointLine(ctx, pt);
     }
     const sum_ok = try checkParitySummary(
         a,
         c.name,
-        seen_distinct.items,
-        seen_generated.items,
+        base.?.status,
+        seen.distinct.items,
+        seen.generated.items,
+        seen.depth.items,
         hard_fails,
     );
     parity_ok = parity_ok and sum_ok;
-    const cost_s = if (cost_workers) |cw| try std.fmt.allocPrint(a, "{d}w", .{cw}) else "none";
-    try proc.out(
-        ctx,
-        "    COST(vs 1w)={s}  parity={s}  jail_500MB={s}\n",
-        .{ cost_s, if (parity_ok) "ok" else "FAIL", if (jail_ok) "ok" else "FAIL" },
-    );
+    try printCaseSummary(ctx, cost_workers, parity_ok, jail_ok, ba);
     return .{
         .class = c.class,
         .name = c.name,
         .spec = c.spec,
         .cfg = c.cfg,
         .source = c.source,
+        .base_1w_wall_ms = ba.wall_ms,
+        .base_1w_rss_mb = ba.rss_mb,
+        .cand_vs_base_1w = ba.ratio,
         .mcsherry_cost_workers = cost_workers,
         .parity_ok = parity_ok,
         .jail_ok = jail_ok,
@@ -657,16 +649,79 @@ test "evalPoint computes efficiency, CPU inflation, and RSS cap accurately" {
     good.wall_ms = 500.0;
     good.user_ms = 1080.0; // 1.20x <= 1.35x
     good.peak_rss_kb = 130_000; // <= 125_000 + 6_144 = 131_144
-    const pg = evalPoint(base, good, 2);
+    const pg = evalPoint(.wide_bfs, base, good, 2);
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), pg.speedup_vs_1w, 0.001);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), pg.efficiency, 0.001);
-    try std.testing.expect(pg.cpu_within_cap and pg.rss_within_cap);
+    try std.testing.expect(pg.eff_within_floor and pg.cpu_within_cap and pg.rss_within_cap);
 
     var bad = base;
-    bad.wall_ms = 600.0;
+    bad.wall_ms = 700.0; // speedup 1.43x, eff 0.71 < 0.75 (wide_bfs 2w)
     bad.user_ms = 1350.0; // 1.50x > 1.35x
     bad.peak_rss_kb = 140_000; // > 131_144
-    const pb = evalPoint(base, bad, 2);
+    const pb = evalPoint(.wide_bfs, base, bad, 2);
+    try std.testing.expect(!pb.eff_within_floor);
     try std.testing.expect(!pb.cpu_within_cap);
     try std.testing.expect(!pb.rss_within_cap);
+}
+
+test "early-stop depth parity, base anchor rejection, and efficiency floor enforcement" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fails: Fails = .empty;
+    var adv: Fails = .empty;
+    const r1 = try checkParitySummary(
+        a,
+        "inv",
+        "invariant",
+        &.{ 10, 12 },
+        &.{ 20, 22 },
+        &.{117},
+        &fails,
+    );
+    const r2 = try checkParitySummary(
+        a,
+        "inv",
+        "invariant",
+        &.{ 10, 12 },
+        &.{ 20, 22 },
+        &.{ 117, 118 },
+        &fails,
+    );
+    const r3 = try checkParitySummary(a, "ok", "ok", &.{ 10, 11 }, &.{20}, &.{10}, &fails);
+    try std.testing.expect(r1 and !r2 and !r3);
+    try std.testing.expectEqual(@as(usize, 2), fails.items.len);
+
+    const b1: RawPoint = .{
+        .status = "ok",
+        .distinct = 100,
+        .generated = 200,
+        .depth = 10,
+        .init_distinct = 1,
+        .subtier = "jit_pure",
+        .wall_ms = 100.0,
+        .cpu_ms = 100.0,
+        .user_ms = 90.0,
+        .sys_ms = 10.0,
+        .peak_rss_kb = 50_000,
+        .rss_mb = 50.0,
+        .timed_out = false,
+        .pmu = null,
+    };
+    var c1 = b1;
+    c1.wall_ms = 125.0;
+    c1.rss_mb = 70.0;
+    fails.clearRetainingCapacity();
+    _ = try checkBaseAnchor(a, "t", b1, c1, &fails);
+    try std.testing.expectEqual(@as(usize, 2), fails.items.len);
+
+    var slow = b1;
+    slow.wall_ms = 90.0;
+    const pt = evalPoint(.wide_bfs, b1, slow, 2);
+    fails.clearRetainingCapacity();
+    try checkScaleCaps(a, .wide_bfs, "t", pt, false, &fails, &adv);
+    try std.testing.expectEqual(@as(usize, 0), fails.items.len);
+    try std.testing.expectEqual(@as(usize, 1), adv.items.len);
+    try checkScaleCaps(a, .wide_bfs, "t", pt, true, &fails, &adv);
+    try std.testing.expectEqual(@as(usize, 1), fails.items.len);
 }

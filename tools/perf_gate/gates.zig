@@ -278,38 +278,51 @@ fn checkParity(ev: *const Env, st: *State, c: models.Case, cand: Res) !bool {
     return verdict.ok;
 }
 
-const Timing = struct { ratio: f64, b_ms: f64, c_ms: f64 };
+const Timing = struct { ratio: f64, b_ms: f64, c_ms: f64, b_cpu: f64, c_cpu: f64 };
 
 fn timingRatio(ev: *const Env, c: models.Case, base: Res, cand: *Res) !?Timing {
-    var b_ms = base.cpu_ms;
-    var c_ms = cand.cpu_ms;
+    const use_wall = ev.o.workers > 1;
+    var b_ms = if (use_wall) base.wall_ms else base.cpu_ms;
+    var c_ms = if (use_wall) cand.wall_ms else cand.cpu_ms;
+    var b_cpu = base.cpu_ms;
+    var c_cpu = cand.cpu_ms;
     if (@max(b_ms, c_ms) < timing_floor_ms or b_ms <= 0.0) return null;
     var ratio = c_ms / b_ms;
     const confirm = ev.o.confirm_rounds;
     if (ratio > 1.12 and ev.rounds < confirm) {
         if (ev.base_bin) |bb| {
             const duel = try interleaved(ev, bb, c, confirm);
-            b_ms = duel.base.cpu_ms;
-            c_ms = duel.cand.cpu_ms;
+            b_ms = if (use_wall) duel.base.wall_ms else duel.base.cpu_ms;
+            c_ms = if (use_wall) duel.cand.wall_ms else duel.cand.cpu_ms;
+            b_cpu = duel.base.cpu_ms;
+            c_cpu = duel.cand.cpu_ms;
             ratio = if (b_ms > 0) c_ms / b_ms else 1.0;
-            cand.confirmed_cpu_ms = c_ms;
-            cand.confirmed_base_cpu_ms = b_ms;
+            cand.confirmed_cpu_ms = duel.cand.cpu_ms;
+            cand.confirmed_base_cpu_ms = duel.base.cpu_ms;
         }
     }
-    return .{ .ratio = ratio, .b_ms = b_ms, .c_ms = c_ms };
+    return .{ .ratio = ratio, .b_ms = b_ms, .c_ms = c_ms, .b_cpu = b_cpu, .c_cpu = c_cpu };
 }
 
 fn checkTiming(ev: *const Env, st: *State, c: models.Case, base: Res, cand: *Res) !void {
     const name = c.name;
+    const metric = if (ev.o.workers > 1) "wall_ms" else "cpu_ms";
     if (try timingRatio(ev, c, base, cand)) |t| {
         try st.ratios.append(ev.ctx.a, t.ratio);
-        const args = .{ name, t.ratio, t.b_ms, t.c_ms };
+        const args = .{ name, metric, t.ratio, t.b_ms, t.c_ms };
         if (t.ratio > 1.20) {
-            try st.f.fail("{s}: cpu_ms regressed {d:.2}x ({d:.1}ms -> {d:.1}ms)", args);
+            try st.f.fail("{s}: {s} regressed {d:.2}x ({d:.1}ms -> {d:.1}ms)", args);
         } else if (t.ratio > 1.10) {
-            try st.f.warn("{s}: cpu_ms slower {d:.2}x ({d:.1}ms -> {d:.1}ms)", args);
+            try st.f.warn("{s}: {s} slower {d:.2}x ({d:.1}ms -> {d:.1}ms)", args);
         } else if (t.ratio < 0.90) {
-            try st.f.win("{s}: cpu_ms faster {d:.2}x ({d:.1}ms -> {d:.1}ms)", args);
+            try st.f.win("{s}: {s} faster {d:.2}x ({d:.1}ms -> {d:.1}ms)", args);
+        }
+        if (ev.o.workers > 1 and t.b_cpu > 0.0 and t.c_ms >= t.b_ms * 0.90 and
+            t.c_cpu > t.b_cpu * 1.35)
+        {
+            try st.f.fail("{s}: cpu_ms inflated {d:.2}x w/o speedup ({d:.1} -> {d:.1}ms)", .{
+                name, t.c_cpu / t.b_cpu, t.b_cpu, t.c_cpu,
+            });
         }
     }
     if (base.rss_mb > 0 and cand.rss_mb > @max(base.rss_mb * 1.20, base.rss_mb + 16.0)) {
@@ -628,6 +641,7 @@ pub fn run(ctx: *const Ctx, o: Opts) !u8 {
     if (o.tier == .scale) {
         return scale.run(ctx, .{
             .bin = cand_bin,
+            .base_bin = base_bin,
             .holdout = holdout,
             .examples_dir = o.examples_dir,
             .cache_dir = o.cache_dir,
