@@ -682,3 +682,35 @@ test "core_eval audit A-T435-r2: lazy consts, unsorted rec_set, shadowed LET, tu
         rec_s,
     );
 }
+
+test "core_eval: lambda-lifted RECURSIVE local LET operator with captured vals" {
+    const spec =
+        \\---- MODULE LetRecLift ----
+        \\EXTENDS Naturals, Sequences
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 3
+        \\LexLeq(a, b) ==
+        \\  LET la == Len(a)
+        \\      lb == Len(b)
+        \\      RECURSIVE Go(_, _, _)
+        \\      Go(s, t, i) ==
+        \\        IF i = la \/ i = lb THEN la <= lb
+        \\        ELSE IF s[i + 1] < t[i + 1] THEN TRUE
+        \\        ELSE IF s[i + 1] > t[i + 1] THEN FALSE
+        \\        ELSE Go(s, t, i + 1)
+        \\  IN Go(a, b, 0)
+        \\CheckLex ==
+        \\  /\ LexLeq(<<1, 2>>, <<1, 3>>)
+        \\  /\ LexLeq(<<1, 2>>, <<1, 2, 0>>)
+        \\  /\ ~LexLeq(<<1, 3>>, <<1, 2>>)
+        \\  /\ ~LexLeq(<<1, 2, 0>>, <<1, 2>>)
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT CheckLex\n";
+    var h: Harness = undefined;
+    try h.init_spec("LetRecLift", spec, cfg, &.{});
+    defer h.deinit();
+    const cur = [_]ValueId{try h.env.pool.mk_int(0)};
+    try h.check_all_invs(&cur, null);
+}

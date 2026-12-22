@@ -103,6 +103,7 @@ fn isAstFenceExempt(rel: []const u8) bool {
     if (std.mem.eql(u8, rel, "src/ast.zig")) return true;
     if (std.mem.eql(u8, rel, "src/core_desugar.zig")) return true;
     if (std.mem.eql(u8, rel, "src/core_desugar_forms.zig")) return true;
+    if (std.mem.eql(u8, rel, "src/core_desugar_rec.zig")) return true;
     if (std.mem.eql(u8, rel, "src/core_desugar_res.zig")) return true;
     return std.mem.startsWith(u8, rel, "src/parser") or
         std.mem.startsWith(u8, rel, "src/core_ir");

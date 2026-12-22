@@ -15,6 +15,7 @@ const core_ir = @import("core_ir.zig");
 const core_ir_const = @import("core_ir_const.zig");
 const ana = @import("core_desugar_ana.zig");
 const forms = @import("core_desugar_forms.zig");
+const rec_mod = @import("core_desugar_rec.zig");
 const res_mod = @import("core_desugar_res.zig");
 const assert = std.debug.assert;
 
@@ -51,6 +52,7 @@ const DefTask = struct {
     def_idx: u32,
     env: u32,
     phase: Phase,
+    lifted_idx: u32 = invalid,
 };
 
 const DefKey = struct {
@@ -73,6 +75,8 @@ const Desugar = struct {
     defs: std.ArrayList(core_ir.CoreDef) = .empty,
     def_queue: std.ArrayList(DefTask) = .empty,
     def_map: std.AutoHashMapUnmanaged(DefKey, SymId) = .empty,
+    lifted_recs: std.ArrayList(rec_mod.LiftedRecDef) = .empty,
+    cur_lifted_min_sym: SymId = invalid,
     case_trap_id: StrId = invalid,
     groups: std.ArrayList(core_ir.PinsGroup) = .empty,
     opts: DesugarOpts = .{},
@@ -83,8 +87,9 @@ const Desugar = struct {
         self.ir.deinit(self.gpa);
         self.res.deinit();
         inline for (.{
-            "work", "work_origins", "out",     "tmp_syms", "tmp_names",
-            "defs", "def_queue",    "def_map", "groups",   "sym_consts",
+            "work",       "work_origins", "out",     "tmp_syms",    "tmp_names",
+            "defs",       "def_queue",    "def_map", "lifted_recs", "groups",
+            "sym_consts",
         }) |nm| @field(self, nm).deinit(self.gpa);
     }
 
@@ -415,6 +420,9 @@ const Desugar = struct {
         const ua = args[r.skip..];
         switch (r.kind) {
             .sym_val => {
+                if (self.cur_lifted_min_sym != invalid and r.sym_id < self.cur_lifted_min_sym) {
+                    return error.Unsupported;
+                }
                 const si = &self.ir.syms.items[r.sym_id];
                 if (phase == .nxt and si.kind != .binder and !si.def_in_nxt) {
                     si.nxt_phase_lost = true;
@@ -453,9 +461,42 @@ const Desugar = struct {
                 try self.push_lowers(&.{r.node}, r.env, phase);
             },
             .builtin => try forms.lower_builtin_call(self, r.builtin, ua, env_ref, phase, loc),
+            .lifted_rec => try self.lower_lifted_rec(r.sym_id, ua, env_ref, phase, loc),
             .sym => try self.lower_sym(r, alias != invalid or r.skip > 0, ua, env_ref, phase, loc),
             .missing => return error.Unresolved,
         }
+    }
+
+    fn lower_lifted_rec(
+        self: *Desugar,
+        li: u32,
+        ua: []const NodeId,
+        env_ref: u32,
+        phase: Phase,
+        loc: SrcLoc,
+    ) DesugarError!void {
+        assert(li < self.lifted_recs.items.len);
+        const lr = self.lifted_recs.items[li];
+        if (ua.len != lr.explicit_arity) return error.Unresolved;
+        try self.push_w(.{ .finish_op_call = .{
+            .sym = lr.sym,
+            .count = @intCast(ua.len + lr.cap_count),
+            .loc = loc,
+        } });
+        var k: usize = lr.cap_count;
+        while (k > 0) {
+            k -= 1;
+            const cs = lr.cap_syms[k];
+            if (self.cur_lifted_min_sym != invalid and cs < self.cur_lifted_min_sym) {
+                return error.Unsupported;
+            }
+            const si = &self.ir.syms.items[cs];
+            if (phase == .nxt and si.kind != .binder and !si.def_in_nxt) si.nxt_phase_lost = true;
+            const ref = try self.ir.emit(self.gpa, .local_ref, cs, 0, 0, loc);
+            try ana.record_origin(self, ref, self.cur_origin);
+            try self.push_w(.{ .push_expr = ref });
+        }
+        try self.push_lowers(ua, env_ref, phase);
     }
 
     fn lower_sym(
@@ -618,6 +659,7 @@ const Desugar = struct {
     ) DesugarError!void {
         assert(def_id < self.env.store.defs.items.len);
         const d = self.env.store.defs.items[def_id];
+        if (d.is_recursive) return error.Unsupported;
         const params = AstStore.get_slice(ast.Param, &self.env.store.params, d.params);
         if (params.len != args.len) return error.Unresolved;
         var benv = denv;
@@ -637,6 +679,11 @@ const Desugar = struct {
             var penv = dt.env;
             var ps: std.ArrayList(SymId) = .empty;
             defer ps.deinit(self.gpa);
+            const prev_min_sym = self.cur_lifted_min_sym;
+            if (dt.lifted_idx != invalid) {
+                self.cur_lifted_min_sym = @intCast(self.ir.syms.items.len);
+            }
+            defer self.cur_lifted_min_sym = prev_min_sym;
             for (params) |p| {
                 const psym = try self.ir.add_sym(self.gpa, .{
                     .name = p.name,
@@ -646,6 +693,23 @@ const Desugar = struct {
                 });
                 try ps.append(self.gpa, psym);
                 penv = try self.res.bind(penv, .sym_val, p.name, psym, p.arity);
+            }
+            if (dt.lifted_idx != invalid) {
+                var inner = self.lifted_recs.items[dt.lifted_idx];
+                for (0..inner.cap_count) |ci| {
+                    const cn = inner.cap_names[ci];
+                    const csym = try self.ir.add_sym(self.gpa, .{
+                        .name = cn,
+                        .kind = .param_val,
+                        .def_in_nxt = dt.phase == .nxt,
+                    });
+                    try ps.append(self.gpa, csym);
+                    inner.cap_syms[ci] = csym;
+                    penv = try self.res.bind(penv, .sym_val, cn, csym, 0);
+                }
+                const ili: u32 = @intCast(self.lifted_recs.items.len);
+                try self.lifted_recs.append(self.gpa, inner);
+                penv = try self.res.bind(penv, .lifted_rec, d.name, ili, 0);
             }
             const body_e = try self.run_expr(d.body, penv, dt.phase);
             self.defs.items[dt.def_idx].params = try self.ir.add_syms(self.gpa, ps.items);

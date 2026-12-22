@@ -392,7 +392,7 @@ pub noinline fn exec_call_def(
         if (arity != 0 or !self.apply_primed_swap(rc, def, st)) return .fallback;
     }
     const args = self.stack[st.sp - arity .. st.sp];
-    if (def.is_pure and !(self.skip_top_rec_memo and st.call_depth == 0)) {
+    if (def.is_pure and arity <= 4 and !(self.skip_top_rec_memo and st.call_depth == 0)) {
         if (try self.probe_rec_memo(
             rc,
             inst.a,

@@ -110,7 +110,7 @@ fn emit_call_def_with_args(
     t: Task,
 ) error{OutOfMemory}!bool {
     assert(def_idx < self.model.defs.len);
-    assert(args.len <= 4);
+    assert(args.len <= 8);
     const rd_idx = (try self.get_or_register_rec_def(
         def_idx,
         @intCast(args.len),
@@ -140,9 +140,9 @@ pub fn try_compile_def_special(
     assert(def_idx < self.model.defs.len);
     const def = self.def_of(def_idx);
     const params = self.def_params(def_idx);
-    if (params.len != args.len or params.len > 4 or def.impure) return false;
+    if (params.len != args.len or params.len > 8 or def.impure) return false;
     if (def.is_recursive) return emit_call_def_with_args(self, def_idx, args, true, t);
-    if (self.is_action_unit) return false;
+    if (self.is_action_unit or params.len > 4) return false;
     if (params.len == 0 and !t.primed and def.level <= 2) {
         const btag = self.tag_of(def.body);
         const memo_hit = btag == .fcn_def or btag == .let_bind or btag == .set_filter or

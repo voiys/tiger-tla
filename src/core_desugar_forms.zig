@@ -8,7 +8,6 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ana = @import("core_desugar_ana.zig");
 const ast = @import("ast.zig");
-const ast_kids = @import("ast_kids.zig");
 const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
 const res_mod = @import("core_desugar_res.zig");
@@ -19,6 +18,7 @@ const DefId = ast.DefId;
 const AstStore = ast.AstStore;
 const SymId = core_ir.SymId;
 const SrcLoc = core_ir.SrcLoc;
+const rec_mod = @import("core_desugar_rec.zig");
 const Phase = core_ir.Phase;
 const invalid = core_ir.invalid_id;
 const LowerReq = ana.LowerReq;
@@ -57,17 +57,9 @@ pub fn lower_case(
     }
 }
 
-fn let_def_inst(self: anytype, defs: []const DefId, inst: ast.InstId) bool {
-    for (defs) |d| {
-        if (self.env.store.defs.items[d].inst_id == inst) return true;
-    }
-    return false;
-}
-
-const DepWork = union(enum) {
-    node: NodeId,
-    pop_shadow: usize,
-    enter_params: struct { params: ast.RangeSlice, node: NodeId },
+const DepCtx = struct {
+    all_names: []const StrId,
+    deps_out: *std.ArrayList(usize),
 };
 
 fn is_shadowed(shadows: []const StrId, nm: StrId) bool {
@@ -92,133 +84,14 @@ fn match_ref(
     nm: StrId,
     alias: StrId,
     shadows: []const StrId,
-    all_names: []const StrId,
-    out: *std.ArrayList(usize),
+    ctx: DepCtx,
 ) DesugarError!void {
     const key = if (alias != invalid) blk: {
         const txt = self.env.strings.get(alias);
         const bang = std.mem.indexOfScalar(u8, txt, '!') orelse break :blk alias;
         break :blk self.env.strings.lookup(txt[0..bang]) orelse return;
     } else nm;
-    if (!is_shadowed(shadows, key)) try match_name(all_names, key, self.gpa, out);
-}
-
-fn push_dep_children(self: anytype, nid: NodeId, work: *std.ArrayList(DepWork)) DesugarError!void {
-    var kids: std.ArrayList(NodeId) = .empty;
-    defer kids.deinit(self.gpa);
-    try ast_kids.push_children_list(self.env.store, self.gpa, &kids, nid, .{});
-    for (kids.items) |kid| try work.append(self.gpa, .{ .node = kid });
-}
-
-fn push_dep_scoped_bounds(
-    self: anytype,
-    bs: []const ast.Bound,
-    body: NodeId,
-    rec_name: StrId,
-    work: *std.ArrayList(DepWork),
-    shadows: *std.ArrayList(StrId),
-) DesugarError!void {
-    for (bs) |b| {
-        if (b.set_node != invalid) try work.append(self.gpa, .{ .node = b.set_node });
-    }
-    try work.append(self.gpa, .{ .pop_shadow = shadows.items.len });
-    if (rec_name != invalid) try shadows.append(self.gpa, rec_name);
-    for (bs) |b| {
-        for (self.strs_of(b.names)) |nm| try shadows.append(self.gpa, nm);
-    }
-    try work.append(self.gpa, .{ .node = body });
-}
-
-fn push_dep_let_in(
-    self: anytype,
-    li: anytype,
-    work: *std.ArrayList(DepWork),
-    shadows: *std.ArrayList(StrId),
-) DesugarError!void {
-    const st = self.env.store;
-    try work.append(self.gpa, .{ .pop_shadow = shadows.items.len });
-    const lds = AstStore.get_slice(DefId, &st.def_ids, li.defs);
-    for (lds) |ld| try shadows.append(self.gpa, st.defs.items[ld].name);
-    const lis = AstStore.get_slice(ast.InstId, &st.inst_ids, li.insts);
-    for (lis) |ii| {
-        const al = st.insts.items[ii].alias;
-        if (al != invalid) try shadows.append(self.gpa, al);
-    }
-    try work.append(self.gpa, .{ .node = li.body });
-    for (lds) |ld| {
-        const d = st.defs.items[ld];
-        if (d.body == invalid) continue;
-        const item: DepWork = if (d.params.len > 0)
-            .{ .enter_params = .{ .params = d.params, .node = d.body } }
-        else
-            .{ .node = d.body };
-        try work.append(self.gpa, item);
-    }
-    for (lis) |ii| {
-        const inst = st.insts.items[ii];
-        const subs = AstStore.get_slice(ast.Subst, &st.substs, inst.substs);
-        for (subs) |sb| {
-            const item: DepWork = if (inst.params.len > 0)
-                .{ .enter_params = .{ .params = inst.params, .node = sb.expr } }
-            else
-                .{ .node = sb.expr };
-            try work.append(self.gpa, item);
-        }
-    }
-}
-
-fn visit_dep_node(
-    self: anytype,
-    nid: NodeId,
-    names: []const StrId,
-    work: *std.ArrayList(DepWork),
-    sh: *std.ArrayList(StrId),
-    out: *std.ArrayList(usize),
-) DesugarError!void {
-    const st = self.env.store;
-    const g = self.gpa;
-    switch (st.node(nid)) {
-        .ident => |idn| try match_ref(self, idn.name, idn.module_alias, sh.items, names, out),
-        .apply => |a| {
-            try match_ref(self, a.op_name, a.module_alias, sh.items, names, out);
-            for (AstStore.get_slice(NodeId, &st.node_ids, a.args)) |arg| {
-                try work.append(g, .{ .node = arg });
-            }
-        },
-        .quant => |q| {
-            const bs = AstStore.get_slice(ast.Bound, &st.bounds, q.bounds);
-            try push_dep_scoped_bounds(self, bs, q.body, invalid, work, sh);
-        },
-        .choose => |ch| try push_dep_scoped_bounds(self, &.{ch.bound}, ch.body, invalid, work, sh),
-        .set_filter => |sf| try push_dep_scoped_bounds(
-            self,
-            &.{sf.bound},
-            sf.pred,
-            invalid,
-            work,
-            sh,
-        ),
-        .set_map => |sm| {
-            const bs = AstStore.get_slice(ast.Bound, &st.bounds, sm.bounds);
-            try push_dep_scoped_bounds(self, bs, sm.elem, invalid, work, sh);
-        },
-        .fcn_def => |fd| {
-            const bs = AstStore.get_slice(ast.Bound, &st.bounds, fd.bounds);
-            try push_dep_scoped_bounds(self, bs, fd.body, fd.rec_name, work, sh);
-        },
-        .lambda => |lm| {
-            try work.append(g, .{ .pop_shadow = sh.items.len });
-            for (AstStore.get_slice(ast.Param, &st.params, lm.params)) |p| try sh.append(g, p.name);
-            try work.append(g, .{ .node = lm.body });
-        },
-        .temporal_quant => |tq| {
-            try work.append(g, .{ .pop_shadow = sh.items.len });
-            for (self.strs_of(tq.names)) |nm| try sh.append(g, nm);
-            try work.append(g, .{ .node = tq.body });
-        },
-        .let_in => |li| try push_dep_let_in(self, li, work, sh),
-        else => try push_dep_children(self, nid, work),
-    }
+    if (!is_shadowed(shadows, key)) try match_name(ctx.all_names, key, self.gpa, ctx.deps_out);
 }
 
 fn collect_let_deps(
@@ -228,24 +101,13 @@ fn collect_let_deps(
     all_names: []const StrId,
     deps_out: *std.ArrayList(usize),
 ) DesugarError!void {
-    var shadows: std.ArrayList(StrId) = .empty;
-    defer shadows.deinit(self.gpa);
-    try shadows.appendSlice(self.gpa, init_shadows);
-    var work: std.ArrayList(DepWork) = .empty;
-    defer work.deinit(self.gpa);
-    try work.append(self.gpa, .{ .node = root });
-    while (work.pop()) |item| {
-        switch (item) {
-            .pop_shadow => |mark| shadows.shrinkRetainingCapacity(mark),
-            .enter_params => |ep| {
-                try work.append(self.gpa, .{ .pop_shadow = shadows.items.len });
-                const prms = AstStore.get_slice(ast.Param, &self.env.store.params, ep.params);
-                for (prms) |p| try shadows.append(self.gpa, p.name);
-                try work.append(self.gpa, .{ .node = ep.node });
-            },
-            .node => |nid| try visit_dep_node(self, nid, all_names, &work, &shadows, deps_out),
-        }
-    }
+    try rec_mod.walk_scoped_refs(
+        self,
+        root,
+        init_shadows,
+        DepCtx{ .all_names = all_names, .deps_out = deps_out },
+        match_ref,
+    );
 }
 
 fn fill_let_graph(
@@ -406,6 +268,8 @@ pub fn lower_let(
     defer bdefs.deinit(self.gpa);
     var opdefs: std.ArrayList(DefId) = .empty;
     defer opdefs.deinit(self.gpa);
+    var rec_cells: std.ArrayList(rec_mod.RecCell) = .empty;
+    defer rec_cells.deinit(self.gpa);
     var ninsts: std.ArrayList(ast.InstId) = .empty;
     defer ninsts.deinit(self.gpa);
     for (defs) |did| {
@@ -425,23 +289,24 @@ pub fn lower_let(
             try bdefs.append(self.gpa, did);
         } else {
             lenv = try self.res.bind(lenv, .op_def, d.name, did, 0);
+            if (d.is_recursive) try rec_cells.append(self.gpa, .{
+                .did = did,
+                .cell_idx = self.res.cells.items.len - 1,
+            });
             try opdefs.append(self.gpa, did);
         }
     }
-    for (insts) |ii| {
-        const alias = self.env.store.insts.items[ii].alias;
-        if (alias == invalid) {
-            lenv = try self.res.bind(lenv, .inst_open, invalid, ii, 0);
-        } else if (!let_def_inst(self, defs, ii)) {
-            lenv = try self.res.bind(lenv, .inst_def, alias, ii, 0);
-            try ninsts.append(self.gpa, ii);
-        }
-    }
-    for (self.res.cells.items[first_cell..]) |*cell| {
-        if (cell.kind == .inst_def or cell.kind == .op_def or cell.kind == .inst_open) {
-            cell.b = lenv;
-        }
-    }
+    lenv = try rec_mod.finish_let_env(
+        self,
+        defs,
+        insts,
+        first_cell,
+        rec_cells.items,
+        &ninsts,
+        lenv,
+        env_ref,
+        phase,
+    );
     try topo_order_let_vals(self, &bsyms, &bdefs, opdefs.items, ninsts.items);
     for (bsyms.items) |sym| try self.push_w(.{ .finish_let = .{ .sym = sym, .loc = loc } });
     try self.push_lowers(&.{body}, lenv, phase);
