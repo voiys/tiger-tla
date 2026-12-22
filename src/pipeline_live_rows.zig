@@ -152,9 +152,17 @@ pub fn can_build_action_bits(
     assert(run.env.frozen);
     assert(run.opts.workers >= 1);
     if (comptime pipe_live_morsels.is_wasm_target) return false;
-    return low.norm.branch_count() > 0 and !view and g.sym_succ_rows.len == 0 and
-        !run.env.is_worker and run.env.var_count() <= general_ir.max_mask_vars and
-        low.live_ir.atoms.len > 0;
+    if (!(run.opts.workers > 1 and low.norm.branch_count() > 0 and !view and
+        g.sym_succ_rows.len == 0 and !run.env.is_worker and
+        run.env.var_count() <= general_ir.max_mask_vars and low.live_ir.atoms.len > 0))
+    {
+        return false;
+    }
+    var act_atoms: u64 = 0;
+    for (low.lw.atoms.items) |a| {
+        if (a.what == .pred and a.kind == .action_pred) act_atoms += 1;
+    }
+    return act_atoms > 0 and @as(u64, g.edges.len) *| act_atoms <= 1_000_000;
 }
 
 const min_action_edges: u32 = 4096;

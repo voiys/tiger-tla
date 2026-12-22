@@ -87,6 +87,7 @@ pub const LowerOutcome = union(enum) {
 
 pub const ExtendedLowerOpts = struct {
     allow_prerun: bool = dom_infer.is_wasm_or_freestanding,
+    allow_host_regions: bool = true,
     obs_in: ?dom_infer.ObsInput = null,
     out_sym: ?*?jrt.JitSym = null,
     want_plan: bool = false,
@@ -427,6 +428,7 @@ fn compile_extended_body(
         total_bits,
         &extras,
         opts,
+        ext_opts.allow_host_regions,
         ext_opts.out_sym,
         diag,
     ) };
@@ -450,6 +452,7 @@ const SymStage = struct {
         total_bits: u32,
         extras: *ProgramExtras,
         opts: types.CheckOptions,
+        allow_host_regions: bool,
         out_sym: ?*?jrt.JitSym,
         diag: *LowerDiag,
     ) lower_types.Err!GpuProgram {
@@ -467,6 +470,7 @@ const SymStage = struct {
             self.state_mask,
             extras.*,
             opts,
+            allow_host_regions,
             diag,
         );
     }
@@ -607,6 +611,7 @@ fn finish_extended_program(
     state_mask: WordVal,
     extras: ProgramExtras,
     opts: types.CheckOptions,
+    allow_host_regions: bool,
     diag: *LowerDiag,
 ) lower_types.Err!GpuProgram {
     assert(total_bits < gpu_ir.kind_bits(word_kind));
@@ -619,6 +624,7 @@ fn finish_extended_program(
         .word_kind = word_kind,
         .total_bits = total_bits,
         .state_mask = state_mask,
+        .allow_host_regions = allow_host_regions,
     };
     comp.compile_all_actions() catch |err| {
         if (err == error.Bail) set_bail_diag(&comp, diag, "an action expression did not lower");

@@ -181,17 +181,84 @@ pub fn try_compile_in_small_set_lit(
     elem_expr: ExprId,
     set_expr: ExprId,
 ) error{OutOfMemory}!bool {
-    _ = self;
-    _ = ti;
-    _ = negate;
+    const ci = self.ir();
+    assert(ti < self.tasks.items.len);
+    const t = self.tasks.items[ti];
+    if (t.step != 0 or t.primed) return false;
     _ = elem_expr;
-    _ = set_expr;
-    return false;
+    const s = self.unwrap_pure_expr(set_expr);
+    if (ci.tags[s] != .op or ci.op_of(s) != .set_enum) return false;
+    const elems = ci.ids_slice(ci.b[s], ci.c[s]);
+    if (elems.len == 0 or elems.len > 4) return false;
+    for (elems) |el| {
+        if (ci.meta[el].flags.may_error) return false;
+        const mi = self.analyze_mask(el, self.allow_nxt_reads);
+        if (!mi.parallel_safe or mi.nxt_loss or mi.write != 0) return false;
+    }
+    self.tasks.items[ti] = .{
+        .kind = .in_small_set_lit,
+        .expr = t.expr,
+        .primed = false,
+        .bind_limit = t.bind_limit,
+        .aux1 = @intFromBool(negate),
+        .aux2 = s,
+    };
+    return true;
 }
 
 pub fn step_compile_in_small_set_lit(self: *Compiler, ti: usize) error{OutOfMemory}!void {
-    _ = self;
-    _ = ti;
+    const t = self.task_at(ti);
+    const ci = self.ir();
+    assert(t.kind == .in_small_set_lit);
+    const elems = ci.ids_slice(ci.b[t.aux2], ci.c[t.aux2]);
+    const is_not_in = t.aux1 != 0;
+    if (t.step == 0) {
+        const saved = self.next_local;
+        const tmp = self.alloc_locals(1) orelse return;
+        const args = ci.ids_slice(ci.b[t.expr], ci.c[t.expr]);
+        self.tasks.items[ti].slot = tmp;
+        self.tasks.items[ti].aux3 = saved;
+        self.tasks.items[ti].aux4 = @import("general_ir_types.zig").invalid_pc;
+        self.tasks.items[ti].step = 1;
+        try self.push_expr_lazy(args[0], false, false, t.bind_limit);
+        return;
+    }
+    if (t.step == 1) {
+        _ = try self.emit_loc(.store_local, t.slot, t.expr);
+        _ = try self.emit_loc(.load_local, t.slot, t.expr);
+        self.tasks.items[ti].step = 2;
+        try self.push_expr_lazy(elems[0], false, false, t.bind_limit);
+        return;
+    }
+    const idx = t.step - 2;
+    _ = try self.emit(.{ .op = if (is_not_in) .ne else .eq, .a = 2 }, t.expr);
+    if (idx + 1 < elems.len) {
+        const inv_u16 = ir_types.invalid_u16;
+        const inv_pc = ir_types.invalid_pc;
+        const jop: Op = if (is_not_in) .jmp_false_keep else .jmp_true_keep;
+        const prev_rel: u16 = if (t.aux4 == inv_pc)
+            inv_u16
+        else
+            @intCast(t.aux4 - self.unit_code_start);
+        const jpc = try self.emit(.{ .op = jop, .a = prev_rel }, t.expr);
+        self.tasks.items[ti].aux4 = jpc;
+        _ = try self.emit_loc(.load_local, t.slot, t.expr);
+        self.tasks.items[ti].step = t.step + 1;
+        try self.push_expr_lazy(elems[idx + 1], false, false, t.bind_limit);
+        return;
+    }
+    const end_rel = self.rel_pc();
+    var cur_j = t.aux4;
+    while (cur_j != ir_types.invalid_pc) {
+        const prev_j: u32 = if (self.code.items[cur_j].a == ir_types.invalid_u16)
+            ir_types.invalid_pc
+        else
+            @intCast(self.unit_code_start + self.code.items[cur_j].a);
+        self.code.items[cur_j].a = end_rel;
+        cur_j = prev_j;
+    }
+    self.release_locals(@intCast(t.aux3));
+    _ = self.tasks.pop();
 }
 
 pub fn try_compile_in_bin_set(

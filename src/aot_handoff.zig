@@ -100,6 +100,7 @@ fn lower_env_mode(
     ext_sym: *?rt_types.JitSym,
     obs_in: ?dom_infer.ObsInput,
     want_plan: bool,
+    allow_host_regions: bool,
     pack_rows: ?[]const value.ValueId,
     out_packed: ?*[]gpu_ir.WordVal,
 ) Error!LowerModeRes {
@@ -111,6 +112,7 @@ fn lower_env_mode(
     const no_lower = "the spec does not lower to the bit-packed transition IR";
     const lowered = gpu_lower.try_lower_extended_mode(gpa, env, opts, &diag, .{
         .allow_prerun = false,
+        .allow_host_regions = allow_host_regions,
         .obs_in = obs_in,
         .out_sym = if (use_jit_sym) ext_sym else null,
         .want_plan = want_plan,
@@ -186,6 +188,7 @@ fn try_run_mode(
         &ext_sym,
         obs_in,
         want_plan,
+        !auto_mode,
         null,
         null,
     )) {
@@ -230,7 +233,7 @@ pub fn prepare_compare_obs(
     if (aot.jit_pre_decline(env, opts) != null) return null;
     var ext_sym: ?rt_types.JitSym = null;
     defer if (ext_sym) |*s| s.deinit(gpa);
-    return switch (try lower_env_mode(gpa, env, opts, &ext_sym, null, true, null, null)) {
+    return switch (try lower_env_mode(gpa, env, opts, &ext_sym, null, true, true, null, null)) {
         .declined => null,
         .needs_obs => |plan_opt| blk: {
             const plan = plan_opt orelse break :blk null;
@@ -370,6 +373,7 @@ pub fn try_handoff(
         &ext_sym,
         .{ .obs = hs.obs, .seq_lens = hs.seq_lens },
         false,
+        true,
         hs.visited_rows,
         &packed_words,
     )) {

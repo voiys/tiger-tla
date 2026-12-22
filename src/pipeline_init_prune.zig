@@ -33,6 +33,7 @@ const InitSafetyTask = struct {
 };
 
 const init_prune_max_inits: usize = 4096;
+const init_prune_step_budget: u64 = 500_000;
 
 fn can_try_init_prune(run: Run, low: *const Lowered) bool {
     assert(run.env.frozen);
@@ -79,6 +80,20 @@ fn eval_init_atoms_ok(
     return true;
 }
 
+fn eval_init_bounded(run: Run, raw: *std.ArrayList(ValueId)) OomError!bool {
+    assert(run.env.frozen);
+    assert(raw.items.len == 0);
+    const saved_budget = run.env.step_budget;
+    run.env.step_budget = init_prune_step_budget;
+    defer run.env.step_budget = saved_budget;
+    const exceeded = run.env.eval_init_limit(raw, init_prune_max_inits) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        run.env.pool.msg_reset();
+        return false;
+    };
+    return !exceeded;
+}
+
 fn collect_init_prune_rows(
     run: Run,
     low: *const Lowered,
@@ -104,11 +119,7 @@ fn collect_init_prune_rows(
     }
     var raw: std.ArrayList(ValueId) = .empty;
     defer raw.deinit(run.gpa);
-    run.env.eval_init(&raw) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        run.env.pool.msg_reset();
-        return false;
-    };
+    if (!try eval_init_bounded(run, &raw)) return false;
     if (run.env.ctx.reg_keys.items.len != saved_regs or run.env.ctx.stop_requested) {
         return false;
     }

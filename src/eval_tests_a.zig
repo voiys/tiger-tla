@@ -544,3 +544,26 @@ test "INSTANCE substitutions drive action enumeration (variables and operator co
     const lvl = try t.env.level_of(b.qid("RI", "Step"), t.env.root_env());
     try testing.expectEqual(@as(u8, 2), lvl);
 }
+
+test "eval_init_limit aborts cleanly and leaves env reusable" {
+    var t: TestModel = undefined;
+    const b = try t.init();
+    const dom = b.op(.dot_dot, &.{ b.int(1), b.int(5) });
+    const init = b.def("Init", &.{}, b.op(.in_set, &.{ b.id("x"), dom }));
+    const next = b.def("Next", &.{}, b.op(.unchanged, &.{b.id("x")}));
+    const m = b.module("M", &.{"Naturals"}, &.{"x"}, &.{}, &.{ init, next });
+    t.cfg.init_name = b.s("Init");
+    t.cfg.next_name = b.s("Next");
+    try t.start(m);
+    defer t.deinit(true);
+    var rows: std.ArrayList(ValueId) = .empty;
+    defer rows.deinit(testing.allocator);
+    try testing.expect(try t.env.eval_init_limit(&rows, 3));
+    try testing.expectEqual(@as(usize, 3), rows.items.len);
+    rows.clearRetainingCapacity();
+    try testing.expect(!try t.env.eval_init_limit(&rows, 5));
+    try testing.expectEqual(@as(usize, 5), rows.items.len);
+    rows.clearRetainingCapacity();
+    try t.env.eval_init(&rows);
+    try testing.expectEqual(@as(usize, 5), rows.items.len);
+}

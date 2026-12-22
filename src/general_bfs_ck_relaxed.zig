@@ -713,6 +713,14 @@ pub fn run_relaxed_bfs_opts(
         self.need_restart_unpacked = true;
         return null;
     };
+    const old_grows = self.fps.table_grows + self.fast_fps.table_grows;
+    if (self.fast_fps_active) {
+        self.fast_fps.deinit(self.gpa);
+        self.fast_fps_active = false;
+    }
+    self.fps.deinit(self.gpa);
+    self.fps.table_grows = old_grows;
+    self.mem.set_usage(.seen, 0);
     if (!try drain_relaxed_pool(self, pool, ctx, wcount)) return null;
     self.fold_worker_interp_steps(pool);
     self.packed_leaves.promote_new_shard_leaves(self.gpa, &self.env.pool) catch |err| {

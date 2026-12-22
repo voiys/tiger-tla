@@ -98,7 +98,10 @@ pub fn compile_unit_expr(
     assert(root < self.ir().tags.len);
     self.reset_unit(allow_nxt, false);
     const entry: u32 = @intCast(self.code.items.len);
+    const has_hdr = try self.begin_unit_top_cache(root);
     try self.compile_subexpr(root, false);
+    if (self.aborted) return self.rollback_checked();
+    try self.finish_unit_top_cache(entry, has_hdr, root);
     if (self.aborted) return self.rollback_checked();
     _ = try self.emit(.{ .op = if (want_bool) .ret_bool else .ret_val }, root);
     return if (self.aborted) try self.rollback_checked() else entry;
@@ -108,8 +111,11 @@ pub fn compile_unit_action(self: *Compiler, root: ExprId) error{OutOfMemory}!u32
     assert(root < self.ir().tags.len);
     self.reset_unit(true, true);
     const entry: u32 = @intCast(self.code.items.len);
+    const has_hdr = try self.begin_unit_top_cache(root);
     try self.push_at(.action, root, false, 0);
     try self.run_tasks();
+    if (self.aborted) return self.rollback_checked();
+    try self.finish_unit_top_cache(entry, has_hdr, root);
     if (self.aborted) return self.rollback_checked();
     _ = try self.emit(.{ .op = .emit_action }, root);
     return if (self.aborted) try self.rollback_checked() else entry;
@@ -157,6 +163,7 @@ pub fn run_tasks(self: *Compiler) error{OutOfMemory}!void {
         switch (t.kind) {
             .pop_binds, .pop_local, .pop_depth => self.step_pop_task(t),
             .finish_thunk_ret => try step_finish_thunk_ret(self, t),
+            .emit_let_thunks => try self.step_emit_let_thunks(ti),
             .emit_call_def,
             .emit_eq_nxt_var_except1,
             .emit_eq_fcn_except1,

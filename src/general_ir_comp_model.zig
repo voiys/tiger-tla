@@ -40,12 +40,23 @@ pub fn init(
 ) Compiler {
     assert(model.var_names.len == model.var_count);
     assert(pool.consistent());
+    var has_set_def_thunks = false;
+    for (model.defs) |d| {
+        if (d.params.len == 0 and !d.is_recursive and !d.impure and d.level == 1) {
+            const tg = model.ir.tags[d.body];
+            if (tg == .set_filter or tg == .set_map) {
+                has_set_def_thunks = true;
+                break;
+            }
+        }
+    }
     return .{
         .gpa = gpa,
         .model = model,
         .pool = pool,
         .strings = strings,
         .ctx = .{ .gpa = gpa, .pool = pool },
+        .has_set_def_thunks = has_set_def_thunks,
     };
 }
 
@@ -55,13 +66,14 @@ pub fn deinit(self: *Compiler) void {
     if (self.const_cache.len > 0) self.gpa.free(self.const_cache);
     self.const_cache = &.{};
     inline for (.{
-        "code",        "spans",       "consts",      "def_keys",
-        "field_names", "tasks",       "binds",       "patches",
-        "qf_ctxs",     "ff_ctxs",     "unroll_ctxs", "beta_ctxs",
-        "ho_ctxs",     "hf_ctxs",     "rf_ctxs",     "qh_ctxs",
-        "op_ctxs",     "mf_ctxs",     "cf_ctxs",     "flat_except",
-        "ev_ctxs",     "inv_clauses", "range_sets",  "rec_defs",
-        "rec_exprs",   "rec_caps",    "ps_filters",  "dead_ranges",
+        "code",          "spans",     "consts",      "def_keys",
+        "field_names",   "tasks",     "binds",       "patches",
+        "thunk_patches", "qf_ctxs",   "ff_ctxs",     "unroll_ctxs",
+        "beta_ctxs",     "ho_ctxs",   "hf_ctxs",     "rf_ctxs",
+        "qh_ctxs",       "op_ctxs",   "mf_ctxs",     "cf_ctxs",
+        "flat_except",   "ev_ctxs",   "inv_clauses", "range_sets",
+        "rec_defs",      "rec_exprs", "rec_caps",    "ps_filters",
+        "dead_ranges",
     }) |nm| {
         @field(self, nm).deinit(self.gpa);
     }

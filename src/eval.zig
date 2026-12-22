@@ -951,6 +951,7 @@ pub const ModelEnv = struct {
     pub const load_state = m_entry.load_state;
     pub const begin_eval = m_entry.begin_eval;
     pub const eval_init = m_entry.eval_init;
+    pub const eval_init_limit = m_entry.eval_init_limit;
     pub const eval_next = m_entry.eval_next;
     pub const eval_next_one = m_entry.eval_next_one;
     pub const collect_solutions = m_entry.collect_solutions;

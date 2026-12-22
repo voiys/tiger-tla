@@ -113,13 +113,16 @@ pub fn resolve_const_val(self: *Compiler, ci_idx: u32) error{OutOfMemory}!?Value
 pub fn clear_unit_scratch(self: *Compiler) void {
     assert(self.code.items.len == self.spans.items.len);
     inline for (.{
-        &self.tasks,   &self.binds,       &self.patches,     &self.qf_ctxs,
-        &self.ff_ctxs, &self.unroll_ctxs, &self.beta_ctxs,   &self.ho_ctxs,
-        &self.hf_ctxs, &self.rf_ctxs,     &self.qh_ctxs,     &self.op_ctxs,
-        &self.mf_ctxs, &self.cf_ctxs,     &self.flat_except, &self.ev_ctxs,
+        &self.tasks,   &self.binds,   &self.patches,     &self.thunk_patches,
+        &self.qf_ctxs, &self.ff_ctxs, &self.unroll_ctxs, &self.beta_ctxs,
+        &self.ho_ctxs, &self.hf_ctxs, &self.rf_ctxs,     &self.qh_ctxs,
+        &self.op_ctxs, &self.mf_ctxs, &self.cf_ctxs,     &self.flat_except,
+        &self.ev_ctxs,
     }) |list| list.clearRetainingCapacity();
     self.next_local = 0;
     self.max_unit_local = 0;
+    self.def_thunk_len = 0;
+    self.def_thunk_enabled = false;
     self.choose_hoist_expr = invalid;
     self.choose_hoist_slot = ir_types.invalid_u16;
     self.choose_hoist_pc = invalid_pc;
@@ -168,7 +171,7 @@ pub fn rel_pc(self: *const Compiler) u16 {
 pub fn alloc_locals(self: *Compiler, count: u16) ?u16 {
     assert(count > 0);
     assert(self.next_local <= max_unit_locals);
-    if (@as(usize, self.next_local) + count > max_unit_locals) {
+    if (@as(usize, self.next_local) + count + self.def_thunk_len > max_unit_locals) {
         self.aborted = true;
         return null;
     }
@@ -176,6 +179,77 @@ pub fn alloc_locals(self: *Compiler, count: u16) ?u16 {
     self.next_local += count;
     self.max_unit_local = @max(self.max_unit_local, self.next_local);
     return base;
+}
+
+pub fn alloc_def_thunk_slot(self: *Compiler, def_idx: u32, expr: ExprId) ?u16 {
+    assert(def_idx < self.model.defs.len);
+    assert(expr < self.ir().tags.len);
+    for (self.def_thunks[0..self.def_thunk_len]) |dt| {
+        if (dt.def_idx == def_idx) return dt.slot;
+    }
+    if (self.def_thunk_len >= ir_common.max_env_thunks) return null;
+    const used = @as(usize, @max(self.next_local, self.max_unit_local));
+    if (used + self.def_thunk_len + 1 > max_unit_locals) return null;
+    const slot: u16 = @intCast(max_unit_locals - 1 - self.def_thunk_len);
+    self.def_thunks[self.def_thunk_len] = .{
+        .def_idx = def_idx,
+        .expr = expr,
+        .slot = slot,
+    };
+    self.def_thunk_len += 1;
+    return slot;
+}
+
+pub fn begin_unit_top_cache(self: *Compiler, span: ExprId) error{OutOfMemory}!bool {
+    assert(span < self.ir().tags.len);
+    if (!self.is_action_unit or !self.has_set_def_thunks) return false;
+    _ = try self.emit(.{ .op = .clear_locals, .a = 0, .b = 0 }, span);
+    self.def_thunk_enabled = true;
+    return true;
+}
+
+pub fn finish_unit_top_cache(
+    self: *Compiler,
+    entry: u32,
+    has_hdr: bool,
+    span: ExprId,
+) error{OutOfMemory}!void {
+    assert(entry <= self.code.items.len);
+    assert(span < self.ir().tags.len);
+    if (self.def_thunk_len > 0) {
+        const jpc = try self.emit(.{ .op = .jmp }, span);
+        var idx: usize = 0;
+        while (idx < self.def_thunk_len and !self.aborted) : (idx += 1) {
+            const next_l = @max(self.next_local, self.max_unit_local);
+            if (@as(usize, next_l) + self.def_thunk_len > max_unit_locals) {
+                self.aborted = true;
+                return;
+            }
+            self.next_local = next_l;
+            self.def_thunks[idx].pc = self.rel_pc();
+            const dt = self.def_thunks[idx];
+            try self.push_task(.{ .kind = .finish_thunk_ret, .expr = span, .slot = dt.slot });
+            try self.push_expr_lazy(dt.expr, false, false, 0);
+            try self.run_tasks();
+        }
+        if (self.aborted) return;
+        self.code.items[jpc].a = self.rel_pc();
+        for (self.thunk_patches.items) |p| {
+            for (self.def_thunks[0..self.def_thunk_len]) |dt| {
+                if (dt.slot == p.slot) {
+                    assert(dt.pc != invalid_pc);
+                    self.code.items[p.pc].b = @intCast(dt.pc);
+                    break;
+                }
+            }
+        }
+        self.thunk_patches.clearRetainingCapacity();
+    }
+    if (has_hdr and self.def_thunk_len > 0) {
+        const top_len: u16 = self.def_thunk_len;
+        self.code.items[entry].a = @intCast(max_unit_locals - top_len);
+        self.code.items[entry].b = top_len;
+    }
 }
 
 pub fn release_locals(self: *Compiler, saved: u16) void {
@@ -356,6 +430,7 @@ pub fn compile_guard_prefix(self: *Compiler, root: ExprId) error{OutOfMemory}!u3
     if (gcount == 0) return invalid_pc;
     self.reset_unit(false, false);
     const entry: u32 = @intCast(self.code.items.len);
+    const has_hdr = try self.begin_unit_top_cache(guards[0]);
     const pbase = self.patches.items.len;
     for (guards[0..gcount], 0..) |g, i| {
         try self.compile_subexpr(g, false);
@@ -368,6 +443,8 @@ pub fn compile_guard_prefix(self: *Compiler, root: ExprId) error{OutOfMemory}!u3
     const end_rel = self.rel_pc();
     for (self.patches.items[pbase..]) |jpc| self.code.items[jpc].a = end_rel;
     self.patches.shrinkRetainingCapacity(pbase);
+    try self.finish_unit_top_cache(entry, has_hdr, guards[gcount - 1]);
+    if (self.aborted) return rollback_checked(self);
     _ = try self.emit(.{ .op = .ret_bool }, guards[gcount - 1]);
     return if (self.aborted) try rollback_checked(self) else entry;
 }

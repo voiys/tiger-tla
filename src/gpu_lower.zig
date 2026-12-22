@@ -102,6 +102,7 @@ pub const ExtCompiler = struct {
     /// Catch snapshot of the node `eval_node_or_host` is compiling right now (null otherwise).
     cur_eval: ?ExprFrame = null,
     exact_generated: bool = true,
+    allow_host_regions: bool = true,
     decline_reason: ?[]const u8 = null,
 
     // gpu_lower_emit.zig

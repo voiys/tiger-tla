@@ -189,16 +189,22 @@ const Desugar = struct {
         return self.out.pop().?;
     }
 
-    pub fn ensure_def(
+    fn lookup_def_sym(self: *const Desugar, def_id: DefId, scope: u32, phase: Phase) ?SymId {
+        assert(def_id < self.env.store.defs.items.len);
+        assert(def_id < self.env.def_level.items.len);
+        assert(def_id < self.env.def_impure.items.len);
+        return self.def_map.get(.{ .def_id = def_id, .scope = scope, .phase = phase });
+    }
+
+    fn ensure_def_one(
         self: *Desugar,
         def_id: DefId,
         scope: u32,
         env_ref: u32,
         phase: Phase,
+        cur_peer: u32,
     ) DesugarError!SymId {
-        assert(def_id < self.env.store.defs.items.len);
-        const key: DefKey = .{ .def_id = def_id, .scope = scope, .phase = phase };
-        if (self.def_map.get(key)) |sym| return sym;
+        if (self.lookup_def_sym(def_id, scope, phase)) |sym| return sym;
         const d = self.env.store.defs.items[def_id];
         const params = AstStore.get_slice(ast.Param, &self.env.store.params, d.params);
         const def_idx: u32 = @intCast(self.defs.items.len);
@@ -213,9 +219,12 @@ const Desugar = struct {
             .sym = sym,
             .name = d.name,
             .body = 0,
+            .cur_peer = cur_peer,
             .is_recursive = d.is_recursive,
+            .level = @intCast(@min(self.env.def_level.items[def_id], 3)),
+            .impure = self.env.def_impure.items[def_id],
         });
-        try self.def_map.put(self.gpa, key, sym);
+        try self.def_map.put(self.gpa, .{ .def_id = def_id, .scope = scope, .phase = phase }, sym);
         try self.def_queue.append(self.gpa, .{
             .def_id = def_id,
             .scope = scope,
@@ -225,6 +234,26 @@ const Desugar = struct {
             .phase = phase,
         });
         return sym;
+    }
+
+    pub fn ensure_def(
+        self: *Desugar,
+        def_id: DefId,
+        scope: u32,
+        env_ref: u32,
+        phase: Phase,
+    ) DesugarError!SymId {
+        if (self.lookup_def_sym(def_id, scope, phase)) |sym| return sym;
+        const d = self.env.store.defs.items[def_id];
+        const params = AstStore.get_slice(ast.Param, &self.env.store.params, d.params);
+        var cur_peer: u32 = invalid;
+        if (phase == .nxt and params.len == 0 and !d.is_recursive and
+            !self.env.def_impure.items[def_id] and self.env.def_level.items[def_id] == 1)
+        {
+            const cur_sym = try self.ensure_def_one(def_id, scope, env_ref, .cur, invalid);
+            cur_peer = self.ir.syms.items[cur_sym].def_idx;
+        }
+        return self.ensure_def_one(def_id, scope, env_ref, phase, cur_peer);
     }
 
     fn lower_node(self: *Desugar, req: LowerReq) DesugarError!void {

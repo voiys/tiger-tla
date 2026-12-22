@@ -681,6 +681,7 @@ pub const CoreDef = struct {
     name: StrId,
     params: Range = .{},
     body: ExprId,
+    cur_peer: u32 = invalid_id,
     is_recursive: bool = false,
     level: u2 = 0,
     may_error: bool = true,
@@ -733,6 +734,7 @@ pub const CoreModel = struct {
         for (self.defs) |d| {
             assert(d.sym < self.ir.syms.len);
             assert(d.body < self.ir.tags.len);
+            assert(d.cur_peer == invalid_id or d.cur_peer < self.defs.len);
             assert(@as(usize, d.params.start) + d.params.len <= self.ir.extra_syms.len);
         }
     }

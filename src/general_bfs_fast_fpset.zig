@@ -399,7 +399,7 @@ pub const FastFpSet128 = struct {
             try self.grow_special(gpa);
         }
         const guard: usize = @as(usize, wcount) * (atomic_batch_sz + 1);
-        const headroom: usize = @min(@as(usize, batch_len) * 2, 131_072) + guard;
+        const headroom: usize = @min(@as(usize, batch_len) / 4, 8192) + guard;
         const min_load: u64 = @max(@as(u64, guard) * 2 + 1, @as(u64, self.size) + headroom + 1);
         if (self.buckets.len == 0) {
             try self.ensureTotalCapacity(gpa, min_load);

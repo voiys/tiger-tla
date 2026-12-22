@@ -52,11 +52,24 @@ pub const LexBindKind = enum(u8) {
     rec_fcn,
 };
 
+pub const ThunkPatch = struct {
+    slot: u16,
+    pc: u32,
+};
+
+pub const DefThunk = struct {
+    def_idx: u32,
+    expr: ExprId,
+    slot: u16,
+    pc: u32 = invalid_pc,
+};
+
 pub const LexBind = struct {
     sym: SymId,
     kind: LexBindKind,
     prev: u16 = 0,
     slot: u16 = 0,
+    cache_slot: u16 = invalid_u16,
     aux: u8 = 0,
     val: ValueId = none,
     expr: ExprId = invalid,
@@ -80,6 +93,7 @@ pub const TaskKind = enum(u8) {
     pop_local,
     pop_depth,
     finish_thunk_ret,
+    emit_let_thunks,
     except_var,
     assign_rhs,
     emit_call_def,
@@ -247,6 +261,7 @@ pub const RecSetFoldCtx = struct {
     slot0: u16 = 0,
     bind_base: u32 = 0,
     param_head: u16 = 0,
+    x_bind_base: u32 = 0,
     ipc: u32 = 0,
     loop_pc: u16 = 0,
 };

@@ -556,7 +556,7 @@ pub const RelaxedCtx = struct {
         assert(wcount <= max_general_workers);
         const gpa = ck.gpa;
         const guard: u64 = @as(u64, wcount) * (atomic_batch_sz + 1);
-        const default_min = @max(@as(u64, ck.total_distinct) * 2 + guard * 2, 4096);
+        const default_min = @max(@as(u64, ck.total_distinct) + guard * 2 + 1024, 4096);
         const min_keys = @max(
             min_keys_override orelse default_min,
             @as(u64, ck.total_distinct) + guard + 64,

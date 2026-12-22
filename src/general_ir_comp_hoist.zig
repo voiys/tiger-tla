@@ -42,37 +42,99 @@ pub fn flatten_pred_conjs(
     return if (sp == 0) n else null;
 }
 
+const HoistItem = struct {
+    is_ne: bool,
+    lhs: ExprId,
+    rhs: ExprId = core_ir.invalid_id,
+};
+
+fn is_pure_indep_guard(
+    self: *const Compiler,
+    c: ExprId,
+    sym: SymId,
+) bool {
+    if (self.expr_refs_sym(c, sym)) return false;
+    if (!self.is_error_free_expr(c)) return false;
+    const mi = self.analyze_mask(c, true);
+    return mi.write == 0 and mi.read_nxt == 0 and mi.parallel_safe and !mi.nxt_loss;
+}
+
 pub fn try_hoist_action_quant_guards(self: *Compiler, ti: usize) error{OutOfMemory}!bool {
     const t = self.task_at(ti);
     const ci = self.ir();
     assert(ci.tags[t.expr] == .quant_ex);
+    if (t.lazy) return false;
     const sym = ci.a[t.expr];
+    const set_expr = ci.b[t.expr];
     const body = ci.c[t.expr];
+    const quant_mod = @import("general_ir_comp_quant.zig");
+    if (!try quant_mod.is_safe_hoist_bound_set(self, set_expr)) return false;
     var conjs: [32]ExprId = undefined;
     const cn = self.flatten_pred_conjs(body, &conjs) orelse return false;
-    var indep: [16]ExprId = undefined;
-    var n_indep: usize = 0;
+    var items: [4]HoistItem = undefined;
+    var ni: usize = 0;
     for (conjs[0..cn]) |c| {
-        const mi = self.analyze_mask(c, true);
-        if (mi.write == 0 and mi.read_nxt == 0 and !self.expr_refs_sym(c, sym) and
-            mi.parallel_safe and self.is_error_free_expr(c))
-        {
-            if (n_indep < indep.len) {
-                indep[n_indep] = c;
-                n_indep += 1;
+        if (ni >= items.len) break;
+        if (is_pure_indep_guard(self, c, sym)) {
+            items[ni] = .{ .is_ne = false, .lhs = c };
+            ni += 1;
+            continue;
+        }
+        if (ci.tags[c] == .op and ci.op_of(c) == .not_in_set) {
+            const na = ci.ids_slice(ci.b[c], ci.c[c]);
+            if (na.len == 2 and is_pure_indep_guard(self, na[0], sym) and
+                ci.tags[na[1]] == .op and ci.op_of(na[1]) == .set_enum)
+            {
+                for (ci.ids_slice(ci.b[na[1]], ci.c[na[1]])) |ek| {
+                    if (ni >= items.len) break;
+                    if (is_pure_indep_guard(self, ek, sym)) {
+                        items[ni] = .{ .is_ne = true, .lhs = na[0], .rhs = ek };
+                        ni += 1;
+                    }
+                }
             }
         }
     }
-    if (n_indep == 0) return false;
-    // Defer to standard action quant so guard ordering stays exact without re-emitting.
-    return false;
+    if (ni == 0) return false;
+    self.tasks.items[ti].lazy = true;
+    var k = ni;
+    while (k > 0) {
+        k -= 1;
+        const it = items[k];
+        if (!it.is_ne) {
+            try self.push_task(.{ .kind = .emit_guard_check, .expr = it.lhs });
+            try self.push_expr_lazy(it.lhs, false, false, t.bind_limit);
+        } else {
+            try self.push_task(.{
+                .kind = .emit_cmp_guard,
+                .expr = it.lhs,
+                .aux1 = @backingInt(ir_comp_ctx.Op.ne),
+            });
+            try self.push_expr_lazy(it.rhs, false, false, t.bind_limit);
+            try self.push_expr_lazy(it.lhs, false, false, t.bind_limit);
+        }
+    }
+    return true;
 }
 
 pub fn start_action_quant(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
     const ci = self.ir();
     assert(ci.tags[t.expr] == .quant_ex);
+    const q_sym = ci.a[t.expr];
     const set_expr = ci.b[t.expr];
+    const body = ci.c[t.expr];
+    const unroll_mod = @import("general_ir_comp_unroll.zig");
+    if (try unroll_mod.try_unroll_bitset_quant(self, ti, false, true, q_sym, set_expr, body)) {
+        return;
+    }
+    if (try unroll_mod.try_unroll_const_dep_quant(self, ti, false, true, q_sym, set_expr, body)) {
+        return;
+    }
+    if (try self.try_compile_action_quant_filter(ti)) return;
+    if (try @import("general_ir_comp_quant.zig").try_compile_action_powerset_one_point(self, ti)) {
+        return;
+    }
     const saved = self.next_local;
     const slot = self.alloc_locals(1) orelse return;
     const bbase: u32 = @intCast(self.binds.items.len);
@@ -80,7 +142,7 @@ pub fn start_action_quant(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         ci.ids_slice(ci.b[set_expr], ci.c[set_expr]).len == 1;
     const ps_base = if (!is_dom) self.unwrap_powerset_base(set_expr) else null;
     const pf_idx: u32 = if (ps_base != null)
-        (try self.find_ps_filter_in_body(ci.a[t.expr], ci.c[t.expr])) orelse core_ir.invalid_id
+        (try self.find_ps_filter_in_body(q_sym, body)) orelse core_ir.invalid_id
     else
         core_ir.invalid_id;
     self.tasks.items[ti].step = 1;
@@ -99,14 +161,76 @@ pub fn start_action_quant(self: *Compiler, ti: usize) error{OutOfMemory}!void {
 }
 
 pub fn try_compile_action_quant_filter(self: *Compiler, ti: usize) error{OutOfMemory}!bool {
-    _ = self;
-    _ = ti;
-    return false;
+    const ci = self.ir();
+    assert(ti < self.tasks.items.len);
+    const t = self.tasks.items[ti];
+    const set_expr = self.unwrap_pure_expr(ci.b[t.expr]);
+    if (ci.tags[set_expr] != .set_filter) return false;
+    const sf_set = ci.b[set_expr];
+    const mi_set = self.analyze_mask(sf_set, false);
+    if (mi_set.read_cur == 0 and mi_set.read_nxt == 0) return false;
+    const cidx: u32 = @intCast(self.qf_ctxs.items.len);
+    try self.qf_ctxs.append(self.gpa, .{
+        .is_forall = false,
+        .is_diff = false,
+        .outer_sym = ci.a[t.expr],
+        .outer_body = ci.c[t.expr],
+        .outer_bind = t.bind_limit,
+        .sf_sym = ci.a[set_expr],
+        .sf_set = sf_set,
+        .sf_pred = ci.c[set_expr],
+        .sf_bind = t.bind_limit,
+    });
+    self.tasks.items[ti] = .{ .kind = .action_quant_filter, .expr = t.expr, .aux1 = cidx };
+    return true;
 }
 
 pub fn step_action_quant_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
-    _ = self;
-    _ = ti;
+    const t = self.task_at(ti);
+    const cidx: usize = t.aux1;
+    assert(t.kind == .action_quant_filter);
+    assert(cidx < self.qf_ctxs.items.len);
+    const ctx = self.qf_ctxs.items[cidx];
+    if (t.step == 0) {
+        const val_slot = self.alloc_locals(1) orelse return;
+        self.qf_ctxs.items[cidx].val_slot = val_slot;
+        self.tasks.items[ti].step = 1;
+        try self.push_task(.{
+            .kind = .expr,
+            .expr = ctx.sf_set,
+            .primed = false,
+            .enum_const_set = true,
+            .bind_limit = ctx.sf_bind,
+        });
+        return;
+    }
+    if (t.step == 1) {
+        _ = try self.emit(.{ .op = .choice_iter_init, .flags = 0, .a = ctx.val_slot }, t.expr);
+        const bbase: u32 = @intCast(self.binds.items.len);
+        const head = (try self.bind_slot(ctx.sf_sym, ctx.sf_bind, ctx.val_slot)) orelse return;
+        self.qf_ctxs.items[cidx].bind_base = bbase;
+        self.tasks.items[ti].step = 2;
+        var conjs: [32]ExprId = undefined;
+        const cn = self.flatten_pred_conjs(ctx.sf_pred, &conjs) orelse blk: {
+            conjs[0] = ctx.sf_pred;
+            break :blk 1;
+        };
+        var k = cn;
+        while (k > 0) {
+            k -= 1;
+            try self.push_task(.{ .kind = .emit_guard_check, .expr = conjs[k] });
+            try self.push_expr_lazy(conjs[k], false, false, head);
+        }
+        return;
+    }
+    self.binds.shrinkRetainingCapacity(ctx.bind_base);
+    const obase: u32 = @intCast(self.binds.items.len);
+    const ohead = (try self.bind_slot(ctx.outer_sym, ctx.outer_bind, ctx.val_slot)) orelse return;
+    assert(cidx + 1 == self.qf_ctxs.items.len);
+    _ = self.qf_ctxs.pop();
+    _ = self.tasks.pop();
+    try self.push_task(.{ .kind = .pop_binds, .aux1 = obase });
+    try self.push_at(.action, ctx.outer_body, false, ohead);
 }
 
 comptime {

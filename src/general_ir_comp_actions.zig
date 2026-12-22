@@ -42,13 +42,14 @@ pub fn compile_actions(
         };
         if (self.model.any_shadowed_ops == 0 and mi.parallel_safe and mi.closed) {
             try self.extract_dispatch_index(&ca, root);
-            ca.guard_entry = try self.compile_guard_prefix(root);
-            if (ca.guard_entry != invalid_pc) {
-                ca.guard_len = @as(u32, @intCast(self.code.items.len)) - ca.guard_entry;
-            }
             ca.fast_body_entry = try self.compile_unit_action(root);
             if (ca.fast_body_entry != invalid_pc) {
                 ca.fast_body_len = @as(u32, @intCast(self.code.items.len)) - ca.fast_body_entry;
+            } else {
+                ca.guard_entry = try self.compile_guard_prefix(root);
+                if (ca.guard_entry != invalid_pc) {
+                    ca.guard_len = @as(u32, @intCast(self.code.items.len)) - ca.guard_entry;
+                }
             }
         }
         out[i] = ca;

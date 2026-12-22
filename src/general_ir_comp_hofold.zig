@@ -368,6 +368,14 @@ pub fn try_compile_ho_fold(
     const t = self.tasks.items[ti];
     if (ci.tags[args[0]] != .lambda or self.inline_depth >= max_inline_depth) return false;
     const m = match_lambda_bin(self, args[0]) orelse return false;
+    if ((id == .fold_set or id == .fold_function_on_set) and m.kind == .bin_op) {
+        const set_arg = self.unwrap_pure_expr(if (id == .fold_set) args[2] else args[3]);
+        if (ci.tags[set_arg] == .set_filter) {
+            if (try try_compile_fold_filter_inner(self, ti, id == .fold_set, m.op, args, set_arg)) {
+                return true;
+            }
+        }
+    }
     const cidx: u32 = @intCast(self.hf_ctxs.items.len);
     try self.hf_ctxs.append(self.gpa, .{
         .id = id,
@@ -402,7 +410,12 @@ fn step_ho_fold_loop(
     assert(cidx < self.hf_ctxs.items.len);
     assert(expr < ci.tags.len);
     const is_set = ctx.id == .fold_set;
-    self.hf_ctxs.items[cidx].ipc = try self.emit(.{ .op = .iter_push, .a = ctx.key_slot }, expr);
+    const is_dom_fold = ctx.id == .fold_function;
+    self.hf_ctxs.items[cidx].ipc = try self.emit(.{
+        .op = .iter_push,
+        .flags = if (is_dom_fold) 0x80 else 0,
+        .a = ctx.key_slot,
+    }, expr);
     self.hf_ctxs.items[cidx].loop_pc = self.rel_pc();
     const elem_slot = if (is_set) ctx.key_slot else ctx.elem_slot;
     if (!is_set) {
@@ -479,7 +492,6 @@ pub fn step_ho_fold(self: *Compiler, ti: usize) error{OutOfMemory}!void {
                 return;
             }
             _ = try self.emit_loc(.load_local, ctx.fun_slot, t.expr);
-            _ = try self.emit(.{ .op = .domain }, t.expr);
         }
         self.tasks.items[ti].step = 4;
         return;
@@ -504,14 +516,108 @@ pub fn step_ho_fold(self: *Compiler, ti: usize) error{OutOfMemory}!void {
 }
 
 pub fn try_compile_fold_filter(self: *Compiler, ti: usize) error{OutOfMemory}!bool {
-    _ = self;
-    _ = ti;
+    assert(ti < self.tasks.items.len);
     return false;
 }
 
+fn try_compile_fold_filter_inner(
+    self: *Compiler,
+    ti: usize,
+    is_set: bool,
+    bin_op: Op,
+    args: []const ExprId,
+    sf_expr: ExprId,
+) error{OutOfMemory}!bool {
+    const ci = self.ir();
+    assert(ci.tags[sf_expr] == .set_filter);
+    const t = self.tasks.items[ti];
+    const cidx: u32 = @intCast(self.ff_ctxs.items.len);
+    try self.ff_ctxs.append(self.gpa, .{
+        .is_set = is_set,
+        .bin_op = bin_op,
+        .base_expr = args[1],
+        .fun_expr = if (is_set) invalid else args[2],
+        .outer_bind = t.bind_limit,
+        .sf_sym = ci.a[sf_expr],
+        .sf_set = ci.b[sf_expr],
+        .sf_pred = ci.c[sf_expr],
+        .sf_bind = t.bind_limit,
+    });
+    self.tasks.items[ti] = .{
+        .kind = .fold_filter,
+        .expr = t.expr,
+        .primed = t.primed,
+        .aux1 = cidx,
+    };
+    return true;
+}
+
 pub fn step_fold_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
-    _ = self;
-    _ = ti;
+    const t = self.task_at(ti);
+    const cidx: usize = t.aux1;
+    assert(t.kind == .fold_filter);
+    assert(cidx < self.ff_ctxs.items.len);
+    const ctx = self.ff_ctxs.items[cidx];
+    if (t.step == 0) {
+        const saved = self.next_local;
+        const vbase = self.alloc_locals(if (ctx.is_set) 2 else 3) orelse return;
+        self.ff_ctxs.items[cidx].saved_local = saved;
+        self.ff_ctxs.items[cidx].acc_slot = vbase;
+        self.tasks.items[ti].step = 1;
+        try self.push_expr_lazy(ctx.base_expr, t.primed, false, ctx.outer_bind);
+        return;
+    }
+    if (t.step == 1) {
+        _ = try self.emit_loc(.store_local, ctx.acc_slot, t.expr);
+        if (!ctx.is_set) {
+            self.tasks.items[ti].step = 2;
+            try self.push_expr_lazy(ctx.fun_expr, t.primed, false, ctx.outer_bind);
+            return;
+        }
+        self.tasks.items[ti].step = 3;
+        try self.push_expr_lazy(ctx.sf_set, t.primed, false, ctx.sf_bind);
+        return;
+    }
+    if (t.step == 2) {
+        _ = try self.emit(.{ .op = .dup }, t.expr);
+        _ = try self.emit(.{ .op = .domain, .a = 1 }, t.expr);
+        _ = try self.emit(.{ .op = .pop }, t.expr);
+        _ = try self.emit_loc(.store_local, ctx.acc_slot + 2, t.expr);
+        self.tasks.items[ti].step = 3;
+        try self.push_expr_lazy(ctx.sf_set, t.primed, false, ctx.sf_bind);
+        return;
+    }
+    const key_slot = ctx.acc_slot + 1;
+    if (t.step == 3) {
+        _ = try self.emit(.{ .op = .check_set }, t.expr);
+        const ipc = try self.emit(.{ .op = .iter_push, .a = key_slot }, t.expr);
+        const loop_pc = self.rel_pc();
+        const bbase: u32 = @intCast(self.binds.items.len);
+        const head = (try self.bind_slot(ctx.sf_sym, ctx.sf_bind, key_slot)) orelse return;
+        self.ff_ctxs.items[cidx].ipc = ipc;
+        self.ff_ctxs.items[cidx].loop_pc = loop_pc;
+        self.ff_ctxs.items[cidx].bind_base = bbase;
+        self.tasks.items[ti].step = 4;
+        try self.push_expr_lazy(ctx.sf_pred, t.primed, false, head);
+        return;
+    }
+    self.binds.shrinkRetainingCapacity(ctx.bind_base);
+    const skip_pc = try self.emit_op(.jmp_false, t.expr);
+    if (ctx.is_set) {
+        _ = try self.emit_loc(.load_local, key_slot, t.expr);
+    } else {
+        _ = try self.emit_loc(.load_local, ctx.acc_slot + 2, t.expr);
+        _ = try self.emit_loc(.load_local, key_slot, t.expr);
+        _ = try self.emit_loc(.fcn_apply, 1, t.expr);
+    }
+    _ = try self.emit_loc(.load_local, ctx.acc_slot, t.expr);
+    _ = try self.emit(.{ .op = ctx.bin_op, .a = 2 }, t.expr);
+    _ = try self.emit_loc(.store_local, ctx.acc_slot, t.expr);
+    self.patch_a(skip_pc);
+    _ = try self.emit_loc(.iter_next, ctx.loop_pc, t.expr);
+    self.patch_b(ctx.ipc);
+    _ = try self.emit_loc(.load_local, ctx.acc_slot, t.expr);
+    self.pop_ctx_task(&self.ff_ctxs, cidx, ctx.saved_local);
 }
 
 comptime {

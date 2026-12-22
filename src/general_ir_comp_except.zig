@@ -34,6 +34,16 @@ pub fn compile_fcn_apply(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         try self.push_child(t, .{ .kind = .expr, .expr = fcn });
         return;
     }
+    if (t.step == 10 or t.step == 11) {
+        _ = self.tasks.pop();
+        const op: ir_comp_ctx.Op = if (t.step == 10) .load_cur_var_idx1 else .load_cur_var_idx2;
+        _ = try self.emit(.{
+            .op = op,
+            .flags = @intCast(t.aux2),
+            .a = @intCast(t.aux1),
+        }, t.expr);
+        return;
+    }
     const idx: usize = t.step - 1;
     if (idx < args.len) {
         self.tasks.items[ti].step = t.step + 1;
@@ -51,10 +61,47 @@ fn try_compile_fused_fcn_apply(
     fcn: ExprId,
     args: []const ExprId,
 ) error{OutOfMemory}!bool {
-    _ = self;
-    _ = ti;
-    _ = fcn;
-    _ = args;
+    const ci = self.ir();
+    assert(ti < self.tasks.items.len);
+    const t = self.tasks.items[ti];
+    if (args.len == 1) {
+        if (self.as_var_ref(fcn, true)) |vr| {
+            if (vr.vi >= max_mask_vars) return false;
+            self.tasks.items[ti].step = 10;
+            self.tasks.items[ti].aux1 = vr.vi;
+            self.tasks.items[ti].aux2 = @intFromBool(vr.is_nxt);
+            try self.push_child(t, .{ .kind = .expr, .expr = args[0] });
+            return true;
+        }
+        const f = self.unwrap_pure_expr(fcn);
+        if (ci.tags[f] == .fcn_apply) {
+            const a2 = ci.ids_slice(ci.b[f], ci.c[f]);
+            if (a2.len == 1) {
+                if (self.as_var_ref(ci.a[f], true)) |vr| {
+                    if (vr.vi >= max_mask_vars) return false;
+                    self.tasks.items[ti].step = 11;
+                    self.tasks.items[ti].aux1 = vr.vi;
+                    self.tasks.items[ti].aux2 = @intFromBool(vr.is_nxt);
+                    // LIFO stack: evaluate k1 (a2[0]) before k2 (args[0]).
+                    try self.push_child(t, .{ .kind = .expr, .expr = args[0] });
+                    try self.push_child(t, .{ .kind = .expr, .expr = a2[0] });
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (args.len == 2) {
+        if (self.as_var_ref(fcn, true)) |vr| {
+            if (vr.vi >= max_mask_vars) return false;
+            self.tasks.items[ti].step = 11;
+            self.tasks.items[ti].aux1 = vr.vi;
+            self.tasks.items[ti].aux2 = 2 | @as(u32, @intFromBool(vr.is_nxt));
+            try self.push_child(t, .{ .kind = .expr, .expr = args[1] });
+            try self.push_child(t, .{ .kind = .expr, .expr = args[0] });
+            return true;
+        }
+    }
     return false;
 }
 
@@ -346,9 +393,10 @@ pub fn try_compile_except_var(
 ) error{OutOfMemory}!bool {
     assert(ti < self.tasks.items.len);
     assert(vi < max_mask_vars);
+    const t = self.tasks.items[ti];
     const ubase: u32 = @intCast(self.flat_except.items.len);
     const base = try self.flatten_except_chain(ex_expr, &self.flat_except);
-    if ((self.as_cur_var_id(base) orelse invalid) != vi) {
+    if ((self.as_cur_var_id_bound(base, t.bind_limit) orelse invalid) != vi) {
         self.flat_except.shrinkRetainingCapacity(ubase);
         return false;
     }
@@ -360,7 +408,6 @@ pub fn try_compile_except_var(
         return false;
     };
     const cidx: u32 = @intCast(self.ev_ctxs.items.len);
-    const t = self.tasks.items[ti];
     try self.ev_ctxs.append(self.gpa, .{ .var_idx = vi, .ubase = ubase, .uend = uend });
     _ = try self.emit(.{ .op = .except_var_begin, .flags = 0, .a = vi }, ex_expr);
     const pbase: u32 = @intCast(self.patches.items.len);

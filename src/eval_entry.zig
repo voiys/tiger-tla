@@ -290,9 +290,20 @@ pub fn begin_eval(self: *ModelEnv, cur: ?[]const ValueId, nxt: ?[]const ValueId)
 /// Appends every initial state (in TLC's enumeration order, duplicates included) to `rows`,
 /// `var_count()` values per state.
 pub fn eval_init(self: *ModelEnv, rows: *std.ArrayList(ValueId)) Error!void {
+    const exceeded = try self.eval_init_limit(rows, std.math.maxInt(usize));
+    assert(!exceeded);
+}
+
+/// Same as `eval_init`, stopping cleanly and returning `true` if more than `max_states`
+/// initial states exist. Leaves `self` aborted and reusable for a later `eval_init`.
+pub fn eval_init_limit(
+    self: *ModelEnv,
+    rows: *std.ArrayList(ValueId),
+    max_states: usize,
+) Error!bool {
     assert(self.frozen);
     assert(self.frames.items.len == 0);
-    if (self.init_preds.items.len == 0) return;
+    if (self.init_preds.items.len == 0) return false;
     self.begin_eval(null, null);
     self.init_mode = true;
     errdefer self.abort();
@@ -305,9 +316,36 @@ pub fn eval_init(self: *ModelEnv, rows: *std.ArrayList(ValueId)) Error!void {
         goals = try self.cons_goal(.expr, p.node, p.env, goals);
     }
     try self.start_driver_goals(.init, goals, goals_base, invalid);
-    try self.collect_solutions(0, rows, null, invalid);
+    const exceeded = try collect_init_limited(self, 0, rows, max_states);
+    if (exceeded) {
+        self.abort();
+        return true;
+    }
     self.init_mode = false;
     assert(self.frames.items.len == 0);
+    return false;
+}
+
+fn collect_init_limited(
+    self: *ModelEnv,
+    target: u32,
+    rows: *std.ArrayList(ValueId),
+    max_states: usize,
+) Error!bool {
+    const n = self.var_count();
+    assert(target + n <= self.state_mem.items.len);
+    var guard: u64 = 0;
+    while (true) : (guard += 1) {
+        assert(guard < std.math.maxInt(u64));
+        const r = try self.run(0);
+        if (r == .done) break;
+        if (rows.items.len / n >= max_states) return true;
+        const emitted = self.state_mem.items[target .. target + n];
+        try keep_solution_row(self, emitted, rows, null, invalid);
+    }
+    _ = self.vstack.pop();
+    assert(self.vstack.items.len == 0);
+    return false;
 }
 
 /// Appends every successor of `state` to `rows` and its action index to `acts`, in action

@@ -4,13 +4,16 @@ const std = @import("std");
 const assert = std.debug.assert;
 const core_ir = @import("core_ir.zig");
 const general_ir = @import("general_ir.zig");
+const ir_common = @import("general_ir_common.zig");
 const ir_comp = @import("general_ir_comp.zig");
+const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
 
 const Compiler = ir_comp.Compiler;
 const ExprId = core_ir.ExprId;
 const SymId = core_ir.SymId;
 const CoreOp = core_ir.CoreOp;
 const invalid = core_ir.invalid_id;
+const max_inline_depth = ir_common.max_inline_depth;
 const max_mask_vars = general_ir.max_mask_vars;
 
 pub fn compile_action_assign(
@@ -43,19 +46,13 @@ pub fn compile_action_assign(
                 return;
             }
             if (op == .eq) {
-                if (self.as_cur_var_id(args[1]) == vi) {
-                    _ = self.tasks.pop();
-                    _ = try self.emit(.{ .op = .unchanged_var, .a = @intCast(vi) }, t.expr);
-                    return;
-                }
-                if (try self.try_start_fcn_self_update(ti, vi, args[1])) return;
-                if (self.as_self_except(vi, args[1])) |ex_expr| {
-                    if (try self.try_compile_except_var(ti, @intCast(vi), ex_expr)) return;
-                }
-                if (try self.try_start_assign_set_rhs(ti, vi, args[1])) return;
-                self.tasks.items[ti].step = 1;
-                self.tasks.items[ti].aux1 = vi;
-                try self.push_child(t, .{ .kind = .expr, .expr = args[1], .primed = false });
+                _ = self.tasks.pop();
+                try self.push_child(t, .{
+                    .kind = .assign_rhs,
+                    .expr = args[1],
+                    .primed = false,
+                    .slot = @intCast(vi),
+                });
                 return;
             }
             self.tasks.items[ti].step = 2;
@@ -64,11 +61,6 @@ pub fn compile_action_assign(
             return;
         }
         return self.compile_action_guard(ti);
-    }
-    if (t.step == 1) {
-        _ = self.tasks.pop();
-        _ = try self.emit(.{ .op = .assign_nxt, .a = @intCast(t.aux1) }, t.expr);
-        return;
     }
     if (t.step == 2) {
         _ = self.tasks.pop();
@@ -80,6 +72,183 @@ pub fn compile_action_assign(
         return;
     }
     self.aborted = true;
+}
+
+fn rhs_is_self_except_bound(self: *const Compiler, rhs0: ExprId, vi: u32, bl: u16) ?ExprId {
+    return @import("general_ir_comp_varref.zig").as_self_except_bound(self, vi, rhs0, bl);
+}
+
+fn rhs_has_self_update(self: *const Compiler, root: ExprId, vi: u32, bl: u16) bool {
+    const ci = self.ir();
+    var stk: [16]ExprId = undefined;
+    var sp: usize = 1;
+    stk[0] = root;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 24) : (steps += 1) {
+        sp -= 1;
+        const e = self.unwrap_pure_expr(stk[sp]);
+        if ((self.as_cur_var_id_bound(e, bl) orelse invalid) == vi or
+            rhs_is_self_except_bound(self, e, vi, bl) != null or
+            self.as_self_set_add(vi, e) != null or
+            self.as_self_set_del(vi, e) != null) return true;
+        switch (ci.tags[e]) {
+            .if_expr => if (sp + 2 <= stk.len) {
+                stk[sp] = ci.c[e];
+                stk[sp + 1] = ci.b[e];
+                sp += 2;
+            },
+            .let_bind => if (sp < stk.len) {
+                stk[sp] = ci.c[e];
+                sp += 1;
+            },
+            .op_call, .fcn_def => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn try_inline_assign_op_call(
+    self: *Compiler,
+    ti: usize,
+    vi: u32,
+    expr: ExprId,
+) error{OutOfMemory}!bool {
+    const ci = self.ir();
+    const t = self.tasks.items[ti];
+    if (ci.tags[expr] != .op_call or self.inline_depth >= max_inline_depth) return false;
+    const sinfo = self.sym_info(ci.a[expr]);
+    if (sinfo.def_idx == invalid or sinfo.def_idx >= self.model.defs.len) return false;
+    const def = self.def_of(sinfo.def_idx);
+    if (def.is_recursive or def.impure) return false;
+    const params = self.def_params(sinfo.def_idx);
+    const args = ci.ids_slice(ci.b[expr], ci.c[expr]);
+    if (params.len != args.len) return false;
+    const body = self.unwrap_pure_expr(def.body);
+    if (ci.tags[body] != .except_one and ci.tags[body] != .if_expr and
+        ci.tags[body] != .let_bind and ci.tags[body] != .fcn_def and
+        ci.tags[body] != .op_call) return false;
+    var references_vi = false;
+    for (args) |a| {
+        if ((self.as_cur_var_id_bound(a, t.bind_limit) orelse invalid) == vi) {
+            references_vi = true;
+            break;
+        }
+    }
+    if (!references_vi) return false;
+    const bbase: u32 = @intCast(self.binds.items.len);
+    var head: u16 = 0;
+    for (params, args) |psym, arg| {
+        const kind: ir_comp_ctx.LexBindKind = if (self.tag_of(arg) == .lambda)
+            .op_lambda
+        else
+            .thunk;
+        head = (try self.push_bind(.{
+            .sym = psym,
+            .kind = kind,
+            .prev = head,
+            .expr = arg,
+            .bind_base = t.bind_limit,
+        })) orelse return true;
+    }
+    self.inline_depth += 1;
+    _ = self.tasks.pop();
+    try self.push_task(.{ .kind = .pop_depth });
+    try self.push_task(.{ .kind = .pop_binds, .aux1 = bbase });
+    try self.push_task(.{
+        .kind = .assign_rhs,
+        .expr = def.body,
+        .primed = false,
+        .slot = @intCast(vi),
+        .bind_limit = head,
+    });
+    return true;
+}
+
+fn try_step_assign_let_or_ref(
+    self: *Compiler,
+    vi: u32,
+    expr: ExprId,
+    t: ir_comp_ctx.Task,
+) error{OutOfMemory}!bool {
+    const ci = self.ir();
+    if (ci.tags[expr] == .let_bind and rhs_has_self_update(self, ci.c[expr], vi, t.bind_limit) and
+        self.inline_depth < max_inline_depth)
+    {
+        const bbase: u32 = @intCast(self.binds.items.len);
+        const val_e = ci.b[expr];
+        const kind: ir_comp_ctx.LexBindKind = if (self.tag_of(val_e) == .lambda)
+            .op_lambda
+        else
+            .thunk;
+        const head = (try self.push_bind(.{
+            .sym = ci.a[expr],
+            .kind = kind,
+            .prev = t.bind_limit,
+            .expr = val_e,
+            .bind_base = t.bind_limit,
+        })) orelse return true;
+        self.inline_depth += 1;
+        _ = self.tasks.pop();
+        try self.push_task(.{ .kind = .pop_depth });
+        try self.push_task(.{ .kind = .pop_binds, .aux1 = bbase });
+        try self.push_task(.{
+            .kind = .assign_rhs,
+            .expr = ci.c[expr],
+            .primed = false,
+            .slot = @intCast(vi),
+            .bind_limit = head,
+        });
+        return true;
+    }
+    if (ci.tags[expr] == .local_ref and self.inline_depth < max_inline_depth) {
+        if (self.lookup_bind(ci.a[expr], t.bind_limit)) |lb| {
+            if (lb.kind == .thunk and rhs_has_self_update(self, lb.expr, vi, lb.bind_base)) {
+                self.inline_depth += 1;
+                _ = self.tasks.pop();
+                try self.push_task(.{ .kind = .pop_depth });
+                try self.push_task(.{
+                    .kind = .assign_rhs,
+                    .expr = lb.expr,
+                    .primed = false,
+                    .slot = @intCast(vi),
+                    .bind_limit = lb.bind_base,
+                });
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn step_assign_rhs_start(self: *Compiler, ti: usize, vi: u32) error{OutOfMemory}!void {
+    const t = self.tasks.items[ti];
+    const ci = self.ir();
+    assert(vi < max_mask_vars);
+    const expr = self.unwrap_pure_expr(t.expr);
+    if ((self.as_cur_var_id_bound(expr, t.bind_limit) orelse invalid) == vi) {
+        _ = self.tasks.pop();
+        _ = try self.emit(.{ .op = .unchanged_var, .a = @intCast(vi) }, expr);
+        return;
+    }
+    if (rhs_is_self_except_bound(self, expr, vi, t.bind_limit)) |ex_expr| {
+        if (try self.try_compile_except_var(ti, @intCast(vi), ex_expr)) return;
+    }
+    if (try self.try_start_fcn_self_update(ti, vi, expr)) return;
+    if (try self.try_start_assign_set_rhs(ti, vi, expr)) return;
+    switch (ci.tags[expr]) {
+        .if_expr => if (rhs_has_self_update(self, expr, vi, t.bind_limit)) {
+            self.tasks.items[ti].expr = expr;
+            self.tasks.items[ti].step = 5;
+            try self.push_child(t, .{ .kind = .expr, .expr = ci.a[expr], .primed = false });
+            return;
+        },
+        .op_call => if (try try_inline_assign_op_call(self, ti, vi, expr)) return,
+        .let_bind, .local_ref => if (try try_step_assign_let_or_ref(self, vi, expr, t)) return,
+        else => {},
+    }
+    self.tasks.items[ti].step = 9;
+    try self.push_child(t, .{ .kind = .expr, .expr = expr, .primed = false });
 }
 
 pub fn try_start_assign_set_rhs(
@@ -134,30 +303,63 @@ pub fn try_start_assign_set_rhs(
 
 pub fn step_compile_assign_rhs(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
+    const ci = self.ir();
     assert(t.kind == .assign_rhs);
-    if (t.step == 2) {
-        self.tasks.items[ti].step = 1;
-        try self.push_child(t, .{ .kind = .expr, .expr = t.aux3, .primed = false });
-        return;
+    switch (t.step) {
+        0 => return step_assign_rhs_start(self, ti, t.slot),
+        2 => {
+            self.tasks.items[ti].step = 1;
+            try self.push_child(t, .{ .kind = .expr, .expr = t.aux3, .primed = false });
+        },
+        1 => {
+            const mode: u8 = @intCast(t.aux2);
+            const op_flags: u8 = switch (mode) {
+                0 => 8, // cup set (bulk)
+                1 => 0, // cup elem
+                3 => 2, // diff elem
+                4 => 10, // diff set (bulk)
+                5 => 4, // (s \ {del}) \cup {add}
+                else => mode,
+            };
+            _ = self.tasks.pop();
+            _ = try self.emit(
+                .{ .op = .assign_nxt_set_add, .flags = op_flags, .a = @intCast(t.aux1) },
+                t.expr,
+            );
+        },
+        5 => {
+            const jpc = try self.emit(.{ .op = .jmp_false }, t.expr);
+            self.tasks.items[ti].aux1 = jpc;
+            self.tasks.items[ti].step = 6;
+            try self.push_child(t, .{
+                .kind = .assign_rhs,
+                .expr = ci.b[t.expr],
+                .primed = false,
+                .slot = t.slot,
+            });
+        },
+        6 => {
+            const jend = try self.emit(.{ .op = .jmp }, t.expr);
+            self.patch_a(t.aux1);
+            self.tasks.items[ti].aux2 = jend;
+            self.tasks.items[ti].step = 7;
+            try self.push_child(t, .{
+                .kind = .assign_rhs,
+                .expr = ci.c[t.expr],
+                .primed = false,
+                .slot = t.slot,
+            });
+        },
+        7 => {
+            self.patch_a(t.aux2);
+            _ = self.tasks.pop();
+        },
+        9 => {
+            _ = self.tasks.pop();
+            _ = try self.emit(.{ .op = .assign_nxt, .a = t.slot }, t.expr);
+        },
+        else => self.aborted = true,
     }
-    if (t.step == 1) {
-        const mode: u8 = @intCast(t.aux2);
-        const op_flags: u8 = switch (mode) {
-            0 => 8, // cup set (bulk)
-            1 => 0, // cup elem
-            3 => 2, // diff elem
-            4 => 10, // diff set (bulk)
-            5 => 4, // (s \ {del}) \cup {add}
-            else => mode,
-        };
-        _ = self.tasks.pop();
-        _ = try self.emit(
-            .{ .op = .assign_nxt_set_add, .flags = op_flags, .a = @intCast(t.aux1) },
-            t.expr,
-        );
-        return;
-    }
-    self.aborted = true;
 }
 
 fn is_cur_var_idx_sym(self: *const Compiler, expr0: ExprId, vi: u32, x_sym: SymId) bool {

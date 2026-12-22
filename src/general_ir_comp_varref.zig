@@ -52,6 +52,22 @@ pub fn as_cur_var_id(self: *const Compiler, expr: ExprId) ?u32 {
     return if (!vr.is_nxt) vr.vi else null;
 }
 
+pub fn as_cur_var_id_bound(self: *const Compiler, expr0: ExprId, bl0: u16) ?u32 {
+    var cur = expr0;
+    var bl = bl0;
+    var hops: u8 = 0;
+    while (hops < 8) : (hops += 1) {
+        cur = self.unwrap_pure_expr(cur);
+        if (self.as_cur_var_id(cur)) |vi| return vi;
+        if (self.tag_of(cur) != .local_ref) return null;
+        const lb = self.lookup_bind(self.ir().a[cur], bl) orelse return null;
+        if (lb.kind != .thunk) return null;
+        cur = lb.expr;
+        bl = lb.bind_base;
+    }
+    return null;
+}
+
 pub fn as_primed_var_id(self: *const Compiler, expr: ExprId) ?u32 {
     const vr = self.as_var_ref(expr, false) orelse return null;
     return if (vr.is_nxt) vr.vi else null;
@@ -160,7 +176,7 @@ pub fn as_self_set_bulk(self: *const Compiler, vi: u32, rhs0: ExprId) ?SelfSetBu
     return null;
 }
 
-pub fn as_self_except(self: *const Compiler, vi: u32, rhs0: ExprId) ?ExprId {
+pub fn as_self_except_bound(self: *const Compiler, vi: u32, rhs0: ExprId, bl: ?u16) ?ExprId {
     const ci = self.ir();
     assert(vi < self.model.var_count);
     assert(rhs0 < ci.tags.len);
@@ -172,8 +188,13 @@ pub fn as_self_except(self: *const Compiler, vi: u32, rhs0: ExprId) ?ExprId {
         cur = ci.except_steps[ci.a[cur]].base;
     }
     if (ci.tags[cur] == .except_one) return null;
-    if ((self.as_cur_var_id(cur) orelse invalid) != vi) return null;
+    const got = if (bl) |b| self.as_cur_var_id_bound(cur, b) else self.as_cur_var_id(cur);
+    if ((got orelse invalid) != vi) return null;
     return rhs;
+}
+
+pub fn as_self_except(self: *const Compiler, vi: u32, rhs0: ExprId) ?ExprId {
+    return as_self_except_bound(self, vi, rhs0, null);
 }
 
 pub fn safe_to_promote_const(self: *const Compiler, v: ValueId, allow_set_enum: bool) bool {
@@ -320,10 +341,13 @@ pub fn step_compile_expr(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     assert(t.expr < ci.tags.len);
     assert(t.kind == .expr);
     if (t.step == 0 and t.expr == self.choose_hoist_expr and
-        self.choose_hoist_slot != invalid_u16)
+        self.choose_hoist_slot != invalid_u16 and self.choose_hoist_pc == ir_types.invalid_pc)
     {
         _ = self.tasks.pop();
-        _ = try self.emit_loc(.load_local, self.choose_hoist_slot, t.expr);
+        self.choose_hoist_pc = try self.emit(
+            .{ .op = .load_or_call_thunk, .a = self.choose_hoist_slot, .b = 0 },
+            t.expr,
+        );
         return;
     }
     if (t.step == 0 and self.const_fold_candidate(t.expr)) {
