@@ -45,9 +45,11 @@ const FallbackCtx = struct {
 const FallbackHint = struct {
     exact: ?VarMeta = null,
     seen_bool: bool = false,
+    hint_bool: bool = false,
     lo: i64 = std.math.maxInt(i64),
     hi: i64 = std.math.minInt(i64),
     saw_arith: bool = false,
+    hint_int: bool = false,
     enums: std.ArrayList(ValueId) = .empty,
 };
 
@@ -100,8 +102,8 @@ fn seed_fallback_hints(
     for (var_names, hints) |vname, *h| {
         const tid = th.var_type_of(vname) orelse continue;
         switch (th.node_at(tid)) {
-            .bool_t => h.seen_bool = true,
-            .int => h.saw_arith = true,
+            .bool_t => h.hint_bool = true,
+            .int => h.hint_int = true,
             else => {},
         }
     }
@@ -427,31 +429,32 @@ fn finalize_fallback_hints(fc: FallbackCtx, hints: []const FallbackHint) BtorErr
     for (hints, 0..) |h, i| {
         const vname = fc.model.var_names[i];
         if (h.exact) |vm| {
-            const bool_conflict = h.seen_bool and
+            const bool_conflict = (h.seen_bool or h.hint_bool) and
                 (vm.kind != .scalar or vm.scalar.kind != .boolean);
-            const int_conflict = h.saw_arith and
+            const int_conflict = (h.saw_arith or h.hint_int) and
                 (vm.kind != .scalar or vm.scalar.kind != .integer);
             if (bool_conflict or int_conflict) return error.Unsupported;
             vars[i] = vm;
             note_var_mag(vm, &max_mag);
             continue;
         }
-        if (h.seen_bool and h.lo > h.hi and h.enums.items.len == 0) {
+        if (h.seen_bool and !h.hint_int and h.lo > h.hi and h.enums.items.len == 0) {
             vars[i] = .{
                 .kind = .scalar,
                 .name = vname,
                 .scalar = .{ .kind = .boolean, .width = 1, .max_code = 1 },
             };
-        } else if (h.lo <= h.hi and !h.seen_bool and h.enums.items.len == 0) {
-            const lo_i: i32 = if (h.saw_arith)
+        } else if (h.lo <= h.hi and !h.seen_bool and !h.hint_bool and h.enums.items.len == 0) {
+            const widen_int = h.saw_arith or h.hint_int;
+            const lo_i: i32 = if (widen_int)
                 @intCast(@max(@as(i64, -128), @min(h.lo, 0)))
             else
                 @intCast(std.math.clamp(h.lo, std.math.minInt(i32), std.math.maxInt(i32)));
-            const hi_i: i32 = if (h.saw_arith)
+            const hi_i: i32 = if (widen_int)
                 @intCast(@min(@as(i64, 32767), @max(h.hi * 4 + 16, 127)))
             else
                 @intCast(std.math.clamp(h.hi, std.math.minInt(i32), std.math.maxInt(i32)));
-            if (h.saw_arith) exact_all = false;
+            if (widen_int) exact_all = false;
             const span: u64 = @intCast(@as(i64, hi_i) - @as(i64, lo_i));
             vars[i] = .{
                 .kind = .scalar,
@@ -465,7 +468,9 @@ fn finalize_fallback_hints(fc: FallbackCtx, hints: []const FallbackHint) BtorErr
                 },
             };
             note_var_mag(vars[i], &max_mag);
-        } else if (h.enums.items.len > 0 and !h.seen_bool and h.lo > h.hi) {
+        } else if (h.enums.items.len > 0 and !h.seen_bool and !h.hint_bool and !h.saw_arith and
+            !h.hint_int and h.lo > h.hi)
+        {
             const mc: u64 = h.enums.items.len - 1;
             vars[i] = .{
                 .kind = .scalar,

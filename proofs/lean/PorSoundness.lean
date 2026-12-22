@@ -82,8 +82,12 @@ theorem bad_reachable_after_ample {S A : Type} (lts : Lts S A)
     exact hbad ((hinv_a s sa hsa).mpr hinv_sa)
   | step b hb hsb hrest ih =>
     intro sa hsa
-    obtain ⟨sab, hsab_b, hsab_a⟩ := (hcomm b hb).2 _ sa _ hsa hsb
-    obtain ⟨bad', hreach', hbad'⟩ := ih sab hsab_a
-    exact ⟨bad', ReachOutside.step b hb hsab_b hreach', hbad'⟩
+    cases (hcomm b hb).2 _ sa _ hsa hsb with
+    | intro sab hpair =>
+      cases hpair with
+      | intro hsab_b hsab_a =>
+        cases ih sab hsab_a with
+        | intro bad' hres =>
+          exact ⟨bad', ReachOutside.step b hb hsab_b hres.1, hres.2⟩
 
 end PorSoundness

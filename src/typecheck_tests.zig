@@ -1,5 +1,10 @@
 //! Unit tests for `typecheck.zig` (Snowcat TS 1.2 & legacy TS 1 typechecker).
 const std = @import("std");
+const btor2_fallback = @import("btor2_fallback.zig");
+const core_desugar = @import("core_desugar.zig");
+const eval = @import("eval.zig");
+const symbolic_infer = @import("symbolic_infer.zig");
+const symbolic_schema = @import("symbolic_schema.zig");
 const test_support = @import("test_support.zig");
 const typecheck = @import("typecheck.zig");
 
@@ -260,11 +265,6 @@ test "typecheck: TypedHints untyped no-op, annotated helpers, and error bail" {
 
 test "typecheck: TypedHints sharpen and conflict-bail in symbolic_infer and btor2_fallback" {
     const gpa = testing.allocator;
-    const btor2_fallback = @import("btor2_fallback.zig");
-    const core_desugar = @import("core_desugar.zig");
-    const eval = @import("eval.zig");
-    const symbolic_infer = @import("symbolic_infer.zig");
-    const symbolic_schema = @import("symbolic_schema.zig");
 
     const cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
 
@@ -405,4 +405,181 @@ test "typecheck: TypedHints sharpen and conflict-bail in symbolic_infer and btor
             &conflict_hints,
         ),
     );
+}
+
+test "typecheck: TypedHints never fabricate domains or mask conflicts (A-T440b)" {
+    const gpa = testing.allocator;
+
+    const adv_cases = [_]struct { src: []const u8, cfg: []const u8 }{
+        .{
+            .src =
+            \\---- MODULE Adv1b ----
+            \\EXTENDS Integers
+            \\CONSTANT K
+            \\\* @type: Bool;
+            \\VARIABLE x
+            \\Init == TRUE
+            \\Next == UNCHANGED x
+            \\Inv == x /= K
+            \\====
+            ,
+            .cfg = "CONSTANT K = 5\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        },
+        .{
+            .src =
+            \\---- MODULE Adv1c ----
+            \\EXTENDS Integers
+            \\CONSTANT K
+            \\\* @type: Bool;
+            \\VARIABLE x
+            \\Init == x /= K
+            \\Next == UNCHANGED x
+            \\Inv == x \in BOOLEAN
+            \\====
+            ,
+            .cfg = "CONSTANT K = 5\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        },
+        .{
+            .src =
+            \\---- MODULE Adv15 ----
+            \\EXTENDS Integers
+            \\CONSTANT K
+            \\\* @type: Bool;
+            \\VARIABLE x
+            \\VARIABLE y
+            \\Init == y = 0
+            \\Next == x' = x /\ y' = y + 1
+            \\Inv == x /= K
+            \\====
+            ,
+            .cfg = "CONSTANT K = 5\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        },
+    };
+    for (adv_cases) |c| {
+        var sp: test_support.ParsedSpec = undefined;
+        try sp.init_loaded_in_place(gpa, c.src, c.cfg);
+        defer sp.deinit(gpa);
+        var env: eval.ModelEnv = undefined;
+        try eval.ModelEnv.init_in_place_symbolic(
+            &env,
+            gpa,
+            &sp.strings,
+            &sp.store,
+            sp.root,
+            &sp.cfg,
+            null,
+            testing.io,
+            null,
+        );
+        defer env.deinit();
+        const mids = [_]@TypeOf(sp.root){sp.root};
+        const srcs = [_][]const u8{c.src};
+        var th = (try typecheck.infer_var_types(
+            gpa,
+            &sp.strings,
+            &sp.store,
+            &mids,
+            &srcs,
+            sp.root,
+        )).?;
+        defer th.deinit(gpa);
+        var rt: symbolic_schema.CoreRuntime = .{};
+        defer rt.deinit(gpa);
+        try rt.init_with_model(
+            gpa,
+            try core_desugar.desugar_model_opts(gpa, &env, .{}),
+            env.strings,
+        );
+        var enums: symbolic_schema.EnumTable = .{};
+        defer enums.deinit(gpa);
+        var schemas: symbolic_schema.SchemaPool = .{};
+        defer schemas.deinit(gpa);
+        try testing.expectError(
+            error.Unsupported,
+            symbolic_infer.infer_var_schemas(
+                gpa,
+                &rt.model,
+                &rt.groups,
+                rt.pool.?,
+                &rt.std_ctx,
+                &enums,
+                &schemas,
+                &.{},
+                &th,
+            ),
+        );
+    }
+
+    // btor2_fallback: Int hint on enum var and hint-only Bool on unconstrained var must bail.
+    const fb_cases = [_]struct { src: []const u8, ty: typecheck.TypeNode }{
+        .{
+            .src =
+            \\---- MODULE FbIntEnum ----
+            \\EXTENDS Integers
+            \\VARIABLES x, y
+            \\Init == x = "a" /\ y = 0
+            \\Next == x' = "a" /\ y' = y + 1
+            \\====
+            ,
+            .ty = .int,
+        },
+        .{
+            .src =
+            \\---- MODULE FbBoolUnconst ----
+            \\EXTENDS Integers
+            \\VARIABLES x, y
+            \\Init == y = 0
+            \\Next == x' = x /\ y' = y + 1
+            \\====
+            ,
+            .ty = .bool_t,
+        },
+    };
+    const fb_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for (fb_cases) |fc| {
+        var sp: test_support.ParsedSpec = undefined;
+        try sp.init_loaded_in_place(gpa, fc.src, fb_cfg);
+        defer sp.deinit(gpa);
+        var env: eval.ModelEnv = undefined;
+        try eval.ModelEnv.init_in_place_symbolic(
+            &env,
+            gpa,
+            &sp.strings,
+            &sp.store,
+            sp.root,
+            &sp.cfg,
+            null,
+            testing.io,
+            null,
+        );
+        defer env.deinit();
+        var rt: symbolic_schema.CoreRuntime = .{};
+        defer rt.deinit(gpa);
+        try rt.init_with_model(
+            gpa,
+            try core_desugar.desugar_model_opts(gpa, &env, .{}),
+            env.strings,
+        );
+        var ts: typecheck.TypeStore = .{};
+        const tid = try ts.add(gpa, fc.ty);
+        const vn = try gpa.alloc(@TypeOf(sp.strings.lookup("x").?), 1);
+        vn[0] = sp.strings.lookup("x").?;
+        const vt = try gpa.alloc(typecheck.TypeId, 1);
+        vt[0] = tid;
+        var hints: typecheck.TypedHints = .{ .ts = ts, .var_names = vn, .var_type_ids = vt };
+        defer hints.deinit(gpa);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        try testing.expectError(
+            error.Unsupported,
+            btor2_fallback.fallback_infer_schema(
+                arena.allocator(),
+                &rt.model,
+                rt.pool.?,
+                &rt.std_ctx,
+                env.strings,
+                &hints,
+            ),
+        );
+    }
 }

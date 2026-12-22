@@ -395,6 +395,33 @@ fn has_annotation_marker(mod_srcs: []const []const u8) bool {
     return found;
 }
 
+fn collect_mod_annots(
+    gpa: Allocator,
+    mod_ids: []const ModuleId,
+    mod_srcs: []const []const u8,
+    root_id: ModuleId,
+    aliases: *std.StringHashMapUnmanaged(AliasEntry),
+    mod_annots: *std.ArrayList(std.ArrayList(RawAnnotation)),
+    diags: *std.ArrayList(Diagnostic),
+) !usize {
+    assert(mod_ids.len == mod_srcs.len);
+    assert(mod_annots.items.len == 0);
+    var annot_total: usize = 0;
+    for (mod_ids, mod_srcs) |mid, src| {
+        var list = try extract_annotations(gpa, src);
+        var pushed = false;
+        errdefer if (!pushed) {
+            for (list.items) |*a| a.deinit(gpa);
+            list.deinit(gpa);
+        };
+        annot_total += list.items.len;
+        try collect_aliases(gpa, list.items, mid == root_id, aliases, diags);
+        try mod_annots.append(gpa, list);
+        pushed = true;
+    }
+    return annot_total;
+}
+
 fn free_mod_annots(gpa: Allocator, mod_annots: *std.ArrayList(std.ArrayList(RawAnnotation))) void {
     assert(mod_annots.items.len <= 1 << 16);
     for (mod_annots.items) |*list| {
@@ -432,13 +459,15 @@ pub fn infer_var_types(
     var mod_annots: std.ArrayList(std.ArrayList(RawAnnotation)) = .empty;
     defer free_mod_annots(gpa, &mod_annots);
 
-    var annot_total: usize = 0;
-    for (mod_ids, mod_srcs) |mid, src| {
-        const list = try extract_annotations(gpa, src);
-        annot_total += list.items.len;
-        try collect_aliases(gpa, list.items, mid == root_id, &aliases, &diags);
-        try mod_annots.append(gpa, list);
-    }
+    const annot_total = try collect_mod_annots(
+        gpa,
+        mod_ids,
+        mod_srcs,
+        root_id,
+        &aliases,
+        &mod_annots,
+        &diags,
+    );
     if (annot_total == 0) {
         ts.deinit(gpa);
         return null;
@@ -490,9 +519,9 @@ fn build_typed_hints(
         ts.deinit(gpa);
         return null;
     }
-    const var_names = try gpa.alloc(StrId, vars.len);
+    var var_names = try gpa.alloc(StrId, vars.len);
     errdefer gpa.free(var_names);
-    const var_type_ids = try gpa.alloc(TypeId, vars.len);
+    var var_type_ids = try gpa.alloc(TypeId, vars.len);
     errdefer gpa.free(var_type_ids);
     var count: usize = 0;
     for (vars) |vid| {
@@ -508,10 +537,10 @@ fn build_typed_hints(
         ts.deinit(gpa);
         return null;
     }
-    const final_names = try gpa.realloc(var_names, count);
-    const final_ids = try gpa.realloc(var_type_ids, count);
-    assert(final_names.len == final_ids.len);
-    return .{ .ts = ts.*, .var_names = final_names, .var_type_ids = final_ids };
+    var_names = try gpa.realloc(var_names, count);
+    var_type_ids = try gpa.realloc(var_type_ids, count);
+    assert(var_names.len == var_type_ids.len);
+    return .{ .ts = ts.*, .var_names = var_names, .var_type_ids = var_type_ids };
 }
 
 fn run_typecheck(
