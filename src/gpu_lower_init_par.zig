@@ -91,6 +91,15 @@ const ParJob = struct {
     oom: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
 };
 
+inline fn atomic_add_u64(v: *std.atomic.Value(u64), delta: u64) u64 {
+    if (comptime worker_pool.is_single_thread_target) {
+        const prev = v.raw;
+        v.raw +%= delta;
+        return prev;
+    }
+    return v.fetchAdd(delta, .monotonic);
+}
+
 fn flush_job_counters(
     job: *ParJob,
     local_nodes: *u64,
@@ -99,7 +108,7 @@ fn flush_job_counters(
     max_out: usize,
 ) bool {
     if (local_nodes.* > 0) {
-        const cur = job.total_nodes.fetchAdd(local_nodes.*, .monotonic) + local_nodes.*;
+        const cur = atomic_add_u64(&job.total_nodes, local_nodes.*) + local_nodes.*;
         local_nodes.* = 0;
         if (cur > max_nodes) {
             job.aborted.store(true, .release);
@@ -107,7 +116,7 @@ fn flush_job_counters(
         }
     }
     if (local_out.* > 0) {
-        const cur = job.total_out.fetchAdd(local_out.*, .monotonic) + local_out.*;
+        const cur = atomic_add_u64(&job.total_out, local_out.*) + local_out.*;
         local_out.* = 0;
         if (cur > max_out) {
             job.aborted.store(true, .release);
@@ -134,8 +143,8 @@ fn bt_subtree(
     var local_nodes: u64 = 0;
     var local_out: u64 = 0;
     defer if (job) |j| {
-        if (local_nodes > 0) _ = j.total_nodes.fetchAdd(local_nodes, .monotonic);
-        if (local_out > 0) _ = j.total_out.fetchAdd(local_out, .monotonic);
+        if (local_nodes > 0) _ = atomic_add_u64(&j.total_nodes, local_nodes);
+        if (local_out > 0) _ = atomic_add_u64(&j.total_out, local_out);
     };
     while (true) {
         if (depth == end_depth) {
