@@ -1,55 +1,67 @@
-//! Compiler lexical binds, task kinds and per-construct lowering contexts.
+//! CoreIR compiler lexical binds, task kinds, masks, and per-construct lowering contexts.
+//! Zero imports of `ast.zig` or `eval.zig`.
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const builtin = @import("builtin");
-const NodeId = ast.NodeId;
-const DefId = ast.DefId;
+const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
-const StrId = intern.StrId;
-const invalid = intern.invalid_id;
-const value = @import("value.zig");
-const ValueId = value.ValueId;
-const none = value.none;
 const ir_types = @import("general_ir_types.zig");
 const stdlib = @import("stdlib.zig");
-const invalid_u16 = ir_types.invalid_u16;
-const Op = ir_types.Op;
+const value = @import("value.zig");
 
-// ==================================================================== bytecode compiler
+pub const ExprId = core_ir.ExprId;
+pub const SymId = core_ir.SymId;
+pub const DefIdx = u32;
+pub const CoreOp = core_ir.CoreOp;
+pub const ExprTag = core_ir.ExprTag;
+pub const StrId = intern.StrId;
+pub const ValueId = value.ValueId;
+pub const invalid: u32 = core_ir.invalid_id;
+pub const invalid_u16 = ir_types.invalid_u16;
+pub const invalid_pc = ir_types.invalid_pc;
+pub const none = value.none;
+pub const Op = ir_types.Op;
 
-const LexBindKind = enum(u8) {
+pub const MaskInfo = struct {
+    read_cur: u64 = 0,
+    read_nxt: u64 = 0,
+    write: u64 = 0,
+    closed: bool = true,
+    parallel_safe: bool = true,
+    pure_total: bool = true,
+    nxt_loss: bool = false,
+};
+
+pub const ClauseItem = struct {
+    expr: ExprId,
+    q_arity: u8 = 0,
+    q_syms: [2]SymId = .{ invalid, invalid },
+    q_doms: [2]ValueId = .{ none, none },
+    q_span: ExprId = invalid,
+};
+
+pub const SeenClause = struct {
+    expr: ExprId,
+};
+
+pub const LexBindKind = enum(u8) {
     slot,
     const_val,
     thunk,
-    let_def,
     op_lambda,
     op_def,
-    op_bin,
     rec_fcn,
 };
 
 pub const LexBind = struct {
-    name: StrId,
+    sym: SymId,
     kind: LexBindKind,
     prev: u16 = 0,
     slot: u16 = 0,
-    cache_slot: u16 = invalid_u16,
     aux: u8 = 0,
     val: ValueId = none,
-    node: NodeId = invalid,
-    env: u32 = invalid,
+    expr: ExprId = invalid,
     bind_base: u16 = 0,
-    def_id: DefId = invalid,
-};
-
-pub const FlatBound = struct {
-    set_slot: u16,
-    val_slot: u16,
-    arity: u8,
-    is_domain: bool = false,
-    names: ast.RangeSlice,
-    name_idx: u16,
+    def_idx: DefIdx = invalid,
 };
 
 pub const TaskKind = enum(u8) {
@@ -67,10 +79,7 @@ pub const TaskKind = enum(u8) {
     pop_binds,
     pop_local,
     pop_depth,
-    pop_fbounds,
-    finish_inst_cache,
     finish_thunk_ret,
-    emit_let_thunks,
     except_var,
     assign_rhs,
     emit_call_def,
@@ -98,19 +107,18 @@ pub const TaskKind = enum(u8) {
     emit_load_cur_var,
     emit_narrow_check,
     action_quant_filter,
-    action_second_bound,
     card_filter,
 };
 
 pub const CardFilterCtx = struct {
-    outer_bound: ast.Bound,
-    outer_pred: NodeId,
-    outer_env: u32,
+    outer_sym: SymId,
+    outer_set: ExprId,
+    outer_pred: ExprId,
     outer_bind: u16,
     has_inner: bool,
-    inner_bound: ast.Bound = undefined,
-    inner_pred: NodeId = invalid,
-    inner_env: u32 = invalid,
+    inner_sym: SymId = invalid,
+    inner_set: ExprId = invalid,
+    inner_pred: ExprId = invalid,
     inner_bind: u16 = 0,
     saved_local: u16 = 0,
     acc_slot: u16 = 0,
@@ -121,15 +129,13 @@ pub const CardFilterCtx = struct {
 };
 
 pub const MapFilterCtx = struct {
-    set_node: NodeId,
-    pred_node: NodeId,
-    body_node: NodeId,
-    set_env: u32,
+    set_expr: ExprId,
+    pred_expr: ExprId,
+    body_expr: ExprId,
     set_bind: u16,
-    body_env: u32,
     body_bind: u16,
-    pred_name: StrId,
-    body_name: StrId,
+    pred_sym: SymId,
+    body_sym: SymId,
     primed: bool,
     is_dom: bool = false,
     saved_local: u16 = 0,
@@ -143,13 +149,11 @@ pub const MapFilterCtx = struct {
 pub const OnePointCtx = struct {
     is_forall: bool,
     is_action: bool = false,
-    bound_name: StrId,
-    set_node: NodeId,
-    eq_node: NodeId,
-    eq_env: u32,
+    bound_sym: SymId,
+    set_expr: ExprId,
+    eq_expr: ExprId,
     eq_bind: u16,
-    body_node: NodeId,
-    body_env: u32,
+    body_expr: ExprId,
     bind_limit: u16,
     saved_local: u16 = 0,
     set_slot: u16 = 0,
@@ -159,8 +163,7 @@ pub const OnePointCtx = struct {
 };
 
 pub const QuantHoistGuard = struct {
-    node: NodeId,
-    env: u32,
+    expr: ExprId,
     bind_limit: u16,
 };
 
@@ -168,25 +171,18 @@ pub const QuantHoistCtx = struct {
     guards: [4]QuantHoistGuard = undefined,
     n_guards: u8 = 0,
     is_forall: bool = false,
-    quant_node: NodeId = invalid,
-    quant_env: u32 = 0,
+    quant_expr: ExprId = invalid,
     bind_limit: u16 = 0,
 };
 
 pub const BetaFcnCtx = struct {
-    fd_bounds: ast.RangeSlice,
-    fd_body: NodeId,
-    fd_env: u32,
-    fd_bl: u16,
-    call_env: u32,
+    fd_idx: u32,
     call_bl: u16,
-    args_r: ast.RangeSlice,
-    n_args: u8,
-    n_bounds: u8,
+    args_start: u32,
+    args_len: u8,
     saved_local: u16 = 0,
-    arg_base: u16 = 0,
+    arg_slot: u16 = 0,
     set_slot: u16 = 0,
-    arg_cursor: u8 = 0,
     empty_cmp: u8 = 0,
 };
 
@@ -200,14 +196,9 @@ pub const HoSeqKind = enum(u8) {
 
 pub const HoSeqCtx = struct {
     kind: HoSeqKind,
-    seq_node: NodeId,
-    op_kind: enum(u8) { lambda, def_ref },
-    op_node: NodeId = invalid,
-    op_def: DefId = invalid,
-    op_env: u32 = invalid,
-    op_bl: u16 = 0,
-    call_env: u32 = invalid,
-    call_bl: u16 = 0,
+    seq_expr: ExprId,
+    op_expr: ExprId,
+    call_bl: u16,
     primed: bool = false,
     saved_local: u16 = 0,
     slot0: u16 = 0,
@@ -219,18 +210,14 @@ pub const HoSeqCtx = struct {
 
 pub const HoFoldCtx = struct {
     id: stdlib.Fn,
-    base_node: NodeId,
-    col_node: NodeId,
-    set_node: NodeId = invalid,
+    base_expr: ExprId,
+    col_expr: ExprId,
+    set_expr: ExprId = invalid,
     op_kind: enum(u8) { lambda, def_ref, builtin, bin_op },
     op_builtin: stdlib.Fn = .plus,
     op_bin: Op = .add,
-    op_node: NodeId = invalid,
-    op_def: DefId = invalid,
-    op_scope: u32 = invalid,
-    op_env: u32 = invalid,
-    op_bl: u16 = 0,
-    call_env: u32 = invalid,
+    op_expr: ExprId = invalid,
+    op_def_idx: DefIdx = invalid,
     call_bl: u16 = 0,
     primed: bool = false,
     saved_local: u16 = 0,
@@ -249,51 +236,30 @@ pub const RecSetFoldCtx = struct {
     comb_is_builtin: bool = false,
     comb_op: Op = .add,
     comb_builtin: stdlib.Fn = .plus,
-    set_node: NodeId = invalid,
-    base_node: NodeId = invalid,
-    item_node: NodeId = invalid,
-    x_name: StrId = invalid,
-    call_env: u32 = invalid,
+    set_expr: ExprId = invalid,
+    base_expr: ExprId = invalid,
+    item_expr: ExprId = invalid,
+    x_sym: SymId = invalid,
+    p_sym: SymId = invalid,
     call_bl: u16 = 0,
-    def_env: u32 = invalid,
     primed: bool = false,
     saved_local: u16 = 0,
     slot0: u16 = 0,
     bind_base: u32 = 0,
     param_head: u16 = 0,
-    x_bind_base: u32 = 0,
     ipc: u32 = 0,
     loop_pc: u16 = 0,
-};
-
-pub const UnrollQuantCtx = struct {
-    is_forall: bool,
-    is_action: bool,
-    n_vars: u8,
-    names: [2]StrId,
-    sets: [2]ValueId,
-    lens: [2]u16,
-    total: u16,
-    idx: u16 = 0,
-    choice_pc: u32 = 0,
-    body: NodeId,
-    env: u32,
-    bind_limit: u16,
-    patch_base: u32,
 };
 
 pub const FoldFilterCtx = struct {
     is_set: bool,
     bin_op: Op,
-    base_node: NodeId,
-    fun_node: NodeId,
-    outer_env: u32,
+    base_expr: ExprId,
+    fun_expr: ExprId,
     outer_bind: u16,
-    fvar: u32,
-    sf_name: StrId,
-    sf_set: NodeId,
-    sf_pred: NodeId,
-    sf_env: u32,
+    sf_sym: SymId,
+    sf_set: ExprId,
+    sf_pred: ExprId,
     sf_bind: u16,
     saved_local: u16 = 0,
     acc_slot: u16 = 0,
@@ -304,19 +270,14 @@ pub const FoldFilterCtx = struct {
 
 pub const QuantFilterCtx = struct {
     is_forall: bool,
-    is_pair: bool = false,
     is_diff: bool = false,
-    outer_name: StrId,
-    outer_body: NodeId,
-    outer_env: u32,
+    outer_sym: SymId,
+    outer_body: ExprId,
     outer_bind: u16,
-    sf_name: StrId,
-    sf_set: NodeId,
-    sf_pred: NodeId,
-    sf_env: u32,
+    sf_sym: SymId,
+    sf_set: ExprId,
+    sf_pred: ExprId,
     sf_bind: u16,
-    key_node: NodeId = invalid,
-    edge_node: NodeId = invalid,
     saved_local: u16 = 0,
     val_slot: u16 = 0,
     set_slot: u16 = 0,
@@ -326,59 +287,45 @@ pub const QuantFilterCtx = struct {
     bind_base: u32 = 0,
 };
 
-pub const SetFilterPairCtx = struct {
-    has_exists: bool,
-    is_key_in_set: bool = false,
-    vset_node: NodeId,
-    key_or_s_node: NodeId,
-    edge_node: NodeId,
-    env: u32,
-    bind_limit: u16,
-    primed: bool,
-    saved_local: u16 = 0,
-    vset_slot: u16 = 0,
-    eset_slot: u16 = 0,
-    v_slot: u16 = 0,
-    c_slot: u16 = 0,
+pub const ExceptPathKey = struct {
+    is_field: bool,
+    key_or_field: u32,
 };
 
-pub const ThunkPatch = struct {
-    slot: u16,
-    pc: u32,
-};
-
-pub const InstCacheEntry = struct {
-    node: NodeId,
-    env: u32,
-    primed: bool,
-    slot: u16,
-};
-
-pub const EnvThunkEntry = struct {
-    cell: u32,
-    node: NodeId,
-    env: u32,
-    slot: u16,
-    pc: u32 = none,
-};
-
-pub const FlatExceptUpdate = struct {
-    path_start: u32,
-    path_len: u8,
-    value: NodeId,
+pub const FlatExceptStep = struct {
+    path_len: u8 = 0,
+    path: [8]ExceptPathKey = undefined,
+    val_sym: SymId,
+    val_expr: ExprId,
 };
 
 pub const ExceptVarCtx = struct {
     var_idx: u16,
     ubase: u32,
     uend: u32,
-    pbase: u32,
+};
+
+pub const RecCap = struct {
+    count: u8 = 0,
+    syms: [3]SymId = .{ invalid, invalid, invalid },
+};
+
+pub const UnrollQuantCtx = struct {
+    is_forall: bool,
+    is_action: bool,
+    sym: SymId,
+    set_val: ValueId,
+    len: u16,
+    idx: u16 = 0,
+    choice_pc: u32 = 0,
+    body: ExprId,
+    bind_limit: u16,
+    patch_base: u32,
 };
 
 pub const Task = struct {
     kind: TaskKind,
-    node: NodeId = invalid,
-    env: u32 = invalid,
+    expr: ExprId = invalid,
     primed: bool = false,
     lazy: bool = false,
     enum_const_set: bool = false,
@@ -390,12 +337,9 @@ pub const Task = struct {
     slot: u16 = 0,
     bind_limit: u16 = 0,
 
-    /// Fields a child task sets itself; `env`, `primed` and `bind_limit` default to the
-    /// parent's, everything else to the `Task` defaults.
     pub const Child = struct {
         kind: TaskKind,
-        node: NodeId = invalid,
-        env: ?u32 = null,
+        expr: ExprId = invalid,
         primed: ?bool = null,
         lazy: bool = false,
         enum_const_set: bool = false,
@@ -409,12 +353,12 @@ pub const Task = struct {
     };
 
     pub fn child(t: Task, c: Child) Task {
-        assert(t.env != invalid);
-        assert(c.env == null or c.env.? != invalid);
+        assert(c.kind == .pop_binds or c.kind == .pop_local or c.kind == .pop_depth or
+            c.expr != invalid or t.expr != invalid);
+        assert(t.bind_limit <= std.math.maxInt(u16));
         return .{
             .kind = c.kind,
-            .node = c.node,
-            .env = c.env orelse t.env,
+            .expr = c.expr,
             .primed = c.primed orelse t.primed,
             .lazy = c.lazy,
             .enum_const_set = c.enum_const_set,

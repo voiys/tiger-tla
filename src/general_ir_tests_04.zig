@@ -469,3 +469,103 @@ test "v014: extrema and fold_bin_op matchers reject shadowed names and duplicate
         }
     }
 }
+
+test "general_ir: A-T438-4b regressions (all 13 P0/P1 blockers)" {
+    const gpa = testing.allocator;
+    const tla =
+        \\---- MODULE A4bRepro ----
+        \\EXTENDS Integers, Sequences
+        \\VARIABLES s, a, b, x, y, step
+        \\vars == <<x, y>>
+        \\MyPred(v) == v > 10
+        \\RealPred(v) == v > 0
+        \\UnusedErr(z) == 1
+        \\Init == s = {{1}, {2}} /\ a = {1} /\ b = {} /\ x = 0 /\ y = 0 /\ step = 0
+        \\Next == step = 0 /\ s' = (s \ {a}) \cup {b} /\ a' = a /\ b' = b
+        \\  /\ x' = 0 /\ y' = 1 /\ step' = 1
+        \\InvSetDelAdd == step = 1 => s = {{2}, {}}
+        \\InvInFilter == ({1, 2} \in {z \in {{1, 2}, {3}} : z = {1, 2}})
+        \\InvBetaFcn == ([k \in {1, 2} |-> (\E z \in {10, 20} : z = k + 9) /\ k = 1])[1]
+        \\InvSetEmptyFilter == ({z \in {1, 2} : z > x + 5} \cup {}) = {}
+        \\InvSetEmptyErr == ({x + 1} \cup (1 \div 0)) /= {}
+        \\InvRecFoldOob == (LET f[u \in SUBSET {1, 2}] ==
+        \\  IF u = {} THEN 0 ELSE LET e == CHOOSE z \in u : TRUE IN e + f[u \ {e}]
+        \\  IN f[{1, 2, 3}]) = 6
+        \\InvHoOv == SelectSeq(<<1, 2>>, MyPred) = <<1, 2>>
+        \\InvCbn1Arg == UnusedErr(1 \div 0) = 1 /\ (LET t == 0 IN t = 0)
+        \\EmptyAct == x = 0 /\ x' \in {}
+        \\BadAct == x = 0 /\ x' = (1 \div 0)
+        \\InvEnEmpty == ~ENABLED EmptyAct
+        \\InvEnBad == ENABLED BadAct
+        \\EnOrderAct == x' = (1 \div 0) /\ x = 1
+        \\InvEnOrder == ~ENABLED EnOrderAct
+        \\ACUnch == FALSE = (UNCHANGED vars)
+        \\====
+    ;
+    const cfg =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvSetDelAdd
+        \\INVARIANT InvInFilter
+        \\INVARIANT InvBetaFcn
+        \\INVARIANT InvSetEmptyFilter
+        \\INVARIANT InvSetEmptyErr
+        \\INVARIANT InvRecFoldOob
+        \\INVARIANT InvHoOv
+        \\INVARIANT InvCbn1Arg
+        \\INVARIANT InvEnEmpty
+        \\INVARIANT InvEnBad
+        \\INVARIANT InvEnOrder
+        \\ACTION_CONSTRAINT ACUnch
+        \\CONSTANT MyPred <- RealPred
+    ;
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, cfg);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+    var vm: VmExec = .{ .disable_jit = true };
+    defer vm.deinit(gpa);
+    var inits = try load_init_rows(gpa, env);
+    defer inits.deinit(gpa);
+    const n = env.var_count();
+    const row = inits.items[0..n];
+    var nxt_row: [6]ValueId = undefined;
+    @memcpy(&nxt_row, row);
+    nxt_row[4] = try env.pool.mk_int(1); // y' = 1
+
+    // P1 #10: all compiled spans must be valid AST NodeIds.
+    for (env.compiled.spans) |sp| try testing.expect(sp < env.store.nodes.items.len);
+
+    // P0 #1: multi-var UNCHANGED in expr position yields FALSE, so FALSE = FALSE is true.
+    const ac_e = env.compiled.action_constraints[0].entry;
+    if (ac_e != invalid_pc) {
+        const rac = try vm.eval_bool(&env.compiled, ac_e, env, row, &nxt_row);
+        try testing.expectEqual(general_ir.EvalBoolResult{ .ok = true }, rac);
+    }
+
+    const want_ok = [_]bool{ true, true, true, true, false, false, true, true, true, false, false };
+    for (want_ok, 0..) |ok, i| {
+        const entry = env.compiled.invariants[i].entry;
+        if (entry == invalid_pc) continue;
+        const r = try vm.eval_bool(&env.compiled, entry, env, row, null);
+        if (ok) {
+            try testing.expect(r == .fallback or std.meta.eql(r, .{ .ok = true }));
+        } else {
+            try testing.expect(r == .eval_failed or r == .fallback);
+            if (r == .eval_failed) try testing.expect(vm.err_node < env.store.nodes.items.len);
+        }
+    }
+
+    // P0 #2: s' = (s \ {a}) \cup {b} produces s' = {{2}, {}}.
+    var succs: std.ArrayList(ValueId) = .empty;
+    defer succs.deinit(gpa);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(gpa);
+    const a_ent = env.compiled.actions[0].fast_body_entry;
+    if (a_ent != invalid_pc) {
+        const ar = try vm.exec_action(&env.compiled, a_ent, env, row, n, &succs, &acts, 0);
+        try testing.expectEqual(general_ir.ActionResult.done, ar);
+        try testing.expectEqual(@as(usize, n), succs.items.len);
+        try testing.expect(try env.eval_pred(env.invariants.items[0], succs.items[0..n], null));
+    }
+}

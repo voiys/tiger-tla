@@ -1,68 +1,270 @@
-//! Compiler action units and indexed dispatch-target walking.
+//! CoreIR compiler action units and indexed dispatch-target walking.
+//! Zero imports of `ast.zig` or `eval.zig`.
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const AstStore = ast.AstStore;
-const NodeId = ast.NodeId;
-const DefId = ast.DefId;
-const intern = @import("intern.zig");
-const StrId = intern.StrId;
-const invalid = intern.invalid_id;
-const value = @import("value.zig");
-const ValueId = value.ValueId;
-const none = value.none;
-const ir_match = @import("general_ir_match.zig");
-const push_bounds_and_body = ir_match.push_bounds_and_body;
+const core_ir = @import("core_ir.zig");
+const general_ir = @import("general_ir.zig");
+const ir_comp = @import("general_ir_comp.zig");
 const ir_types = @import("general_ir_types.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
+
+const Compiler = ir_comp.Compiler;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
+const CoreOp = core_ir.CoreOp;
+const CompiledAction = ir_types.CompiledAction;
+const DispatchOp = ir_types.DispatchOp;
+const invalid = core_ir.invalid_id;
 const invalid_pc = ir_types.invalid_pc;
 const invalid_u16 = ir_types.invalid_u16;
-const DispatchOp = ir_types.DispatchOp;
-const CompiledAction = ir_types.CompiledAction;
-const general_ir = @import("general_ir.zig");
+const none = value.none;
 const max_mask_vars = general_ir.max_mask_vars;
-const ir_common = @import("general_ir_common.zig");
-const max_inline_depth = ir_common.max_inline_depth;
-const ir_comp = @import("general_ir_comp.zig");
-const Compiler = ir_comp.Compiler;
-const ir_comp_model = @import("general_ir_comp_model.zig");
-const ir_comp_tasks = @import("general_ir_comp_tasks.zig");
-const rollback_checked = ir_comp_tasks.rollback_checked;
-const ClauseItem = ir_comp_model.ClauseItem;
-const ir_mask = @import("general_ir_mask.zig");
-const MaskAnalyzer = ir_mask.MaskAnalyzer;
-const is_shadowed = Compiler.is_shadowed;
 
-pub fn compile_unit_expr_with_locals(
+pub fn compile_actions(
     self: *Compiler,
-    root: NodeId,
-    root_env: u32,
-    names: []const StrId,
-) error{OutOfMemory}!u32 {
-    assert(root != invalid);
-    assert(names.len >= 1);
-    assert(names.len <= 2);
-    assert(root_env < self.env.cells.items.len);
-    const mark = if (self.env.frozen) self.env.mark_scratch() else null;
-    defer if (mark) |m| self.env.restore_scratch_env(m);
-    self.reset_unit(false, false);
-    const entry: u32 = @intCast(self.code.items.len);
-    const has_hdr = try self.begin_unit_top_cache(root_env, root);
-    var head: u16 = 0;
-    for (names, 0..) |nm, k| {
-        head = (try self.bind_slot(nm, head, @intCast(k))) orelse return rollback_checked(self);
+    action_roots: []const ExprId,
+    parallel_safe: *bool,
+) error{OutOfMemory}![]CompiledAction {
+    assert(self.code.items.len == self.spans.items.len);
+    const out = try self.gpa.alloc(CompiledAction, action_roots.len);
+    errdefer self.gpa.free(out);
+    for (action_roots, 0..) |root, i| {
+        const mi = self.analyze_mask(root, true);
+        if (!mi.parallel_safe) parallel_safe.* = false;
+        var ca: CompiledAction = .{
+            .action_id = @intCast(i),
+            .read_cur_mask = mi.read_cur,
+            .read_nxt_mask = mi.read_nxt,
+            .write_mask = mi.write,
+            .masks_closed = mi.closed,
+            .is_pure_total = mi.pure_total,
+        };
+        if (self.model.any_shadowed_ops == 0 and mi.parallel_safe and mi.closed) {
+            try self.extract_dispatch_index(&ca, root);
+            ca.guard_entry = try self.compile_guard_prefix(root);
+            if (ca.guard_entry != invalid_pc) {
+                ca.guard_len = @as(u32, @intCast(self.code.items.len)) - ca.guard_entry;
+            }
+            ca.fast_body_entry = try self.compile_unit_action(root);
+            if (ca.fast_body_entry != invalid_pc) {
+                ca.fast_body_len = @as(u32, @intCast(self.code.items.len)) - ca.fast_body_entry;
+            }
+        }
+        out[i] = ca;
     }
-    self.next_local = @intCast(names.len);
-    self.max_unit_local = self.next_local;
-    try self.push_at(.expr, root, root_env, false, head);
-    try self.run_tasks();
-    if (self.aborted) return rollback_checked(self);
-    try self.finish_unit_top_cache(entry, has_hdr, root);
-    if (self.aborted) return rollback_checked(self);
-    _ = try self.emit(.{ .op = .ret_bool }, root);
-    return if (self.aborted) try rollback_checked(self) else entry;
+    return out;
 }
 
-const IndexedTarget = struct {
+pub const VarPath = struct {
+    var_idx: u16,
+    key1: value.ValueId = none,
+    key2: value.ValueId = none,
+};
+
+pub fn match_var_path(self: *Compiler, expr0: ExprId) error{OutOfMemory}!?VarPath {
+    const ci = self.ir();
+    assert(expr0 < ci.tags.len);
+    const expr = self.unwrap_pure_expr(expr0);
+    if (self.as_cur_var_id(expr)) |vi| {
+        if (vi >= max_mask_vars) return null;
+        return .{ .var_idx = @intCast(vi) };
+    }
+    if (ci.tags[expr] != .fcn_apply) return null;
+    const fcn = self.unwrap_pure_expr(ci.a[expr]);
+    const args = ci.ids_slice(ci.b[expr], ci.c[expr]);
+    if (args.len == 1) {
+        if (self.as_cur_var_id(fcn)) |vi| {
+            if (vi >= max_mask_vars) return null;
+            const k1 = (try self.eval_promoted_const(args[0])) orelse return null;
+            return .{ .var_idx = @intCast(vi), .key1 = k1 };
+        }
+        if (ci.tags[fcn] == .fcn_apply) {
+            const inner_args = ci.ids_slice(ci.b[fcn], ci.c[fcn]);
+            if (inner_args.len != 1) return null;
+            if (self.as_cur_var_id(ci.a[fcn])) |vi| {
+                if (vi >= max_mask_vars) return null;
+                const k1 = (try self.eval_promoted_const(inner_args[0])) orelse return null;
+                const k2 = (try self.eval_promoted_const(args[0])) orelse return null;
+                return .{ .var_idx = @intCast(vi), .key1 = k1, .key2 = k2 };
+            }
+        }
+    }
+    return null;
+}
+
+fn refine_ne_head_fields(
+    self: *Compiler,
+    ca: *CompiledAction,
+    args: []const ExprId,
+    skip: ExprId,
+) error{OutOfMemory}!void {
+    if (ca.index_op != .ne) return;
+    for (args) |b| {
+        if (b != skip) try self.try_refine_head_field(ca, b);
+    }
+}
+
+pub fn extract_dispatch_index(
+    self: *Compiler,
+    ca: *CompiledAction,
+    root: ExprId,
+) error{OutOfMemory}!void {
+    const ci = self.ir();
+    assert(root < ci.tags.len);
+    assert(ca.index_op == .none);
+    var cur = root;
+    var hops: u32 = 0;
+    while (hops < 8) : (hops += 1) {
+        if (ci.tags[cur] != .op or ci.op_of(cur) != .and_) {
+            _ = try self.match_index_cmp(ca, cur);
+            return;
+        }
+        const args = ci.ids_slice(ci.b[cur], ci.c[cur]);
+        if (args.len == 0) return;
+        for (args) |a| {
+            if (try self.match_index_cmp(ca, a)) {
+                try refine_ne_head_fields(self, ca, args, a);
+                return;
+            }
+        }
+        cur = args[0];
+    }
+}
+
+pub fn match_index_cmp(
+    self: *Compiler,
+    ca: *CompiledAction,
+    expr: ExprId,
+) error{OutOfMemory}!bool {
+    const ci = self.ir();
+    assert(expr < ci.tags.len);
+    if (ci.tags[expr] != .op) return false;
+    const op = ci.op_of(expr);
+    const args = ci.ids_slice(ci.b[expr], ci.c[expr]);
+    if (args.len != 2) return false;
+    if (op == .eq or op == .ne) {
+        const dop: DispatchOp = if (op == .eq) .eq else .ne;
+        if (try self.match_index_side(ca, dop, args[0], args[1])) return true;
+        return self.match_index_side(ca, dop, args[1], args[0]);
+    }
+    if (op == .in_set) {
+        try self.match_index_in_set(ca, args[0], args[1]);
+        return ca.index_op != .none;
+    }
+    return false;
+}
+
+pub fn match_index_side(
+    self: *Compiler,
+    ca: *CompiledAction,
+    dop: DispatchOp,
+    var_side: ExprId,
+    val_side: ExprId,
+) error{OutOfMemory}!bool {
+    assert(dop == .eq or dop == .ne);
+    assert(var_side < self.ir().tags.len);
+    const vp = (try self.match_var_path(var_side)) orelse return false;
+    const pval = (try self.eval_promoted_const(val_side)) orelse return false;
+    ca.index_var = vp.var_idx;
+    ca.index_op = dop;
+    ca.index_key = vp.key1;
+    ca.index_key2 = vp.key2;
+    ca.index_val = pval;
+    return true;
+}
+
+pub fn match_index_in_set(
+    self: *Compiler,
+    ca: *CompiledAction,
+    elem_expr: ExprId,
+    set_expr: ExprId,
+) error{OutOfMemory}!void {
+    assert(elem_expr < self.ir().tags.len);
+    assert(set_expr < self.ir().tags.len);
+    const vp = (try self.match_var_path(set_expr)) orelse return;
+    const pelem = (try self.eval_promoted_const(elem_expr)) orelse return;
+    ca.index_var = vp.var_idx;
+    ca.index_op = .elem_in_var;
+    ca.index_key = vp.key1;
+    ca.index_key2 = vp.key2;
+    ca.index_val = pelem;
+}
+
+fn is_head_of_path(
+    self: *Compiler,
+    ca: *const CompiledAction,
+    expr: ExprId,
+) error{OutOfMemory}!bool {
+    const ci = self.ir();
+    assert(expr < ci.tags.len);
+    assert(ca.index_var != invalid_u16);
+    if (ci.tags[expr] != .builtin_call) return false;
+    const bi = ci.a[expr];
+    if (bi >= stdlib.table.len or stdlib.table[bi].info.id != .head) return false;
+    const args = ci.ids_slice(ci.b[expr], ci.c[expr]);
+    if (args.len != 1) return false;
+    const vp = (try self.match_var_path(args[0])) orelse return false;
+    return vp.var_idx == ca.index_var and vp.key1 == ca.index_key and
+        vp.key2 == ca.index_key2;
+}
+
+pub fn try_refine_head_field(
+    self: *Compiler,
+    ca: *CompiledAction,
+    expr0: ExprId,
+) error{OutOfMemory}!void {
+    const ci = self.ir();
+    assert(expr0 < ci.tags.len);
+    if (ca.index_op != .ne or ca.index_var == invalid_u16) return;
+    var head_alias: SymId = invalid;
+    var cur = expr0;
+    if (ci.tags[cur] == .let_bind) {
+        if (try is_head_of_path(self, ca, ci.b[cur])) head_alias = ci.a[cur];
+        cur = ci.c[cur];
+    }
+    var hops: u32 = 0;
+    while (hops < 8) : (hops += 1) {
+        if (ci.tags[cur] == .op and ci.op_of(cur) == .and_) {
+            const args = ci.ids_slice(ci.b[cur], ci.c[cur]);
+            if (args.len == 0) return;
+            cur = args[0];
+            continue;
+        }
+        if (ci.tags[cur] != .op or ci.op_of(cur) != .eq) return;
+        const args = ci.ids_slice(ci.b[cur], ci.c[cur]);
+        if (args.len != 2) return;
+        if (try match_head_field_eq(self, ca, args[0], args[1], head_alias)) return;
+        _ = try match_head_field_eq(self, ca, args[1], args[0], head_alias);
+        return;
+    }
+}
+
+fn match_head_field_eq(
+    self: *Compiler,
+    ca: *CompiledAction,
+    field_side: ExprId,
+    val_side: ExprId,
+    head_alias: SymId,
+) error{OutOfMemory}!bool {
+    const ci = self.ir();
+    assert(field_side < ci.tags.len);
+    assert(val_side < ci.tags.len);
+    if (ci.tags[field_side] != .field_get) return false;
+    const rec = ci.a[field_side];
+    const ok = if (head_alias != invalid and ci.tags[rec] == .local_ref and ci.a[rec] == head_alias)
+        true
+    else
+        try is_head_of_path(self, ca, rec);
+    if (!ok) return false;
+    const pval = (try self.eval_promoted_const(val_side)) orelse return false;
+    ca.index_op = .head_field_eq;
+    ca.index_head_field = ci.b[field_side];
+    ca.index_head_val = pval;
+    return true;
+}
+
+pub const IndexedTarget = struct {
     var_idx: u16,
     target_mask: u64 = 0,
     target_mask2: u64 = 0,
@@ -70,574 +272,117 @@ const IndexedTarget = struct {
     swapped: bool = false,
     value_only: bool = false,
 };
-const IdxWork = struct {
-    kind: enum(u8) { expr, pop_shadow, pop_depth },
-    node: NodeId = invalid,
-    env: u32 = 0,
-    count: u16 = 0,
-};
 
-const IdxWalker = struct {
-    c: *Compiler,
-    root_env: u32,
-    arity: u8,
-    names: [2]StrId,
-    work: [128]IdxWork = undefined,
-    wsp: usize = 0,
-    shadow: [64]StrId = undefined,
-    ssp: usize = 0,
-    depth: u8 = 0,
-    indexed_mask: u64 = 0,
-    swapped_mask: u64 = 0,
-    idx1_mask: u64 = 0,
-    idx2_mask: u64 = 0,
-    unindexed_mask: u64 = 0,
-    uses_key_directly: bool = false,
-    /// Set when a resolution ran out of memory; `find_indexed_target` forwards it.
-    oom: bool = false,
+fn sym_matches_idx(self: *const Compiler, expr: ExprId, target: SymId) bool {
+    const ci = self.ir();
+    const cur = self.unwrap_pure_expr(expr);
+    return ci.tags[cur] == .local_ref and ci.a[cur] == target;
+}
 
-    pub fn is_shadowed(self: *const IdxWalker, nm: StrId) bool {
-        assert(nm != invalid);
-        assert(self.ssp <= self.shadow.len);
-        for (self.shadow[0..self.ssp]) |s| {
-            if (s == nm) return true;
-        }
-        return false;
-    }
+const IdxVarCall = struct { vi: u16, idx: u8, is_pair: bool };
 
-    pub fn push(self: *IdxWalker, w: IdxWork) void {
-        assert(self.wsp <= self.work.len);
-        if (self.wsp >= self.work.len) {
-            self.unindexed_mask = std.math.maxInt(u64);
-            return;
+fn is_indexed_var_call(
+    self: *const Compiler,
+    expr: ExprId,
+    syms: []const SymId,
+) ?IdxVarCall {
+    const ci = self.ir();
+    if (ci.tags[expr] != .fcn_apply) return null;
+    const vi = self.as_cur_var_id(ci.a[expr]) orelse return null;
+    if (vi >= max_mask_vars) return null;
+    const args = ci.ids_slice(ci.b[expr], ci.c[expr]);
+    if (args.len == 1) {
+        if (sym_matches_idx(self, args[0], syms[0])) {
+            return .{ .vi = @intCast(vi), .idx = 0, .is_pair = false };
         }
-        self.work[self.wsp] = w;
-        self.wsp += 1;
-    }
-
-    fn matches_arg(self: *IdxWalker, arg: NodeId, env: u32, idx: u8) bool {
-        assert(arg != invalid);
-        assert(idx < self.arity);
-        const target = self.names[idx];
-        if (self.is_shadowed(target)) return false;
-        const e = self.c.env.node(arg);
-        if (e != .ident or e.ident.module_alias != invalid) return false;
-        if (e.ident.name == target) return true;
-        if (env != self.root_env) {
-            const res = self.c.env.resolve_ref(
-                e.ident.name,
-                invalid,
-                env,
-                &.{},
-            ) catch |err| {
-                if (err == error.OutOfMemory) self.oom = true;
-                return false;
-            };
-            if (res.kind == .expr and res.env == self.root_env) {
-                const re = self.c.env.node(res.node);
-                return re == .ident and re.ident.module_alias == invalid and
-                    re.ident.name == target;
-            }
-        }
-        return false;
-    }
-
-    /// `resolve_var_id` with the walker's sticky `oom` flag: OOM is recorded, never lost.
-    fn var_id(self: *IdxWalker, name: StrId, alias: StrId, env: u32) ?u32 {
-        assert(name != invalid);
-        assert(env < self.c.env.cells.items.len);
-        return self.c.resolve_var_id(name, alias, env) catch {
-            self.oom = true;
-            return null;
-        };
-    }
-
-    fn try_match_fcn_apply(self: *IdxWalker, fa: anytype, env: u32) bool {
-        assert(fa.fcn != invalid);
-        assert(self.arity == 1 or self.arity == 2);
-        const args = self.c.env.node_ids(fa.args);
-        if (args.len != 1) return false;
-        if (self.arity == 1) {
-            const fe = self.c.env.node(fa.fcn);
-            if (fe != .ident) return false;
-            if (fe.ident.module_alias == invalid and
-                (fe.ident.name == self.names[0] or self.is_shadowed(fe.ident.name)))
-            {
-                return false;
-            }
-            const vi = self.var_id(fe.ident.name, fe.ident.module_alias, env) orelse
-                return false;
-            if (vi >= max_mask_vars or !self.matches_arg(args[0], env, 0)) return false;
-            self.indexed_mask |= @as(u64, 1) << @intCast(vi);
-            return true;
-        }
-        const fe = self.c.env.node(fa.fcn);
-        if (fe == .ident) {
-            if (fe.ident.module_alias == invalid and
-                (fe.ident.name == self.names[0] or fe.ident.name == self.names[1] or
-                    self.is_shadowed(fe.ident.name)))
-            {
-                return false;
-            }
-            const vi = self.var_id(fe.ident.name, fe.ident.module_alias, env) orelse
-                return false;
-            if (vi >= max_mask_vars) return false;
-            const bit = @as(u64, 1) << @intCast(vi);
-            if (self.matches_arg(args[0], env, 0)) {
-                self.idx1_mask |= bit;
-                return true;
-            }
-            if (self.matches_arg(args[0], env, 1)) {
-                self.idx2_mask |= bit;
-                return true;
-            }
-            return false;
-        }
-        if (fe != .fcn_apply) return false;
-        const args1 = self.c.env.node_ids(fe.fcn_apply.args);
-        if (args1.len != 1) return false;
-        const be = self.c.env.node(fe.fcn_apply.fcn);
-        if (be != .ident) return false;
-        const vi = self.var_id(be.ident.name, be.ident.module_alias, env) orelse return false;
-        if (vi >= max_mask_vars) return false;
-        if (self.matches_arg(args1[0], env, 0) and self.matches_arg(args[0], env, 1)) {
-            self.indexed_mask |= @as(u64, 1) << @intCast(vi);
-            return true;
-        }
-        if (self.matches_arg(args1[0], env, 1) and self.matches_arg(args[0], env, 0)) {
-            self.swapped_mask |= @as(u64, 1) << @intCast(vi);
-            return true;
-        }
-        return false;
-    }
-
-    fn push_bounds_and_body(
-        self: *IdxWalker,
-        bs: []const ast.Bound,
-        body: NodeId,
-        env: u32,
-    ) void {
-        assert(body != invalid);
-        var added: u16 = 0;
-        for (bs) |b| {
-            const nms = self.c.env.str_ids(b.names);
-            if (self.ssp + added + nms.len > self.shadow.len) {
-                self.unindexed_mask = std.math.maxInt(u64);
-                return;
-            }
-            @memcpy(self.shadow[self.ssp + added ..][0..nms.len], nms);
-            added += @intCast(nms.len);
-        }
-        self.ssp += added;
-        self.push(.{ .kind = .pop_shadow, .count = added });
-        self.push(.{ .kind = .expr, .node = body, .env = env });
-        for (bs) |b| {
-            if (b.set_node != invalid) {
-                self.push(.{ .kind = .expr, .node = b.set_node, .env = env });
-            }
+        if (syms.len == 2 and sym_matches_idx(self, args[0], syms[1])) {
+            return .{ .vi = @intCast(vi), .idx = 1, .is_pair = false };
         }
     }
-
-    pub fn step_expr(self: *IdxWalker, n: NodeId, env: u32) void {
-        assert(n != invalid);
-        assert(env < self.c.env.cells.items.len);
-        switch (self.c.env.node(n)) {
-            .bool_lit, .int_lit, .str_lit, .at_val => {},
-            .ident => |id| self.step_ident(n, id.name, id.module_alias, env),
-            .apply => |a| self.expand_ref(n, env, self.c.env.node_ids(a.args)),
-            .op => |o| for (self.c.env.node_ids(o.args)) |arg| {
-                self.push(.{ .kind = .expr, .node = arg, .env = env });
-            },
-            .fcn_apply => |fa| {
-                if (self.try_match_fcn_apply(fa, env)) return;
-                self.push(.{ .kind = .expr, .node = fa.fcn, .env = env });
-                for (self.c.env.node_ids(fa.args)) |a| {
-                    self.push(.{ .kind = .expr, .node = a, .env = env });
-                }
-            },
-            .field_access => |fa| self.push(.{ .kind = .expr, .node = fa.rec, .env = env }),
-            .if_expr => |i| {
-                self.push(.{ .kind = .expr, .node = i.else_br, .env = env });
-                self.push(.{ .kind = .expr, .node = i.then_br, .env = env });
-                self.push(.{ .kind = .expr, .node = i.cond, .env = env });
-            },
-            .case_expr => |c| {
-                if (c.other != invalid) {
-                    self.push(.{ .kind = .expr, .node = c.other, .env = env });
-                }
-                const arms = AstStore.get_slice(
-                    ast.CaseArm,
-                    &self.c.env.store.case_arms,
-                    c.arms,
-                );
-                for (arms) |arm| {
-                    self.push(.{ .kind = .expr, .node = arm.body, .env = env });
-                    self.push(.{ .kind = .expr, .node = arm.guard, .env = env });
-                }
-            },
-            .quant => |q| self.push_bounds_and_body(
-                AstStore.get_slice(ast.Bound, &self.c.env.store.bounds, q.bounds),
-                q.body,
-                env,
-            ),
-            .choose => |c| self.push_bounds_and_body(&.{c.bound}, c.body, env),
-            .set_filter => |sf| self.push_bounds_and_body(&.{sf.bound}, sf.pred, env),
-            .set_map => |sm| self.push_bounds_and_body(
-                AstStore.get_slice(ast.Bound, &self.c.env.store.bounds, sm.bounds),
-                sm.elem,
-                env,
-            ),
-            .record, .record_set => |r| {
-                const fds = AstStore.get_slice(ast.FieldNode, &self.c.env.store.field_nodes, r);
-                for (fds) |fd| self.push(.{ .kind = .expr, .node = fd.node, .env = env });
-            },
-            .let_in => |l| self.step_let(l, env),
-            .label => |lb| self.push(.{ .kind = .expr, .node = lb.body, .env = env }),
-            else => self.unindexed_mask = std.math.maxInt(u64),
+    if (args.len == 2 and syms.len == 2) {
+        if (sym_matches_idx(self, args[0], syms[0]) and sym_matches_idx(self, args[1], syms[1])) {
+            return .{ .vi = @intCast(vi), .idx = 0, .is_pair = true };
         }
-    }
-
-    pub fn step_let(self: *IdxWalker, l: anytype, env: u32) void {
-        assert(l.body != invalid);
-        assert(env < self.c.env.cells.items.len);
-        if (l.insts.len != 0) {
-            self.unindexed_mask = std.math.maxInt(u64);
-            return;
+        if (sym_matches_idx(self, args[0], syms[1]) and sym_matches_idx(self, args[1], syms[0])) {
+            return .{ .vi = @intCast(vi), .idx = 1, .is_pair = true };
         }
-        const dids = AstStore.get_slice(DefId, &self.c.env.store.def_ids, l.defs);
-        if (self.ssp + dids.len > self.shadow.len) {
-            self.unindexed_mask = std.math.maxInt(u64);
-            return;
-        }
-        for (dids) |did| {
-            const d = self.c.env.def_of(did);
-            if (d.is_recursive or d.body == invalid or self.c.env.def_params(did).len != 0) {
-                self.unindexed_mask = std.math.maxInt(u64);
-                return;
-            }
-        }
-        var added: u16 = 0;
-        for (dids) |did| {
-            self.shadow[self.ssp + added] = self.c.env.def_of(did).name;
-            added += 1;
-        }
-        self.ssp += added;
-        self.push(.{ .kind = .pop_shadow, .count = added });
-        self.push(.{ .kind = .expr, .node = l.body, .env = env });
-        for (dids) |did| {
-            self.push(.{ .kind = .expr, .node = self.c.env.def_of(did).body, .env = env });
-        }
-    }
-
-    fn step_ident(self: *IdxWalker, n: NodeId, name: StrId, alias: StrId, env: u32) void {
-        assert(n != invalid);
-        assert(name != invalid);
-        if (alias == invalid) {
-            if (self.is_shadowed(name)) return;
-            if (name == self.names[0] or (self.arity == 2 and name == self.names[1])) {
-                self.uses_key_directly = true;
-                return;
-            }
-        }
-        if (self.var_id(name, alias, env)) |vi| {
-            if (vi < max_mask_vars) {
-                self.unindexed_mask |= @as(u64, 1) << @intCast(vi);
-            } else {
-                self.unindexed_mask = std.math.maxInt(u64);
-            }
-            return;
-        }
-        self.expand_ref(n, env, &.{});
-    }
-
-    fn expand_ref(self: *IdxWalker, n: NodeId, env: u32, args: []const NodeId) void {
-        assert(n != invalid);
-        assert(self.depth <= max_inline_depth);
-        for (args) |a| self.push(.{ .kind = .expr, .node = a, .env = env });
-        if (self.depth >= 6) {
-            self.unindexed_mask = std.math.maxInt(u64);
-            return;
-        }
-        const exp = self.c.env.expand_goal(n, env) catch |err| {
-            if (err == error.OutOfMemory) self.oom = true;
-            self.unindexed_mask = std.math.maxInt(u64);
-            return;
-        };
-        if (exp) |ex| {
-            if (ex.def != invalid and
-                (self.c.env.def_of(ex.def).is_recursive or self.c.env.def_impure.items[ex.def]))
-            {
-                self.unindexed_mask = std.math.maxInt(u64);
-                return;
-            }
-            self.depth += 1;
-            self.push(.{ .kind = .pop_depth });
-            self.push(.{ .kind = .expr, .node = ex.node, .env = ex.env });
-        }
-    }
-};
-
-pub fn find_indexed_target(
-    self: *Compiler,
-    body: ClauseItem,
-    arity: u8,
-    names: [2]StrId,
-) error{OutOfMemory}!?IndexedTarget {
-    assert(body.node != invalid);
-    assert((arity == 1 or arity == 2));
-    assert(body.env < self.env.cells.items.len);
-    var w: IdxWalker = .{ .c = self, .root_env = body.env, .arity = arity, .names = names };
-    w.push(.{ .kind = .expr, .node = body.node, .env = body.env });
-    var steps: u32 = 0;
-    const all_bad = std.math.maxInt(u64);
-    while (w.wsp > 0 and steps < 512 and w.unindexed_mask != all_bad) : (steps += 1) {
-        w.wsp -= 1;
-        const cur = w.work[w.wsp];
-        switch (cur.kind) {
-            .expr => w.step_expr(cur.node, cur.env),
-            .pop_shadow => w.ssp -= cur.count,
-            .pop_depth => w.depth -= 1,
-        }
-    }
-    if (w.oom) return error.OutOfMemory;
-    if (w.wsp > 0 or w.unindexed_mask == std.math.maxInt(u64)) return null;
-    const bad2 = w.unindexed_mask | w.idx1_mask | w.idx2_mask;
-    if (arity == 1) {
-        const good = w.indexed_mask & ~w.unindexed_mask;
-        if (good != 0) {
-            return .{
-                .var_idx = @intCast(@ctz(good)),
-                .target_mask = good,
-                .value_only = !w.uses_key_directly,
-            };
-        }
-        return null;
-    }
-    const good = w.indexed_mask & ~bad2;
-    if (good != 0) {
-        return .{
-            .var_idx = @intCast(@ctz(good)),
-            .target_mask = @as(u64, 1) << @intCast(@ctz(good)),
-            .swapped = false,
-            .value_only = !w.uses_key_directly,
-        };
-    }
-    const good_sw = w.swapped_mask & ~bad2;
-    if (good_sw != 0) {
-        return .{
-            .var_idx = @intCast(@ctz(good_sw)),
-            .target_mask = @as(u64, 1) << @intCast(@ctz(good_sw)),
-            .swapped = true,
-            .value_only = !w.uses_key_directly,
-        };
-    }
-    const bad1 = w.unindexed_mask | w.indexed_mask | w.swapped_mask;
-    const g1 = w.idx1_mask & ~bad1;
-    const g2 = w.idx2_mask & ~bad1;
-    if ((g1 | g2) != 0) {
-        return .{
-            .var_idx = @intCast(@ctz(g1 | g2)),
-            .target_mask = g1,
-            .target_mask2 = g2,
-            .is_pair = true,
-        };
     }
     return null;
 }
 
-pub fn compile_actions(self: *Compiler, parallel_safe: *bool) error{OutOfMemory}![]CompiledAction {
-    assert(self.code.items.len == self.spans.items.len);
-    const acts = self.env.actions.items;
-    assert(acts.len <= std.math.maxInt(u32));
-    const out = try self.gpa.alloc(CompiledAction, acts.len);
-    errdefer self.gpa.free(out);
-    for (acts, 0..) |a, ai| {
-        const mi = self.note_mask(MaskAnalyzer.analyze(self.env, a.node, a.env, true));
-        if (!mi.parallel_safe) parallel_safe.* = false;
-        var ca: CompiledAction = .{
-            .action_id = @intCast(ai),
-            .read_cur_mask = mi.read_cur,
-            .read_nxt_mask = mi.read_nxt,
-            .write_mask = mi.write,
-            .masks_closed = mi.closed,
-            .is_pure_total = mi.pure_total,
+fn push_idx_children(ci: *const core_ir.CoreIr, e: ExprId, stk: *[128]ExprId, sp: *usize) bool {
+    if (ci.tags[e] == .apply_expr or ci.tags[e] == .op_call) return false;
+    return @import("general_ir_comp_pure.zig").push_basic_children(ci, e, stk, sp) orelse false;
+}
+
+pub fn find_indexed_target(
+    self: *const Compiler,
+    root: ExprId,
+    syms: []const SymId,
+) ?IndexedTarget {
+    const ci = self.ir();
+    assert(root < ci.tags.len);
+    assert(syms.len >= 1);
+    assert(syms.len <= 2);
+    var stk: [128]ExprId = undefined;
+    var sp: usize = 1;
+    stk[0] = root;
+    var indexed_mask: u64 = 0;
+    var swapped_mask: u64 = 0;
+    var idx1_mask: u64 = 0;
+    var idx2_mask: u64 = 0;
+    var unindexed_mask: u64 = 0;
+    var uses_key_directly = false;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 512) : (steps += 1) {
+        sp -= 1;
+        const e = stk[sp];
+        switch (ci.tags[e]) {
+            .bool_lit, .int_lit, .str_lit, .const_val, .trap => {},
+            .state_var => {
+                const vi = ci.a[e];
+                if (vi < 64) unindexed_mask |= @as(u64, 1) << @intCast(vi);
+            },
+            .local_ref => {
+                const s = ci.a[e];
+                if (s == syms[0] or (syms.len == 2 and s == syms[1])) uses_key_directly = true;
+            },
+            .fcn_apply => {
+                if (is_indexed_var_call(self, e, syms)) |m| {
+                    const bit = @as(u64, 1) << @intCast(m.vi);
+                    indexed_mask |= bit;
+                    if (m.is_pair) {
+                        if (m.idx == 1) swapped_mask |= bit;
+                    } else if (m.idx == 0) {
+                        idx1_mask |= bit;
+                    } else {
+                        idx2_mask |= bit;
+                    }
+                    continue;
+                }
+                if (!push_idx_children(ci, e, &stk, &sp)) return null;
+            },
+            else => if (!push_idx_children(ci, e, &stk, &sp)) return null,
+        }
+    }
+    if (sp > 0 or unindexed_mask != 0 or @popCount(indexed_mask) != 1) return null;
+    if (syms.len == 2) {
+        if ((idx1_mask & idx2_mask) != 0 or (idx1_mask | idx2_mask) != 0) return null;
+        return .{
+            .var_idx = @intCast(@ctz(indexed_mask)),
+            .target_mask = indexed_mask,
+            .is_pair = true,
+            .swapped = swapped_mask != 0,
+            .value_only = !uses_key_directly,
         };
-        if (self.env.any_shadowed_ops == 0 and mi.parallel_safe) {
-            try self.extract_dispatch_index(&ca, a.node, a.env);
-            self.env.reset_scratch();
-            if (self.env.var_count() <= max_mask_vars) {
-                const c_start = self.code.items.len;
-                ca.fast_body_entry = try self.compile_unit_action(a.node, a.env);
-                if (ca.fast_body_entry != invalid_pc) {
-                    ca.fast_body_len = @intCast(self.code.items.len - c_start);
-                }
-            }
-            if (ca.fast_body_entry == invalid_pc) {
-                const g_start = self.code.items.len;
-                ca.guard_entry = try self.compile_guard_prefix(a.node, a.env);
-                if (ca.guard_entry != invalid_pc) {
-                    ca.guard_len = @intCast(self.code.items.len - g_start);
-                }
-            }
-        }
-        self.env.reset_scratch();
-        out[ai] = ca;
     }
-    return out;
+    return .{
+        .var_idx = @intCast(@ctz(indexed_mask)),
+        .target_mask = indexed_mask,
+        .value_only = !uses_key_directly,
+    };
 }
 
-const VarPath = struct {
-    var_idx: u16,
-    key1: ValueId = none,
-    key2: ValueId = none,
-};
-
-pub fn match_var_path(self: *Compiler, node: NodeId, env: u32) error{OutOfMemory}!?VarPath {
-    assert(node != invalid);
-    assert(env < self.env.cells.items.len);
-    switch (self.env.node(node)) {
-        .ident => |id| {
-            const vi = (try self.resolve_var_id(id.name, id.module_alias, env)) orelse return null;
-            if (vi >= invalid_u16) return null;
-            return .{ .var_idx = @intCast(vi) };
-        },
-        .fcn_apply => |fa| {
-            const args = self.env.node_ids(fa.args);
-            if (args.len != 1) return null;
-            const pkey = (try self.eval_promoted_const(args[0], env)) orelse return null;
-            switch (self.env.node(fa.fcn)) {
-                .ident => |id| {
-                    const vi = (try self.resolve_var_id(id.name, id.module_alias, env)) orelse
-                        return null;
-                    if (vi >= invalid_u16) return null;
-                    return .{ .var_idx = @intCast(vi), .key1 = pkey };
-                },
-                .fcn_apply => |fa1| {
-                    const a1 = self.env.node_ids(fa1.args);
-                    if (a1.len != 1) return null;
-                    const fn1 = self.env.node(fa1.fcn);
-                    if (fn1 != .ident) return null;
-                    const vi = (try self.resolve_var_id(
-                        fn1.ident.name,
-                        fn1.ident.module_alias,
-                        env,
-                    )) orelse return null;
-                    if (vi >= invalid_u16) return null;
-                    const pk1 = (try self.eval_promoted_const(a1[0], env)) orelse return null;
-                    return .{ .var_idx = @intCast(vi), .key1 = pk1, .key2 = pkey };
-                },
-                else => return null,
-            }
-        },
-        .field_access => |fa| {
-            const rnode = self.env.node(fa.rec);
-            if (rnode != .ident) return null;
-            const vi = (try self.resolve_var_id(
-                rnode.ident.name,
-                rnode.ident.module_alias,
-                env,
-            )) orelse return null;
-            if (vi >= invalid_u16) return null;
-            const s_val = self.env.pool.mk_str(fa.field) catch |err| {
-                return ir_common.null_unless_oom(VarPath, err);
-            };
-            const pkey = self.env.pool.promote(s_val) catch |err| {
-                return ir_common.null_unless_oom(VarPath, err);
-            };
-            return .{ .var_idx = @intCast(vi), .key1 = pkey };
-        },
-        else => return null,
-    }
-}
-
-pub fn extract_dispatch_index(
-    self: *Compiler,
-    ca: *CompiledAction,
-    root: NodeId,
-    root_env: u32,
-) error{OutOfMemory}!void {
-    assert(root != invalid);
-    assert(root_env < self.env.cells.items.len);
-    var n = root;
-    var env = root_env;
-    var second: NodeId = invalid;
-    var second_env: u32 = 0;
-    var hops: u32 = 0;
-    while (hops < 16) : (hops += 1) {
-        switch (self.env.node(n)) {
-            .op => |o| {
-                if (o.kind == .and_op or o.kind == .conj_list) {
-                    const args = self.env.node_ids(o.args);
-                    if (args.len == 0) return;
-                    if (args.len >= 2 and second == invalid) {
-                        second = args[1];
-                        second_env = env;
-                    }
-                    n = args[0];
-                    continue;
-                }
-                const args = self.env.node_ids(o.args);
-                if (args.len != 2) return;
-                if (o.kind == .eq or o.kind == .ne) {
-                    const dop: DispatchOp = if (o.kind == .eq) .eq else .ne;
-                    if (try self.match_index_cmp(ca, dop, args[0], args[1], env) and
-                        dop == .ne and ca.index_val == self.env.pool.empty_tuple and
-                        second != invalid)
-                    {
-                        try self.try_refine_head_field(ca, second, second_env);
-                    }
-                } else if (o.kind == .in_set) {
-                    try self.match_index_in_set(ca, args[0], args[1], env);
-                }
-                return;
-            },
-            .label => |lb| n = lb.body,
-            .ident, .apply => {
-                const exp = self.env.expand_goal(n, env) catch return;
-                if (exp) |ex| {
-                    n = ex.node;
-                    env = ex.env;
-                    continue;
-                }
-                return;
-            },
-            else => return,
-        }
-    }
-}
-
-pub fn match_index_cmp(
-    self: *Compiler,
-    ca: *CompiledAction,
-    dop: DispatchOp,
-    lhs: NodeId,
-    rhs: NodeId,
-    env: u32,
-) error{OutOfMemory}!bool {
-    assert(lhs != invalid);
-    assert(rhs != invalid);
-    assert(dop == .eq or dop == .ne);
-    if (try self.match_index_side(ca, dop, lhs, rhs, env)) return true;
-    return self.match_index_side(ca, dop, rhs, lhs, env);
-}
-
-pub fn match_index_side(
-    self: *Compiler,
-    ca: *CompiledAction,
-    dop: DispatchOp,
-    var_side: NodeId,
-    val_side: NodeId,
-    env: u32,
-) error{OutOfMemory}!bool {
-    assert(var_side != invalid);
-    assert(val_side != invalid);
-    assert(env < self.env.cells.items.len);
-    const vp = (try self.match_var_path(var_side, env)) orelse return false;
-    const pval = (try self.eval_promoted_const(val_side, env)) orelse return false;
-    ca.index_var = vp.var_idx;
-    ca.index_op = dop;
-    ca.index_key = vp.key1;
-    ca.index_key2 = vp.key2;
-    ca.index_val = pval;
-    return true;
+comptime {
+    _ = CoreOp;
 }

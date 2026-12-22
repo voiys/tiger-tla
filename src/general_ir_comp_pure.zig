@@ -1,583 +1,25 @@
-//! Compiler purity walks, flat bound preparation and bind slots.
+//! CoreIR mask/purity analyzer, symbol ref walkers, lexical bind helpers and action quantifiers.
+//! Zero imports of `ast.zig` or `eval.zig`. Zero recursion.
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const AstStore = ast.AstStore;
-const NodeId = ast.NodeId;
-const DefId = ast.DefId;
-const intern = @import("intern.zig");
-const StrId = intern.StrId;
-const invalid = intern.invalid_id;
-const value = @import("value.zig");
-const none = value.none;
-const eval = @import("eval.zig");
-const stdlib = @import("stdlib.zig");
-const ModelEnv = eval.ModelEnv;
-const ir_match = @import("general_ir_match.zig");
-const is_parallel_unsafe_builtin = ir_match.is_parallel_unsafe_builtin;
-const fcn_is_self_recursive = ir_match.fcn_is_self_recursive;
-const ir_types = @import("general_ir_types.zig");
-const invalid_u16 = ir_types.invalid_u16;
+const community = @import("community.zig");
+const core_ir = @import("core_ir.zig");
 const ir_common = @import("general_ir_common.zig");
-const false_unless_oom = ir_common.false_unless_oom;
-const match_rec_set_extrema = ir_common.match_rec_set_extrema;
-const max_inline_depth = ir_common.max_inline_depth;
-const max_unit_locals = ir_common.max_unit_locals;
 const ir_comp = @import("general_ir_comp.zig");
-const Compiler = ir_comp.Compiler;
 const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
+const stdlib = @import("stdlib.zig");
+
+const Compiler = ir_comp.Compiler;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 const LexBind = ir_comp_ctx.LexBind;
-const ir_vm = @import("general_ir_vm.zig");
-const domain_loop_flag = ir_vm.domain_loop_flag;
-
-pub fn compile_action_quant(
-    self: *Compiler,
-    ti: usize,
-    is_forall: bool,
-    bounds_r: ast.RangeSlice,
-    body: NodeId,
-) error{OutOfMemory}!void {
-    const t = self.task_at(ti);
-    assert(body != invalid);
-    assert(t.kind == .action);
-    assert(t.env < self.env.cells.items.len);
-    if (is_forall) {
-        if (try self.expr_is_pure_guard(t.node, t.env, t.bind_limit)) {
-            try self.compile_action_guard(ti);
-            return;
-        }
-        self.aborted = true;
-        return;
-    }
-    const bounds = AstStore.get_slice(ast.Bound, &self.env.store.bounds, bounds_r);
-    if (t.step == 0) return self.start_action_quant(ti, bounds, body);
-    if (t.aux4 == 1) return self.finish_action_powerset(ti, bounds, body);
-    const direct = bounds.len == 1 and t.aux2 == 1;
-    if (!direct) {
-        const is_dom = self.unwrap_domain_arg(bounds[t.step - 1].set_node) != null;
-        _ = try self.emit(.{ .op = .check_set, .flags = @intFromBool(is_dom) }, t.node);
-        _ = try self.emit(.{ .op = .store_local, .a = @intCast(t.aux3 + t.step - 1) }, t.node);
-        if (t.step < bounds.len) {
-            self.tasks.items[ti].step = t.step + 1;
-            try self.push_bound_set_expr(bounds[t.step].set_node, t);
-            return;
-        }
-        if (try self.try_emit_inter_bound_guard(ti, body)) return;
-    }
-    try self.emit_choice_iters(t.aux1, t.aux2, direct, t.node);
-    const br = (try self.bind_flat_bounds(t.aux1, t.aux2, t.bind_limit)) orelse return;
-    _ = self.tasks.pop();
-    try self.push_task(.{ .kind = .pop_fbounds, .aux1 = t.aux1 });
-    try self.push_task(.{ .kind = .pop_binds, .aux1 = br.base });
-    try self.push_child(t, .{
-        .kind = .action,
-        .node = body,
-        .primed = false,
-        .bind_limit = br.head,
-    });
-    if (t.aux4 >= 2) {
-        const fb0 = self.flat_bounds.items[t.aux1];
-        try self.push_task(.{
-            .kind = .emit_narrow_check,
-            .node = t.node,
-            .slot = fb0.val_slot,
-            .aux1 = t.aux4 - 2,
-        });
-    }
-}
-
-pub fn emit_choice_iters(
-    self: *Compiler,
-    fbase: u32,
-    fcount: u32,
-    direct: bool,
-    span: NodeId,
-) error{OutOfMemory}!void {
-    assert(fbase + fcount <= self.flat_bounds.items.len);
-    assert(span != invalid);
-    const fbs = self.flat_bounds.items[fbase..][0..fcount];
-    for (fbs) |fb| {
-        if (!direct) _ = try self.emit(.{ .op = .load_local, .a = fb.set_slot }, span);
-        const dflag: u8 = if (fb.is_domain) domain_loop_flag else 0;
-        _ = try self.emit_fa(.choice_iter_init, fb.arity | dflag, fb.val_slot, span);
-    }
-}
-
-const PureWork = struct {
-    kind: enum(u8) { node, pop_bound } = .node,
-    node: NodeId = invalid,
-    env: u32 = 0,
-    bind: u16 = 0,
-    depth: u8 = 0,
-    count: u16 = 0,
-};
-
-const PureState = struct {
-    stack: [256]PureWork = undefined,
-    sp: usize = 0,
-    bound: [128]StrId = undefined,
-    bsp: usize = 0,
-
-    pub fn is_bound(self: *const PureState, name: StrId) bool {
-        assert(name != invalid);
-        assert(self.bsp <= self.bound.len);
-        var k = self.bsp;
-        while (k > 0) {
-            k -= 1;
-            if (self.bound[k] == name) return true;
-        }
-        return false;
-    }
-
-    pub fn push(self: *PureState, item: PureWork) bool {
-        assert(self.sp <= self.stack.len);
-        assert(self.bsp <= self.bound.len);
-        if (self.sp >= self.stack.len) return false;
-        self.stack[self.sp] = item;
-        self.sp += 1;
-        return true;
-    }
-
-    fn push_nodes(self: *PureState, ns: []const NodeId, w: PureWork) bool {
-        assert(self.sp <= self.stack.len);
-        assert(w.node != invalid);
-        for (ns) |n| {
-            if (!self.push(.{
-                .node = n,
-                .env = w.env,
-                .bind = w.bind,
-                .depth = w.depth,
-            })) return false;
-        }
-        return true;
-    }
-
-    pub fn push_bound_names(self: *PureState, nms: []const StrId) bool {
-        assert(self.bsp <= self.bound.len);
-        assert(self.sp <= self.stack.len);
-        if (nms.len == 0) return true;
-        if (self.bsp + nms.len > self.bound.len) return false;
-        if (!self.push(.{ .kind = .pop_bound, .count = @intCast(nms.len) })) return false;
-        for (nms) |nm| {
-            self.bound[self.bsp] = nm;
-            self.bsp += 1;
-        }
-        return true;
-    }
-
-    pub fn push_bound_params(self: *PureState, prms: []const ast.Param) bool {
-        assert(self.bsp <= self.bound.len);
-        assert(self.sp <= self.stack.len);
-        if (prms.len == 0) return true;
-        if (self.bsp + prms.len > self.bound.len) return false;
-        if (!self.push(.{ .kind = .pop_bound, .count = @intCast(prms.len) })) return false;
-        for (prms) |p| {
-            self.bound[self.bsp] = p.name;
-            self.bsp += 1;
-        }
-        return true;
-    }
-};
-
-pub fn expr_is_pure_guard(
-    self: *Compiler,
-    root: NodeId,
-    root_env: u32,
-    root_bind: u16,
-) error{OutOfMemory}!bool {
-    assert(root != invalid);
-    assert(root_env < self.env.cells.items.len);
-    var ps: PureState = .{};
-    _ = ps.push(.{ .node = root, .env = root_env, .bind = root_bind, .depth = 0 });
-    var steps: u32 = 0;
-    while (ps.sp > 0 and steps < 2048) : (steps += 1) {
-        ps.sp -= 1;
-        const w = ps.stack[ps.sp];
-        if (w.kind == .pop_bound) {
-            ps.bsp -= w.count;
-            continue;
-        }
-        switch (self.env.node(w.node)) {
-            .bool_lit, .int_lit, .str_lit, .at_val => {},
-            .ident => |i| if (!try self.pure_push_ref(
-                &ps,
-                i.name,
-                i.module_alias,
-                &.{},
-                w,
-            )) return false,
-            .apply => |a| if (!try self.pure_push_ref(
-                &ps,
-                a.op_name,
-                a.module_alias,
-                self.env.node_ids(a.args),
-                w,
-            )) return false,
-            .op => |o| {
-                if (o.kind == .prime or o.kind == .unchanged or o.kind == .box_act or
-                    o.kind == .angle_act or o.kind == .enabled)
-                {
-                    return false;
-                }
-                if (!ps.push_nodes(self.env.node_ids(o.args), w)) return false;
-            },
-            else => if (!self.pure_push_compound(&ps, w)) return false,
-        }
-    }
-    return ps.sp == 0;
-}
-
-pub fn pure_push_bind(self: *Compiler, ps: *PureState, lb: LexBind, depth: u8) bool {
-    assert(ps.sp <= ps.stack.len);
-    assert(depth <= max_inline_depth);
-    if (lb.kind == .slot or lb.kind == .const_val or lb.cache_slot != invalid_u16) return true;
-    if (depth >= max_inline_depth) return false;
-    const body: NodeId = switch (lb.kind) {
-        .thunk => lb.node,
-        .let_def, .op_def => blk: {
-            const def = self.env.def_of(lb.def_id);
-            if (def.body == invalid or def.is_recursive or
-                self.env.def_impure.items[lb.def_id])
-            {
-                return false;
-            }
-            if (!self.pure_push_params(ps, lb.def_id)) return false;
-            break :blk def.body;
-        },
-        .op_lambda => blk: {
-            if (lb.node == invalid) return false;
-            const lm = switch (self.env.node(lb.node)) {
-                .lambda => |l| l,
-                else => return false,
-            };
-            const prms = AstStore.get_slice(ast.Param, &self.env.store.params, lm.params);
-            if (!ps.push_bound_params(prms)) return false;
-            break :blk lm.body;
-        },
-        .rec_fcn, .op_bin, .slot, .const_val => return false,
-    };
-    if (body == invalid) return false;
-    return ps.push(.{ .node = body, .env = lb.env, .bind = lb.bind_base, .depth = depth + 1 });
-}
-
-pub fn pure_push_ref(
-    self: *Compiler,
-    ps: *PureState,
-    name: StrId,
-    alias: StrId,
-    args: []const NodeId,
-    w: PureWork,
-) error{OutOfMemory}!bool {
-    assert(name != invalid);
-    assert(ps.sp <= ps.stack.len);
-    if (!ps.push_nodes(args, w)) return false;
-    if (alias == invalid) {
-        if (ps.is_bound(name)) return true;
-        if (self.lookup_bind(name, w.bind)) |lb| {
-            return self.pure_push_bind(ps, lb, w.depth);
-        }
-    }
-    const res = self.env.resolve_ref(name, alias, w.env, args) catch |err|
-        return false_unless_oom(err);
-    return switch (res.kind) {
-        .value, .builtin => true,
-        .local => self.pure_push_local(ps, res.cell, w),
-        .expr => w.depth < max_inline_depth and ps.push(.{
-            .node = res.node,
-            .env = res.env,
-            .bind = 0,
-            .depth = w.depth + 1,
-        }),
-        .sym => self.pure_push_sym(ps, res, w.depth),
-        else => false,
-    };
-}
-
-pub fn pure_push_params(self: *Compiler, ps: *PureState, d: DefId) bool {
-    assert(d < self.env.store.defs.items.len);
-    assert(ps.bsp <= ps.bound.len);
-    return ps.push_bound_params(self.env.def_params(d));
-}
-
-pub fn pure_push_local(self: *Compiler, ps: *PureState, cell_id: u32, w: PureWork) bool {
-    assert(cell_id < self.env.cells.items.len);
-    assert(ps.sp <= ps.stack.len);
-    const cell = self.env.cells.items[cell_id];
-    if (cell.kind == .val) return true;
-    if (w.depth >= max_inline_depth) return false;
-    if (cell.kind == .thunk) return ps.push(.{
-        .node = cell.a,
-        .env = cell.b,
-        .bind = w.bind,
-        .depth = w.depth + 1,
-    });
-    if (cell.kind == .op_builtin) return stdlib.table[cell.a].info.kind != .impure;
-    if (cell.kind == .let_val or cell.kind == .op_let or cell.kind == .op_def) {
-        const def = self.env.def_of(cell.a);
-        if (def.body == invalid) return false;
-        if (def.is_recursive) {
-            return !self.env.def_impure.items[cell.a] and
-                self.env.def_level.items[cell.a] <= 1;
-        }
-        if (!self.pure_push_params(ps, cell.a)) return false;
-        return ps.push(.{ .node = def.body, .env = cell.b, .bind = 0, .depth = w.depth + 1 });
-    }
-    return false;
-}
-
-pub fn pure_push_sym(self: *Compiler, ps: *PureState, res: ModelEnv.Res, depth: u8) bool {
-    assert(res.kind == .sym);
-    assert(ps.sp <= ps.stack.len);
-    if (res.sym.kind == .variable or res.sym.kind == .constant) return true;
-    if (res.sym.kind != .def or depth >= max_inline_depth) return false;
-    var d = res.sym.id;
-    var scope = res.scope;
-    var hops: u8 = 0;
-    while (hops < 16) : (hops += 1) {
-        const ov = self.env.def_over.get(d) orelse break;
-        if (ov.val != none) return true;
-        if (ov.builtin != invalid) {
-            return !is_parallel_unsafe_builtin(stdlib.table[ov.builtin].info);
-        }
-        if (ov.def == invalid or ov.table_len > 0) return false;
-        d = ov.def;
-        scope = self.env.over_scope(ov);
-    } else return false;
-    const def = self.env.def_of(d);
-    if (def.body == invalid) return false;
-    if (def.is_recursive) {
-        return !self.env.def_impure.items[d] and self.env.def_level.items[d] <= 1;
-    }
-    if (!self.pure_push_params(ps, d)) return false;
-    return ps.push(.{
-        .node = def.body,
-        .env = self.env.scopes.items[scope].root,
-        .bind = 0,
-        .depth = depth + 1,
-    });
-}
-
-pub fn pure_push_compound(self: *Compiler, ps: *PureState, w: PureWork) bool {
-    assert(w.node != invalid);
-    assert(ps.sp <= ps.stack.len);
-    const s = self.env.store;
-    switch (self.env.node(w.node)) {
-        .if_expr => |i| return ps.push_nodes(&.{ i.cond, i.then_br, i.else_br }, w),
-        .case_expr => |c| {
-            for (AstStore.get_slice(ast.CaseArm, &s.case_arms, c.arms)) |arm| {
-                if (!ps.push_nodes(&.{ arm.guard, arm.body }, w)) return false;
-            }
-            return c.other == invalid or ps.push_nodes(&.{c.other}, w);
-        },
-        .fcn_apply => |fa| return ps.push_nodes(&.{fa.fcn}, w) and
-            ps.push_nodes(self.env.node_ids(fa.args), w),
-        .field_access => |fa| return ps.push_nodes(&.{fa.rec}, w),
-        .record, .record_set => |r| {
-            for (AstStore.get_slice(ast.FieldNode, &s.field_nodes, r)) |fd| {
-                if (!ps.push_nodes(&.{fd.node}, w)) return false;
-            }
-            return true;
-        },
-        .except => |ex| {
-            if (!ps.push_nodes(&.{ex.base}, w)) return false;
-            for (AstStore.get_slice(ast.ExceptUpdate, &s.except_updates, ex.updates)) |up| {
-                if (!ps.push_nodes(&.{up.value}, w)) return false;
-                for (AstStore.get_slice(ast.ExceptPathElem, &s.except_paths, up.path)) |pe| {
-                    if (!pe.is_field and !ps.push_nodes(&.{pe.key_node}, w)) return false;
-                }
-            }
-            return true;
-        },
-        .quant => |q| return self.pure_push_bounds(ps, q.bounds, q.body, w),
-        .set_map => |sm| return self.pure_push_bounds(ps, sm.bounds, sm.elem, w),
-        .fcn_def => |fd| return !fcn_is_self_recursive(self.env, fd) and
-            self.pure_push_bounds(ps, fd.bounds, fd.body, w),
-        .choose => |c| return self.pure_push_single_bound(ps, c.bound, c.body, w),
-        .set_filter => |sf| return self.pure_push_single_bound(ps, sf.bound, sf.pred, w),
-        .let_in => |l| return self.pure_push_let(ps, l.defs, l.insts, l.body, w),
-        .label => |lb| return ps.push_nodes(&.{lb.body}, w),
-        else => return false,
-    }
-}
-
-pub fn pure_push_let(
-    self: *Compiler,
-    ps: *PureState,
-    defs_r: ast.RangeSlice,
-    insts_r: ast.RangeSlice,
-    body: NodeId,
-    w: PureWork,
-) bool {
-    assert(body != invalid);
-    assert(ps.sp <= ps.stack.len);
-    if (insts_r.len > 0) return false;
-    if (match_rec_set_extrema(self.env, defs_r, body)) |ex| {
-        return ps.push_nodes(&.{ ex.set_node, ex.base_node }, w);
-    }
-    const dids = AstStore.get_slice(DefId, &self.env.store.def_ids, defs_r);
-    if (ps.bsp + dids.len > ps.bound.len) return false;
-    if (dids.len > 0 and !ps.push(.{ .kind = .pop_bound, .count = @intCast(dids.len) })) {
-        return false;
-    }
-    for (dids) |did| {
-        const d = self.env.def_of(did);
-        if (d.body == invalid or d.is_recursive) return false;
-        ps.bound[ps.bsp] = d.name;
-        ps.bsp += 1;
-    }
-    if (!ps.push_nodes(&.{body}, w)) return false;
-    for (dids) |did| {
-        if (!self.pure_push_params(ps, did)) return false;
-        if (!ps.push_nodes(&.{self.env.def_of(did).body}, w)) return false;
-    }
-    return true;
-}
-
-pub fn pure_push_single_bound(
-    self: *Compiler,
-    ps: *PureState,
-    b: ast.Bound,
-    body: NodeId,
-    w: PureWork,
-) bool {
-    assert(body != invalid);
-    assert(ps.sp <= ps.stack.len);
-    if (b.set_node == invalid) return false;
-    if (!ps.push_nodes(&.{b.set_node}, w)) return false;
-    if (!ps.push_bound_names(self.env.str_ids(b.names))) return false;
-    return ps.push_nodes(&.{body}, w);
-}
-
-pub fn pure_push_bounds(
-    self: *Compiler,
-    ps: *PureState,
-    bounds_r: ast.RangeSlice,
-    body: NodeId,
-    w: PureWork,
-) bool {
-    assert(body != invalid);
-    assert(ps.sp <= ps.stack.len);
-    const bs = AstStore.get_slice(ast.Bound, &self.env.store.bounds, bounds_r);
-    for (bs) |b| {
-        if (b.set_node == invalid) return false;
-        if (!ps.push_nodes(&.{b.set_node}, w)) return false;
-    }
-    var total: u16 = 0;
-    for (bs) |b| total += @intCast(b.names.len);
-    if (ps.bsp + total > ps.bound.len) return false;
-    if (total > 0 and !ps.push(.{ .kind = .pop_bound, .count = total })) return false;
-    for (bs) |b| {
-        for (self.env.str_ids(b.names)) |nm| {
-            ps.bound[ps.bsp] = nm;
-            ps.bsp += 1;
-        }
-    }
-    return ps.push_nodes(&.{body}, w);
-}
-
-pub const FlatPrep = struct {
-    saved_local: u16,
-    fbase: u32,
-    fcount: u16,
-    set_slots_base: u16,
-};
-
-pub fn unwrap_domain_arg(self: *const Compiler, root: NodeId) ?NodeId {
-    assert(root != invalid);
-    assert(self.env.frozen);
-    var cur = root;
-    var hops: u8 = 0;
-    while (hops < 8) : (hops += 1) {
-        switch (self.env.node(cur)) {
-            .label => |lb| cur = lb.body,
-            .op => |o| {
-                if (o.kind != .domain) return null;
-                const args = self.env.node_ids(o.args);
-                return if (args.len == 1) args[0] else null;
-            },
-            else => return null,
-        }
-    }
-    return null;
-}
-
-pub fn unwrap_domain_arg_env(
-    self: *const Compiler,
-    root: NodeId,
-    env0: u32,
-    bl0: u16,
-) ?struct { node: NodeId, env: u32, bl: u16 } {
-    assert(root != invalid);
-    assert(env0 < self.env.cells.items.len);
-    const u = self.unwrap_thunk(root, env0, bl0) orelse return null;
-    const dom_n = self.unwrap_domain_arg(u.node) orelse return null;
-    return .{ .node = dom_n, .env = u.env, .bl = u.bl };
-}
-
-pub fn prepare_flat_bounds(
-    self: *Compiler,
-    bounds: []const ast.Bound,
-) error{OutOfMemory}!?FlatPrep {
-    assert(self.next_local <= max_unit_locals);
-    if (bounds.len == 0 or bounds.len > 16) {
-        self.aborted = true;
-        return null;
-    }
-    const saved = self.next_local;
-    const set_base = self.alloc_locals(@intCast(bounds.len)) orelse return null;
-    const fbase: u32 = @intCast(self.flat_bounds.items.len);
-    for (bounds, 0..) |b, bi| {
-        if (b.set_node == invalid or b.names.len == 0) {
-            self.aborted = true;
-            return null;
-        }
-        const sslot: u16 = set_base + @as(u16, @intCast(bi));
-        const is_dom = self.unwrap_domain_arg(b.set_node) != null;
-        if (b.is_tuple) {
-            if (b.names.len > 16) {
-                self.aborted = true;
-                return null;
-            }
-            const vslot = self.alloc_locals(@intCast(1 + b.names.len)) orelse return null;
-            try self.flat_bounds.append(self.gpa, .{
-                .set_slot = sslot,
-                .val_slot = vslot,
-                .arity = @intCast(b.names.len),
-                .is_domain = is_dom,
-                .names = b.names,
-                .name_idx = 0,
-            });
-        } else {
-            var k: u16 = 0;
-            while (k < b.names.len) : (k += 1) {
-                const vslot = self.alloc_locals(1) orelse return null;
-                try self.flat_bounds.append(self.gpa, .{
-                    .set_slot = sslot,
-                    .val_slot = vslot,
-                    .arity = 0,
-                    .is_domain = is_dom,
-                    .names = b.names,
-                    .name_idx = k,
-                });
-            }
-        }
-    }
-    const fcount: u16 = @intCast(self.flat_bounds.items.len - fbase);
-    assert(fcount >= bounds.len);
-    return .{
-        .saved_local = saved,
-        .fbase = fbase,
-        .fcount = fcount,
-        .set_slots_base = set_base,
-    };
-}
-
-pub const BindRange = struct { base: u32, head: u16 };
+const MaskInfo = ir_comp_ctx.MaskInfo;
+const invalid = core_ir.invalid_id;
 
 pub fn push_bind(self: *Compiler, b: LexBind) error{OutOfMemory}!?u16 {
-    assert(b.name != invalid);
-    assert(b.prev <= self.binds.items.len);
-    if (self.binds.items.len >= std.math.maxInt(u16)) {
+    assert(b.sym < self.ir().syms.len);
+    assert(self.binds.items.len <= std.math.maxInt(u16));
+    if (self.binds.items.len >= std.math.maxInt(u16) - 1) {
         self.aborted = true;
         return null;
     }
@@ -585,37 +27,488 @@ pub fn push_bind(self: *Compiler, b: LexBind) error{OutOfMemory}!?u16 {
     return @intCast(self.binds.items.len);
 }
 
-pub fn bind_slot(self: *Compiler, name: StrId, prev: u16, slot: u16) error{OutOfMemory}!?u16 {
-    assert(name != invalid);
-    assert(slot < max_unit_locals);
+pub fn bind_slot(self: *Compiler, sym: SymId, prev: u16, slot: u16) error{OutOfMemory}!?u16 {
+    assert(sym < self.ir().syms.len);
     assert(prev <= self.binds.items.len);
-    return self.push_bind(.{ .name = name, .kind = .slot, .prev = prev, .slot = slot });
+    return self.push_bind(.{ .sym = sym, .kind = .slot, .prev = prev, .slot = slot });
 }
 
-pub fn bind_flat_bounds(
-    self: *Compiler,
-    fbase: u32,
-    fcount: u32,
-    parent_head: u16,
-) error{OutOfMemory}!?BindRange {
-    assert(fbase + fcount <= self.flat_bounds.items.len);
-    const bbase: u32 = @intCast(self.binds.items.len);
-    var head = parent_head;
-    for (self.flat_bounds.items[fbase..][0..fcount]) |fb| {
-        const nms = self.env.str_ids(fb.names);
-        if (fb.arity > 0) {
-            var k: u16 = 0;
-            while (k < fb.arity) : (k += 1) {
-                head = (try self.bind_slot(
-                    nms[k],
-                    head,
-                    fb.val_slot + 1 + k,
-                )) orelse return null;
+fn var_bit(vi: u32) u64 {
+    return if (vi < 64) @as(u64, 1) << @intCast(vi) else 0;
+}
+
+fn sym_in_slice(syms: []const SymId, target: SymId) bool {
+    for (syms) |s| {
+        if (s == target) return true;
+    }
+    return false;
+}
+
+const MaskWork = struct {
+    kind: enum(u8) { expr, pop_sym, pop_def },
+    expr: ExprId = invalid,
+    sym: SymId = invalid,
+    def_idx: u32 = invalid,
+    is_act: bool = false,
+};
+
+const MaskWalker = struct {
+    c: *const Compiler,
+    allow_nxt: bool,
+    out: MaskInfo = .{},
+    bound: [96]SymId = undefined,
+    bsp: usize = 0,
+    active_defs: [32]u32 = undefined,
+    dsp: usize = 0,
+    work: [256]MaskWork = undefined,
+    wsp: usize = 0,
+    steps: u32 = 0,
+
+    fn push_w(self: *MaskWalker, w: MaskWork) void {
+        if (self.wsp >= self.work.len) {
+            self.out.closed = false;
+            self.out.parallel_safe = false;
+            self.out.pure_total = false;
+            return;
+        }
+        self.work[self.wsp] = w;
+        self.wsp += 1;
+    }
+
+    fn push_bound(self: *MaskWalker, s: SymId) void {
+        if (s == invalid) return;
+        if (self.bsp >= self.bound.len) {
+            self.out.closed = false;
+            self.out.parallel_safe = false;
+            return;
+        }
+        self.bound[self.bsp] = s;
+        self.bsp += 1;
+        self.push_w(.{ .kind = .pop_sym, .sym = s });
+    }
+
+    fn is_bound(self: *const MaskWalker, s: SymId) bool {
+        if (sym_in_slice(self.bound[0..self.bsp], s)) return true;
+        return false;
+    }
+
+    fn step_op(self: *MaskWalker, e: ExprId, is_act: bool) void {
+        const ci = self.c.ir();
+        const op = ci.op_of(e);
+        const args = ci.ids_slice(ci.b[e], ci.c[e]);
+        switch (op) {
+            .always, .eventually, .leads_to, .wf, .sf, .cdot, .guarantee, .div_real => {
+                self.out.parallel_safe = false;
+                self.out.pure_total = false;
+            },
+            .enabled => {
+                for (args) |a| self.push_w(.{ .kind = .expr, .expr = a, .is_act = true });
+                return;
+            },
+            .box_act, .angle_act => {
+                if (args.len == 2) {
+                    self.push_w(.{ .kind = .expr, .expr = args[0], .is_act = is_act });
+                    self.push_w(.{ .kind = .expr, .expr = args[1], .is_act = false });
+                    return;
+                }
+            },
+            else => {},
+        }
+        if (is_act and op == .and_) {
+            for (args) |a| self.push_w(.{ .kind = .expr, .expr = a, .is_act = true });
+            return;
+        }
+        if (is_act and op == .or_) {
+            for (args) |a| self.push_w(.{ .kind = .expr, .expr = a, .is_act = true });
+            return;
+        }
+        if (is_act and (op == .eq or op == .in_set or op == .subseteq) and args.len == 2) {
+            if (ci.tags[args[0]] == .state_var and ci.b[args[0]] == 1) {
+                self.out.write |= var_bit(ci.a[args[0]]);
+                self.push_w(.{ .kind = .expr, .expr = args[1], .is_act = false });
+                return;
             }
-        } else {
-            head = (try self.bind_slot(nms[fb.name_idx], head, fb.val_slot)) orelse return null;
+        }
+        for (args) |a| self.push_w(.{ .kind = .expr, .expr = a, .is_act = false });
+    }
+
+    fn step_node_compound(self: *MaskWalker, e: ExprId, is_act: bool) void {
+        const ci = self.c.ir();
+        switch (ci.tags[e]) {
+            .apply_expr, .fcn_apply => {
+                self.push_w(.{ .kind = .expr, .expr = ci.a[e], .is_act = false });
+                for (ci.ids_slice(ci.b[e], ci.c[e])) |a| {
+                    self.push_w(.{ .kind = .expr, .expr = a, .is_act = false });
+                }
+            },
+            .field_get, .tuple_proj => {
+                self.push_w(.{ .kind = .expr, .expr = ci.a[e], .is_act = false });
+            },
+            .if_expr => {
+                self.push_w(.{ .kind = .expr, .expr = ci.b[e], .is_act = is_act });
+                self.push_w(.{ .kind = .expr, .expr = ci.c[e], .is_act = is_act });
+                self.push_w(.{ .kind = .expr, .expr = ci.a[e], .is_act = false });
+            },
+            .let_bind => {
+                self.push_bound(ci.a[e]);
+                self.push_w(.{ .kind = .expr, .expr = ci.c[e], .is_act = is_act });
+                self.push_w(.{ .kind = .expr, .expr = ci.b[e], .is_act = false });
+            },
+            .quant_all, .quant_ex, .choose, .set_filter, .set_map => {
+                const body_act = is_act and ci.tags[e] == .quant_ex;
+                self.push_bound(ci.a[e]);
+                self.push_w(.{ .kind = .expr, .expr = ci.c[e], .is_act = body_act });
+                self.push_w(.{ .kind = .expr, .expr = ci.b[e], .is_act = false });
+            },
+            .fcn_def => {
+                const fd = ci.fcn_defs[ci.a[e]];
+                if (fd.rec_sym != invalid) self.push_bound(fd.rec_sym);
+                self.push_bound(fd.sym);
+                self.push_w(.{ .kind = .expr, .expr = fd.body, .is_act = false });
+                self.push_w(.{ .kind = .expr, .expr = fd.set_expr, .is_act = false });
+            },
+            .record, .record_set => {
+                for (ci.fields_slice(ci.a[e], ci.b[e])) |f| {
+                    self.push_w(.{ .kind = .expr, .expr = f.expr, .is_act = false });
+                }
+            },
+            .except_one => {
+                const es = ci.except_steps[ci.a[e]];
+                self.push_bound(es.val_sym);
+                self.push_w(.{ .kind = .expr, .expr = es.val_expr, .is_act = false });
+                if (!es.is_field) {
+                    self.push_w(.{ .kind = .expr, .expr = es.key_or_field, .is_act = false });
+                }
+                self.push_w(.{ .kind = .expr, .expr = es.base, .is_act = false });
+            },
+            .lambda => {
+                for (ci.syms_slice(ci.a[e], ci.b[e])) |ps| self.push_bound(ps);
+                self.push_w(.{ .kind = .expr, .expr = ci.c[e], .is_act = false });
+            },
+            else => {
+                self.out.parallel_safe = false;
+                self.out.pure_total = false;
+            },
         }
     }
-    assert(self.binds.items.len >= bbase);
-    return .{ .base = bbase, .head = head };
+
+    fn step_node(self: *MaskWalker, e: ExprId, is_act: bool) void {
+        const ci = self.c.ir();
+        switch (ci.tags[e]) {
+            .bool_lit, .int_lit, .str_lit, .const_val => {},
+            .trap => self.out.pure_total = false,
+            .state_var => {
+                const vi = ci.a[e];
+                if (ci.b[e] == 1) {
+                    if (!self.allow_nxt) {
+                        self.out.pure_total = false;
+                    }
+                    self.out.read_nxt |= var_bit(vi);
+                } else {
+                    self.out.read_cur |= var_bit(vi);
+                }
+                if (vi >= 64) self.out.closed = false;
+            },
+            .local_ref => {
+                const s = ci.a[e];
+                if (ci.syms[s].nxt_phase_lost) {
+                    self.out.nxt_loss = true;
+                    self.out.closed = false;
+                    self.out.parallel_safe = false;
+                    self.out.pure_total = false;
+                }
+                if (!self.is_bound(s)) self.out.closed = false;
+            },
+            .op => self.step_op(e, is_act),
+            .builtin_call => {
+                const bi = ci.a[e];
+                if (bi < stdlib.table.len) {
+                    const info = stdlib.table[bi].info;
+                    if (info.id == .tlc_get or info.id == .tlc_set or info.id == .random_element or
+                        community.is_impure(info.id) or
+                        (info.kind == .impure and info.id != .assert_op))
+                    {
+                        self.out.parallel_safe = false;
+                        self.out.pure_total = false;
+                    }
+                } else {
+                    self.out.closed = false;
+                    self.out.pure_total = false;
+                }
+                for (ci.ids_slice(ci.b[e], ci.c[e])) |a| {
+                    self.push_w(.{ .kind = .expr, .expr = a, .is_act = false });
+                }
+            },
+            .op_call => self.step_op_call(e, is_act),
+            else => self.step_node_compound(e, is_act),
+        }
+    }
+
+    fn step_op_call(self: *MaskWalker, e: ExprId, is_act: bool) void {
+        const ci = self.c.ir();
+        const s = ci.a[e];
+        const sinfo = ci.syms[s];
+        if (sinfo.nxt_phase_lost) {
+            self.out.nxt_loss = true;
+            self.out.closed = false;
+            self.out.parallel_safe = false;
+            self.out.pure_total = false;
+        }
+        for (ci.ids_slice(ci.b[e], ci.c[e])) |a| {
+            self.push_w(.{ .kind = .expr, .expr = a, .is_act = false });
+        }
+        if (sinfo.def_idx != invalid and sinfo.def_idx < self.c.model.defs.len) {
+            const did = sinfo.def_idx;
+            for (self.active_defs[0..self.dsp]) |ad| {
+                if (ad == did) return;
+            }
+            if (self.dsp >= self.active_defs.len) {
+                self.out.closed = false;
+                self.out.parallel_safe = false;
+                self.out.pure_total = false;
+                return;
+            }
+            self.active_defs[self.dsp] = did;
+            self.dsp += 1;
+            self.push_w(.{ .kind = .pop_def, .def_idx = did });
+            const def = self.c.model.defs[did];
+            if (def.is_recursive) self.out.pure_total = false;
+            for (ci.syms_slice(def.params.start, def.params.len)) |ps| self.push_bound(ps);
+            self.push_w(.{ .kind = .expr, .expr = def.body, .is_act = is_act });
+        } else if (!self.is_bound(s)) {
+            self.out.closed = false;
+            self.out.pure_total = false;
+        }
+    }
+};
+
+pub fn analyze_mask(self: *const Compiler, root: ExprId, allow_nxt: bool) MaskInfo {
+    return analyze_mask_bounds(self, root, allow_nxt, &.{});
+}
+
+pub fn analyze_mask_bounds(
+    self: *const Compiler,
+    root: ExprId,
+    allow_nxt: bool,
+    extra_bounds: []const SymId,
+) MaskInfo {
+    assert(root < self.ir().tags.len);
+    assert(extra_bounds.len <= 96);
+    var mw: MaskWalker = .{ .c = self, .allow_nxt = allow_nxt };
+    for (extra_bounds) |s| {
+        if (s != invalid and mw.bsp < mw.bound.len) {
+            mw.bound[mw.bsp] = s;
+            mw.bsp += 1;
+        }
+    }
+    mw.push_w(.{ .kind = .expr, .expr = root, .is_act = allow_nxt });
+    while (mw.wsp > 0 and mw.steps < 8192) : (mw.steps += 1) {
+        mw.wsp -= 1;
+        const w = mw.work[mw.wsp];
+        switch (w.kind) {
+            .pop_sym => if (mw.bsp > 0) {
+                mw.bsp -= 1;
+            },
+            .pop_def => if (mw.dsp > 0) {
+                mw.dsp -= 1;
+            },
+            .expr => mw.step_node(w.expr, w.is_act),
+        }
+    }
+    if (mw.wsp > 0) {
+        mw.out.closed = false;
+        mw.out.parallel_safe = false;
+        mw.out.pure_total = false;
+    }
+    return mw.out;
+}
+
+pub fn expr_is_pure_guard(self: *const Compiler, root: ExprId, allow_nxt: bool) bool {
+    assert(root < self.ir().tags.len);
+    assert(self.model.var_names.len == self.model.var_count);
+    const mi = self.analyze_mask(root, allow_nxt);
+    return mi.parallel_safe and mi.write == 0 and (allow_nxt or mi.read_nxt == 0);
+}
+
+pub fn expr_refs_sym(self: *const Compiler, root: ExprId, sym: SymId) bool {
+    return self.expr_refs_any_sym(root, &.{sym});
+}
+
+pub fn push_basic_children(
+    ci: *const core_ir.CoreIr,
+    e: ExprId,
+    stk: *[128]ExprId,
+    sp: *usize,
+) ?bool {
+    assert(e < ci.tags.len);
+    assert(sp.* <= stk.len);
+    switch (ci.tags[e]) {
+        .op, .builtin_call, .op_call => {
+            for (ci.ids_slice(ci.b[e], ci.c[e])) |k| {
+                if (sp.* >= stk.len) return false;
+                stk[sp.*] = k;
+                sp.* += 1;
+            }
+        },
+        .apply_expr, .fcn_apply => {
+            if (sp.* + 1 >= stk.len) return false;
+            stk[sp.*] = ci.a[e];
+            sp.* += 1;
+            for (ci.ids_slice(ci.b[e], ci.c[e])) |k| {
+                if (sp.* >= stk.len) return false;
+                stk[sp.*] = k;
+                sp.* += 1;
+            }
+        },
+        .field_get, .tuple_proj => {
+            if (sp.* >= stk.len) return false;
+            stk[sp.*] = ci.a[e];
+            sp.* += 1;
+        },
+        .if_expr => {
+            if (sp.* + 3 > stk.len) return false;
+            stk[sp.*] = ci.a[e];
+            stk[sp.* + 1] = ci.b[e];
+            stk[sp.* + 2] = ci.c[e];
+            sp.* += 3;
+        },
+        .let_bind, .quant_all, .quant_ex, .choose, .set_filter, .set_map => {
+            if (sp.* + 2 > stk.len) return false;
+            stk[sp.*] = ci.b[e];
+            stk[sp.* + 1] = ci.c[e];
+            sp.* += 2;
+        },
+        else => return null,
+    }
+    return true;
+}
+
+fn push_refs_children(
+    ci: *const core_ir.CoreIr,
+    e: ExprId,
+    stk: *[128]ExprId,
+    sp: *usize,
+) bool {
+    if (push_basic_children(ci, e, stk, sp)) |ok| return ok;
+    switch (ci.tags[e]) {
+        .fcn_def => {
+            const fd = ci.fcn_defs[ci.a[e]];
+            if (sp.* + 2 > stk.len) return false;
+            stk[sp.*] = fd.set_expr;
+            stk[sp.* + 1] = fd.body;
+            sp.* += 2;
+        },
+        .record, .record_set => {
+            for (ci.fields_slice(ci.a[e], ci.b[e])) |f| {
+                if (sp.* >= stk.len) return false;
+                stk[sp.*] = f.expr;
+                sp.* += 1;
+            }
+        },
+        .except_one => {
+            const es = ci.except_steps[ci.a[e]];
+            if (sp.* + 3 > stk.len) return false;
+            stk[sp.*] = es.base;
+            stk[sp.* + 1] = es.val_expr;
+            sp.* += 2;
+            if (!es.is_field) {
+                stk[sp.*] = es.key_or_field;
+                sp.* += 1;
+            }
+        },
+        .lambda => {
+            if (sp.* >= stk.len) return false;
+            stk[sp.*] = ci.c[e];
+            sp.* += 1;
+        },
+        .temporal_quant => {
+            if (sp.* >= stk.len) return false;
+            stk[sp.*] = ci.b[e];
+            sp.* += 1;
+        },
+        else => {},
+    }
+    return true;
+}
+
+pub fn expr_refs_any_sym(self: *const Compiler, root: ExprId, syms: []const SymId) bool {
+    const ci = self.ir();
+    assert(root < ci.tags.len);
+    if (syms.len == 0) return false;
+    var stk: [128]ExprId = undefined;
+    var sp: usize = 1;
+    stk[0] = root;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 2048) : (steps += 1) {
+        sp -= 1;
+        const e = stk[sp];
+        switch (ci.tags[e]) {
+            .bool_lit, .int_lit, .str_lit, .const_val, .state_var, .trap => {},
+            .local_ref => if (sym_in_slice(syms, ci.a[e])) return true,
+            .op_call => {
+                if (sym_in_slice(syms, ci.a[e])) return true;
+                if (!push_refs_children(ci, e, &stk, &sp)) return true;
+            },
+            else => if (!push_refs_children(ci, e, &stk, &sp)) return true,
+        }
+    }
+    return sp > 0;
+}
+
+pub fn is_error_free_expr(self: *const Compiler, root: ExprId) bool {
+    const ci = self.ir();
+    assert(root < ci.tags.len);
+    assert(ci.tags.len == ci.meta.len);
+    return !ci.meta[root].flags.may_error;
+}
+
+pub fn compile_action_quant(self: *Compiler, ti: usize) error{OutOfMemory}!void {
+    const t = self.task_at(ti);
+    const ci = self.ir();
+    assert(t.expr < ci.tags.len);
+    const tag = ci.tags[t.expr];
+    if (tag == .quant_all) {
+        return self.compile_action_guard(ti);
+    }
+    assert(tag == .quant_ex);
+    if (t.step == 0) {
+        if (try self.try_hoist_action_quant_guards(ti)) return;
+        return self.start_action_quant(ti);
+    }
+    const slot: u16 = t.slot;
+    const saved_local: u16 = @intCast(t.aux1);
+    const bbase: u32 = t.aux2;
+    const is_dom = t.aux3 != 0;
+    const set_expr = ci.b[t.expr];
+    const body = ci.c[t.expr];
+    if (t.step == 1) {
+        const flags: u8 = if (is_dom) 0x80 else 0;
+        if (t.aux4 != invalid) {
+            try self.finish_action_powerset(set_expr, slot, @intCast(t.aux4));
+        } else {
+            _ = try self.emit(.{ .op = .choice_iter_init, .flags = flags, .a = slot }, set_expr);
+        }
+        const head = (try self.bind_slot(ci.a[t.expr], t.bind_limit, slot)) orelse {
+            self.aborted = true;
+            return;
+        };
+        _ = self.tasks.pop();
+        try self.push_task(.{ .kind = .pop_local, .slot = saved_local });
+        try self.push_task(.{ .kind = .pop_binds, .aux1 = bbase });
+        try self.push_at(.action, body, false, head);
+        return;
+    }
+    self.aborted = true;
+}
+
+pub fn emit_choice_iters(
+    self: *Compiler,
+    expr: ExprId,
+    slot: u16,
+    is_dom: bool,
+) error{OutOfMemory}!void {
+    assert(expr < self.ir().tags.len);
+    assert(slot < ir_common.max_unit_locals);
+    const flags: u8 = if (is_dom) 0x80 else 0;
+    _ = try self.emit(.{ .op = .choice_iter_init, .flags = flags, .a = slot }, expr);
 }

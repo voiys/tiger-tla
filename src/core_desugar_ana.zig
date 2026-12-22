@@ -49,9 +49,42 @@ pub fn pad_origins(d: anytype) !void {
 pub fn frozen_origin(node: u32, env_ref: u32, phase: core_ir.Phase) AstOrigin {
     const local_bit: u32 = 1 << 31;
     assert(node != invalid);
-    if (phase == .nxt) return .{};
-    const base_env = if ((env_ref & local_bit) == 0) env_ref else invalid;
+    const base_env = if (phase == .nxt or (env_ref & local_bit) != 0) invalid else env_ref;
     return .{ .node = node, .env = base_env };
+}
+
+pub fn emit_int_push(d: anytype, v: i64, loc: core_ir.SrcLoc) !void {
+    assert(d.ir.tags.items.len == d.ir.locs.items.len);
+    const id = try d.ir.emit_int(d.gpa, v, loc);
+    try record_origin(d, id, d.cur_origin);
+    try d.out.append(d.gpa, id);
+    assert(d.out.items.len > 0);
+}
+
+pub fn loc_of(env: anytype, n: u32) core_ir.SrcLoc {
+    assert(n < env.store.locs.items.len);
+    assert(env.store.nodes.items.len == env.store.locs.items.len);
+    const l = env.store.loc_of(n);
+    return .{
+        .line_start = l.line_start,
+        .col_start = l.col_start,
+        .line_end = l.line_end,
+        .col_end = l.col_end,
+        .module_name = l.module_name,
+    };
+}
+
+fn emit_o(
+    d: anytype,
+    tag: core_ir.ExprTag,
+    a: u32,
+    b: u32,
+    c: u32,
+    loc: core_ir.SrcLoc,
+) !ExprId {
+    const id = try d.ir.emit(d.gpa, tag, a, b, c, loc);
+    try record_origin(d, id, d.cur_origin);
+    return id;
 }
 
 pub const LowerReq = struct {
@@ -169,7 +202,7 @@ fn dispatch_extra(d: anytype, w: Work) !void {
             const val = d.out.pop().?;
             const key = if (fe.is_field) fe.field else d.out.pop().?;
             const base = if (fe.base_sym != invalid)
-                try d.ir.emit(d.gpa, .local_ref, fe.base_sym, 0, 0, fe.loc)
+                try emit_o(d, .local_ref, fe.base_sym, 0, 0, fe.loc)
             else
                 d.out.pop().?;
             const idx: u32 = @intCast(d.ir.except_steps.items.len);
@@ -197,6 +230,7 @@ fn dispatch_extra(d: anytype, w: Work) !void {
         .finish_eq_swap => |loc| {
             const a = d.pop_out(2);
             const e = try d.ir.emit_op(d.gpa, .eq, &.{ a[1], a[0] }, loc);
+            try record_origin(d, e, d.cur_origin);
             try d.out.append(d.gpa, e);
         },
         .finish_ov_table => |ft| try finish_ov_table(
@@ -228,6 +262,7 @@ fn finish_ov_table(
     }
     const trap_msg = d.env.strings.lookup("No matching constant operator override.") orelse 0;
     var acc = try d.ir.emit_trap(d.gpa, trap_msg, loc);
+    try record_origin(d, acc, d.cur_origin);
     const ents = d.env.const_op_entries.items[table_start..][0..table_len];
     var ei: usize = ents.len;
     while (ei > 0) {
@@ -237,24 +272,27 @@ fn finish_ov_table(
         var eqs: std.ArrayList(ExprId) = .empty;
         defer eqs.deinit(d.gpa);
         for (0..ent.arity) |j| {
-            const ref = try d.ir.emit(d.gpa, .local_ref, arg_syms.items[j], 0, 0, loc);
+            const ref = try emit_o(d, .local_ref, arg_syms.items[j], 0, 0, loc);
             const kv = d.env.const_op_vals.items[ent.args_start + j];
             const ci = try d.add_env_const(kv);
-            const ke = try d.ir.emit(d.gpa, .const_val, ci, 0, 0, loc);
-            try eqs.append(d.gpa, try d.ir.emit_op(d.gpa, .eq, &.{ ref, ke }, loc));
+            const ke = try emit_o(d, .const_val, ci, 0, 0, loc);
+            const eq = try d.ir.emit_op(d.gpa, .eq, &.{ ref, ke }, loc);
+            try record_origin(d, eq, d.cur_origin);
+            try eqs.append(d.gpa, eq);
         }
         const cond = if (eqs.items.len == 1)
             eqs.items[0]
         else
             try d.ir.emit_op(d.gpa, .and_, eqs.items, loc);
+        try record_origin(d, cond, d.cur_origin);
         const vi = try d.add_env_const(ent.val);
-        const ve = try d.ir.emit(d.gpa, .const_val, vi, 0, 0, loc);
-        acc = try d.ir.emit(d.gpa, .if_expr, cond, ve, acc, loc);
+        const ve = try emit_o(d, .const_val, vi, 0, 0, loc);
+        acc = try emit_o(d, .if_expr, cond, ve, acc, loc);
     }
     var j: usize = count;
     while (j > 0) {
         j -= 1;
-        acc = try d.ir.emit(d.gpa, .let_bind, arg_syms.items[j], args[j], acc, loc);
+        acc = try emit_o(d, .let_bind, arg_syms.items[j], args[j], acc, loc);
     }
     try d.out.append(d.gpa, acc);
 }
@@ -272,17 +310,20 @@ fn finish_tuple_binds(
     var k: usize = count;
     while (k > 0) {
         k -= 1;
-        const ref = try d.ir.emit(d.gpa, .local_ref, tsym, 0, 0, loc);
-        const pr = try d.ir.emit(d.gpa, .tuple_proj, ref, @intCast(k), 0, loc);
+        const ref = try emit_o(d, .local_ref, tsym, 0, 0, loc);
+        const pr = try emit_o(d, .tuple_proj, ref, @intCast(k), 0, loc);
         const sym = d.tmp_syms.items[ss + k];
-        body = try d.ir.emit(d.gpa, .let_bind, sym, pr, body, loc);
+        body = try emit_o(d, .let_bind, sym, pr, body, loc);
     }
-    const chk_ref = try d.ir.emit(d.gpa, .local_ref, tsym, 0, 0, loc);
+    const chk_ref = try emit_o(d, .local_ref, tsym, 0, 0, loc);
     const chk_len = try d.ir.emit_int(d.gpa, @intCast(count), loc);
+    try record_origin(d, chk_len, d.cur_origin);
     const chk = try d.ir.emit_op(d.gpa, .tuple_check_len, &.{ chk_ref, chk_len }, loc);
+    try record_origin(d, chk, d.cur_origin);
     const trap_msg = d.env.strings.lookup("Tuple pattern arity mismatch.") orelse 0;
     const trap = try d.ir.emit_trap(d.gpa, trap_msg, loc);
-    body = try d.ir.emit(d.gpa, .if_expr, chk, body, trap, loc);
+    try record_origin(d, trap, d.cur_origin);
+    body = try emit_o(d, .if_expr, chk, body, trap, loc);
     try d.out.append(d.gpa, body);
 }
 
