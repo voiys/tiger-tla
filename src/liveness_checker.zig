@@ -303,6 +303,14 @@ pub const Checker = struct {
         assert(info.kind == .action_pred);
         assert(edge >= self.live.edge_start[state]);
         assert(edge < self.live.edge_start[state + 1]);
+        if (info.ext_id < self.evaluator.action_bits.len and
+            self.evaluator.action_bits[info.ext_id].len > 0)
+        {
+            const bits = self.evaluator.action_bits[info.ext_id];
+            const w: usize = @intCast(edge >> 6);
+            assert(w < bits.len);
+            return (bits[w] & (@as(u64, 1) << @intCast(edge & 63))) != 0;
+        }
         const cache = &self.edge_cache[atom_index];
         if (cache.items.len == 0) {
             try cache.resize(self.gpa, packed_bytes(self.live.edge_count()));

@@ -97,39 +97,19 @@ test "wave18: Streett SCC pruning finds fair sub-SCC lasso across multi-SF pairs
     // Action 3 (never taken) is enabled at state 0 only; action 4 (never taken) at state 1 only.
     // Property []<>goal (goal holds nowhere). Pruning removes state 0 (SF_3), then state 1 (SF_4),
     // leaving fair sub-SCC {2, 3} with cycle 2 <-> 3 (act 2)!
-    var graph = try test_graph(gpa, 4, &.{0}, &.{
-        .{ .src = 0, .dst = 1, .act = 0 },
-        .{ .src = 1, .dst = 0, .act = 0 },
-        .{ .src = 1, .dst = 2, .act = 1 },
-        .{ .src = 2, .dst = 1, .act = 1 },
-        .{ .src = 2, .dst = 3, .act = 2 },
-        .{ .src = 3, .dst = 2, .act = 2 },
-    });
-    defer graph.deinit(gpa);
-    const goal = try pool.add_atom(gpa, .state_pred, 0);
-    const en3 = try pool.add_atom(gpa, .enabled_angle, 0);
-    const en4 = try pool.add_atom(gpa, .enabled_angle, 1);
-    const act3 = try pool.add_atom(gpa, .action_pred, 0);
-    const act4 = try pool.add_atom(gpa, .action_pred, 1);
-    const act2 = try pool.add_atom(gpa, .action_pred, 2);
-    const sf3 = try pool.strong_fair(gpa, en3, act3);
-    const sf4 = try pool.strong_fair(gpa, en4, act4);
-    const act_ea_pair = try pool.disj2(
-        gpa,
-        try pool.eventually(gpa, try pool.always(gpa, act2)),
-        try pool.always(gpa, try pool.eventually(gpa, act3)),
-    );
-    const prop = try pool.always(gpa, try pool.eventually(gpa, goal));
-    var norm = try normalize_temporal(gpa, &pool, &.{ sf3, sf4, act_ea_pair }, &.{prop});
-    defer norm.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), norm.pems.items.len);
-    try testing.expectEqual(@as(u32, 3), norm.pems.items[0].streett.len);
+    var fix = try core.build_streett_prune_fixture(gpa, &pool);
+    defer fix.graph.deinit(gpa);
+    defer fix.norm.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), fix.norm.pems.items.len);
+    try testing.expectEqual(@as(u32, 3), fix.norm.pems.items[0].streett.len);
     const model: TestModel = .{
         .state_truth = &.{0b0000},
         .enabled_truth = &.{ 0b0001, 0b0010 },
         .angle_act = &.{ 3, 4, 2 },
     };
-    var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, model.evaluator()));
+    var cx = try expect_violation(
+        try check_liveness(gpa, &pool, &fix.norm, &fix.graph, model.evaluator()),
+    );
     defer cx.deinit(gpa);
     try testing.expectEqual(@as(u32, 0), cx.states[0]);
     try testing.expect(cx.loop_to >= 0);

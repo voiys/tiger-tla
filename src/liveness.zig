@@ -8,9 +8,8 @@
 //! iterative Tarjan SCC, and reconstructs a shortest stem plus cycle lasso for a fair violating
 //! component.
 //!
-//! There is no recursion anywhere: every tree or graph walk uses an explicit, bounded stack.
-//! Formula atoms are evaluated through the `GraphEvaluator` interface, so this module works
-//! identically over general and bitpacked state graphs without importing either backend.
+//! There is no recursion anywhere: every tree or graph walk uses an explicit stack. Formula atoms
+//! use `GraphEvaluator`, so general and bitpacked backends share it without importing either.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -85,10 +84,11 @@ pub const GraphEvaluator = struct {
         state_idx: u32,
         atom_id: u32,
     ) EvalError!bool,
-    /// Optional precomputed 1-bit-per-state bitsets for `.state_pred` indexed by `ext_id`.
+    /// Optional precomputed 1-bit-per-state bitsets for `.state_pred` / `.enabled_angle`,
+    /// and 1-bit-per-edge bitsets for `.action_pred`, all indexed by `ext_id`.
     state_bits: []const []const u64 = &.{},
-    /// Optional precomputed 1-bit-per-state bitsets for `.enabled_angle` indexed by `ext_id`.
     enabled_bits: []const []const u64 = &.{},
+    action_bits: []const []const u64 = &.{},
 
     pub fn state_atom(self: GraphEvaluator, state_idx: u32, atom_id: u32) EvalError!bool {
         assert(state_idx < invalid_id);
@@ -673,7 +673,7 @@ const ProductIndex = struct {
     }
 };
 
-fn build_product(chk: *Checker, tab: *const Tableau) Error!Product {
+pub fn build_product(chk: *Checker, tab: *const Tableau) Error!Product {
     const p_count = tab.particle_count();
     assert(p_count > 0);
     assert(chk.live.state_count == chk.csr.state_count);
@@ -757,7 +757,7 @@ fn check_group_inner(chk: *Checker, norm: *const Normalized, group: u32) Error!?
     return null;
 }
 
-fn ea_seen_before(norm: *const Normalized, group: u32, index: u32) bool {
+pub fn ea_seen_before(norm: *const Normalized, group: u32, index: u32) bool {
     assert(index < norm.pems.items.len);
     assert(norm.pems.items[index].group == group);
     const ea = norm.range_lits(norm.pems.items[index].ea);

@@ -158,6 +158,117 @@ pub fn materialize_state_or_row(
     return rows[@as(usize, state_id) * n ..][0..n];
 }
 
+const LiveInternCtx = struct {
+    gpa: Allocator,
+    leaves: *const packed_row.PackedLeafPool,
+    wbuf: *packed_row.WorkerLeafBuf,
+};
+
+fn intern_leaf_live_cb(
+    ctx_ptr: *anyopaque,
+    pool: *value.ValuePool,
+    vid: ValueId,
+) packed_row.PackError!packed_row.LeafId {
+    const ctx: *LiveInternCtx = @ptrCast(@alignCast(ctx_ptr));
+    assert(vid != value.none);
+    assert(ctx.leaves.val_ids.items.len == ctx.leaves.val_fps.items.len);
+    if (try ctx.leaves.lookup_frozen(pool, vid)) |lid| return lid;
+    const ev = pool.get(vid);
+    if (!ev.fin or ev.tag == .lazy_fcn or ev.tag == .filter_set or ev.tag == .undef) {
+        return error.ShapeMismatch;
+    }
+    const vfp = try pool.value_fp(vid);
+    if (try ctx.wbuf.find_ephem(pool, vid, vfp)) |lid| return lid;
+    if (ctx.wbuf.ephem_fps.items.len >= 256) return error.ShapeMismatch;
+    return ctx.wbuf.append_ephem(ctx.gpa, vid, vfp);
+}
+
+pub fn eval_live_enabled_packed(
+    gpa: Allocator,
+    lc: *const general_ir.LiveCompiled,
+    vm: *general_ir.VmExec,
+    pg: *const general_bfs.PackedGraph,
+    w_env: *eval.ModelEnv,
+    wbuf: *packed_row.WorkerLeafBuf,
+    plan: general_ir.LiveAtomPlan,
+    n_vars: u32,
+    s: u32,
+) OomError!?bool {
+    assert(plan.is_enabled);
+    assert(plan.entry != general_ir.invalid_pc);
+    assert(pg.active());
+    var s_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+    const ljit = if (lc.packed_jit.buf.code_ptr != null) &lc.packed_jit else null;
+    defer wbuf.clear_ephem();
+    var ictx: LiveInternCtx = .{ .gpa = gpa, .leaves = &pg.leaves, .wbuf = wbuf };
+    const interner: packed_row.LeafInterner = .{
+        .ctx = @ptrCast(&ictx),
+        .leaves = &pg.leaves,
+        .intern_fn = intern_leaf_live_cb,
+    };
+    var pctx: general_ir.PackedExecCtx = .{
+        .schema = &pg.schema,
+        .leaves = &pg.leaves,
+        .wbuf = wbuf,
+        .interner = interner,
+        .cur_slots = pg.read_row(s, &s_buf),
+        .live_jit = ljit,
+    };
+    const res = try vm.exec_enabled_packed(
+        &lc.model,
+        plan.entry,
+        w_env,
+        &pctx,
+        n_vars,
+        plan.changed_vars[0..plan.changed_len],
+        plan.enabled_plain,
+    );
+    if (res == .ok and !pctx.shape_mismatch) return res.ok;
+    w_env.pool.err_msg.clearRetainingCapacity();
+    return null;
+}
+
+pub fn eval_live_plan_one(
+    gpa: Allocator,
+    lc: *const general_ir.LiveCompiled,
+    vm: *general_ir.VmExec,
+    pg_opt: ?*const general_bfs.PackedGraph,
+    rows: []const ValueId,
+    w_env: *eval.ModelEnv,
+    wbuf: *packed_row.WorkerLeafBuf,
+    plan: general_ir.LiveAtomPlan,
+    n_vars: u32,
+    src: u32,
+    dst: ?u32,
+) OomError!?bool {
+    assert(plan.entry != general_ir.invalid_pc);
+    assert(n_vars == w_env.var_count());
+    var s_buf: [packed_row.max_vars]ValueId = undefined;
+    var t_buf: [packed_row.max_vars]ValueId = undefined;
+    if (pg_opt) |pg| {
+        const p_ok = if (plan.is_enabled)
+            try eval_live_enabled_packed(gpa, lc, vm, pg, w_env, wbuf, plan, n_vars, src)
+        else
+            try eval_live_plan_bool_packed(w_env, lc, vm, pg, plan.entry, src, dst, false);
+        if (p_ok) |ok| return ok;
+        const sr = pg.materialize_state(&w_env.pool, src, &s_buf) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
+        const tr: ?[]const ValueId = if (dst) |d| blk: {
+            if (d == src) break :blk sr;
+            break :blk pg.materialize_state(&w_env.pool, d, &t_buf) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return null,
+            };
+        } else null;
+        return exec_live_plan_row(vm, lc, plan, w_env, sr, n_vars, tr);
+    }
+    const sr = rows[@as(usize, src) * n_vars ..][0..n_vars];
+    const tr = if (dst) |d| rows[@as(usize, d) * n_vars ..][0..n_vars] else null;
+    return exec_live_plan_row(vm, lc, plan, w_env, sr, n_vars, tr);
+}
+
 pub const LiveCtx = struct {
     gpa: Allocator,
     env: *eval.ModelEnv,
@@ -173,6 +284,7 @@ pub const LiveCtx = struct {
     live_ir: ?*const general_ir.LiveCompiled = null,
     vm: ?*general_ir.VmExec = null,
     atom_bits: []const []const u64 = &.{},
+    action_bits: []const []const u64 = &.{},
     packed_graph: ?*const general_bfs.PackedGraph = null,
     unch_cache: ?*UnchFpCache = null,
 
@@ -186,6 +298,7 @@ pub const LiveCtx = struct {
             .enabled_angle_fn = state_atom,
             .state_bits = self.atom_bits,
             .enabled_bits = self.atom_bits,
+            .action_bits = self.action_bits,
         };
     }
 

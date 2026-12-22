@@ -80,6 +80,11 @@ pub const Tag = enum(u8) {
     coord_ic3_before_cas,
     coord_ic3_before_stop,
     coord_ic3_before_lock,
+    // UFSCC (proofs/tla/Ufscc.tla)
+    ufscc_unite_before_hi,
+    ufscc_unite_before_parent,
+    ufscc_mark_dead_before_commit,
+    ufscc_pick_before_walk,
 };
 
 pub const StaleOrder = enum(u8) {

@@ -135,6 +135,45 @@ pub fn expect_violation(verdict: Verdict) !Counterexample {
     }
 }
 
+pub const StreettPruneFixture = struct {
+    graph: types.CsrGraph,
+    norm: liveness.Normalized,
+};
+
+/// Shared multi-SF SCC pruning fixture: `{0,1,2,3}` with unfair `0<->1`, `1<->2` and fair `2<->3`.
+pub fn build_streett_prune_fixture(
+    gpa: std.mem.Allocator,
+    pool: *TempExprPool,
+) !StreettPruneFixture {
+    assert(pool.nodes.items.len < invalid_id);
+    var graph = try test_graph(gpa, 4, &.{0}, &.{
+        .{ .src = 0, .dst = 1, .act = 0 },
+        .{ .src = 1, .dst = 0, .act = 0 },
+        .{ .src = 1, .dst = 2, .act = 1 },
+        .{ .src = 2, .dst = 1, .act = 1 },
+        .{ .src = 2, .dst = 3, .act = 2 },
+        .{ .src = 3, .dst = 2, .act = 2 },
+    });
+    errdefer graph.deinit(gpa);
+    const goal = try pool.add_atom(gpa, .state_pred, 0);
+    const en3 = try pool.add_atom(gpa, .enabled_angle, 0);
+    const en4 = try pool.add_atom(gpa, .enabled_angle, 1);
+    const act3 = try pool.add_atom(gpa, .action_pred, 0);
+    const act4 = try pool.add_atom(gpa, .action_pred, 1);
+    const act2 = try pool.add_atom(gpa, .action_pred, 2);
+    const sf3 = try pool.strong_fair(gpa, en3, act3);
+    const sf4 = try pool.strong_fair(gpa, en4, act4);
+    const act_ea_pair = try pool.disj2(
+        gpa,
+        try pool.eventually(gpa, try pool.always(gpa, act2)),
+        try pool.always(gpa, try pool.eventually(gpa, act3)),
+    );
+    const prop = try pool.always(gpa, try pool.eventually(gpa, goal));
+    const norm = try normalize_temporal(gpa, pool, &.{ sf3, sf4, act_ea_pair }, &.{prop});
+    assert(norm.pems.items.len == 1);
+    return .{ .graph = graph, .norm = norm };
+}
+
 test "pool hash-conses, folds constants and flattens junctions" {
     const gpa = testing.allocator;
     var pool = try TempExprPool.init(gpa);

@@ -2,7 +2,7 @@
 
 Bounded exhaustive TLA+ models for Tiger-TLA's core parallel protocols, checked with `zig-out/bin/ttla`.
 
-All six specs exhaust cleanly with `status: "ok"` (`exit=0`) and `CHECK_DEADLOCK TRUE`. Negative mutants run in `/tmp/t432-mut`, `/tmp/t434-mut`, and `/tmp/t436-1b-fix-mut` (deleted after verification) confirm each core invariant catches real concurrency bugs.
+All eight specs exhaust cleanly with `status: "ok"` (`exit=0`) and `CHECK_DEADLOCK TRUE`. Negative mutants run in `/tmp/t432-mut`, `/tmp/t434-mut`, `/tmp/t436-1b-fix-mut`, and `/tmp/t437-mut` (deleted after verification) confirm each core invariant catches real concurrency bugs.
 
 ## Specs and Verification Results
 
@@ -17,6 +17,8 @@ Commands run from the repo root using `/Users/voiys/Desktop/code/tigerstyle-tla/
 | `PortfolioCoord.tla` | `PortfolioCoord.cfg` (`IncludeIc3 = TRUE`) | `./zig-out/bin/ttla -json -config proofs/tla/PortfolioCoord.cfg proofs/tla/PortfolioCoord.tla` | 1,160 | 499 | 10 | 0 |
 | `FastFpSet128.tla` | `FastFpSet128.cfg` (`Workers = {1,2}, Lanes = {1,2}, SpecialCap = 2`) | `./zig-out/bin/ttla -json -config proofs/tla/FastFpSet128.cfg proofs/tla/FastFpSet128.tla` | 762,911 | 182,278 | 30 | 0 |
 | `ShardedLeafPool.tla` | `ShardedLeafPool.cfg` (`Workers = {1,2}, Keys = {1,2,3,4}, IdxCap = 4, BatchSz = 2, Guard = 6, Limit = 13, InitSize = 6`) | `./zig-out/bin/ttla -json -config proofs/tla/ShardedLeafPool.cfg proofs/tla/ShardedLeafPool.tla` | 44,680 | 23,288 | 35 | 0 |
+| `Ufscc.tla` | `Ufscc.cfg` (`Workers = {1,2}, Nodes = {1,2,3,4}, Accepting = {2,4}`) | `./zig-out/bin/ttla -json -config proofs/tla/Ufscc.cfg proofs/tla/Ufscc.tla` | 95,985 | 33,032 | 29 | 0 |
+| `UfsccStack.tla` | `UfsccStack.cfg` (`Workers = {1,2}, Nodes = {1,2,3,4}, Accepting = {1}`) | `./zig-out/bin/ttla -json -config proofs/tla/UfsccStack.cfg proofs/tla/UfsccStack.tla` | 344,518 | 163,666 | 39 | 0 |
 
 ## Verified Invariants
 
@@ -82,7 +84,26 @@ Unified state machine modeling `src/packed_row_leaf_shard.zig`, `src/packed_row_
 - `FlushedAtDone` (`phase = "done" => atomic_size = actual_ins`)
 - `CHECK_DEADLOCK TRUE` (catches dropped `1 -> 0` reset on abort)
 
-## Negative Mutants (All Run in `/tmp/t432-mut`, `/tmp/t434-mut`, and `/tmp/t436-1b-fix-mut`, Then Deleted)
+### 7. `Ufscc.tla`
+Models concurrent Bloemen-Laarman-van de Pol UFSCC (`src/liveness_ufscc.zig`, `src/liveness_ufscc_shared.zig`) over overlapping cycles `{1,2,3}` plus non-self-loop singleton tail `4` (`Accepting = {2,4}`): union-find `parent[n] <= n`, cyclic `list_next` claim-bit rings, canonical `min(ra, rb) -> max(ra, rb)` acquisition order, `unvisited -> live -> dead` lifecycle, and non-trivial SCC acceptance gating.
+- `TypeOK`
+- `ParentAcyclic` (`parent[n] <= n`)
+- `DeadClosed` (dead SCC node never links to live node in same SCC)
+- `DeadNeverUnites` (no `Unite` merges a dead root)
+- `CycleListConsistent` (every published `parent[n] # n` already shares `list_next` cycle)
+- `SoundAcceptance` (any accepted SCC is non-trivial and meets `Accepting`)
+- `CompleteAtDone` (when all workers finish, true accepting SCC implies `found_acc`)
+- `CHECK_DEADLOCK TRUE` (catches unordered lock acquisition)
+
+### 8. `UfsccStack.tla`
+Models per-worker DFS stacks (`s_stack`, `r_stack`, `disc`, `local_done`, `unwind_dead`, `trim_r_to_max`, `finish_frame`, `collapse_r_to`, `pick_from_list`) in `src/liveness_ufscc.zig` over a 4-node graph with accepting parent SCC `1` (`1 <-> 1`), DAG edge `1 -> 2`, child cycle `2 <-> 3`, and tail `3 -> 4`.
+- `TypeOK`
+- `StackDiscAligned` (`s_stack = <<>> => r_stack = <<>>` and `disc[r_top] <= disc[s_top]` whenever `pc[w] = "dfs"`)
+- `NoFakeUnion` (never unites across a DAG edge: `SameScc(n, parent[n])`)
+- `CompleteAtDone` (when all workers finish, `found_acc` is `TRUE` and every node is `"dead"`)
+- `CHECK_DEADLOCK TRUE`
+
+## Negative Mutants (All Run in `/tmp/t432-mut`, `/tmp/t434-mut`, `/tmp/t436-1b-fix-mut`, and `/tmp/t437-mut`, Then Deleted)
 
 | Mutant | Change | Exit | Caught By | Generated / Distinct | Depth |
 | --- | --- | ---: | --- | ---: | ---: |
@@ -112,6 +133,12 @@ Unified state machine modeling `src/packed_row_leaf_shard.zig`, `src/packed_row_
 | `SL_m7_no_exit_flush` | `DropExitFlush = TRUE` (skip `EarlyExitFlush`) | 12 | `FlushedAtDone` | 1,626 / 1,151 | 10 |
 | `SL_m8_bump_on_abort` | `BumpOnAbort = TRUE` (bump `local_ins` on `AbortClaim`) | 12 | `CounterNeverExceedsActual` | 216 / 174 | 6 |
 | `SL_m9_nonvac` | Add invariant `NeverSawClaiming == ~saw_claiming` | 12 | `NeverSawClaiming` (non-vacuity) | 106 / 82 | 5 |
+| `UF_m1_unlock_order` | `OrderedLocks = FALSE` (drop `min/max` ordering) | 11 | `DEADLOCK` | 286 / 128 | 6 |
+| `UF_m2_parent_before_splice` | `ParentBeforeSplice = TRUE` (write `parent` before splice) | 12 | `CycleListConsistent` | 268 / 120 | 6 |
+| `UF_m3_dead_without_lock` | `DeadWithoutLock = TRUE` (skip claim bit in `MarkDead`) | 12 | `DeadNeverUnites` | 69,156 / 23,836 | 22 |
+| `UF_m4_accept_single_no_edge` | `AcceptSingleNoEdge = TRUE` (accept singleton w/o self-loop) | 12 | `SoundAcceptance` | 180 / 75 | 5 |
+| `US_m5_unwind_r_before_s` | `UnwindRBeforeS = TRUE` (pop dead `r_stack` before `s_stack`) | 12 | `StackDiscAligned` | 12,832 / 7,763 | 14 |
+| `US_m6_single_r_pop` | `SingleRPop = TRUE` (skip dup-root drain + single pop on `.dead`) | 12 | `StackDiscAligned` | 943 / 526 | 7 |
 
 Note on `PC_m1_cancel_bfs`: both `try_claim_bug` and `try_claim_ic3` win `done.cmpxchgStrong` *before* calling `signal_stop_bfs()`. Therefore, against those two racers alone, removing `if (cancelled and res.status == .ok)` from `try_claim_bfs` still cannot produce a cancelled `.ok` winner. The check in `src/portfolio_coord.zig:175-182` acts as defense-in-depth against any external canceller setting `stop_bfs` without first transitioning `done` (verified by `PC_m1_ext_cancel`).
 

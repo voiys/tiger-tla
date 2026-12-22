@@ -781,4 +781,5 @@ test "dst: PortfolioCoord single winner, cancellation, and coverage soundness" {
 
 comptime {
     _ = @import("dst_t436_tests.zig");
+    _ = @import("dst_t437_tests.zig");
 }
