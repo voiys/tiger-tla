@@ -292,12 +292,15 @@ pub const CoreChecker = struct {
         if (params.len != args.len) return false;
         var grew = false;
         for (params, args) |psym, arg| {
-            const m = try self.expr_sym_mask(arg);
+            const m = (try self.expr_sym_mask(arg)) | (try self.set_expr_sym_mask(arg));
             if ((m & ~self.sym_masks[psym]) != 0) {
                 self.sym_masks[psym] |= m;
                 grew = true;
             }
-            if (self.is_seq_expr(arg)) self.sym_is_seq[psym] = true;
+            if (self.is_seq_expr(arg) and !self.sym_is_seq[psym]) {
+                self.sym_is_seq[psym] = true;
+                grew = true;
+            }
         }
         return grew;
     }

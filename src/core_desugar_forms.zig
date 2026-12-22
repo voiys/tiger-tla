@@ -520,7 +520,7 @@ pub fn lower_one_b(
     req: LowerReq,
     loc: SrcLoc,
 ) DesugarError!void {
-    assert(b.set_node != invalid);
+    if (b.set_node == invalid) return error.Unsupported;
     const bi = try bind_one(self, b, req.env);
     try self.push_w(.{ .finish_binder = .{ .tag = tag, .sym = bi.sym, .loc = loc } });
     if (bi.tc > 0) {

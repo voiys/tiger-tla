@@ -509,3 +509,79 @@ test "auto_symmetry accepts unsplit existential Next over model-value set" {
     try testing.expectEqual(@as(u8, 1), s.block_count);
     try testing.expectEqual(@as(u16, 3), s.total_elems);
 }
+
+test "auto_symmetry seals A-T438-4c unbounded CHOOSE, builtins, and helper mask growth" {
+    const cfg = "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    const cases = [_]struct { tla: []const u8, use_cfg: []const u8 }{
+        .{
+            .tla =
+            \\---- MODULE UnbChoose ----
+            \\CONSTANT P
+            \\VARIABLE x
+            \\Init == x \in P
+            \\Next == x' \in P
+            \\Inv == (FALSE => (CHOOSE y : TRUE) = 0)
+            \\====
+            ,
+            .use_cfg = cfg,
+        },
+        .{
+            .tla =
+            \\---- MODULE AntiFcnSound ----
+            \\EXTENDS Functions
+            \\CONSTANT P
+            \\VARIABLE x, step
+            \\Picked == AntiFunction([p \in P |-> 0])[0]
+            \\Init == x \in P /\ step = 0
+            \\Next == (step = 0 /\ step' = 1 /\ x' = x) \/ UNCHANGED <<x, step>>
+            \\Inv == ~(step = 1 /\ x # Picked)
+            \\====
+            ,
+            .use_cfg = cfg,
+        },
+        .{
+            .tla =
+            \\---- MODULE FoldSeqSound ----
+            \\EXTENDS SequencesExt
+            \\CONSTANT P
+            \\VARIABLE x, step
+            \\First(a, b) == IF b = 0 THEN a ELSE b
+            \\Picked == FoldSeq(First, 0, [p \in P |-> p])
+            \\Init == x \in P /\ step = 0
+            \\Next == (step = 0 /\ step' = 1 /\ x' = x) \/ UNCHANGED <<x, step>>
+            \\Inv == ~(step = 1 /\ x # Picked)
+            \\====
+            ,
+            .use_cfg = cfg,
+        },
+        .{
+            .tla =
+            \\---- MODULE HelperSeqOrderRev ----
+            \\EXTENDS Naturals, Sequences
+            \\CONSTANT P
+            \\VARIABLE x
+            \\Check(s, idx) == s[idx] \in P
+            \\Init == x \in P
+            \\Next == \E p \in P : (Check([q \in P |-> q], p) \/ Check(<<p>>, 1)) /\ x' = p
+            \\====
+            ,
+            .use_cfg = "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\n",
+        },
+        .{
+            .tla =
+            \\---- MODULE HelperSetArg ----
+            \\EXTENDS Naturals
+            \\CONSTANT P
+            \\VARIABLE x
+            \\CheckSet(S) == \E a \in S : a < 1
+            \\Init == x \in P
+            \\Next == CheckSet(P \cup P) /\ x' \in P
+            \\====
+            ,
+            .use_cfg = "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\n",
+        },
+    };
+    for (cases) |c| {
+        try expect_analyze(c.tla, c.use_cfg, false, false, null);
+    }
+}

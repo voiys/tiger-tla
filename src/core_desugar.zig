@@ -455,14 +455,12 @@ const Desugar = struct {
                 try self.push_lowers(&.{r.node}, r.env, phase);
             },
             .builtin => {
-                try self.push_w(.{ .finish_builtin = .{
-                    .bi = r.builtin,
-                    .count = @intCast(ua.len),
-                    .loc = loc,
-                } });
+                try self.push_w(.{
+                    .finish_builtin = .{ .bi = r.builtin, .count = @intCast(ua.len), .loc = loc },
+                });
                 try self.push_lowers(ua, env_ref, phase);
             },
-            .sym => try self.lower_sym(r, ua, env_ref, phase, loc),
+            .sym => try self.lower_sym(r, ua, env_ref, phase, alias != invalid, loc),
             .missing => return error.Unresolved,
         }
     }
@@ -473,6 +471,7 @@ const Desugar = struct {
         ua: []const NodeId,
         env_ref: u32,
         phase: Phase,
+        qualified: bool,
         loc: SrcLoc,
     ) DesugarError!void {
         assert(r.kind == .sym);
@@ -483,7 +482,8 @@ const Desugar = struct {
             }
         }
         if (r.scope != invalid) {
-            if (self.res.res_override_in(r, self.res.scope_of(env_ref), r.skip > 0)) |ov| {
+            const skip_ov = qualified or r.skip > 0;
+            if (self.res.res_override_in(r, self.res.scope_of(env_ref), skip_ov)) |ov| {
                 return self.lower_ov(ov, ua, env_ref, phase, loc);
             }
         }
