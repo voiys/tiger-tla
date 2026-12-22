@@ -82,6 +82,7 @@ fn layerOf(rel: []const u8) ?Layer {
         .{ .name = "ast", .prefix = "ast_", .layer = .ast },
         .{ .name = "core_ir", .prefix = "core_ir_", .layer = .core_ir },
         .{ .name = "eval", .prefix = "eval_", .layer = .eval },
+        .{ .name = "core_desugar", .prefix = "core_desugar_", .layer = .eval },
         .{ .name = "general_ir", .prefix = "general_ir_", .layer = .general_ir },
         .{ .name = "gpu", .prefix = "gpu_", .layer = .gpu },
         .{ .name = "symbolic", .prefix = "symbolic_", .layer = .symbolic },
@@ -101,6 +102,9 @@ fn layerOf(rel: []const u8) ?Layer {
 fn isAstFenceExempt(rel: []const u8) bool {
     assert(rel.len > 0);
     if (std.mem.eql(u8, rel, "src/ast.zig")) return true;
+    if (std.mem.eql(u8, rel, "src/core_desugar.zig")) return true;
+    if (std.mem.eql(u8, rel, "src/core_desugar_forms.zig")) return true;
+    if (std.mem.eql(u8, rel, "src/core_desugar_res.zig")) return true;
     return std.mem.startsWith(u8, rel, "src/parser") or
         std.mem.startsWith(u8, rel, "src/core_ir");
 }
