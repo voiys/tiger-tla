@@ -210,7 +210,9 @@ const Desugar = struct {
                 const c = self.res.lookup_cell(req.env, invalid, true) orelse {
                     return error.Unresolved;
                 };
-                try self.emit_push(.local_ref, self.res.cell_view(c).a, 0, 0, loc);
+                const sym_id = self.res.cell_view(c).a;
+                if (req.phase == .nxt) self.ir.syms.items[sym_id].nxt_phase_lost = true;
+                try self.emit_push(.local_ref, sym_id, 0, 0, loc);
             },
             .ident => |i| try self.lower_name(
                 i.name,
@@ -310,7 +312,10 @@ const Desugar = struct {
                 if (phase == .nxt) return error.Unsupported;
                 try self.push_lowers(args, env_ref, .nxt);
             },
-            .unchanged => try self.lower_unch(args[0], env_ref, loc),
+            .unchanged => {
+                if (phase == .nxt) return error.Unsupported;
+                try self.lower_unch(args[0], env_ref, loc);
+            },
             .conj_list, .disj_list => {
                 const is_and = kind == .conj_list;
                 if (args.len == 0) {
@@ -375,20 +380,29 @@ const Desugar = struct {
         const r = try self.res.resolve_ref(name, alias, env_ref, args);
         const ua = args[r.skip..];
         switch (r.kind) {
-            .sym_val => if (ua.len == 0) {
-                try self.emit_push(.local_ref, r.sym_id, 0, 0, loc);
-            } else {
-                try self.push_w(.{ .finish_op_call = .{
-                    .sym = r.sym_id,
-                    .count = @intCast(ua.len),
-                    .loc = loc,
-                } });
-                try self.push_lowers(ua, env_ref, phase);
+            .sym_val => {
+                const sk = self.ir.syms.items[r.sym_id].kind;
+                if (phase == .nxt and sk != .binder) {
+                    self.ir.syms.items[r.sym_id].nxt_phase_lost = true;
+                }
+                if (ua.len == 0) {
+                    try self.emit_push(.local_ref, r.sym_id, 0, 0, loc);
+                } else {
+                    try self.push_w(.{ .finish_op_call = .{
+                        .sym = r.sym_id,
+                        .count = @intCast(ua.len),
+                        .loc = loc,
+                    } });
+                    try self.push_lowers(ua, env_ref, phase);
+                }
             },
             .frozen_val, .value => {
                 try self.emit_push(.const_val, try self.add_env_const(r.val), 0, 0, loc);
             },
-            .at_val => try self.emit_push(.local_ref, r.sym_id, 0, 0, loc),
+            .at_val => {
+                if (phase == .nxt) self.ir.syms.items[r.sym_id].nxt_phase_lost = true;
+                try self.emit_push(.local_ref, r.sym_id, 0, 0, loc);
+            },
             .thunk, .expr => try self.push_lowers(&.{r.node}, r.env, phase),
             .subexpr => {
                 const sr = try self.res.resolve_subexpr_simple(r.node, r.env);

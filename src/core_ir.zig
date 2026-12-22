@@ -166,6 +166,9 @@ pub const SymInfo = struct {
     kind: SymKind,
     arity: u8 = 0,
     is_rec: bool = false,
+    /// Set by `core_desugar` when a non-`.binder` symbol is referenced under `.nxt` phase, where
+    /// CoreIR cannot preserve primed evaluation (`LET v == x IN v' = 1`, `SetOne(v) == v' = 1`).
+    nxt_phase_lost: bool = false,
     def_idx: u32 = invalid_id,
 };
 

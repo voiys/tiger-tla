@@ -171,9 +171,9 @@ pub const ResCtx = struct {
         const fc = self.env.cells.items[c];
         const kind: LexKind = switch (fc.kind) {
             .root => .root,
-            .val, .let_val => .sym_val,
+            .val => .sym_val,
             .thunk => .thunk,
-            .op_def, .op_let => .op_def,
+            .let_val, .op_def, .op_let => .op_def,
             .op_lambda => .op_lambda,
             .op_builtin => .op_builtin,
             .op_subexpr => .op_subexpr,
@@ -187,7 +187,7 @@ pub const ResCtx = struct {
             .scope = fc.scope,
             .a = fc.a,
             .b = fc.b,
-            .val = if (fc.kind == .val) fc.a else fc.cache,
+            .val = if (fc.kind == .val) fc.a else value.none,
         };
     }
 
@@ -675,7 +675,7 @@ pub const ResCtx = struct {
             const r = try self.resolve_ref(be.ident.name, be.ident.module_alias, cur_env, &.{});
             if (r.kind == .sym and r.sym.kind == .def) {
                 cur_node = self.env.store.defs.items[r.sym.id].body;
-                cur_env = self.scope_view(r.scope).root;
+                cur_env = if (r.scope != invalid) self.scope_view(r.scope).root else r.env;
             } else if (r.kind == .thunk or r.kind == .expr) {
                 cur_node = r.node;
                 cur_env = r.env;

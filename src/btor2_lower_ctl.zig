@@ -1,17 +1,17 @@
-//! `ExprLowerer` IF/CASE, records, function definition/application and EXCEPT.
+//! `ExprLowerer` IF, records, function definition/application and EXCEPT over CoreIR.
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
 const btor2_types = @import("btor2_types.zig");
+const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
 
 const Binder = btor2_types.Binder;
 const BtorError = btor2_types.BtorError;
+const ExprId = core_ir.ExprId;
 const ExprLowerer = btor2_lowerer.ExprLowerer;
 const LowerFrame = btor2_types.LowerFrame;
-const NodeId = ast.NodeId;
 const RecFieldVal = btor2_types.RecFieldVal;
 const StrId = intern.StrId;
 const SymVal = btor2_types.SymVal;
@@ -21,40 +21,40 @@ const find_val_index = btor2_lowerer.find_val_index;
 const invalid = intern.invalid_id;
 
 pub fn step_if_cond(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
+    const ir = &self.model.ir;
     const cond = try self.as_bool(self.vstack.pop().?);
-    const ie = self.env.node(fr.node).if_expr;
-    assert(ie.then_br != invalid);
-    assert(ie.else_br != invalid);
+    assert(fr.expr < ir.tags.len);
+    assert(ir.tags[fr.expr] == .if_expr);
+    const then_br = ir.b[fr.expr];
+    const else_br = ir.c[fr.expr];
     if (cond == self.b.one1) {
-        try self.push_expr(.expr, ie.then_br, fr.env);
+        try self.push_expr(.expr, then_br);
         return;
     }
     if (cond == self.b.zero1) {
-        try self.push_expr(.expr, ie.else_br, fr.env);
+        try self.push_expr(.expr, else_br);
         return;
     }
     try self.frames.append(self.arena, .{
         .kind = .if_then,
-        .node = fr.node,
-        .env = fr.env,
+        .expr = fr.expr,
         .extra_a = cond,
     });
-    try self.push_expr(.expr, ie.then_br, fr.env);
+    try self.push_expr(.expr, then_br);
 }
 
 pub fn step_if_then(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
-    const ie = self.env.node(fr.node).if_expr;
+    const ir = &self.model.ir;
     assert(self.vstack.items.len >= 1);
     assert(self.b.width_of(fr.extra_a) == 1);
     const then_v = self.vstack.pop().?;
     try self.frames.append(self.arena, .{
         .kind = .if_else,
-        .node = fr.node,
-        .env = fr.env,
+        .expr = fr.expr,
         .extra_a = fr.extra_a,
         .sym_acc = then_v,
     });
-    try self.push_expr(.expr, ie.else_br, fr.env);
+    try self.push_expr(.expr, ir.c[fr.expr]);
 }
 
 pub fn step_if_else(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -100,7 +100,7 @@ pub fn sym_ite_leaf(self: *ExprLowerer, cond: u32, yes: SymVal, no: SymVal) Btor
         return try self.sym_ite_enum_const(cond, no.bv_enum, yes.const_val, true);
     }
     if (yes == .const_val and no == .const_val) {
-        if (self.env.pool.value_eq(yes.const_val, no.const_val) catch |e|
+        if (self.pool.value_eq(yes.const_val, no.const_val) catch |e|
             if (e == error.OutOfMemory) return error.OutOfMemory else false) return yes;
         const vals = try self.arena.alloc(ValueId, 2);
         vals[0] = no.const_val;
@@ -127,7 +127,7 @@ pub fn sym_ite_enum_const(
 ) BtorError!SymVal {
     assert(self.b.width_of(cond) == 1);
     assert(bv.vals.len > 0);
-    const idx = (try find_val_index(&self.env.pool, bv.vals, cv)) orelse
+    const idx = (try find_val_index(self.pool, bv.vals, cv)) orelse
         return error.Unsupported;
     const cn = try self.b.const_u64(self.b.width_of(bv.nid), idx);
     const t_nid = if (flip) cn else bv.nid;
@@ -147,10 +147,11 @@ pub fn sym_ite_set_const(
 ) BtorError!SymVal {
     assert(self.b.width_of(cond) == 1);
     assert(self.b.bv1 == 1);
-    const mask = (try self.const_set_as_mask(other, bv.vals)) orelse
+    const ms = (try self.const_set_as_mask_checked(other, bv.vals)) orelse
         return error.Unsupported;
-    const t_nid = if (flip) mask else bv.nid;
-    const f_nid = if (flip) bv.nid else mask;
+    if (ms.all_in_univ != self.b.one1) return error.Unsupported;
+    const t_nid = if (flip) ms.mask else bv.nid;
+    const f_nid = if (flip) bv.nid else ms.mask;
     return .{ .bv_set = .{
         .nid = try self.b.ite(cond, t_nid, f_nid),
         .vals = bv.vals,
@@ -159,7 +160,7 @@ pub fn sym_ite_set_const(
 
 pub fn sym_ite_compound(self: *ExprLowerer, cond: u32, yes: SymVal, no: SymVal) BtorError!SymVal {
     assert(self.b.width_of(cond) == 1);
-    assert(self.env.pool.consistent());
+    assert(self.pool.consistent());
     if (yes == .record and no == .record and yes.record.len == no.record.len) {
         const out = try self.arena.alloc(RecFieldVal, yes.record.len);
         for (yes.record, 0..) |fy, i| {
@@ -171,7 +172,7 @@ pub fn sym_ite_compound(self: *ExprLowerer, cond: u32, yes: SymVal, no: SymVal) 
     if (yes == .fcn and no == .fcn and yes.fcn.keys.len == no.fcn.keys.len) {
         const out = try self.arena.alloc(SymVal, yes.fcn.vals.len);
         for (yes.fcn.keys, 0..) |ky, i| {
-            const j = (try find_val_index(&self.env.pool, no.fcn.keys, ky)) orelse
+            const j = (try find_val_index(self.pool, no.fcn.keys, ky)) orelse
                 return error.Unsupported;
             out[i] = try self.sym_ite_scalar(cond, yes.fcn.vals[i], no.fcn.vals[j]);
         }
@@ -194,120 +195,28 @@ pub fn sym_ite_scalar(self: *ExprLowerer, cond: u32, yes: SymVal, no: SymVal) Bt
     return (try self.sym_ite_leaf(cond, yes, no)) orelse error.Unsupported;
 }
 
-pub fn start_case(self: *ExprLowerer, nid: NodeId, ce: anytype, cur_env: u32) BtorError!void {
-    const arms = ast.AstStore.get_slice(ast.CaseArm, &self.env.store.case_arms, ce.arms);
-    assert(arms.len > 0);
-    assert(cur_env < self.env.cells.items.len);
-    const last = arms.len - 1;
-    if (ce.other != invalid) {
-        try self.frames.append(self.arena, .{
-            .kind = .case_other,
-            .node = nid,
-            .env = cur_env,
-            .total = @intCast(arms.len),
-        });
-        try self.push_expr(.expr, ce.other, cur_env);
-    } else {
-        try self.frames.append(self.arena, .{
-            .kind = .case_other,
-            .node = nid,
-            .env = cur_env,
-            .total = @intCast(last),
-        });
-        try self.push_expr(.expr, arms[last].body, cur_env);
-    }
-}
-
-/// Schedules the guard of arm `idx` of the CASE in `fr` with the else-chain `acc` built so far.
-pub fn push_case_guard(self: *ExprLowerer, fr: LowerFrame, idx: u32, acc: SymVal) BtorError!void {
-    assert(fr.node != invalid);
-    const ce = self.env.node(fr.node).case_expr;
-    const arms = ast.AstStore.get_slice(ast.CaseArm, &self.env.store.case_arms, ce.arms);
-    assert(idx < arms.len);
-    try self.frames.append(self.arena, .{
-        .kind = .case_arm_guard,
-        .node = fr.node,
-        .env = fr.env,
-        .idx = idx,
-        .sym_acc = acc,
-    });
-    try self.push_expr(.expr, arms[idx].guard, fr.env);
-}
-
-pub fn step_case_other(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
-    assert(self.vstack.items.len >= 1);
-    assert(fr.node != invalid);
-    const acc = self.vstack.pop().?;
-    if (fr.total == 0) {
-        try self.vstack.append(self.arena, acc);
-        return;
-    }
-    try self.push_case_guard(fr, fr.total - 1, acc);
-}
-
-pub fn step_case_guard(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
-    assert(self.vstack.items.len >= 1);
-    const g = try self.as_bool(self.vstack.pop().?);
-    const ce = self.env.node(fr.node).case_expr;
-    const arms = ast.AstStore.get_slice(ast.CaseArm, &self.env.store.case_arms, ce.arms);
-    assert(fr.idx < arms.len);
-    try self.frames.append(self.arena, .{
-        .kind = .case_arm_body,
-        .node = fr.node,
-        .env = fr.env,
-        .idx = fr.idx,
-        .extra_a = g,
-        .sym_acc = fr.sym_acc,
-    });
-    try self.push_expr(.expr, arms[fr.idx].body, fr.env);
-}
-
-pub fn step_case_body(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
-    assert(fr.sym_acc != null);
-    assert(self.vstack.items.len >= 1);
-    const body = self.vstack.pop().?;
-    const acc = try self.sym_ite(fr.extra_a, body, fr.sym_acc.?);
-    if (fr.idx == 0) {
-        try self.vstack.append(self.arena, acc);
-        return;
-    }
-    try self.push_case_guard(fr, fr.idx - 1, acc);
-}
-
-pub fn start_record(
-    self: *ExprLowerer,
-    nid: NodeId,
-    fields_range: ast.RangeSlice,
-    cur_env: u32,
-) BtorError!void {
-    const fns = ast.AstStore.get_slice(
-        ast.FieldNode,
-        &self.env.store.field_nodes,
-        fields_range,
-    );
+pub fn start_record(self: *ExprLowerer, id: ExprId) BtorError!void {
+    const ir = &self.model.ir;
+    assert(id < ir.tags.len);
+    assert(ir.tags[id] == .record);
+    const fns = ir.fields_slice(ir.a[id], ir.b[id]);
     assert(fns.len <= 64);
-    assert(cur_env < self.env.cells.items.len);
     try self.frames.append(self.arena, .{
         .kind = .rec_field,
-        .node = nid,
-        .env = cur_env,
+        .expr = id,
         .total = @intCast(fns.len),
     });
     var i = fns.len;
     while (i > 0) {
         i -= 1;
-        try self.push_expr(.expr, fns[i].node, cur_env);
+        try self.push_expr(.expr, fns[i].expr);
     }
 }
 
 pub fn step_rec_field(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
-    assert(fr.node != invalid);
-    const fields_range = self.env.node(fr.node).record;
-    const fns = ast.AstStore.get_slice(
-        ast.FieldNode,
-        &self.env.store.field_nodes,
-        fields_range,
-    );
+    const ir = &self.model.ir;
+    assert(fr.expr < ir.tags.len);
+    const fns = ir.fields_slice(ir.a[fr.expr], ir.b[fr.expr]);
     assert(self.vstack.items.len >= fns.len);
     const base = self.vstack.items.len - fns.len;
     const out = try self.arena.alloc(RecFieldVal, fns.len);
@@ -328,8 +237,8 @@ pub fn step_field_access(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
         try self.vstack.append(self.arena, v);
         return;
     }
-    if (rec == .const_val and self.env.pool.tag(rec.const_val) == .record) {
-        const v = self.env.pool.record_field_fast(rec.const_val, field) orelse
+    if (rec == .const_val and self.pool.tag(rec.const_val) == .record) {
+        const v = self.pool.record_field_fast(rec.const_val, field) orelse
             return error.Unsupported;
         try self.vstack.append(self.arena, try self.sym_from_const(v));
         return;
@@ -337,44 +246,40 @@ pub fn step_field_access(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
     return error.Unsupported;
 }
 
-pub fn start_fcn_def(self: *ExprLowerer, nid: NodeId, fd: anytype, cur_env: u32) BtorError!void {
-    assert(nid != invalid);
-    assert(fd.body != invalid);
-    if (fd.bounds.len != 1 or fd.rec_name != invalid) return error.Unsupported;
-    const bnd = self.env.bound_at(fd.bounds.start);
-    const names = self.env.str_ids(bnd.names);
-    if (names.len != 1 or bnd.is_tuple) return error.Unsupported;
+pub fn start_fcn_def(self: *ExprLowerer, id: ExprId) BtorError!void {
+    const ir = &self.model.ir;
+    assert(id < ir.tags.len);
+    assert(ir.tags[id] == .fcn_def);
+    const fd = ir.fcn_defs[ir.a[id]];
+    if (fd.rec_sym != invalid) return error.Unsupported;
     try self.push_bound(.{
         .kind = .bound_set,
-        .node = nid,
-        .env = cur_env,
+        .expr = id,
         .extra_b = @backingInt(Binder.fcn_def),
-    }, bnd.set_node);
+    }, fd.set_expr);
 }
 
 pub fn fcn_def_body(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
-    const fd = self.env.node(fr.node).fcn_def;
-    assert(fd.bounds.len == 1);
-    assert(fd.body != invalid);
+    const ir = &self.model.ir;
+    const fd = ir.fcn_defs[ir.a[fr.expr]];
+    assert(fd.body < ir.tags.len);
     if (elems.len == 0 or elems.len > 64) return error.Unsupported;
-    const names = self.env.str_ids(self.env.bound_at(fd.bounds.start).names);
     try self.begin_elem_iter(.{
         .kind = .fcn_def_step,
-        .node = fr.node,
-        .env = fr.env,
+        .expr = fr.expr,
         .total = @intCast(elems.len),
-        .extra_b = names[0],
+        .extra_b = fd.sym,
         .vals_ptr = elems,
     }, 0, fd.body);
 }
 
 /// Opens an element loop: marks the locals stack (`extra_a`) and runs `step_elem_iter` for
-/// element `idx` of `proto.vals_ptr`; `proto.extra_b` is the loop variable's name.
+/// element `idx` of `proto.vals_ptr`; `proto.extra_b` is the loop variable's `SymId`.
 pub fn begin_elem_iter(
     self: *ExprLowerer,
     proto: LowerFrame,
     idx: u32,
-    body: NodeId,
+    body: ExprId,
 ) BtorError!void {
     assert(idx < proto.vals_ptr.len);
     assert(proto.extra_b != invalid);
@@ -390,7 +295,7 @@ pub fn step_elem_iter(
     fr: LowerFrame,
     idx: u32,
     acc: ?SymVal,
-    body: NodeId,
+    body: ExprId,
 ) BtorError!void {
     assert(idx < fr.vals_ptr.len);
     assert(fr.extra_a <= self.locals.items.len);
@@ -399,11 +304,10 @@ pub fn step_elem_iter(
     next.sym_acc = acc;
     try self.frames.append(self.arena, next);
     try self.locals.append(self.arena, .{
-        .name = fr.extra_b,
+        .sym = fr.extra_b,
         .val = try self.sym_from_const(fr.vals_ptr[idx]),
-        .env = fr.env,
     });
-    try self.push_expr(.expr, body, fr.env);
+    try self.push_expr(.expr, body);
 }
 
 pub fn step_fcn_def(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -412,8 +316,8 @@ pub fn step_fcn_def(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
     self.locals.shrinkRetainingCapacity(fr.extra_a);
     const next_idx = fr.idx + 1;
     if (next_idx < fr.total) {
-        const fd = self.env.node(fr.node).fcn_def;
-        return self.step_elem_iter(fr, next_idx, null, fd.body);
+        const ir = &self.model.ir;
+        return self.step_elem_iter(fr, next_idx, null, ir.fcn_defs[ir.a[fr.expr]].body);
     }
     assert(self.vstack.items.len >= fr.total);
     const base = self.vstack.items.len - fr.total;
@@ -422,22 +326,20 @@ pub fn step_fcn_def(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
     try self.vstack.append(self.arena, .{ .fcn = .{ .keys = fr.vals_ptr, .vals = vals } });
 }
 
-pub fn start_fcn_apply(self: *ExprLowerer, nid: NodeId, fa: anytype, cur_env: u32) BtorError!void {
-    assert(nid != invalid);
-    const args = self.env.node_ids(fa.args);
+pub fn start_fcn_apply(self: *ExprLowerer, id: ExprId) BtorError!void {
+    const ir = &self.model.ir;
+    assert(id < ir.tags.len);
+    assert(ir.tags[id] == .fcn_apply);
+    const args = ir.ids_slice(ir.b[id], ir.c[id]);
     assert(args.len >= 1);
     if (args.len != 1) return error.Unsupported;
-    try self.frames.append(self.arena, .{
-        .kind = .fcn_apply_eval,
-        .node = nid,
-        .env = cur_env,
-    });
-    try self.push_expr(.expr, args[0], cur_env);
-    try self.push_expr(.expr, fa.fcn, cur_env);
+    try self.push_expr(.fcn_apply_eval, id);
+    try self.push_expr(.expr, args[0]);
+    try self.push_expr(.expr, ir.a[id]);
 }
 
 pub fn step_fcn_apply(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
-    assert(fr.node != invalid);
+    assert(fr.expr < self.model.ir.tags.len);
     assert(self.vstack.items.len >= 2);
     const key = self.vstack.pop().?;
     const fcn = self.vstack.pop().?;
@@ -451,7 +353,7 @@ pub fn apply_fcn_val(self: *ExprLowerer, fcn: SymVal, key: SymVal) BtorError!Sym
     if (fcn == .fcn) {
         if (fcn.fcn.keys.len == 0) return error.Unsupported;
         if (try self.const_of_sym(key)) |ck| {
-            const idx = (try find_val_index(&self.env.pool, fcn.fcn.keys, ck)) orelse
+            const idx = (try find_val_index(self.pool, fcn.fcn.keys, ck)) orelse
                 return error.Unsupported;
             return fcn.fcn.vals[idx];
         }
@@ -477,107 +379,76 @@ pub fn apply_fcn_val(self: *ExprLowerer, fcn: SymVal, key: SymVal) BtorError!Sym
     }
     if (fcn == .const_val) {
         if (try self.const_of_sym(key)) |ck| {
-            const v = try self.env.pool.fcn_apply(fcn.const_val, ck);
-            return self.sym_from_const(try self.env.pool.promote(v));
+            const v = try self.pool.fcn_apply(fcn.const_val, ck);
+            return self.sym_from_const(v);
         }
     }
     return error.Unsupported;
 }
 
 pub fn step_except_base(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
-    assert(fr.node != invalid);
-    const ex = self.env.node(fr.node).except;
-    const ups = ast.AstStore.get_slice(
-        ast.ExceptUpdate,
-        &self.env.store.except_updates,
-        ex.updates,
-    );
+    assert(fr.expr < self.model.ir.tags.len);
     assert(self.vstack.items.len >= 1);
     const base_v = self.vstack.pop().?;
-    if (ups.len == 0) {
-        try self.vstack.append(self.arena, base_v);
-        return;
-    }
-    try self.start_except_update(fr.node, fr.env, base_v, 0, ups);
+    try self.start_except_one(fr.expr, base_v);
 }
 
-pub fn start_except_update(
-    self: *ExprLowerer,
-    nid: NodeId,
-    cur_env: u32,
-    cur_val: SymVal,
-    up_idx: u32,
-    ups: []const ast.ExceptUpdate,
-) BtorError!void {
-    assert(nid != invalid);
-    assert(up_idx < ups.len);
-    const path = ast.AstStore.get_slice(
-        ast.ExceptPathElem,
-        &self.env.store.except_paths,
-        ups[up_idx].path,
-    );
-    if (path.len != 1) return error.Unsupported;
-    const elem = path[0];
-    if (elem.is_field) {
+pub fn start_except_one(self: *ExprLowerer, id: ExprId, cur_val: SymVal) BtorError!void {
+    const ir = &self.model.ir;
+    assert(id < ir.tags.len);
+    assert(ir.tags[id] == .except_one);
+    const es = ir.except_steps[ir.a[id]];
+    if (ir.syms[es.val_sym].nxt_phase_lost) return error.Unsupported;
+    if (es.is_field) {
         if (cur_val != .record) return error.Unsupported;
-        const old = find_rec_field(cur_val.record, elem.field_name) orelse
+        const old = find_rec_field(cur_val.record, es.key_or_field) orelse
             return error.Unsupported;
-        try self.at_stack.append(self.arena, old);
+        const lmark: u32 = @intCast(self.locals.items.len);
+        try self.locals.append(self.arena, .{ .sym = es.val_sym, .val = old });
         try self.frames.append(self.arena, .{
             .kind = .except_val,
-            .node = nid,
-            .env = cur_env,
-            .idx = up_idx,
-            .total = @intCast(ups.len),
-            .extra_a = elem.field_name,
+            .expr = id,
+            .extra_a = es.key_or_field,
+            .extra_b = lmark,
             .flag = true,
             .sym_acc = cur_val,
         });
-        try self.push_expr(.expr, ups[up_idx].value, cur_env);
+        try self.push_expr(.expr, es.val_expr);
         return;
     }
     try self.frames.append(self.arena, .{
         .kind = .except_key,
-        .node = nid,
-        .env = cur_env,
-        .idx = up_idx,
-        .total = @intCast(ups.len),
+        .expr = id,
         .sym_acc = cur_val,
     });
-    try self.push_expr(.expr, elem.key_node, cur_env);
+    try self.push_expr(.expr, es.key_or_field);
 }
 
 pub fn step_except_key(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
+    const ir = &self.model.ir;
     assert(self.vstack.items.len >= 1);
     assert(fr.sym_acc != null);
     const key = self.vstack.pop().?;
     const base_v = fr.sym_acc.?;
-    const ex = self.env.node(fr.node).except;
-    const ups = ast.AstStore.get_slice(
-        ast.ExceptUpdate,
-        &self.env.store.except_updates,
-        ex.updates,
-    );
-    assert(fr.idx < ups.len);
+    const es = ir.except_steps[ir.a[fr.expr]];
     const old = try self.apply_fcn_val(base_v, key);
-    try self.at_stack.append(self.arena, old);
+    const lmark: u32 = @intCast(self.locals.items.len);
+    try self.locals.append(self.arena, .{ .sym = es.val_sym, .val = old });
     try self.vstack.append(self.arena, key);
     try self.frames.append(self.arena, .{
         .kind = .except_val,
-        .node = fr.node,
-        .env = fr.env,
-        .idx = fr.idx,
-        .total = fr.total,
+        .expr = fr.expr,
+        .extra_b = lmark,
         .flag = false,
         .sym_acc = base_v,
     });
-    try self.push_expr(.expr, ups[fr.idx].value, fr.env);
+    try self.push_expr(.expr, es.val_expr);
 }
 
 pub fn step_except_val(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
-    assert(self.at_stack.items.len > 0);
+    assert(fr.extra_b <= self.locals.items.len);
     assert(self.vstack.items.len >= 1);
-    _ = self.at_stack.pop();
+    self.locals.shrinkRetainingCapacity(fr.extra_b);
     const new_v = self.vstack.pop().?;
     const base_v = fr.sym_acc.?;
     const updated: SymVal = if (fr.flag) blk: {
@@ -590,17 +461,6 @@ pub fn step_except_val(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
         const key = self.vstack.pop().?;
         break :blk try self.apply_except_fcn(base_v, key, new_v);
     };
-    const next_idx = fr.idx + 1;
-    if (next_idx < fr.total) {
-        const ex = self.env.node(fr.node).except;
-        const ups = ast.AstStore.get_slice(
-            ast.ExceptUpdate,
-            &self.env.store.except_updates,
-            ex.updates,
-        );
-        try self.start_except_update(fr.node, fr.env, updated, next_idx, ups);
-        return;
-    }
     try self.vstack.append(self.arena, updated);
 }
 
@@ -615,7 +475,7 @@ pub fn apply_except_fcn(
     if (base == .fcn) {
         const out = try self.arena.dupe(SymVal, base.fcn.vals);
         if (try self.const_of_sym(key)) |ck| {
-            if (try find_val_index(&self.env.pool, base.fcn.keys, ck)) |idx| {
+            if (try find_val_index(self.pool, base.fcn.keys, ck)) |idx| {
                 out[idx] = val;
             }
             return .{ .fcn = .{ .keys = base.fcn.keys, .vals = out } };

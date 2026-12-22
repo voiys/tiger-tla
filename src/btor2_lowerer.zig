@@ -1,24 +1,25 @@
-//! `ExprLowerer` core: iterative TLA+ expression lowering state (methods in `btor2_lower_*`).
+//! `ExprLowerer` core: iterative CoreIR expression lowering state (methods in `btor2_lower_*`).
 const std = @import("std");
 const assert = std.debug.assert;
 const btor2_builder = @import("btor2_builder.zig");
 const btor2_lower_bind = @import("btor2_lower_bind.zig");
 const btor2_lower_core = @import("btor2_lower_core.zig");
-const btor2_types = @import("btor2_types.zig");
 const btor2_lower_ctl = @import("btor2_lower_ctl.zig");
-const eval = @import("eval.zig");
-const intern = @import("intern.zig");
-const value = @import("value.zig");
 const btor2_lower_eq = @import("btor2_lower_eq.zig");
+const btor2_types = @import("btor2_types.zig");
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
+const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const BoolFrame = btor2_types.BoolFrame;
 const BtorBuilder = btor2_builder.BtorBuilder;
 const BtorError = btor2_types.BtorError;
 const CatchMark = btor2_types.CatchMark;
+const CoreModel = core_ir.CoreModel;
 const LocalBind = btor2_types.LocalBind;
 const LowerFrame = btor2_types.LowerFrame;
-const ModelEnv = eval.ModelEnv;
 const RecFieldVal = btor2_types.RecFieldVal;
 const StrId = intern.StrId;
 const SymVal = btor2_types.SymVal;
@@ -30,29 +31,23 @@ const none_val = value.none;
 
 pub const ExprLowerer = struct {
     arena: Allocator,
-    env: *ModelEnv,
+    model: *const CoreModel,
+    pool: *value.ValuePool,
+    std_ctx: *stdlib.Ctx,
+    const_cache: []ValueId,
     b: *BtorBuilder,
     int_width: u32,
     max_quant: u32,
     cur_vars: []const SymVal,
     nxt_vars: ?[]const SymVal = null,
-    prime_active: bool = false,
+    nxt_assigned: u64 = 0,
     locals: std.ArrayList(LocalBind) = .empty,
-    at_stack: std.ArrayList(SymVal) = .empty,
     frames: std.ArrayList(LowerFrame) = .empty,
     vstack: std.ArrayList(SymVal) = .empty,
     catch_marks: std.ArrayList(CatchMark) = .empty,
     bool_frames: std.ArrayList(BoolFrame) = .empty,
     call_depth: u32 = 0,
     steps: u32 = 0,
-
-    // ---- control flow & records ----
-
-    // ---- functions, sequences, except ----
-
-    // ---- quantifiers, choose, set_filter, set_map ----
-
-    // ---- operator calls & standard library ----
 
     pub const lower = btor2_lower_core.lower;
     pub const lower_step = btor2_lower_core.lower_step;
@@ -62,12 +57,12 @@ pub const ExprLowerer = struct {
     pub const step_expr = btor2_lower_core.step_expr;
     pub const push_expr = btor2_lower_core.push_expr;
     pub const step_expr_compound = btor2_lower_core.step_expr_compound;
+    pub const resolve_const = btor2_lower_core.resolve_const;
     pub const lower_const_fallback = btor2_lower_core.lower_const_fallback;
     pub const sym_from_const = btor2_lower_core.sym_from_const;
     pub const lookup_local = btor2_lower_core.lookup_local;
-    pub const lower_ident = btor2_lower_core.lower_ident;
+    pub const lower_local_ref = btor2_lower_core.lower_local_ref;
     pub const start_op = btor2_lower_core.start_op;
-    pub const lower_unchanged_pred = btor2_lower_core.lower_unchanged_pred;
     pub const step_op_eval = btor2_lower_core.step_op_eval;
     pub const eval_op = btor2_lower_core.eval_op;
     pub const eval_op_int = btor2_lower_core.eval_op_int;
@@ -90,7 +85,7 @@ pub const ExprLowerer = struct {
     pub const enum_eq_other = btor2_lower_eq.enum_eq_other;
     pub const set_eq_set = btor2_lower_eq.set_eq_set;
     pub const set_eq_other = btor2_lower_eq.set_eq_other;
-    pub const const_set_as_mask = btor2_lower_eq.const_set_as_mask;
+    pub const const_set_as_mask_checked = btor2_lower_eq.const_set_as_mask_checked;
     pub const rec_eq_rec = btor2_lower_eq.rec_eq_rec;
     pub const rec_eq_const = btor2_lower_eq.rec_eq_const;
     pub const fcn_eq_fcn = btor2_lower_eq.fcn_eq_fcn;
@@ -103,7 +98,7 @@ pub const ExprLowerer = struct {
     pub const open_subseteq = btor2_lower_eq.open_subseteq;
     pub const eval_set_bin = btor2_lower_eq.eval_set_bin;
     pub const eval_const_set_bin = btor2_lower_eq.eval_const_set_bin;
-    pub const sym_set_to_mask = btor2_lower_eq.sym_set_to_mask;
+    pub const sym_set_to_mask_checked = btor2_lower_eq.sym_set_to_mask_checked;
     pub const eval_set_enum = btor2_lower_eq.eval_set_enum;
     pub const eval_tuple = btor2_lower_eq.eval_tuple;
     pub const eval_domain = btor2_lower_eq.eval_domain;
@@ -116,11 +111,6 @@ pub const ExprLowerer = struct {
     pub const sym_ite_set_const = btor2_lower_ctl.sym_ite_set_const;
     pub const sym_ite_compound = btor2_lower_ctl.sym_ite_compound;
     pub const sym_ite_scalar = btor2_lower_ctl.sym_ite_scalar;
-    pub const start_case = btor2_lower_ctl.start_case;
-    pub const push_case_guard = btor2_lower_ctl.push_case_guard;
-    pub const step_case_other = btor2_lower_ctl.step_case_other;
-    pub const step_case_guard = btor2_lower_ctl.step_case_guard;
-    pub const step_case_body = btor2_lower_ctl.step_case_body;
     pub const start_record = btor2_lower_ctl.start_record;
     pub const step_rec_field = btor2_lower_ctl.step_rec_field;
     pub const step_field_access = btor2_lower_ctl.step_field_access;
@@ -133,23 +123,18 @@ pub const ExprLowerer = struct {
     pub const step_fcn_apply = btor2_lower_ctl.step_fcn_apply;
     pub const apply_fcn_val = btor2_lower_ctl.apply_fcn_val;
     pub const step_except_base = btor2_lower_ctl.step_except_base;
-    pub const start_except_update = btor2_lower_ctl.start_except_update;
+    pub const start_except_one = btor2_lower_ctl.start_except_one;
     pub const step_except_key = btor2_lower_ctl.step_except_key;
     pub const step_except_val = btor2_lower_ctl.step_except_val;
     pub const apply_except_fcn = btor2_lower_ctl.apply_except_fcn;
     pub const eval_bound_set = btor2_lower_bind.eval_bound_set;
     pub const const_set_elems = btor2_lower_bind.const_set_elems;
     pub const bound_fallback = btor2_lower_bind.bound_fallback;
-    pub const expand_quant_tuples = btor2_lower_bind.expand_quant_tuples;
-    pub const quant_rows = btor2_lower_bind.quant_rows;
     pub const push_bound = btor2_lower_bind.push_bound;
     pub const step_bound_set = btor2_lower_bind.step_bound_set;
     pub const finish_bound = btor2_lower_bind.finish_bound;
     pub const start_quant = btor2_lower_bind.start_quant;
     pub const quant_bound_done = btor2_lower_bind.quant_bound_done;
-    pub const quant_begin = btor2_lower_bind.quant_begin;
-    pub const bind_quant_row = btor2_lower_bind.bind_quant_row;
-    pub const quant_names = btor2_lower_bind.quant_names;
     pub const step_quant = btor2_lower_bind.step_quant;
     pub const start_choose = btor2_lower_bind.start_choose;
     pub const choose_body = btor2_lower_bind.choose_body;
@@ -160,8 +145,10 @@ pub const ExprLowerer = struct {
     pub const start_set_map = btor2_lower_bind.start_set_map;
     pub const set_map_body = btor2_lower_bind.set_map_body;
     pub const step_set_map = btor2_lower_bind.step_set_map;
-    pub const start_apply = btor2_lower_bind.start_apply;
+    pub const start_op_call = btor2_lower_bind.start_op_call;
     pub const step_call_arg = btor2_lower_bind.step_call_arg;
+    pub const start_builtin_call = btor2_lower_bind.start_builtin_call;
+    pub const step_builtin_arg = btor2_lower_bind.step_builtin_arg;
     pub const try_builtin_apply = btor2_lower_bind.try_builtin_apply;
     pub const eval_cardinality = btor2_lower_bind.eval_cardinality;
     pub const eval_seq_tail = btor2_lower_bind.eval_seq_tail;

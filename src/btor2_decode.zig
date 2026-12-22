@@ -1,13 +1,14 @@
 //! Witness decoding into model values and independent `eval.ModelEnv` trace replay.
 const std = @import("std");
-const assert = std.debug.assert;
 const btor2_types = @import("btor2_types.zig");
 const btor2_witness = @import("btor2_witness.zig");
+const copy_value_into = @import("core_ir_const.zig").copy_value_into;
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const spec_load = @import("spec_load.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
+const assert = std.debug.assert;
 
 const Allocator = std.mem.Allocator;
 const BtorError = btor2_types.BtorError;
@@ -58,23 +59,49 @@ fn decode_frame_row(
     assert(out_row.len == model.vars.len);
     assert(state_vals.len == model.states.len);
     for (model.vars, 0..) |vm, vi| {
-        const decoded = try decode_var_val(env, vm, state_vals);
+        const decoded = try decode_var_val(env, model.pool, vm, state_vals);
         out_row[vi] = env.pool.promote(decoded) catch return error.EvalFailed;
     }
 }
 
-fn decode_var_val(env: *ModelEnv, vm: VarMeta, state_vals: []const Bv256) BtorError!ValueId {
+fn import_val(
+    env: *ModelEnv,
+    src_pool: *const value.ValuePool,
+    v: ValueId,
+) BtorError!ValueId {
+    assert(v != value.none);
+    assert(env.pool.consistent());
+    return copy_value_into(env.gpa, &env.pool, src_pool, v) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.EvalFailed,
+    };
+}
+
+fn decode_var_val(
+    env: *ModelEnv,
+    src_pool: *const value.ValuePool,
+    vm: VarMeta,
+    state_vals: []const Bv256,
+) BtorError!ValueId {
     assert(vm.first_state < state_vals.len);
     assert(env.pool.consistent());
     return switch (vm.kind) {
-        .scalar => decode_scalar_val(env, vm.scalar, state_vals[vm.first_state]),
+        .scalar => decode_scalar_val(env, src_pool, vm.scalar, state_vals[vm.first_state]),
         .function => blk: {
+            const keys = try env.gpa.alloc(ValueId, vm.fcn_keys.len);
+            defer env.gpa.free(keys);
             const vals = try env.gpa.alloc(ValueId, vm.fcn_keys.len);
             defer env.gpa.free(vals);
             for (0..vm.fcn_keys.len) |i| {
-                vals[i] = try decode_scalar_val(env, vm.scalar, state_vals[vm.first_state + i]);
+                keys[i] = try import_val(env, src_pool, vm.fcn_keys[i]);
+                vals[i] = try decode_scalar_val(
+                    env,
+                    src_pool,
+                    vm.scalar,
+                    state_vals[vm.first_state + i],
+                );
             }
-            break :blk env.pool.mk_fcn_pairs(vm.fcn_keys, vals) catch return error.EvalFailed;
+            break :blk env.pool.mk_fcn_pairs(keys, vals) catch return error.EvalFailed;
         },
         .record => blk: {
             const names = try env.gpa.alloc(StrId, vm.rec_fields.len);
@@ -83,7 +110,7 @@ fn decode_var_val(env: *ModelEnv, vm: VarMeta, state_vals: []const Bv256) BtorEr
             defer env.gpa.free(vals);
             for (vm.rec_fields, 0..) |rf, i| {
                 names[i] = rf.name;
-                vals[i] = try decode_scalar_val(env, rf.dom, state_vals[rf.state_idx]);
+                vals[i] = try decode_scalar_val(env, src_pool, rf.dom, state_vals[rf.state_idx]);
             }
             break :blk env.pool.mk_record(names, vals) catch return error.EvalFailed;
         },
@@ -93,14 +120,19 @@ fn decode_var_val(env: *ModelEnv, vm: VarMeta, state_vals: []const Bv256) BtorEr
             defer env.gpa.free(items);
             for (0..len) |i| {
                 const raw_el = state_vals[vm.first_state + 1 + i];
-                items[i] = try decode_scalar_val(env, vm.scalar, raw_el);
+                items[i] = try decode_scalar_val(env, src_pool, vm.scalar, raw_el);
             }
             break :blk env.pool.mk_tuple(items) catch return error.EvalFailed;
         },
     };
 }
 
-fn decode_scalar_val(env: *ModelEnv, dom: ScalarDomain, raw: Bv256) BtorError!ValueId {
+fn decode_scalar_val(
+    env: *ModelEnv,
+    src_pool: *const value.ValuePool,
+    dom: ScalarDomain,
+    raw: Bv256,
+) BtorError!ValueId {
     assert(dom.width >= 1);
     assert(env.pool.consistent());
     return switch (dom.kind) {
@@ -114,13 +146,15 @@ fn decode_scalar_val(env: *ModelEnv, dom: ScalarDomain, raw: Bv256) BtorError!Va
         .enumeration => blk: {
             const idx = raw.words[0];
             if (idx >= dom.vals.len) return error.WitnessInvalid;
-            break :blk dom.vals[@intCast(idx)];
+            break :blk try import_val(env, src_pool, dom.vals[@intCast(idx)]);
         },
         .subset => blk: {
             var elems: std.ArrayList(ValueId) = .empty;
             defer elems.deinit(env.gpa);
             for (dom.vals, 0..) |v, i| {
-                if (raw.get_bit(@intCast(i))) try elems.append(env.gpa, v);
+                if (raw.get_bit(@intCast(i))) {
+                    try elems.append(env.gpa, try import_val(env, src_pool, v));
+                }
             }
             break :blk env.pool.mk_set(elems.items) catch return error.EvalFailed;
         },

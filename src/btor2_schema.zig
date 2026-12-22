@@ -4,13 +4,16 @@ const assert = std.debug.assert;
 const btor2_builder = @import("btor2_builder.zig");
 const btor2_fallback = @import("btor2_fallback.zig");
 const btor2_types = @import("btor2_types.zig");
+const core_ir = @import("core_ir.zig");
 const eval = @import("eval.zig");
 const gpu_lower = @import("gpu_lower.zig");
 const intern = @import("intern.zig");
+const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const BtorError = btor2_types.BtorError;
+const CoreModel = core_ir.CoreModel;
 const ModelEnv = eval.ModelEnv;
 const RecFieldMeta = btor2_types.RecFieldMeta;
 const ScalarDomain = btor2_types.ScalarDomain;
@@ -23,7 +26,7 @@ const invalid = intern.invalid_id;
 const max_bv_bits = btor2_types.max_bv_bits;
 const none_val = value.none;
 const pick_int_width = btor2_fallback.pick_int_width;
-const scan_ast_int_literals = btor2_fallback.scan_ast_int_literals;
+const scan_int_literals = btor2_fallback.scan_int_literals;
 const subset_domain = btor2_fallback.subset_domain;
 
 // ==================================================================== Domain & schema inference
@@ -34,34 +37,51 @@ pub const ModelSchema = struct {
     exact_domains: bool,
 };
 
-pub fn build_schema(gpa: Allocator, arena: Allocator, env: *ModelEnv) BtorError!ModelSchema {
+pub fn build_schema(
+    gpa: Allocator,
+    arena: Allocator,
+    env: *ModelEnv,
+    model: *const CoreModel,
+    dst_pool: *value.ValuePool,
+    std_ctx: *stdlib.Ctx,
+) BtorError!ModelSchema {
     assert(env.frozen);
-    assert(env.var_count() > 0);
+    assert(model.var_count > 0);
     if (gpu_lower.infer_btor_layout(gpa, env)) |retained_val| {
         var retained = retained_val;
         defer retained.deinit(gpa);
-        return schema_from_lower(arena, env, &retained);
+        return schema_from_lower(arena, env, model, dst_pool, &retained);
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Bail => return fallback_infer_schema(arena, env),
+        error.Bail => return fallback_infer_schema(arena, model, dst_pool, std_ctx, env.strings),
     }
 }
 
 fn schema_from_lower(
     arena: Allocator,
     env: *ModelEnv,
+    model: *const CoreModel,
+    dst_pool: *value.ValuePool,
     retained: *const gpu_lower.RetainedBtorLayout,
 ) BtorError!ModelSchema {
-    const n = env.var_count();
+    const n = model.var_count;
     assert(retained.vars.len == n);
     assert(n > 0);
     const vars = try arena.alloc(VarMeta, n);
     var max_mag: u64 = 16;
     for (retained.vars, 0..) |dom, vi| {
-        const vname = env.vars.items[vi];
-        vars[vi] = try convert_bp_var(arena, env, retained.decode_pool, vname, dom, &max_mag);
+        const vname = model.var_names[vi];
+        vars[vi] = try convert_bp_var(
+            arena,
+            env,
+            dst_pool,
+            retained.decode_pool,
+            vname,
+            dom,
+            &max_mag,
+        );
     }
-    scan_ast_int_literals(env, &max_mag);
+    scan_int_literals(model, &max_mag);
     const iw = pick_int_width(max_mag);
     return .{ .vars = vars, .int_width = iw, .exact_domains = true };
 }
@@ -69,21 +89,22 @@ fn schema_from_lower(
 fn convert_bp_var(
     arena: Allocator,
     env: *ModelEnv,
+    dst: *value.ValuePool,
     src: *const value.ValuePool,
     vname: StrId,
     dom: gpu_lower.BtorVarDom,
     max_mag: *u64,
 ) BtorError!VarMeta {
     assert(vname != invalid);
-    assert(src != &env.pool);
+    assert(src != dst);
     return switch (dom) {
-        .boolean => scalar_var(arena, env, src, vname, .boolean, max_mag),
-        .integer => |r| scalar_var(arena, env, src, vname, .{ .integer = r }, max_mag),
-        .enumeration => |xs| scalar_var(arena, env, src, vname, .{ .enumeration = xs }, max_mag),
-        .subset => |xs| scalar_var(arena, env, src, vname, .{ .subset = xs }, max_mag),
+        .boolean => scalar_var(arena, dst, src, vname, .boolean, max_mag),
+        .integer => |r| scalar_var(arena, dst, src, vname, .{ .integer = r }, max_mag),
+        .enumeration => |xs| scalar_var(arena, dst, src, vname, .{ .enumeration = xs }, max_mag),
+        .subset => |xs| scalar_var(arena, dst, src, vname, .{ .subset = xs }, max_mag),
         .function => |f| blk: {
-            const keys = try import_value_slice(arena, src, &env.pool, f.keys);
-            const elem = try convert_bp_scalar(arena, env, src, f.elem, max_mag);
+            const keys = try import_value_slice(arena, src, dst, f.keys);
+            const elem = try convert_bp_scalar(arena, dst, src, f.elem, max_mag);
             break :blk .{ .kind = .function, .name = vname, .scalar = elem, .fcn_keys = keys };
         },
         .record => |fields| blk: {
@@ -93,7 +114,7 @@ fn convert_bp_var(
                 const sid = try env.strings.intern(env.gpa, name_txt);
                 out[i] = .{
                     .name = sid,
-                    .dom = try convert_bp_scalar(arena, env, src, rf.scalar, max_mag),
+                    .dom = try convert_bp_scalar(arena, dst, src, rf.scalar, max_mag),
                     .state_idx = 0,
                 };
             }
@@ -102,7 +123,7 @@ fn convert_bp_var(
         .sequence => |s| .{
             .kind = .sequence,
             .name = vname,
-            .scalar = try convert_bp_scalar(arena, env, src, s.elem, max_mag),
+            .scalar = try convert_bp_scalar(arena, dst, src, s.elem, max_mag),
             .seq_cap = s.capacity,
         },
     };
@@ -110,29 +131,29 @@ fn convert_bp_var(
 
 fn scalar_var(
     arena: Allocator,
-    env: *ModelEnv,
+    dst: *value.ValuePool,
     src: *const value.ValuePool,
     vname: StrId,
     sc: gpu_lower.BtorScalar,
     max_mag: *u64,
 ) BtorError!VarMeta {
     assert(vname != invalid);
-    assert(src != &env.pool);
+    assert(src != dst);
     return .{
         .kind = .scalar,
         .name = vname,
-        .scalar = try convert_bp_scalar(arena, env, src, sc, max_mag),
+        .scalar = try convert_bp_scalar(arena, dst, src, sc, max_mag),
     };
 }
 
 fn convert_bp_scalar(
     arena: Allocator,
-    env: *ModelEnv,
+    dst: *value.ValuePool,
     src: *const value.ValuePool,
     sc: gpu_lower.BtorScalar,
     max_mag: *u64,
 ) BtorError!ScalarDomain {
-    assert(src != &env.pool);
+    assert(src != dst);
     assert(max_mag.* >= 1);
     return switch (sc) {
         .boolean => .{ .kind = .boolean, .width = 1, .max_code = 1 },
@@ -151,7 +172,7 @@ fn convert_bp_scalar(
         },
         .enumeration => |ids| blk: {
             if (ids.len == 0) return error.Unsupported;
-            const vals = try import_value_slice(arena, src, &env.pool, ids);
+            const vals = try import_value_slice(arena, src, dst, ids);
             const mc: u64 = vals.len - 1;
             break :blk .{
                 .kind = .enumeration,
@@ -162,7 +183,7 @@ fn convert_bp_scalar(
         },
         .subset => |ids| blk: {
             if (ids.len > max_bv_bits) return error.Unsupported;
-            const vals = try import_value_slice(arena, src, &env.pool, ids);
+            const vals = try import_value_slice(arena, src, dst, ids);
             break :blk subset_domain(vals);
         },
     };

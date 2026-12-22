@@ -4,13 +4,15 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
+const core_ir_const = @import("core_ir_const.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
+const ExprId = core_ir.ExprId;
 const StrId = intern.StrId;
-const NodeId = ast.NodeId;
+const SymId = core_ir.SymId;
 const ValueId = value.ValueId;
 const invalid = intern.invalid_id;
 
@@ -85,7 +87,7 @@ pub const ScalarDomain = struct {
     kind: ScalarKind,
     lo: i32 = 0,
     hi: i32 = 0,
-    /// Promoted values living in `env.pool` permanent arena (for enumeration/subset).
+    /// Values living in `ExportedModel.pool` (for enumeration/subset).
     vals: []const ValueId = &.{},
     width: u32 = 1,
     max_code: u64 = 1,
@@ -111,7 +113,7 @@ pub const VarMeta = struct {
     first_state: u32 = 0,
     state_count: u32 = 0,
     scalar: ScalarDomain = .{ .kind = .boolean },
-    /// For `.function`: keys promoted in `env.pool`, values share `scalar`.
+    /// For `.function`: keys living in `ExportedModel.pool`, values share `scalar`.
     fcn_keys: []const ValueId = &.{},
     /// For `.record`: per-field descriptors.
     rec_fields: []const RecFieldMeta = &.{},
@@ -133,11 +135,13 @@ pub const ExportedModel = struct {
     action_count: u32,
     constraint_count: u32,
     int_width: u32,
+    pool: *value.ValuePool,
     arena: *std.heap.ArenaAllocator,
 
     pub fn deinit(self: *ExportedModel, gpa: Allocator) void {
         assert(self.btor2_text.len > 0);
         assert(self.arena.child_allocator.vtable == gpa.vtable);
+        core_ir_const.destroy_const_pool(gpa, self.pool);
         gpa.free(self.btor2_text);
         self.arena.deinit();
         gpa.destroy(self.arena);
@@ -456,13 +460,13 @@ pub const SymVal = union(enum) {
     record: []const RecFieldVal,
     fcn: struct { keys: []const ValueId, vals: []const SymVal },
     seq: struct { len_nid: u32, vals: []const SymVal },
+    sym_set: []const SymVal,
     const_val: ValueId,
 };
 
 pub const LocalBind = struct {
-    name: StrId,
+    sym: SymId,
     val: SymVal,
-    env: u32,
 };
 
 pub const LowerFrameKind = enum(u8) {
@@ -471,9 +475,6 @@ pub const LowerFrameKind = enum(u8) {
     if_cond,
     if_then,
     if_else,
-    case_arm_guard,
-    case_arm_body,
-    case_other,
     rec_field,
     fcn_def_step,
     fcn_apply_eval,
@@ -485,19 +486,19 @@ pub const LowerFrameKind = enum(u8) {
     except_val,
     call_arg,
     call_pop,
+    builtin_arg,
+    let_eval,
     let_pop,
-    prime_pop,
     set_filter_step,
     set_map_step,
-    /// Pending bound set of a binder (`extra_b` = `Binder`, `extra_a` = set node, `idx` =
-    /// bound index); paired with the top `CatchMark` while open.
+    /// Pending bound set of a binder (`extra_b` = `Binder`, `extra_a` = set expr);
+    /// paired with the top `CatchMark` while open.
     bound_set,
 };
 
 pub const LowerFrame = struct {
     kind: LowerFrameKind,
-    node: NodeId,
-    env: u32,
+    expr: ExprId,
     idx: u32 = 0,
     total: u32 = 0,
     extra_a: u32 = 0,
@@ -505,8 +506,6 @@ pub const LowerFrame = struct {
     flag: bool = false,
     vals_ptr: []const ValueId = &.{},
     sym_acc: ?SymVal = null,
-    /// `bound_set` of a quantifier: one element set per bound name evaluated so far.
-    sets: []const []const ValueId = &.{},
 };
 
 /// The binder whose bound set a `bound_set` frame evaluates (stored in its `extra_b`).
@@ -518,9 +517,7 @@ pub const CatchMark = struct {
     frame: u32,
     vstack: u32,
     locals: u32,
-    at_stack: u32,
     call_depth: u32,
-    prime_active: bool,
 };
 
 /// One equality / membership query of the `ExprLowerer.bool_run` machine.
@@ -541,8 +538,10 @@ pub const BoolFrameKind = enum(u8) {
     in_bv,
     in_fcn_set,
     in_elems,
+    in_sym_set,
     sub_bv,
     sub_const,
+    sub_sym_set,
 };
 
 /// A suspended compound query: `idx` is the pending child, `acc` the fold so far, `pre` the

@@ -1,142 +1,92 @@
-//! `ExprLowerer` quantifiers, CHOOSE, set filter/map, operator calls and sequences.
+//! `ExprLowerer` quantifiers, CHOOSE, set filter/map, operator/builtin calls and sequences.
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
 const btor2_limits = @import("btor2_limits.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
 const btor2_types = @import("btor2_types.zig");
-const intern = @import("intern.zig");
+const core_eval = @import("core_eval.zig");
+const core_ir = @import("core_ir.zig");
+const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
 const Binder = btor2_types.Binder;
 const BtorError = btor2_types.BtorError;
 const BtorOp = btor2_types.BtorOp;
 const Bv256 = btor2_types.Bv256;
+const ExprId = core_ir.ExprId;
 const ExprLowerer = btor2_lowerer.ExprLowerer;
 const LowerFrame = btor2_types.LowerFrame;
-const NodeId = ast.NodeId;
-const StrId = intern.StrId;
 const SymVal = btor2_types.SymVal;
 const ValueId = value.ValueId;
-const invalid = intern.invalid_id;
+const const_eval_budget = btor2_limits.const_eval_budget;
+const invalid = core_ir.invalid_id;
 const max_bv_bits = btor2_types.max_bv_bits;
 const max_call_depth = btor2_limits.max_call_depth;
 
 /// Concrete elements of a bound set outside the frame machine (model compiler only):
 /// lowered symbolically when that yields a constant set, else evaluated concretely.
-pub fn eval_bound_set(
-    self: *ExprLowerer,
-    set_node: NodeId,
-    cur_env: u32,
-) BtorError![]const ValueId {
-    assert(set_node != invalid);
-    assert(cur_env < self.env.cells.items.len);
-    const sv = self.lower(set_node, cur_env) catch |err| switch (err) {
+pub fn eval_bound_set(self: *ExprLowerer, set_expr: ExprId) BtorError![]const ValueId {
+    assert(set_expr < self.model.ir.tags.len);
+    assert(self.pool.consistent());
+    const sv = self.lower(set_expr) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
     if (sv) |s| {
         if (try self.const_set_elems(s)) |out| return out;
     }
-    return self.bound_fallback(set_node, cur_env);
+    return self.bound_fallback(set_expr);
 }
 
-/// The promoted elements of `sv` when it is a constant set, else null.
+/// Elements of `sv` when it is a constant set, else null.
 pub fn const_set_elems(self: *ExprLowerer, sv: SymVal) BtorError!?[]const ValueId {
-    assert(self.env.pool.consistent());
+    assert(self.pool.consistent());
     assert(self.max_quant >= 1);
-    if (sv != .const_val or !self.env.pool.is_set(sv.const_val)) return null;
-    const en = self.env.pool.elems(sv.const_val) catch |err| switch (err) {
+    if (sv != .const_val or !self.pool.is_set(sv.const_val)) return null;
+    const en = self.pool.elems(sv.const_val) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EvalFailed => return error.EvalFailed,
     };
-    const cnt = self.env.pool.elem_count(en);
+    const cnt = self.pool.elem_count(en);
     if (cnt > self.max_quant) return error.Unsupported;
     const out = try self.arena.alloc(ValueId, cnt);
-    for (0..cnt) |k| {
-        out[k] = self.env.pool.promote(self.env.pool.elem_at(en, @intCast(k))) catch |err|
-            switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EvalFailed => return error.EvalFailed,
-            };
-    }
+    for (0..cnt) |k| out[k] = self.pool.elem_at(en, @intCast(k));
     return out;
 }
 
-pub fn bound_fallback(
-    self: *ExprLowerer,
-    set_node: NodeId,
-    cur_env: u32,
-) BtorError![]const ValueId {
-    assert(set_node != invalid);
-    assert(cur_env < self.env.cells.items.len);
-    var elems: std.ArrayList(ValueId) = .empty;
-    defer elems.deinit(self.env.gpa);
-    self.env.eval_set_elements(set_node, cur_env, &elems) catch |err| switch (err) {
+pub fn bound_fallback(self: *ExprLowerer, set_expr: ExprId) BtorError![]const ValueId {
+    assert(set_expr < self.model.ir.tags.len);
+    assert(self.pool.consistent());
+    const v = (core_eval.eval_const_bounded(
+        self.pool.gpa,
+        self.model,
+        self.pool,
+        self.std_ctx,
+        set_expr,
+        const_eval_budget,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => {
-            self.env.reset_scratch();
-            return error.Unsupported;
-        },
+        error.MayErrorSoundnessViolation => unreachable,
+    }) orelse return error.Unsupported;
+    if (!self.pool.is_set(v)) return error.Unsupported;
+    const en = self.pool.elems(v) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return error.Unsupported,
     };
-    if (elems.items.len > self.max_quant) return error.Unsupported;
-    return self.arena.dupe(ValueId, elems.items);
+    const cnt = self.pool.elem_count(en);
+    if (cnt > self.max_quant) return error.Unsupported;
+    const out = try self.arena.alloc(ValueId, cnt);
+    for (0..cnt) |k| out[k] = self.pool.elem_at(en, @intCast(k));
+    return out;
 }
 
-pub fn expand_quant_tuples(
-    self: *ExprLowerer,
-    bounds: ast.RangeSlice,
-    cur_env: u32,
-    out_names: *std.ArrayList(StrId),
-) BtorError![]const ValueId {
-    assert(bounds.len > 0);
-    assert(cur_env < self.env.cells.items.len);
-    var flat_sets: std.ArrayList([]const ValueId) = .empty;
-    var b_i: u32 = 0;
-    while (b_i < bounds.len) : (b_i += 1) {
-        const bnd = self.env.bound_at(bounds.start + b_i);
-        const names = self.env.str_ids(bnd.names);
-        const set_vals = try self.eval_bound_set(bnd.set_node, cur_env);
-        if (bnd.is_tuple) return error.Unsupported;
-        for (names) |nm| {
-            try out_names.append(self.arena, nm);
-            try flat_sets.append(self.arena, set_vals);
-        }
-    }
-    return self.quant_rows(flat_sets.items);
-}
-
-/// Row-major cartesian product of `sets` (last column fastest), capped at `max_quant` rows.
-pub fn quant_rows(self: *ExprLowerer, sets: []const []const ValueId) BtorError![]const ValueId {
-    assert(sets.len > 0);
-    assert(self.max_quant >= 1);
-    var total: usize = 1;
-    for (sets) |fs| {
-        total = std.math.mul(usize, total, fs.len) catch return error.Unsupported;
-        if (total > self.max_quant) return error.Unsupported;
-    }
-    const arity = sets.len;
-    const rows = try self.arena.alloc(ValueId, total * arity);
-    for (0..total) |row_idx| {
-        var rem = row_idx;
-        var col = arity;
-        while (col > 0) {
-            col -= 1;
-            const fs = sets[col];
-            rows[row_idx * arity + col] = fs[rem % fs.len];
-            rem /= fs.len;
-        }
-    }
-    return rows;
-}
-
-/// Opens a `bound_set` frame for `set_node` with its `CatchMark`, then lowers the set
+/// Opens a `bound_set` frame for `set_expr` with its `CatchMark`, then lowers the set
 /// expression above it; `step_bound_set` or `recover_bound` resumes the binder.
-pub fn push_bound(self: *ExprLowerer, proto: LowerFrame, set_node: NodeId) BtorError!void {
+pub fn push_bound(self: *ExprLowerer, proto: LowerFrame, set_expr: ExprId) BtorError!void {
     assert(proto.kind == .bound_set);
-    assert(set_node != invalid);
+    assert(set_expr < self.model.ir.tags.len);
     var fr = proto;
-    fr.extra_a = set_node;
+    fr.extra_a = set_expr;
     const frame_idx: u32 = @intCast(self.frames.items.len);
     try self.frames.append(self.arena, fr);
     errdefer _ = self.frames.pop();
@@ -144,12 +94,10 @@ pub fn push_bound(self: *ExprLowerer, proto: LowerFrame, set_node: NodeId) BtorE
         .frame = frame_idx,
         .vstack = @intCast(self.vstack.items.len),
         .locals = @intCast(self.locals.items.len),
-        .at_stack = @intCast(self.at_stack.items.len),
         .call_depth = self.call_depth,
-        .prime_active = self.prime_active,
     });
     errdefer _ = self.catch_marks.pop();
-    try self.push_expr(.expr, set_node, fr.env);
+    try self.push_expr(.expr, set_expr);
 }
 
 pub fn step_bound_set(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -157,15 +105,14 @@ pub fn step_bound_set(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
     assert(mark.frame == self.frames.items.len);
     assert(self.vstack.items.len == mark.vstack + 1);
     const sv = self.vstack.pop().?;
-    const elems = (try self.const_set_elems(sv)) orelse
-        try self.bound_fallback(fr.extra_a, fr.env);
+    const elems = (try self.const_set_elems(sv)) orelse try self.bound_fallback(fr.extra_a);
     try self.finish_bound(fr, elems);
 }
 
 pub fn finish_bound(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
     assert(fr.kind == .bound_set);
     assert(elems.len <= self.max_quant);
-    const binder: Binder = @fromBackingInt(@intCast(fr.extra_b));
+    const binder: Binder = @fromBackingInt(@intCast(@as(u8, @intCast(fr.extra_b))));
     switch (binder) {
         .quant => try self.quant_bound_done(fr, elems),
         .fcn_def => try self.fcn_def_body(fr, elems),
@@ -175,112 +122,36 @@ pub fn finish_bound(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) 
     }
 }
 
-pub fn start_quant(self: *ExprLowerer, nid: NodeId, q: anytype, cur_env: u32) BtorError!void {
-    assert(q.bounds.len > 0);
-    assert(nid != invalid);
+pub fn start_quant(self: *ExprLowerer, id: ExprId) BtorError!void {
+    const ir = &self.model.ir;
+    assert(id < ir.tags.len);
+    assert(ir.tags[id] == .quant_all or ir.tags[id] == .quant_ex);
     try self.push_bound(.{
         .kind = .bound_set,
-        .node = nid,
-        .env = cur_env,
+        .expr = id,
         .extra_b = @backingInt(Binder.quant),
-    }, self.env.bound_at(q.bounds.start).set_node);
+    }, ir.b[id]);
 }
 
-/// Records bound `fr.idx`'s set once per bound name, then opens the next bound or, after
-/// the last one, expands the rows and starts the body loop.
 pub fn quant_bound_done(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
-    const q = self.env.node(fr.node).quant;
-    assert(fr.idx < q.bounds.len);
-    const bnd = self.env.bound_at(q.bounds.start + fr.idx);
-    if (bnd.is_tuple) return error.Unsupported;
-    const names = self.env.str_ids(bnd.names);
-    const sets = try self.arena.alloc([]const ValueId, fr.sets.len + names.len);
-    @memcpy(sets[0..fr.sets.len], fr.sets);
-    @memset(sets[fr.sets.len..], elems);
-    if (fr.idx + 1 < q.bounds.len) {
-        var next = fr;
-        next.idx = fr.idx + 1;
-        next.sets = sets;
-        return self.push_bound(next, self.env.bound_at(q.bounds.start + next.idx).set_node);
-    }
-    var all_names: std.ArrayList(StrId) = .empty;
-    var b_i: u32 = 0;
-    while (b_i < q.bounds.len) : (b_i += 1) {
-        const nms = self.env.str_ids(self.env.bound_at(q.bounds.start + b_i).names);
-        try all_names.appendSlice(self.arena, nms);
-    }
-    assert(all_names.items.len == sets.len);
-    try self.quant_begin(fr, q, all_names.items, try self.quant_rows(sets));
-}
-
-pub fn quant_begin(
-    self: *ExprLowerer,
-    fr: LowerFrame,
-    q: anytype,
-    names: []const StrId,
-    rows: []const ValueId,
-) BtorError!void {
-    const arity: u32 = @intCast(names.len);
-    assert(arity > 0);
-    assert(rows.len % arity == 0);
-    const count: u32 = @intCast(rows.len / arity);
-    const init_nid = if (q.is_forall) self.b.one1 else self.b.zero1;
-    if (count == 0) {
+    const ir = &self.model.ir;
+    assert(fr.expr < ir.tags.len);
+    assert(elems.len <= self.max_quant);
+    const is_forall = ir.tags[fr.expr] == .quant_all;
+    const init_nid = if (is_forall) self.b.one1 else self.b.zero1;
+    if (elems.len == 0) {
         try self.vstack.append(self.arena, .{ .bv_bool = init_nid });
         return;
     }
-    const lmark: u32 = @intCast(self.locals.items.len);
-    try self.frames.append(self.arena, .{
+    try self.begin_elem_iter(.{
         .kind = .quant_step,
-        .node = fr.node,
-        .env = fr.env,
-        .idx = 0,
-        .total = count,
-        .extra_a = lmark,
-        .extra_b = arity,
-        .flag = q.is_forall,
-        .vals_ptr = rows,
+        .expr = fr.expr,
+        .total = @intCast(elems.len),
+        .extra_b = ir.a[fr.expr],
+        .flag = is_forall,
+        .vals_ptr = elems,
         .sym_acc = .{ .bv_bool = init_nid },
-    });
-    try self.bind_quant_row(names, rows[0..arity], fr.env);
-    try self.push_expr(.expr, q.body, fr.env);
-}
-
-pub fn bind_quant_row(
-    self: *ExprLowerer,
-    names: []const StrId,
-    row: []const ValueId,
-    cur_env: u32,
-) BtorError!void {
-    assert(names.len == row.len);
-    assert(names.len > 0);
-    for (names, row) |nm, v| {
-        try self.locals.append(self.arena, .{
-            .name = nm,
-            .val = try self.sym_from_const(v),
-            .env = cur_env,
-        });
-    }
-}
-
-pub fn quant_names(
-    self: *ExprLowerer,
-    bounds: ast.RangeSlice,
-    out: *[16]StrId,
-) BtorError![]const StrId {
-    assert(bounds.len > 0);
-    var len: usize = 0;
-    var b_i: u32 = 0;
-    while (b_i < bounds.len) : (b_i += 1) {
-        const bnd = self.env.bound_at(bounds.start + b_i);
-        for (self.env.str_ids(bnd.names)) |nm| {
-            if (len >= out.len) return error.Unsupported;
-            out[len] = nm;
-            len += 1;
-        }
-    }
-    assert(len > 0);
-    return out[0..len];
+    }, 0, ir.c[fr.expr]);
 }
 
 pub fn step_quant(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -297,43 +168,30 @@ pub fn step_quant(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
         try self.vstack.append(self.arena, .{ .bv_bool = acc });
         return;
     }
-    const q = self.env.node(fr.node).quant;
-    var nbuf: [16]StrId = undefined;
-    const names = try self.quant_names(q.bounds, &nbuf);
-    assert(names.len == fr.extra_b);
-    try self.frames.append(self.arena, .{
-        .kind = .quant_step,
-        .node = fr.node,
-        .env = fr.env,
-        .idx = next_idx,
-        .total = fr.total,
-        .extra_a = fr.extra_a,
-        .extra_b = fr.extra_b,
-        .flag = fr.flag,
-        .vals_ptr = fr.vals_ptr,
-        .sym_acc = .{ .bv_bool = acc },
-    });
-    const start = @as(usize, next_idx) * fr.extra_b;
-    try self.bind_quant_row(names, fr.vals_ptr[start .. start + fr.extra_b], fr.env);
-    try self.push_expr(.expr, q.body, fr.env);
+    const ir = &self.model.ir;
+    try self.step_elem_iter(fr, next_idx, .{ .bv_bool = acc }, ir.c[fr.expr]);
 }
 
-pub fn start_choose(self: *ExprLowerer, nid: NodeId, ch: anytype, cur_env: u32) BtorError!void {
-    assert(nid != invalid);
-    assert(cur_env < self.env.cells.items.len);
-    const names = self.env.str_ids(ch.bound.names);
-    if (names.len != 1 or ch.bound.is_tuple) return error.Unsupported;
+fn start_binder(self: *ExprLowerer, id: ExprId, binder: Binder) BtorError!void {
+    const ir = &self.model.ir;
+    assert(id < ir.tags.len);
+    assert(ir.b[id] < ir.tags.len);
     try self.push_bound(.{
         .kind = .bound_set,
-        .node = nid,
-        .env = cur_env,
-        .extra_b = @backingInt(Binder.choose),
-    }, ch.bound.set_node);
+        .expr = id,
+        .extra_b = @backingInt(binder),
+    }, ir.b[id]);
+}
+
+pub fn start_choose(self: *ExprLowerer, id: ExprId) BtorError!void {
+    assert(self.model.ir.tags[id] == .choose);
+    assert(id < self.model.ir.tags.len);
+    return start_binder(self, id, .choose);
 }
 
 pub fn choose_body(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
-    const ch = self.env.node(fr.node).choose;
-    assert(ch.body != invalid);
+    const ir = &self.model.ir;
+    assert(fr.expr < ir.tags.len);
     if (elems.len == 0) return error.Unsupported;
     assert(elems.len <= self.max_quant);
     const last = elems.len - 1;
@@ -344,12 +202,11 @@ pub fn choose_body(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) B
     }
     try self.begin_elem_iter(.{
         .kind = .choose_step,
-        .node = fr.node,
-        .env = fr.env,
-        .extra_b = self.env.str_ids(ch.bound.names)[0],
+        .expr = fr.expr,
+        .extra_b = ir.a[fr.expr],
         .vals_ptr = elems,
         .sym_acc = acc,
-    }, @intCast(last - 1), ch.body);
+    }, @intCast(last - 1), ir.c[fr.expr]);
 }
 
 pub fn step_choose(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -363,27 +220,19 @@ pub fn step_choose(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
         try self.vstack.append(self.arena, acc);
         return;
     }
-    const ch = self.env.node(fr.node).choose;
-    try self.step_elem_iter(fr, fr.idx - 1, acc, ch.body);
+    try self.step_elem_iter(fr, fr.idx - 1, acc, self.model.ir.c[fr.expr]);
 }
 
-pub fn start_set_filter(self: *ExprLowerer, nid: NodeId, sf: anytype, cur_env: u32) BtorError!void {
-    assert(nid != invalid);
-    assert(cur_env < self.env.cells.items.len);
-    const names = self.env.str_ids(sf.bound.names);
-    if (names.len != 1 or sf.bound.is_tuple) return error.Unsupported;
-    try self.push_bound(.{
-        .kind = .bound_set,
-        .node = nid,
-        .env = cur_env,
-        .extra_b = @backingInt(Binder.set_filter),
-    }, sf.bound.set_node);
+pub fn start_set_filter(self: *ExprLowerer, id: ExprId) BtorError!void {
+    assert(self.model.ir.tags[id] == .set_filter);
+    assert(id < self.model.ir.tags.len);
+    return start_binder(self, id, .set_filter);
 }
 
 pub fn set_filter_body(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
-    const sf = self.env.node(fr.node).set_filter;
-    assert(sf.pred != invalid);
-    assert(fr.env < self.env.cells.items.len);
+    const ir = &self.model.ir;
+    assert(fr.expr < ir.tags.len);
+    assert(self.pool.consistent());
     if (elems.len > max_bv_bits) return error.Unsupported;
     const w: u32 = @max(@as(u32, 1), @as(u32, @intCast(elems.len)));
     if (elems.len == 0) {
@@ -394,13 +243,12 @@ pub fn set_filter_body(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueI
     }
     try self.begin_elem_iter(.{
         .kind = .set_filter_step,
-        .node = fr.node,
-        .env = fr.env,
+        .expr = fr.expr,
         .total = @intCast(elems.len),
-        .extra_b = self.env.str_ids(sf.bound.names)[0],
+        .extra_b = ir.a[fr.expr],
         .vals_ptr = elems,
         .sym_acc = .{ .bv_set = .{ .nid = try self.b.zero(w), .vals = elems } },
-    }, 0, sf.pred);
+    }, 0, ir.c[fr.expr]);
 }
 
 pub fn step_set_filter(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -425,39 +273,27 @@ pub fn step_set_filter(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
         });
         return;
     }
-    const sf = self.env.node(fr.node).set_filter;
     const acc: SymVal = .{ .bv_set = .{ .nid = next_mask, .vals = fr.vals_ptr } };
-    try self.step_elem_iter(fr, next_idx, acc, sf.pred);
+    try self.step_elem_iter(fr, next_idx, acc, self.model.ir.c[fr.expr]);
 }
 
-pub fn start_set_map(self: *ExprLowerer, nid: NodeId, sm: anytype, cur_env: u32) BtorError!void {
-    assert(nid != invalid);
-    assert(sm.bounds.len > 0);
-    if (sm.bounds.len != 1) return self.lower_const_fallback(nid, cur_env);
-    const bnd = self.env.bound_at(sm.bounds.start);
-    const names = self.env.str_ids(bnd.names);
-    if (names.len != 1 or bnd.is_tuple) return self.lower_const_fallback(nid, cur_env);
-    try self.push_bound(.{
-        .kind = .bound_set,
-        .node = nid,
-        .env = cur_env,
-        .extra_b = @backingInt(Binder.set_map),
-    }, bnd.set_node);
+pub fn start_set_map(self: *ExprLowerer, id: ExprId) BtorError!void {
+    assert(self.model.ir.tags[id] == .set_map);
+    assert(id < self.model.ir.tags.len);
+    return start_binder(self, id, .set_map);
 }
 
 pub fn set_map_body(self: *ExprLowerer, fr: LowerFrame, elems: []const ValueId) BtorError!void {
-    const sm = self.env.node(fr.node).set_map;
-    assert(sm.bounds.len == 1);
-    assert(sm.elem != invalid);
-    if (elems.len == 0 or elems.len > 64) return self.lower_const_fallback(fr.node, fr.env);
+    const ir = &self.model.ir;
+    assert(fr.expr < ir.tags.len);
+    if (elems.len == 0 or elems.len > 64) return self.lower_const_fallback(fr.expr);
     try self.begin_elem_iter(.{
         .kind = .set_map_step,
-        .node = fr.node,
-        .env = fr.env,
+        .expr = fr.expr,
         .total = @intCast(elems.len),
-        .extra_b = self.env.str_ids(self.env.bound_at(sm.bounds.start).names)[0],
+        .extra_b = ir.a[fr.expr],
         .vals_ptr = elems,
-    }, 0, sm.elem);
+    }, 0, ir.c[fr.expr]);
 }
 
 pub fn step_set_map(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
@@ -466,110 +302,123 @@ pub fn step_set_map(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
     self.locals.shrinkRetainingCapacity(fr.extra_a);
     const next_idx = fr.idx + 1;
     if (next_idx < fr.total) {
-        const sm = self.env.node(fr.node).set_map;
-        return self.step_elem_iter(fr, next_idx, null, sm.elem);
+        return self.step_elem_iter(fr, next_idx, null, self.model.ir.c[fr.expr]);
     }
     const base = self.vstack.items.len - fr.total;
-    const res = try self.eval_set_enum(self.vstack.items[base..], fr.node, fr.env);
+    const res = try self.eval_set_enum(self.vstack.items[base..]);
     self.vstack.shrinkRetainingCapacity(base);
     try self.vstack.append(self.arena, res);
 }
 
-pub fn start_apply(
+fn push_call_args(
     self: *ExprLowerer,
-    nid: NodeId,
-    op_name: StrId,
-    alias: StrId,
-    args_range: ast.RangeSlice,
-    cur_env: u32,
+    kind: btor2_types.LowerFrameKind,
+    id: ExprId,
+    extra_a: u32,
 ) BtorError!void {
-    const args = self.env.node_ids(args_range);
-    assert(op_name != invalid);
+    const ir = &self.model.ir;
+    assert(id < ir.tags.len);
+    const args = ir.ids_slice(ir.b[id], ir.c[id]);
     assert(args.len <= 32);
     try self.frames.append(self.arena, .{
-        .kind = .call_arg,
-        .node = nid,
-        .env = cur_env,
+        .kind = kind,
+        .expr = id,
         .total = @intCast(args.len),
-        .extra_a = op_name,
-        .extra_b = alias,
+        .extra_a = extra_a,
     });
     var i = args.len;
     while (i > 0) {
         i -= 1;
-        try self.push_expr(.expr, args[i], cur_env);
+        try self.push_expr(.expr, args[i]);
     }
 }
 
+pub fn start_op_call(self: *ExprLowerer, id: ExprId) BtorError!void {
+    assert(id < self.model.ir.tags.len);
+    assert(self.model.ir.tags[id] == .op_call);
+    return push_call_args(self, .call_arg, id, self.model.ir.a[id]);
+}
+
 pub fn step_call_arg(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
+    const ir = &self.model.ir;
     assert(self.vstack.items.len >= fr.total);
-    assert(fr.extra_a != invalid);
+    assert(fr.extra_a < ir.syms.len);
     const base = self.vstack.items.len - fr.total;
     const args = self.vstack.items[base..];
-    const op_name: StrId = fr.extra_a;
-    const alias: StrId = fr.extra_b;
-    if (alias == invalid) {
-        if (try self.try_builtin_apply(op_name, args)) |res| {
-            self.vstack.shrinkRetainingCapacity(base);
-            try self.vstack.append(self.arena, res);
-            return;
-        }
-    }
-    const found = self.env.resolve_def_in_env(fr.env, alias, op_name) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => null,
-    };
-    const rd = found orelse {
+    const sinfo = ir.syms[fr.extra_a];
+    if (sinfo.def_idx == invalid or sinfo.def_idx >= self.model.defs.len) {
         self.vstack.shrinkRetainingCapacity(base);
-        return self.lower_const_fallback(fr.node, fr.env);
-    };
-    const def = self.env.def_of(rd.def);
-    const params = self.env.def_params(rd.def);
-    if (def.body == invalid or params.len != args.len) return error.Unsupported;
+        return self.lower_const_fallback(fr.expr);
+    }
+    const def = self.model.defs[sinfo.def_idx];
+    const params = ir.syms_slice(def.params.start, def.params.len);
+    if (def.is_recursive or params.len != args.len) return error.Unsupported;
+    for (params) |psym| {
+        if (ir.syms[psym].nxt_phase_lost) return error.Unsupported;
+    }
     if (self.call_depth >= max_call_depth) return error.Unsupported;
     self.call_depth += 1;
     const lmark: u32 = @intCast(self.locals.items.len);
-    for (params, args) |p, arg_v| {
-        try self.locals.append(self.arena, .{ .name = p.name, .val = arg_v, .env = rd.env });
+    for (params, args) |psym, arg_v| {
+        try self.locals.append(self.arena, .{ .sym = psym, .val = arg_v });
     }
     self.vstack.shrinkRetainingCapacity(base);
     try self.frames.append(self.arena, .{
         .kind = .call_pop,
-        .node = fr.node,
-        .env = fr.env,
+        .expr = fr.expr,
         .extra_a = lmark,
     });
-    try self.push_expr(.expr, def.body, rd.env);
+    try self.push_expr(.expr, def.body);
+}
+
+pub fn start_builtin_call(self: *ExprLowerer, id: ExprId) BtorError!void {
+    assert(id < self.model.ir.tags.len);
+    assert(self.model.ir.tags[id] == .builtin_call);
+    return push_call_args(self, .builtin_arg, id, self.model.ir.a[id]);
+}
+
+pub fn step_builtin_arg(self: *ExprLowerer, fr: LowerFrame) BtorError!void {
+    assert(self.vstack.items.len >= fr.total);
+    assert(fr.expr < self.model.ir.tags.len);
+    const base = self.vstack.items.len - fr.total;
+    const args = self.vstack.items[base..];
+    if (try self.try_builtin_apply(fr.extra_a, args)) |res| {
+        self.vstack.shrinkRetainingCapacity(base);
+        try self.vstack.append(self.arena, res);
+        return;
+    }
+    self.vstack.shrinkRetainingCapacity(base);
+    return self.lower_const_fallback(fr.expr);
 }
 
 pub fn try_builtin_apply(
     self: *ExprLowerer,
-    op_name: StrId,
+    bi: u32,
     args: []const SymVal,
 ) BtorError!?SymVal {
-    assert(op_name != invalid);
-    const txt = self.env.name_text(op_name);
-    if (std.mem.eql(u8, txt, "Cardinality") and args.len == 1) {
-        return try self.eval_cardinality(args[0]);
-    }
-    if (std.mem.eql(u8, txt, "Len") and args.len == 1) {
-        if (args[0] == .seq) {
-            return .{ .bv_int = try self.b.resize_u(args[0].seq.len_nid, self.int_width) };
-        }
-        if (args[0] == .const_val and self.env.pool.tag(args[0].const_val) == .tuple) {
-            const n = self.env.pool.get(args[0].const_val).n;
-            return .{ .bv_int = try self.b.const_i64(self.int_width, n) };
-        }
-    }
-    if (std.mem.eql(u8, txt, "Head") and args.len == 1 and args[0] == .seq) {
-        if (args[0].seq.vals.len == 0) return error.Unsupported;
-        return args[0].seq.vals[0];
-    }
-    if (std.mem.eql(u8, txt, "Tail") and args.len == 1 and args[0] == .seq) {
-        return try self.eval_seq_tail(args[0]);
-    }
-    if (std.mem.eql(u8, txt, "Append") and args.len == 2 and args[0] == .seq) {
-        return try self.eval_seq_append(args[0], args[1]);
+    assert(self.pool.consistent());
+    if (bi >= stdlib.table.len) return null;
+    const fn_id = stdlib.table[bi].info.id;
+    switch (fn_id) {
+        .cardinality => if (args.len == 1) return try self.eval_cardinality(args[0]),
+        .len => if (args.len == 1) {
+            if (args[0] == .seq) {
+                return .{ .bv_int = try self.b.resize_u(args[0].seq.len_nid, self.int_width) };
+            }
+            if (args[0] == .const_val and self.pool.tag(args[0].const_val) == .tuple) {
+                const n = self.pool.get(args[0].const_val).n;
+                return .{ .bv_int = try self.b.const_i64(self.int_width, n) };
+            }
+        },
+        .head => if (args.len == 1 and args[0] == .seq) {
+            if (args[0].seq.vals.len == 0) return error.Unsupported;
+            return args[0].seq.vals[0];
+        },
+        .tail => if (args.len == 1 and args[0] == .seq) return try self.eval_seq_tail(args[0]),
+        .append => if (args.len == 2 and args[0] == .seq) {
+            return try self.eval_seq_append(args[0], args[1]);
+        },
+        else => {},
     }
     return null;
 }
@@ -586,12 +435,12 @@ pub fn eval_cardinality(self: *ExprLowerer, sv: SymVal) BtorError!SymVal {
         }
         return .{ .bv_int = sum };
     }
-    if (sv == .const_val and self.env.pool.is_set(sv.const_val)) {
-        const en = self.env.pool.elems(sv.const_val) catch |err| switch (err) {
+    if (sv == .const_val and self.pool.is_set(sv.const_val)) {
+        const en = self.pool.elems(sv.const_val) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => return error.EvalFailed,
         };
-        const n = self.env.pool.elem_count(en);
+        const n = self.pool.elem_count(en);
         return .{ .bv_int = try self.b.const_i64(self.int_width, n) };
     }
     return error.Unsupported;

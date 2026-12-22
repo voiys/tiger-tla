@@ -1,10 +1,11 @@
-//! `ModelCompiler` state allocation, init emission, domain coercion and transitions.
+//! `ModelCompiler` state allocation, init emission, domain coercion and transitions over CoreIR.
 const std = @import("std");
 const assert = std.debug.assert;
 const btor2_builder = @import("btor2_builder.zig");
 const btor2_compiler = @import("btor2_compiler.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
 const btor2_types = @import("btor2_types.zig");
+const core_ir_const = @import("core_ir_const.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
 
@@ -27,7 +28,7 @@ const none_val = value.none;
 const SymPair = ModelCompiler.SymPair;
 
 pub fn compile(self: *ModelCompiler) BtorError!void {
-    assert(self.schema.vars.len == self.env.var_count());
+    assert(self.schema.vars.len == self.model.var_count);
     assert(self.schema.vars.len > 0);
     const init_probe = try self.probe_singleton_init();
     self.use_init_done = (init_probe == null);
@@ -53,9 +54,13 @@ pub fn new_lowerer(
     nxt_vars: ?[]const SymVal,
 ) ExprLowerer {
     assert(self.schema.int_width >= 16);
+    assert(self.pool.consistent());
     return .{
         .arena = self.arena,
-        .env = self.env,
+        .model = self.model,
+        .pool = self.pool,
+        .std_ctx = self.std_ctx,
+        .const_cache = self.const_cache,
         .b = &self.b,
         .int_width = self.schema.int_width,
         .max_quant = self.opts.max_quant_expand,
@@ -73,11 +78,14 @@ pub fn emit_expand_gate(self: *ModelCompiler) BtorError!void {
     assert(self.branches.items.len > 0);
     var lowerer = self.new_lowerer(self.cur_vars, null);
     var gate = self.b.one1;
-    for (self.env.constraints.items) |c| {
-        const ok = try lowerer.lower_bool(c.node, c.env);
+    var has_ac = false;
+    for (self.model.groups) |g| {
+        if (g.kind == .action_constraint) has_ac = true;
+        if (g.kind != .constraint) continue;
+        const ok = try lowerer.lower_bool(g.root);
         gate = try self.b.bin_same(.and_op, gate, ok);
     }
-    if (self.env.action_constraints.items.len > 0) {
+    if (has_ac) {
         self.ac_ok_idx = try self.b.add_state(1, 1, "__ac_ok");
         self.ac_ok_nid = self.b.states.items[self.ac_ok_idx].nid;
         try self.b.add_init(self.ac_ok_nid, self.b.one1);
@@ -88,44 +96,41 @@ pub fn emit_expand_gate(self: *ModelCompiler) BtorError!void {
 
 pub fn probe_singleton_init(self: *ModelCompiler) BtorError!?[]ValueId {
     assert(self.env.frozen);
-    if (self.env.init_preds.items.len == 0) return error.Unsupported;
+    var has_init = false;
+    for (self.model.groups) |g| {
+        if (g.kind == .init) has_init = true;
+    }
+    if (!has_init) return error.Unsupported;
     var rows: std.ArrayList(ValueId) = .empty;
     defer rows.deinit(self.gpa);
     self.env.eval_init(&rows) catch {
         self.env.reset_scratch();
         return null;
     };
-    const n = self.env.var_count();
+    defer self.env.reset_scratch();
+    const n = self.model.var_count;
     assert(rows.items.len % n == 0);
     const total = rows.items.len / n;
-    var valid_idx: ?usize = null;
-    var valid_count: usize = 0;
-    // Every initial state counts, in or out of CONSTRAINT: TLC checks invariants on all of
-    // them (only exploration is gated, by `expand_nid`).
-    for (0..total) |k| {
-        valid_count += 1;
-        valid_idx = k;
-        if (valid_count > 1) break;
-    }
-    if (valid_count != 1) {
-        self.env.reset_scratch();
-        return null;
-    }
+    if (total != 1) return null;
     const out = try self.arena.alloc(ValueId, n);
-    const row = rows.items[valid_idx.? * n .. (valid_idx.? + 1) * n];
+    const row = rows.items[0..n];
     for (row, 0..) |v, i| {
-        out[i] = self.env.pool.promote(v) catch {
-            self.env.reset_scratch();
-            return null;
+        out[i] = core_ir_const.copy_value_into(
+            self.gpa,
+            self.pool,
+            &self.env.pool,
+            v,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unsupported, error.EvalFailed => return null,
         };
     }
-    self.env.reset_scratch();
     return out;
 }
 
 pub fn allocate_states(self: *ModelCompiler, init_row: ?[]const ValueId) BtorError!void {
     const n = self.schema.vars.len;
-    assert(n == self.env.var_count());
+    assert(n == self.model.var_count);
     self.cur_vars = try self.arena.alloc(SymVal, n);
     self.init_vars = try self.arena.alloc(SymVal, n);
     for (self.schema.vars, 0..) |*vm, vi| {
@@ -213,30 +218,30 @@ pub fn encode_const_scalar(self: *ModelCompiler, dom: ScalarDomain, v: ValueId) 
     assert(v != none_val);
     assert(dom.width >= 1);
     return switch (dom.kind) {
-        .boolean => if (self.env.pool.tag(v) == .bool_v)
-            (if (self.env.pool.bool_of(v)) self.b.one1 else self.b.zero1)
+        .boolean => if (self.pool.tag(v) == .bool_v)
+            (if (self.pool.bool_of(v)) self.b.one1 else self.b.zero1)
         else
             error.Unsupported,
         .integer => blk: {
-            if (self.env.pool.tag(v) != .int_v) return error.Unsupported;
-            const iv = self.env.pool.int_of(v);
+            if (self.pool.tag(v) != .int_v) return error.Unsupported;
+            const iv = self.pool.int_of(v);
             if (iv < dom.lo or iv > dom.hi) return error.Unsupported;
             break :blk self.b.const_u64(dom.width, @intCast(iv - dom.lo));
         },
         .enumeration => blk: {
-            const idx = (try find_val_index(&self.env.pool, dom.vals, v)) orelse
+            const idx = (try find_val_index(self.pool, dom.vals, v)) orelse
                 return error.Unsupported;
             break :blk self.b.const_u64(dom.width, idx);
         },
         .subset => blk: {
-            if (!self.env.pool.is_set(v)) return error.Unsupported;
-            const en = self.env.pool.elems(v) catch return error.EvalFailed;
-            const cnt = self.env.pool.elem_count(en);
+            if (!self.pool.is_set(v)) return error.Unsupported;
+            const en = self.pool.elems(v) catch return error.EvalFailed;
+            const cnt = self.pool.elem_count(en);
             var bv: Bv256 = .{};
             var k: u32 = 0;
             while (k < cnt) : (k += 1) {
-                const el = self.env.pool.elem_at(en, k);
-                const idx = (try find_val_index(&self.env.pool, dom.vals, el)) orelse
+                const el = self.pool.elem_at(en, k);
+                const idx = (try find_val_index(self.pool, dom.vals, el)) orelse
                     return error.Unsupported;
                 bv.set_bit(idx);
             }
@@ -259,10 +264,10 @@ pub fn alloc_fcn_states(
     for (vm.fcn_keys, 0..) |k, i| {
         var kbuf: std.ArrayList(u8) = .empty;
         defer kbuf.deinit(self.gpa);
-        self.env.pool.format_value(k, &kbuf) catch return error.EvalFailed;
+        self.pool.format_value(k, &kbuf) catch return error.EvalFailed;
         const sym = try std.fmt.allocPrint(self.arena, "{s}[{s}]", .{ vtxt, kbuf.items });
         const kv: ?ValueId = if (init_v) |fv|
-            (self.env.pool.fcn_apply(fv, k) catch return error.EvalFailed)
+            (self.pool.fcn_apply(fv, k) catch return error.EvalFailed)
         else
             null;
         const pair = try self.alloc_scalar_state(vm.scalar, sym, kv);
@@ -290,7 +295,7 @@ pub fn alloc_rec_states(
         const ftxt = self.env.name_text(rf.name);
         const sym = try std.fmt.allocPrint(self.arena, "{s}.{s}", .{ vtxt, ftxt });
         const fv: ?ValueId = if (init_v) |rv|
-            (self.env.pool.record_field_fast(rv, rf.name) orelse return error.Unsupported)
+            (self.pool.record_field_fast(rv, rf.name) orelse return error.Unsupported)
         else
             null;
         const pair = try self.alloc_scalar_state(rf.dom, sym, fv);
@@ -319,8 +324,8 @@ pub fn alloc_seq_states(
         .max_code = vm.seq_cap,
     };
     const init_len: ?ValueId = if (init_v) |sv| blk: {
-        if (self.env.pool.tag(sv) != .tuple) return error.Unsupported;
-        break :blk self.env.pool.mk_int(self.env.pool.get(sv).n) catch return error.EvalFailed;
+        if (self.pool.tag(sv) != .tuple) return error.Unsupported;
+        break :blk self.pool.mk_int(self.pool.get(sv).n) catch return error.EvalFailed;
     } else null;
     const init_lcnid = if (init_len) |il|
         try self.encode_const_scalar(len_dom, il)
@@ -343,8 +348,8 @@ pub fn alloc_seq_states(
     for (0..vm.seq_cap) |i| {
         const esym = try std.fmt.allocPrint(self.arena, "{s}[{d}]", .{ vtxt, i + 1 });
         const ev: ?ValueId = if (init_v) |sv| blk: {
-            const n = self.env.pool.get(sv).n;
-            break :blk if (i < n) self.env.pool.kid(sv, @intCast(i)) else null;
+            const n = self.pool.get(sv).n;
+            break :blk if (i < n) self.pool.kid(sv, @intCast(i)) else null;
         } else null;
         const zero_fallback = ev orelse if (init_v != null)
             try self.default_scalar_val(vm.scalar)
@@ -360,12 +365,12 @@ pub fn alloc_seq_states(
 
 pub fn default_scalar_val(self: *ModelCompiler, dom: ScalarDomain) BtorError!ValueId {
     assert(dom.width >= 1);
-    assert(self.env.pool.consistent());
+    assert(self.pool.consistent());
     return switch (dom.kind) {
-        .boolean => self.env.pool.mk_bool(false),
-        .integer => self.env.pool.mk_int(dom.lo) catch return error.EvalFailed,
+        .boolean => self.pool.mk_bool(false),
+        .integer => self.pool.mk_int(dom.lo) catch return error.EvalFailed,
         .enumeration => dom.vals[0],
-        .subset => self.env.pool.empty_set,
+        .subset => self.pool.empty_set,
     };
 }
 
@@ -374,8 +379,9 @@ pub fn emit_symbolic_init(self: *ModelCompiler) BtorError!void {
     assert(self.init_done_nid != 0);
     var lowerer = self.new_lowerer(self.init_vars, null);
     var init_cond = self.b.one1;
-    for (self.env.init_preds.items) |p| {
-        const c = try lowerer.lower_bool(p.node, p.env);
+    for (self.model.groups) |g| {
+        if (g.kind != .init) continue;
+        const c = try lowerer.lower_bool(g.root);
         init_cond = try self.b.bin_same(.and_op, init_cond, c);
     }
     for (self.b.states.items) |st| {
@@ -527,16 +533,19 @@ pub fn emit_bad_properties(self: *ModelCompiler) BtorError!void {
     assert(self.cur_vars.len == self.schema.vars.len);
     assert(self.branches.items.len > 0);
     var lowerer = self.new_lowerer(self.cur_vars, null);
-    for (self.env.invariants.items, 0..) |inv, i| {
-        const ok = try lowerer.lower_bool(inv.node, inv.env);
+    var inv_i: u32 = 0;
+    for (self.model.groups) |g| {
+        if (g.kind != .invariant) continue;
+        const ok = try lowerer.lower_bool(g.root);
         var bad_c = try self.b.un_op(.not_op, ok);
         if (self.use_init_done) {
             bad_c = try self.b.bin_same(.and_op, self.init_done_nid, bad_c);
         }
-        const name = self.env.name_text(inv.name);
-        try self.b.add_bad(bad_c, .invariant, @intCast(i), name);
+        const name = self.env.name_text(g.name);
+        try self.b.add_bad(bad_c, .invariant, inv_i, name);
+        inv_i += 1;
     }
-    if (self.opts.check_deadlock and self.env.check_deadlock and !self.has_nondet_input) {
+    if (self.opts.check_deadlock and self.model.check_deadlock and !self.has_nondet_input) {
         var any_en = self.b.zero1;
         for (self.branches.items) |br| {
             any_en = try self.b.bin_same(.or_op, any_en, br.guard);

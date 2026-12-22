@@ -1,21 +1,23 @@
-//! Iterative AST domain-inference fallback used when `gpu_lower` cannot lay out a model.
+//! Iterative CoreIR domain-inference fallback used when `gpu_lower` cannot lay out a model.
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
 const btor2_builder = @import("btor2_builder.zig");
 const btor2_limits = @import("btor2_limits.zig");
 const btor2_lowerer = @import("btor2_lowerer.zig");
-const btor2_types = @import("btor2_types.zig");
-const eval = @import("eval.zig");
 const btor2_schema = @import("btor2_schema.zig");
+const btor2_types = @import("btor2_types.zig");
+const core_eval = @import("core_eval.zig");
+const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
+const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const BtorError = btor2_types.BtorError;
-const ModelEnv = eval.ModelEnv;
+const CoreIr = core_ir.CoreIr;
+const CoreModel = core_ir.CoreModel;
+const ExprId = core_ir.ExprId;
 const ModelSchema = btor2_schema.ModelSchema;
-const NodeId = ast.NodeId;
 const RecFieldMeta = btor2_types.RecFieldMeta;
 const ScalarDomain = btor2_types.ScalarDomain;
 const StrId = intern.StrId;
@@ -31,6 +33,14 @@ const none_val = value.none;
 
 // ---- fallback iterative domain inference (handles specs >511 bits or missing TypeOK) ----
 
+const FallbackCtx = struct {
+    arena: Allocator,
+    model: *const CoreModel,
+    pool: *value.ValuePool,
+    std_ctx: *stdlib.Ctx,
+    strings: *const intern.StringPool,
+};
+
 const FallbackHint = struct {
     exact: ?VarMeta = null,
     seen_bool: bool = false,
@@ -40,250 +50,213 @@ const FallbackHint = struct {
     enums: std.ArrayList(ValueId) = .empty,
 };
 
-fn resolve_def_soft(
-    env: *ModelEnv,
-    cur_env: u32,
-    alias: StrId,
-    name: StrId,
-) BtorError!?ModelEnv.ResolvedDef {
-    assert(name != invalid);
-    assert(cur_env < env.cells.items.len);
-    return env.resolve_def_in_env(cur_env, alias, name) catch |err| switch (err) {
+const ScanItem = struct { expr: ExprId, depth: u8 };
+
+pub fn fallback_infer_schema(
+    arena: Allocator,
+    model: *const CoreModel,
+    pool: *value.ValuePool,
+    std_ctx: *stdlib.Ctx,
+    strings: *const intern.StringPool,
+) BtorError!ModelSchema {
+    const n = model.var_count;
+    assert(n > 0);
+    assert(pool.consistent());
+    if (n > 64) return error.Unsupported;
+    const fc: FallbackCtx = .{
+        .arena = arena,
+        .model = model,
+        .pool = pool,
+        .std_ctx = std_ctx,
+        .strings = strings,
+    };
+    const hints = try arena.alloc(FallbackHint, n);
+    @memset(hints, .{});
+    for (model.defs) |d| {
+        if (d.params.len == 0 and std.mem.eql(u8, strings.get(d.name), "TypeOK")) {
+            try scan_domain_hints(fc, hints, d.body);
+            break;
+        }
+    }
+    const kinds = [_]core_ir.PinsKind{ .invariant, .constraint, .init, .action };
+    for (kinds) |k| {
+        for (model.groups) |g| {
+            if (g.kind == k) try scan_domain_hints(fc, hints, g.root);
+        }
+    }
+    return finalize_fallback_hints(fc, hints);
+}
+
+fn eval_const_soft(fc: FallbackCtx, id: ExprId) BtorError!?ValueId {
+    assert(id < fc.model.ir.tags.len);
+    assert(fc.pool.consistent());
+    return core_eval.eval_const_bounded(
+        fc.pool.gpa,
+        fc.model,
+        fc.pool,
+        fc.std_ctx,
+        id,
+        const_eval_budget,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => null,
+        error.MayErrorSoundnessViolation => unreachable,
     };
 }
 
-pub fn fallback_infer_schema(arena: Allocator, env: *ModelEnv) BtorError!ModelSchema {
-    const n = env.var_count();
-    assert(env.frozen);
-    assert(n > 0);
-    if (n > 64) return error.Unsupported;
-    const hints = try arena.alloc(FallbackHint, n);
-    @memset(hints, .{});
-    if (env.strings.lookup("TypeOK")) |tn| {
-        if (try resolve_def_soft(env, env.root_env(), invalid, tn)) |rd| {
-            const def = env.def_of(rd.def);
-            if (def.params.len == 0 and def.body != invalid) {
-                try scan_domain_hints(arena, env, hints, def.body, rd.env);
-            }
-        }
-    }
-    for (env.invariants.items) |p| try scan_domain_hints(arena, env, hints, p.node, p.env);
-    for (env.constraints.items) |p| try scan_domain_hints(arena, env, hints, p.node, p.env);
-    for (env.init_preds.items) |p| try scan_domain_hints(arena, env, hints, p.node, p.env);
-    for (env.actions.items) |a| try scan_domain_hints(arena, env, hints, a.node, a.env);
-    return finalize_fallback_hints(arena, env, hints);
+fn eval_set_elems_soft(fc: FallbackCtx, set_expr: ExprId, max_len: usize) BtorError!?[]ValueId {
+    assert(set_expr < fc.model.ir.tags.len);
+    assert(fc.pool.consistent());
+    const v = (try eval_const_soft(fc, set_expr)) orelse return null;
+    if (!fc.pool.is_set(v)) return null;
+    const en = fc.pool.elems(v) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
+    const cnt = fc.pool.elem_count(en);
+    if (cnt > max_len) return null;
+    const out = try fc.arena.alloc(ValueId, cnt);
+    for (0..cnt) |k| out[k] = fc.pool.elem_at(en, @intCast(k));
+    return out;
 }
 
-fn scan_domain_hints(
-    arena: Allocator,
-    env: *ModelEnv,
-    hints: []FallbackHint,
-    root: NodeId,
-    root_env: u32,
-) BtorError!void {
-    assert(root != invalid);
-    assert(hints.len == env.var_count());
-    const Item = struct { node: NodeId, env: u32, depth: u8 };
-    var stack: std.ArrayList(Item) = .empty;
-    try stack.append(arena, .{ .node = root, .env = root_env, .depth = 0 });
+fn scan_domain_hints(fc: FallbackCtx, hints: []FallbackHint, root: ExprId) BtorError!void {
+    const ir = &fc.model.ir;
+    assert(root < ir.tags.len);
+    assert(hints.len == fc.model.var_count);
+    var stack: std.ArrayList(ScanItem) = .empty;
+    try stack.append(fc.arena, .{ .expr = root, .depth = 0 });
     var steps: u32 = 0;
     while (stack.pop()) |it| : (steps += 1) {
         if (steps >= 16_384) break;
-        const e = env.node(it.node);
-        switch (e) {
-            .op => |op| try scan_domain_op(arena, env, hints, op, it.env, it.depth, &stack),
-            .if_expr => |ie| {
-                try stack.append(arena, .{ .node = ie.then_br, .env = it.env, .depth = it.depth });
-                try stack.append(arena, .{ .node = ie.else_br, .env = it.env, .depth = it.depth });
+        switch (ir.tags[it.expr]) {
+            .op => try scan_domain_op(fc, hints, it.expr, it.depth, &stack),
+            .if_expr => {
+                try stack.append(fc.arena, .{ .expr = ir.b[it.expr], .depth = it.depth });
+                try stack.append(fc.arena, .{ .expr = ir.c[it.expr], .depth = it.depth });
             },
-            .ident => |id| try scan_domain_ident(arena, env, id, it.env, it.depth, &stack),
-            .apply => |ap| try scan_domain_apply(arena, env, ap, it.env, it.depth, &stack),
-            .let_in => |lt| {
-                const lenv = env.bind_let_defs(it.env, lt.defs, lt.insts) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.EvalFailed => continue,
-                };
-                try stack.append(arena, .{ .node = lt.body, .env = lenv, .depth = it.depth });
-            },
-            .quant => |q| {
-                try stack.append(arena, .{ .node = q.body, .env = it.env, .depth = it.depth });
+            .op_call => try scan_domain_op_call(fc, it.expr, it.depth, &stack),
+            .let_bind => try stack.append(fc.arena, .{ .expr = ir.c[it.expr], .depth = it.depth }),
+            .quant_all, .quant_ex => {
+                try stack.append(fc.arena, .{ .expr = ir.c[it.expr], .depth = it.depth });
             },
             else => {},
         }
     }
 }
 
-fn scan_domain_ident(
-    arena: Allocator,
-    env: *ModelEnv,
-    id: anytype,
-    cur_env: u32,
+fn scan_domain_op_call(
+    fc: FallbackCtx,
+    id: ExprId,
     depth: u8,
-    stack: anytype,
+    stack: *std.ArrayList(ScanItem),
 ) BtorError!void {
-    assert(id.name != invalid);
-    assert(cur_env < env.cells.items.len);
+    const ir = &fc.model.ir;
+    assert(id < ir.tags.len);
+    assert(ir.tags[id] == .op_call);
     if (depth >= 8) return;
-    const rd = (try resolve_def_soft(env, cur_env, id.module_alias, id.name)) orelse return;
-    const def = env.def_of(rd.def);
-    if (def.params.len == 0 and def.body != invalid) {
-        try stack.append(arena, .{ .node = def.body, .env = rd.env, .depth = depth + 1 });
-    }
-}
-
-fn scan_domain_apply(
-    arena: Allocator,
-    env: *ModelEnv,
-    ap: anytype,
-    cur_env: u32,
-    depth: u8,
-    stack: anytype,
-) BtorError!void {
-    assert(ap.op_name != invalid);
-    assert(cur_env < env.cells.items.len);
-    if (depth >= 6) return;
-    const rd = (try resolve_def_soft(env, cur_env, ap.module_alias, ap.op_name)) orelse return;
-    const def = env.def_of(rd.def);
-    if (def.body != invalid and def.params.len == ap.args.len) {
-        const call_env = env.bind_call_args(rd.env, rd.def, cur_env, env.node_ids(ap.args)) catch
-            return;
-        try stack.append(arena, .{ .node = def.body, .env = call_env, .depth = depth + 1 });
-    }
+    const sinfo = ir.syms[ir.a[id]];
+    if (sinfo.def_idx == invalid or sinfo.def_idx >= fc.model.defs.len) return;
+    const def = fc.model.defs[sinfo.def_idx];
+    if (def.is_recursive or def.params.len != 0) return;
+    try stack.append(fc.arena, .{ .expr = def.body, .depth = depth + 1 });
 }
 
 fn scan_domain_op(
-    arena: Allocator,
-    env: *ModelEnv,
+    fc: FallbackCtx,
     hints: []FallbackHint,
-    op: anytype,
-    cur_env: u32,
+    id: ExprId,
     depth: u8,
-    stack: anytype,
+    stack: *std.ArrayList(ScanItem),
 ) BtorError!void {
-    const args = env.node_ids(op.args);
-    assert(args.len > 0 or op.kind == .set_enum or op.kind == .tuple);
-    assert(cur_env < env.cells.items.len);
-    switch (op.kind) {
-        .and_op, .or_op, .conj_list, .disj_list, .imp => {
-            for (args) |a| try stack.append(arena, .{ .node = a, .env = cur_env, .depth = depth });
+    const ir = &fc.model.ir;
+    const kind = ir.op_of(id);
+    const args = ir.ids_slice(ir.b[id], ir.c[id]);
+    assert(args.len > 0 or kind == .set_enum or kind == .tuple);
+    assert(hints.len == fc.model.var_count);
+    switch (kind) {
+        .and_, .or_, .imp => {
+            for (args) |a| try stack.append(fc.arena, .{ .expr = a, .depth = depth });
         },
         .in_set => if (args.len == 2) {
-            if (var_of_node(env, args[0], cur_env)) |vi| {
-                try apply_set_hint(arena, env, &hints[vi], env.vars.items[vi], args[1], cur_env);
+            if (var_of_node(ir, args[0])) |vi| {
+                try apply_set_hint(fc, &hints[vi], fc.model.var_names[vi], args[1]);
             }
         },
         .subseteq => if (args.len == 2) {
-            if (var_of_node(env, args[0], cur_env)) |vi| {
-                try apply_subset_hint(arena, env, &hints[vi], env.vars.items[vi], args[1], cur_env);
+            if (var_of_node(ir, args[0])) |vi| {
+                try apply_subset_hint(fc, &hints[vi], fc.model.var_names[vi], args[1]);
             }
         },
         .eq => if (args.len == 2) {
-            try apply_eq_hint(arena, env, hints, args[0], args[1], cur_env);
-            try apply_eq_hint(arena, env, hints, args[1], args[0], cur_env);
+            try apply_eq_hint(fc, hints, args[0], args[1]);
+            try apply_eq_hint(fc, hints, args[1], args[0]);
         },
         .lt, .le, .gt, .ge => if (args.len == 2) {
-            if (var_of_node(env, args[0], cur_env)) |vi| {
-                note_int_const(env, &hints[vi], args[1], cur_env);
-            }
-            if (var_of_node(env, args[1], cur_env)) |vi| {
-                note_int_const(env, &hints[vi], args[0], cur_env);
-            }
+            if (var_of_node(ir, args[0])) |vi| try note_int_const(fc, &hints[vi], args[1]);
+            if (var_of_node(ir, args[1])) |vi| try note_int_const(fc, &hints[vi], args[0]);
         },
         else => {},
     }
 }
 
-fn var_of_node(env: *ModelEnv, nid: NodeId, cur_env: u32) ?u32 {
-    assert(nid != invalid);
-    assert(cur_env < env.cells.items.len);
-    var cur = nid;
-    const e0 = env.node(cur);
-    if (e0 == .op and e0.op.kind == .prime) {
-        const args = env.node_ids(e0.op.args);
-        if (args.len != 1) return null;
-        cur = args[0];
-    }
-    const e = env.node(cur);
-    if (e != .ident or e.ident.module_alias != invalid) return null;
-    return env.var_index.get(e.ident.name);
+fn var_of_node(ir: *const CoreIr, id: ExprId) ?u32 {
+    assert(id < ir.tags.len);
+    assert(ir.tags.len == ir.a.len);
+    if (ir.tags[id] != .state_var) return null;
+    return ir.a[id];
 }
 
-fn note_int_const(env: *ModelEnv, h: *FallbackHint, nid: NodeId, cur_env: u32) void {
-    assert(nid != invalid);
-    assert(cur_env < env.cells.items.len);
-    const v = env.eval_const_bounded(nid, cur_env, false, const_eval_budget) catch {
-        env.reset_scratch();
-        return;
-    };
-    defer env.reset_scratch();
-    if (env.pool.tag(v) == .int_v) {
-        const iv = env.pool.int_of(v);
+fn note_int_const(fc: FallbackCtx, h: *FallbackHint, id: ExprId) BtorError!void {
+    assert(id < fc.model.ir.tags.len);
+    assert(fc.pool.consistent());
+    const v = (try eval_const_soft(fc, id)) orelse return;
+    if (fc.pool.tag(v) == .int_v) {
+        const iv = fc.pool.int_of(v);
         h.lo = @min(h.lo, iv);
         h.hi = @max(h.hi, iv);
     }
 }
 
 fn apply_eq_hint(
-    arena: Allocator,
-    env: *ModelEnv,
+    fc: FallbackCtx,
     hints: []FallbackHint,
-    lhs: NodeId,
-    rhs: NodeId,
-    cur_env: u32,
+    lhs: ExprId,
+    rhs: ExprId,
 ) BtorError!void {
-    assert(lhs != invalid);
-    assert(rhs != invalid);
-    assert(hints.len == env.var_count());
-    const vi = var_of_node(env, lhs, cur_env) orelse return;
+    const ir = &fc.model.ir;
+    assert(lhs < ir.tags.len);
+    assert(rhs < ir.tags.len);
+    const vi = var_of_node(ir, lhs) orelse return;
     const h = &hints[vi];
-    const rhs_e = env.node(rhs);
-    if (rhs_e == .op and (rhs_e.op.kind == .add or rhs_e.op.kind == .sub or
-        rhs_e.op.kind == .mul or rhs_e.op.kind == .div_floor or rhs_e.op.kind == .mod_op))
-    {
-        h.saw_arith = true;
+    if (ir.tags[rhs] == .op) {
+        const ok = ir.op_of(rhs);
+        if (ok == .add or ok == .sub or ok == .mul or ok == .div_floor or ok == .mod_op) {
+            h.saw_arith = true;
+        }
     }
-    const v = env.eval_const_bounded(rhs, cur_env, false, const_eval_budget) catch {
-        env.reset_scratch();
-        return;
-    };
-    const perm = env.pool.promote(v) catch {
-        env.reset_scratch();
-        return;
-    };
-    env.reset_scratch();
-    switch (env.pool.tag(perm)) {
+    const v = (try eval_const_soft(fc, rhs)) orelse return;
+    switch (fc.pool.tag(v)) {
         .bool_v => h.seen_bool = true,
         .int_v => {
-            const iv = env.pool.int_of(perm);
+            const iv = fc.pool.int_of(v);
             h.lo = @min(h.lo, iv);
             h.hi = @max(h.hi, iv);
         },
-        .str_v, .model_v => try append_unique_val(arena, &env.pool, &h.enums, perm),
+        .str_v, .model_v => try append_unique_val(fc.arena, fc.pool, &h.enums, v),
         else => {},
     }
 }
 
 fn apply_subset_hint(
-    arena: Allocator,
-    env: *ModelEnv,
+    fc: FallbackCtx,
     h: *FallbackHint,
     vname: StrId,
-    set_node: NodeId,
-    cur_env: u32,
+    set_expr: ExprId,
 ) BtorError!void {
     assert(vname != invalid);
-    assert(set_node != invalid);
+    assert(set_expr < fc.model.ir.tags.len);
     if (h.exact != null) return;
-    var elems: std.ArrayList(ValueId) = .empty;
-    defer elems.deinit(env.gpa);
-    env.eval_set_elements(set_node, cur_env, &elems) catch {
-        env.reset_scratch();
-        return;
-    };
-    if (elems.items.len > max_bv_bits) return;
-    const vals = try arena.dupe(ValueId, elems.items);
+    const vals = (try eval_set_elems_soft(fc, set_expr, max_bv_bits)) orelse return;
     h.exact = .{ .kind = .scalar, .name = vname, .scalar = subset_domain(vals) };
 }
 
@@ -301,102 +274,74 @@ pub fn subset_domain(vals: []const ValueId) ScalarDomain {
 }
 
 fn apply_set_hint(
-    arena: Allocator,
-    env: *ModelEnv,
+    fc: FallbackCtx,
     h: *FallbackHint,
     vname: StrId,
-    set_node: NodeId,
-    cur_env: u32,
+    set_expr: ExprId,
 ) BtorError!void {
+    const ir = &fc.model.ir;
     assert(vname != invalid);
-    assert(set_node != invalid);
+    assert(set_expr < ir.tags.len);
     if (h.exact != null) return;
-    const se = env.node(set_node);
-    if (se == .op and se.op.kind == .powerset) {
-        const args = env.node_ids(se.op.args);
-        if (args.len == 1) return apply_subset_hint(arena, env, h, vname, args[0], cur_env);
-    }
-    if (se == .op and se.op.kind == .fcn_set) {
-        const args = env.node_ids(se.op.args);
-        if (args.len == 2) {
-            if (try try_fcn_domain(arena, env, vname, args[0], args[1], cur_env)) |vm| {
+    if (ir.tags[set_expr] == .op) {
+        const ok = ir.op_of(set_expr);
+        const args = ir.ids_slice(ir.b[set_expr], ir.c[set_expr]);
+        if (ok == .powerset and args.len == 1) {
+            return apply_subset_hint(fc, h, vname, args[0]);
+        }
+        if (ok == .fcn_set and args.len == 2) {
+            if (try try_fcn_domain(fc, vname, args[0], args[1])) |vm| {
                 h.exact = vm;
                 return;
             }
         }
     }
-    if (se == .record_set) {
-        if (try try_rec_domain(arena, env, vname, se.record_set, cur_env)) |vm| {
+    if (ir.tags[set_expr] == .record_set) {
+        if (try try_rec_domain(fc, vname, set_expr)) |vm| {
             h.exact = vm;
             return;
         }
     }
-    if (try try_scalar_set_domain(arena, env, set_node, cur_env)) |sc| {
+    if (try try_scalar_set_domain(fc, set_expr)) |sc| {
         h.exact = .{ .kind = .scalar, .name = vname, .scalar = sc };
     }
 }
 
 fn try_fcn_domain(
-    arena: Allocator,
-    env: *ModelEnv,
+    fc: FallbackCtx,
     vname: StrId,
-    dom_node: NodeId,
-    rng_node: NodeId,
-    cur_env: u32,
+    dom_expr: ExprId,
+    rng_expr: ExprId,
 ) BtorError!?VarMeta {
     assert(vname != invalid);
-    assert(dom_node != invalid);
-    var keys: std.ArrayList(ValueId) = .empty;
-    defer keys.deinit(env.gpa);
-    env.eval_set_elements(dom_node, cur_env, &keys) catch {
-        env.reset_scratch();
-        return null;
-    };
-    if (keys.items.len == 0 or keys.items.len > 64) return null;
-    const sc = (try try_scalar_set_domain(arena, env, rng_node, cur_env)) orelse return null;
-    return .{
-        .kind = .function,
-        .name = vname,
-        .scalar = sc,
-        .fcn_keys = try arena.dupe(ValueId, keys.items),
-    };
+    assert(dom_expr < fc.model.ir.tags.len);
+    const keys = (try eval_set_elems_soft(fc, dom_expr, 64)) orelse return null;
+    if (keys.len == 0) return null;
+    const sc = (try try_scalar_set_domain(fc, rng_expr)) orelse return null;
+    return .{ .kind = .function, .name = vname, .scalar = sc, .fcn_keys = keys };
 }
 
-fn try_rec_domain(
-    arena: Allocator,
-    env: *ModelEnv,
-    vname: StrId,
-    fields_range: ast.RangeSlice,
-    cur_env: u32,
-) BtorError!?VarMeta {
+fn try_rec_domain(fc: FallbackCtx, vname: StrId, rec_expr: ExprId) BtorError!?VarMeta {
+    const ir = &fc.model.ir;
     assert(vname != invalid);
-    const fns = ast.AstStore.get_slice(ast.FieldNode, &env.store.field_nodes, fields_range);
+    assert(ir.tags[rec_expr] == .record_set);
+    const fns = ir.fields_slice(ir.a[rec_expr], ir.b[rec_expr]);
     if (fns.len == 0 or fns.len > 64) return null;
-    const out = try arena.alloc(RecFieldMeta, fns.len);
+    const out = try fc.arena.alloc(RecFieldMeta, fns.len);
     for (fns, 0..) |fn_node, i| {
-        const sc = (try try_scalar_set_domain(arena, env, fn_node.node, cur_env)) orelse
-            return null;
+        const sc = (try try_scalar_set_domain(fc, fn_node.expr)) orelse return null;
         out[i] = .{ .name = fn_node.name, .dom = sc, .state_idx = 0 };
     }
     return .{ .kind = .record, .name = vname, .rec_fields = out };
 }
 
-fn try_scalar_set_domain(
-    arena: Allocator,
-    env: *ModelEnv,
-    set_node: NodeId,
-    cur_env: u32,
-) BtorError!?ScalarDomain {
-    assert(set_node != invalid);
-    assert(cur_env < env.cells.items.len);
-    const v = env.eval_const_bounded(set_node, cur_env, false, const_eval_budget) catch {
-        env.reset_scratch();
-        return null;
-    };
-    if (env.pool.tag(v) == .interval) {
-        const lo = env.pool.get(v).i;
-        const hi = env.pool.interval_hi(v);
-        env.reset_scratch();
+fn try_scalar_set_domain(fc: FallbackCtx, set_expr: ExprId) BtorError!?ScalarDomain {
+    assert(set_expr < fc.model.ir.tags.len);
+    assert(fc.pool.consistent());
+    const v = (try eval_const_soft(fc, set_expr)) orelse return null;
+    if (fc.pool.tag(v) == .interval) {
+        const lo = fc.pool.get(v).i;
+        const hi = fc.pool.interval_hi(v);
         if (lo > hi) return null;
         const lo32 = std.math.cast(i32, lo) orelse return null;
         const hi32 = std.math.cast(i32, hi) orelse return null;
@@ -409,22 +354,15 @@ fn try_scalar_set_domain(
             .max_code = span,
         };
     }
-    env.reset_scratch();
-    var elems: std.ArrayList(ValueId) = .empty;
-    defer elems.deinit(env.gpa);
-    env.eval_set_elements(set_node, cur_env, &elems) catch {
-        env.reset_scratch();
-        return null;
-    };
-    if (elems.items.len == 0 or elems.items.len > 512) return null;
-    return classify_set_elements(arena, &env.pool, elems.items);
+    const items = (try eval_set_elems_soft(fc, set_expr, 512)) orelse return null;
+    if (items.len == 0) return null;
+    return classify_set_elements(fc.pool, items);
 }
 
 fn classify_set_elements(
-    arena: Allocator,
     pool: *const value.ValuePool,
     items: []const ValueId,
-) BtorError!?ScalarDomain {
+) ?ScalarDomain {
     assert(items.len > 0);
     assert(pool.consistent());
     var all_bool = true;
@@ -455,24 +393,19 @@ fn classify_set_elements(
             .max_code = span,
         };
     }
-    const vals = try arena.dupe(ValueId, items);
-    const mc: u64 = vals.len - 1;
-    return .{ .kind = .enumeration, .vals = vals, .width = bit_width_u64(mc), .max_code = mc };
+    const mc: u64 = items.len - 1;
+    return .{ .kind = .enumeration, .vals = items, .width = bit_width_u64(mc), .max_code = mc };
 }
 
-fn finalize_fallback_hints(
-    arena: Allocator,
-    env: *ModelEnv,
-    hints: []const FallbackHint,
-) BtorError!ModelSchema {
+fn finalize_fallback_hints(fc: FallbackCtx, hints: []const FallbackHint) BtorError!ModelSchema {
     const n = hints.len;
-    assert(n == env.var_count());
+    assert(n == fc.model.var_count);
     assert(n > 0);
-    const vars = try arena.alloc(VarMeta, n);
+    const vars = try fc.arena.alloc(VarMeta, n);
     var exact_all = true;
     var max_mag: u64 = 16;
     for (hints, 0..) |h, i| {
-        const vname = env.vars.items[i];
+        const vname = fc.model.var_names[i];
         if (h.exact) |vm| {
             vars[i] = vm;
             note_var_mag(vm, &max_mag);
@@ -523,7 +456,7 @@ fn finalize_fallback_hints(
             return error.Unsupported;
         }
     }
-    scan_ast_int_literals(env, &max_mag);
+    scan_int_literals(fc.model, &max_mag);
     return .{ .vars = vars, .int_width = pick_int_width(max_mag), .exact_domains = exact_all };
 }
 
@@ -548,12 +481,13 @@ fn note_var_mag(vm: VarMeta, max_mag: *u64) void {
     }
 }
 
-pub fn scan_ast_int_literals(env: *const ModelEnv, max_mag: *u64) void {
-    assert(env.frozen);
+pub fn scan_int_literals(model: *const CoreModel, max_mag: *u64) void {
+    const ir = &model.ir;
+    assert(ir.tags.len == ir.a.len);
     assert(max_mag.* >= 1);
-    for (env.store.nodes.items) |n| {
-        if (n == .int_lit) {
-            const mag = @abs(n.int_lit);
+    for (ir.tags, 0..) |tag, i| {
+        if (tag == .int_lit) {
+            const mag = @abs(ir.int_lit_val(@intCast(i)));
             if (mag < (@as(u64, 1) << 62)) max_mag.* = @max(max_mag.*, mag);
         }
     }
