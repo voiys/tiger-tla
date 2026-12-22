@@ -578,6 +578,11 @@ fn analyze_op_rest(
         .dot_dot => try analyze_dot_dot(gpa, ir, args, fl, dom),
         .set_enum => try analyze_set_enum(gpa, ir, args, dom),
         .tuple => try analyze_tuple(gpa, ir, args, dom),
+        .box_act, .angle_act => {
+            dom.* = DomStore.bool_id;
+            fl.level = 2;
+            fl.may_error = true;
+        },
         .always, .eventually, .leads_to, .wf, .sf, .guarantee => {
             fl.level = 3;
             fl.may_error = true;

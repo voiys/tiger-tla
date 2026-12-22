@@ -1,13 +1,13 @@
-//! The iterative symbolic `Lowerer` core: state, nested types and method table.
+//! The iterative symbolic `Lowerer` core over immutable CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const eval = @import("eval.zig");
+const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
 const schema_mod = @import("symbolic_schema.zig");
 const smt = @import("smt.zig");
+const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
 const Frame = @import("symbolic_types.zig").Frame;
@@ -22,11 +22,12 @@ const SymVal = @import("symbolic_types.zig").SymVal;
 const SymValId = @import("symbolic_types.zig").SymValId;
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
-const NodeId = ast.NodeId;
-const DefId = ast.DefId;
+const ExprId = core_ir.ExprId;
+const CoreModel = core_ir.CoreModel;
 const ValueId = value.ValueId;
-const ModelEnv = eval.ModelEnv;
+const ValuePool = value.ValuePool;
 const invalid = schema_mod.invalid;
+const none_val = schema_mod.none_val;
 const max_lower_frames = schema_mod.max_lower_frames;
 const max_call_depth = schema_mod.max_call_depth;
 const SymError = schema_mod.SymError;
@@ -34,6 +35,7 @@ const Walk = schema_mod.Walk;
 const EnumTable = schema_mod.EnumTable;
 const SchemaNode = schema_mod.SchemaNode;
 const SchemaPool = schema_mod.SchemaPool;
+const CoreGroups = schema_mod.CoreGroups;
 
 const lower_encode = @import("symbolic_lower_encode.zig");
 const lower_fcn = @import("symbolic_lower_fcn.zig");
@@ -48,7 +50,11 @@ const lower_decode = @import("symbolic_lower_decode.zig");
 
 pub const Lowerer = struct {
     gpa: Allocator,
-    env: *ModelEnv,
+    model: *const CoreModel,
+    groups: *const CoreGroups,
+    pool: *ValuePool,
+    std_ctx: *stdlib.Ctx,
+    const_cache: []ValueId,
     enums: *EnumTable,
     schemas: *const SchemaPool,
     solver: smt.Solver,
@@ -59,14 +65,12 @@ pub const Lowerer = struct {
     fcn_entries: std.ArrayList(SymFcnEntry) = .empty,
     set_elems: std.ArrayList(SymSetElem) = .empty,
     sym_consts: std.AutoHashMapUnmanaged(StrId, SymValId) = .empty,
-    except_keys: std.ArrayList(SymValId) = .empty,
     binds: std.ArrayList(SymBind) = .empty,
     frames: std.ArrayList(Frame) = .empty,
     vstack: std.ArrayList(SymValId) = .empty,
-    active_defs: std.ArrayList(DefId) = .empty,
+    active_defs: std.ArrayList(u32) = .empty,
     lit_scratch: std.ArrayList(smt.Lit) = .empty,
 
-    // Context during `lower_expr`
     cur_state: []const SymValId = &.{},
     nxt_state: ?[]const SymValId = null,
     cur_step: u32 = 0,
@@ -74,12 +78,10 @@ pub const Lowerer = struct {
     used_skolem: bool = false,
     skolems: std.ArrayList(SkolemEntry) = .empty,
 
-    // Finite quantifier expansion storage
     quant_vals: std.ArrayList(ValueId) = .empty,
     quant_bits: std.ArrayList(smt.Lit) = .empty,
     div_mod_cache: std.ArrayList(DivModEntry) = .empty,
 
-    // Definedness literal aligned 1:1 with `vals`
     val_defs: std.ArrayList(smt.Lit) = .empty,
     last_def: smt.Lit = smt.lit_true,
 
@@ -92,19 +94,31 @@ pub const Lowerer = struct {
 
     pub fn init(
         gpa: Allocator,
-        env: *ModelEnv,
+        model: *const CoreModel,
+        groups: *const CoreGroups,
+        pool: *ValuePool,
+        std_ctx: *stdlib.Ctx,
         enums: *EnumTable,
         schemas: *const SchemaPool,
     ) SymError!Lowerer {
-        assert(env.frozen);
+        assert(pool.consistent());
         assert(enums.frozen);
         assert(schemas.nodes.items.len > 0);
+        const const_cache = try gpa.alloc(ValueId, model.ir.consts.len);
+        errdefer gpa.free(const_cache);
+        @memset(const_cache, none_val);
+        var solver = try smt.Solver.init(gpa);
+        errdefer solver.deinit();
         return .{
             .gpa = gpa,
-            .env = env,
+            .model = model,
+            .groups = groups,
+            .pool = pool,
+            .std_ctx = std_ctx,
+            .const_cache = const_cache,
             .enums = enums,
             .schemas = schemas,
-            .solver = try smt.Solver.init(gpa),
+            .solver = solver,
         };
     }
 
@@ -112,10 +126,20 @@ pub const Lowerer = struct {
         assert(self.frames.items.len <= max_lower_frames);
         assert(self.active_defs.items.len <= max_call_depth);
         self.solver.deinit();
+        self.gpa.free(self.const_cache);
+        self.const_cache = &.{};
         mem_util.deinit_fields(self, self.gpa);
     }
 
-    // ---------------------------------------------------------------- SymVal constructors
+    pub fn resolve_const(self: *Lowerer, ci: u32) SymError!ValueId {
+        return schema_mod.resolve_const_cached(
+            self.gpa,
+            &self.model.ir,
+            self.pool,
+            self.const_cache,
+            ci,
+        );
+    }
 
     pub fn add_val(self: *Lowerer, v: SymVal) SymError!SymValId {
         assert(self.vals.items.len < invalid);
@@ -247,35 +271,22 @@ pub const Lowerer = struct {
     }
 
     pub const AllocItem = struct { sid: u32, stage: u8 = 0, base: u32 = 0 };
-
     pub const AllocWalk = Walk(AllocItem, 128, SymValId);
-
     pub const CompositeMeta = union(enum) {
         schema: SchemaNode,
         const_val: ValueId,
         sym: SymVal,
     };
 
-    // ---------------------------------------------------------------- ValueId <-> SymVal
-
     pub const ConstItem = struct { val: ValueId, stage: u8 = 0, base: u32 = 0 };
-
     pub const ConstWalk = Walk(ConstItem, 128, SymValId);
-
     pub const IteItem = struct { t: SymValId, e: SymValId, stage: u8 = 0, base: u32 = 0 };
-
     pub const IteWalk = Walk(IteItem, 128, SymValId);
-
     pub const FreshItem = struct { tmpl: SymValId, stage: u8 = 0, base: u32 = 0 };
-
     pub const FreshWalk = Walk(FreshItem, 128, SymValId);
-
     pub const MatFrame = struct { id: SymValId, stage: u8, kind: SetBinKind = .cup };
-
     pub const CandCkpt = struct { sp: usize, out_len: usize, alt: SymValId };
-
     pub const RelKind = enum(u8) { eq, subseteq, in_set, imp_in };
-
     pub const RelComb = enum(u8) { none, and_all, or_all, diff_pair, imp_pair };
 
     pub const RelTask = struct {
@@ -292,7 +303,6 @@ pub const Lowerer = struct {
 
     pub const RelStepRes = enum(u8) { pushed, resolved };
 
-    /// Explicit walk state of `eval_rel`: task stack and the literal results.
     pub const RelWalk = struct {
         gpa: Allocator,
         stack: [256]RelTask = undefined,
@@ -318,7 +328,6 @@ pub const Lowerer = struct {
             w.push(.{ .kind = kind, .a = a, .b = b });
         }
 
-        /// Settles the open task as `lit` without pushing children.
         pub fn resolve(w: *RelWalk, lit: smt.Lit) SymError!RelStepRes {
             assert(w.sp > 0);
             assert(w.sp <= w.stack.len);
@@ -327,7 +336,6 @@ pub const Lowerer = struct {
             return .resolved;
         }
 
-        /// Moves `top` to its combine stage over the children pushed after the results so far.
         pub fn open(w: *const RelWalk, top: *RelTask, comb: RelComb) void {
             assert(top.stage == 0);
             assert(w.sp > 0);
@@ -338,26 +346,15 @@ pub const Lowerer = struct {
         }
     };
 
-    // -------------------------------------------------------------- Quantifiers (finite & Skolem)
-
-    pub const QuantSlot = struct {
-        bound: ast.Bound,
-        name_idx: u32,
-        total_slots: u32,
-    };
-
     pub const EnabledItem = struct {
-        node: NodeId,
-        env: u32,
+        node: ExprId,
         bind: u32,
         guard: smt.Lit,
         depth: u16,
     };
 
-    pub const Expanded = struct { node: NodeId, env: u32, bind: u32 };
-
-    pub const PrimeScanItem = struct { node: NodeId, env: u32, bind: u32, depth: u16 };
-
+    pub const Expanded = struct { node: ExprId, bind: u32 };
+    pub const PrimeScanItem = struct { node: ExprId, bind: u32, depth: u16 };
     pub const DecodeItem = struct { id: SymValId, stage: u8, base: u32 };
 
     pub const run_sym_walk = lower_encode.run_sym_walk;
@@ -456,22 +453,15 @@ pub const Lowerer = struct {
     pub const defer_eval = lower_frame.defer_eval;
     pub const push_eval = lower_frame.push_eval;
     pub const eval_node_compound = lower_frame.eval_node_compound;
-    pub const eval_node_set_comp = lower_frame.eval_node_set_comp;
     pub const eval_const_fallback = lower_frame.eval_const_fallback;
-    pub const eval_let = lower_frame.eval_let;
-    pub const push_let_binds = lower_frame.push_let_binds;
-    pub const eval_call = lower_frame.eval_call;
-    pub const eval_local_bind = lower_frame.eval_local_bind;
-    pub const eval_env_cell = lower_frame.eval_env_cell;
-    pub const eval_sym = lower_frame.eval_sym;
+    pub const eval_local_ref = lower_frame.eval_local_ref;
+    pub const eval_op_call = lower_frame.eval_op_call;
 
     pub const inline_def = lower_ops.inline_def;
     pub const eval_builtin = lower_ops.eval_builtin;
     pub const step_builtin = lower_ops.step_builtin;
     pub const encode_cardinality = lower_ops.encode_cardinality;
     pub const encode_enum_set_card = lower_ops.encode_enum_set_card;
-    pub const push_const_op_table = lower_ops.push_const_op_table;
-    pub const step_const_op_table = lower_ops.step_const_op_table;
     pub const init_sym_consts = lower_ops.init_sym_consts;
     pub const push_unary_op = lower_ops.push_unary_op;
     pub const push_bin_op = lower_ops.push_bin_op;
@@ -491,7 +481,6 @@ pub const Lowerer = struct {
     pub const step_box_angle = lower_ops.step_box_angle;
 
     pub const step_if = lower_struct.step_if;
-    pub const step_case = lower_struct.step_case;
     pub const step_list_build = lower_struct.step_list_build;
     pub const step_record_build = lower_struct.step_record_build;
     pub const step_set_bin = lower_struct.step_set_bin;
@@ -510,27 +499,20 @@ pub const Lowerer = struct {
     pub const step_fcn_combine = lower_struct.step_fcn_combine;
     pub const append_fcn_entries = lower_struct.append_fcn_entries;
 
-    pub const eval_fcn_def = lower_fcn.eval_fcn_def;
     pub const step_fcn_def = lower_fcn.step_fcn_def;
     pub const mk_fcn_canon = lower_fcn.mk_fcn_canon;
     pub const step_field_access = lower_fcn.step_field_access;
+    pub const step_tuple_proj = lower_fcn.step_tuple_proj;
     pub const step_fcn_apply = lower_fcn.step_fcn_apply;
     pub const encode_fcn_apply = lower_fcn.encode_fcn_apply;
     pub const step_except = lower_fcn.step_except;
-    pub const step_except_keys = lower_fcn.step_except_keys;
-    pub const read_except_path_leaf = lower_fcn.read_except_path_leaf;
-    pub const step_except_apply = lower_fcn.step_except_apply;
     pub const lookup_record_field = lower_fcn.lookup_record_field;
     pub const update_record_field = lower_fcn.update_record_field;
     pub const update_fcn_key = lower_fcn.update_fcn_key;
     pub const mk_const_set_sym = lower_fcn.mk_const_set_sym;
     pub const step_domain = lower_fcn.step_domain;
 
-    pub const quant_slot_info = lower_quant.quant_slot_info;
     pub const eval_quant = lower_quant.eval_quant;
-    pub const push_quant_slot = lower_quant.push_quant_slot;
-    pub const bind_quant_slot = lower_quant.bind_quant_slot;
-    pub const push_quant_body = lower_quant.push_quant_body;
     pub const enter_quant_domain = lower_quant.enter_quant_domain;
     pub const begin_quant_finite_iter = lower_quant.begin_quant_finite_iter;
     pub const step_quant_finite = lower_quant.step_quant_finite;
@@ -541,7 +523,6 @@ pub const Lowerer = struct {
     pub const encode_next_enabled = lower_quant.encode_next_enabled;
     pub const encode_action_enabled = lower_quant.encode_action_enabled;
     pub const step_enabled_item = lower_quant.step_enabled_item;
-    pub const push_enabled_let = lower_quant.push_enabled_let;
     pub const step_enabled_op = lower_quant.step_enabled_op;
     pub const push_param_thunks = lower_quant.push_param_thunks;
     pub const expand_enabled_def = lower_quant.expand_enabled_def;

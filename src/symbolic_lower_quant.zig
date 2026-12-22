@@ -1,132 +1,42 @@
-//! Lowerer: quantifier expansion/Skolemization and ENABLED opening.
+//! Lowerer: quantifier expansion/Skolemization and ENABLED opening over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const intern = @import("intern.zig");
+const core_ir = @import("core_ir.zig");
 const schema_mod = @import("symbolic_schema.zig");
 const smt = @import("smt.zig");
 
+const push_param_thunk_binds = @import("symbolic_types.zig").push_param_thunk_binds;
+const SymBind = @import("symbolic_types.zig").SymBind;
 const Frame = @import("symbolic_types.zig").Frame;
+const push_let_thunk = @import("symbolic_lower_frame.zig").push_let_thunk;
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
 const SymValId = @import("symbolic_types.zig").SymValId;
-const StrId = intern.StrId;
-const NodeId = ast.NodeId;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 const invalid = schema_mod.invalid;
 const max_quant_expand = schema_mod.max_quant_expand;
 const max_call_depth = schema_mod.max_call_depth;
 const SymError = schema_mod.SymError;
 const EnabledItem = Lowerer.EnabledItem;
 const Expanded = Lowerer.Expanded;
-const QuantSlot = Lowerer.QuantSlot;
 
-pub fn quant_slot_info(self: *const Lowerer, bounds_r: ast.RangeSlice, slot: u32) ?QuantSlot {
-    assert(slot < 32);
-    assert(self.env.frozen);
-    const bs = ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, bounds_r);
-    var total: u32 = 0;
-    var found_b: ?ast.Bound = null;
-    var found_ni: u32 = 0;
-    for (bs) |b| {
-        if (b.set_node == invalid or b.names.len == 0) return null;
-        const slots: u32 = if (b.is_tuple) 1 else b.names.len;
-        if (slot >= total and slot < total + slots) {
-            found_b = b;
-            found_ni = slot - total;
-        }
-        total += slots;
-    }
-    if (total == 0 or total > 16) return null;
-    const fb = found_b orelse return null;
-    return .{ .bound = fb, .name_idx = found_ni, .total_slots = total };
-}
-
-pub fn eval_quant(self: *Lowerer, q: anytype, f: Frame) SymError!void {
-    assert(f.env < self.env.cells.items.len);
-    assert(f.node != invalid);
-    try self.push_quant_slot(q.is_forall, q.bounds, f, 0);
-}
-
-pub fn push_quant_slot(
-    self: *Lowerer,
-    is_forall: bool,
-    bounds_r: ast.RangeSlice,
-    f: Frame,
-    slot: u32,
-) SymError!void {
-    assert(f.node != invalid);
-    assert(f.env < self.env.cells.items.len);
+pub fn eval_quant(self: *Lowerer, f: Frame) SymError!void {
+    const ir = &self.model.ir;
+    assert(f.node < ir.tags.len);
     assert(self.quant_vals.items.len == self.quant_bits.items.len);
-    const info = self.quant_slot_info(bounds_r, slot) orelse return error.Unsupported;
-    const can_skolem = !info.bound.is_tuple and
-        ((!is_forall and f.pol == .pos) or (is_forall and f.pol == .neg));
+    const is_forall = ir.tags[f.node] == .quant_all;
+    const can_skolem = (!is_forall and f.pol == .pos) or (is_forall and f.pol == .neg);
     try self.push_frame(.{
         .kind = if (can_skolem) .quant_skolem_step else .quant_finite_step,
         .node = f.node,
-        .env = f.env,
         .bind = f.bind,
         .pol = f.pol,
-        .primed = f.primed,
         .step = 0,
         .c = @intCast(self.vstack.items.len),
-        .d = slot,
-        .def_lit = f.def_lit,
+        .def_lit = smt.lit_true,
     });
-    try self.push_eval(info.bound.set_node, f.env, f.bind, .both, f.primed);
-}
-
-pub fn bind_quant_slot(
-    self: *Lowerer,
-    info: QuantSlot,
-    val_id: SymValId,
-    prev_bind: u32,
-) SymError!u32 {
-    assert(val_id < self.vals.items.len);
-    assert(info.total_slots >= 1);
-    const names = self.env.str_ids(info.bound.names);
-    if (!info.bound.is_tuple) {
-        return self.push_bind(.{
-            .kind = .val,
-            .name = names[info.name_idx],
-            .next = prev_bind,
-            .a = val_id,
-        });
-    }
-    if (self.vals.items[val_id] != .tuple_v) return error.Unsupported;
-    const tv = self.vals.items[val_id].tuple_v;
-    if (tv.len != names.len) return error.Unsupported;
-    var bhead = prev_bind;
-    for (names, 0..) |nm, i| {
-        bhead = try self.push_bind(.{
-            .kind = .val,
-            .name = nm,
-            .next = bhead,
-            .a = self.val_ids.items[tv.start + i],
-        });
-    }
-    return bhead;
-}
-
-/// Schedules the next bound slot of quantifier `q` (or its body after the last slot) under
-/// `bhead`, as a child of the already-advanced quantifier frame `f`.
-pub fn push_quant_body(
-    self: *Lowerer,
-    q: anytype,
-    f: Frame,
-    info: QuantSlot,
-    bhead: u32,
-) SymError!void {
-    assert(f.kind == .quant_finite_step or f.kind == .quant_skolem_step);
-    assert(f.d < info.total_slots);
-    assert(q.body != invalid);
-    var next_f = f;
-    next_f.bind = bhead;
-    next_f.def_lit = smt.lit_true;
-    if (f.d + 1 < info.total_slots) {
-        try self.push_quant_slot(q.is_forall, q.bounds, next_f, f.d + 1);
-    } else {
-        try self.push_eval(q.body, next_f.env, bhead, next_f.pol, next_f.primed);
-    }
+    try self.push_eval(ir.b[f.node], f.bind, .both);
 }
 
 pub fn enter_quant_domain(
@@ -155,13 +65,21 @@ pub fn begin_quant_finite_iter(self: *Lowerer, f: *Frame, qstart: u32, qlen: u32
     f.c = @intCast(self.vstack.items.len);
 }
 
+fn quant_header(ir: *const core_ir.CoreIr, node: ExprId) struct {
+    is_forall: bool,
+    vsym: SymId,
+    body: ExprId,
+} {
+    assert(node < ir.tags.len);
+    const tag = ir.tags[node];
+    assert(tag == .quant_all or tag == .quant_ex);
+    return .{ .is_forall = tag == .quant_all, .vsym = ir.a[node], .body = ir.c[node] };
+}
+
 pub fn step_quant_finite(self: *Lowerer) SymError!void {
     const f = self.top_frame();
     assert(f.kind == .quant_finite_step);
-    assert(f.env < self.env.cells.items.len);
-    assert(self.env.node(f.node) == .quant);
-    const q = self.env.node(f.node).quant;
-    const info = self.quant_slot_info(q.bounds, f.d) orelse return error.Unsupported;
+    const qh = quant_header(&self.model.ir, f.node);
     if (f.step == 0) {
         const dom = try self.enter_quant_domain(f);
         if (!dom.ok) return error.Unsupported;
@@ -174,16 +92,21 @@ pub fn step_quant_finite(self: *Lowerer) SymError!void {
         const bit = self.quant_bits.items[f.a + idx];
         f.step += 1;
         if (bit == smt.lit_false) {
-            const triv = if (q.is_forall) smt.lit_true else smt.lit_false;
+            const triv = if (qh.is_forall) smt.lit_true else smt.lit_false;
             try self.vstack.append(self.gpa, try self.mk_bool_val(triv));
             return;
         }
         const ksym = try self.sym_from_const_value(self.quant_vals.items[f.a + idx]);
-        const bhead = try self.bind_quant_slot(info, ksym, f.bind);
-        try self.push_quant_body(q, f.*, info, bhead);
+        const bhead = try self.push_bind(.{
+            .kind = .val,
+            .sym = qh.vsym,
+            .next = f.bind,
+            .a = ksym,
+        });
+        try self.push_eval(qh.body, bhead, f.pol);
         return;
     }
-    try self.finish_quant_finite(q.is_forall);
+    try self.finish_quant_finite(qh.is_forall);
 }
 
 pub fn finish_quant_finite(self: *Lowerer, is_forall: bool) SymError!void {
@@ -221,11 +144,7 @@ pub fn finish_quant_finite(self: *Lowerer, is_forall: bool) SymError!void {
 pub fn step_quant_skolem(self: *Lowerer) SymError!void {
     const f = self.top_frame();
     assert(f.kind == .quant_skolem_step);
-    assert(f.env < self.env.cells.items.len);
-    assert(self.env.node(f.node) == .quant);
-    const q = self.env.node(f.node).quant;
-    const info = self.quant_slot_info(q.bounds, f.d) orelse return error.Unsupported;
-    const vname = self.env.str_ids(info.bound.names)[info.name_idx];
+    const qh = quant_header(&self.model.ir, f.node);
     if (f.step == 0) {
         const dom = try self.enter_quant_domain(f);
         const set_id = dom.set_id;
@@ -240,20 +159,25 @@ pub fn step_quant_skolem(self: *Lowerer) SymError!void {
         }
         const sk = try self.alloc_skolem_for_set(set_id);
         const dom_lit = try self.encode_in_set(sk, set_id);
-        const bhead = try self.bind_quant_slot(info, sk, f.bind);
+        const bhead = try self.push_bind(.{
+            .kind = .val,
+            .sym = qh.vsym,
+            .next = f.bind,
+            .a = sk,
+        });
         f.a = sk;
         f.lit = dom_lit;
         f.step = 1;
-        try self.push_quant_body(q, f.*, info, bhead);
+        try self.push_eval(qh.body, bhead, f.pol);
         return;
     }
-    try self.finish_quant_skolem(q.is_forall, vname);
+    try self.finish_quant_skolem(qh.is_forall, qh.vsym);
 }
 
-pub fn finish_quant_skolem(self: *Lowerer, is_forall: bool, vname: StrId) SymError!void {
+pub fn finish_quant_skolem(self: *Lowerer, is_forall: bool, vsym: SymId) SymError!void {
     const f = self.frames.pop().?;
     assert(f.a < self.vals.items.len);
-    assert(vname != invalid);
+    assert(vsym < self.model.ir.syms.len);
     assert(self.quant_vals.items.len == self.quant_bits.items.len);
     const body_v = self.vstack.pop().?;
     if (self.vals.items[body_v] != .bool_v) return error.Unsupported;
@@ -273,7 +197,7 @@ pub fn finish_quant_skolem(self: *Lowerer, is_forall: bool, vname: StrId) SymErr
         try self.skolems.append(self.gpa, .{
             .step = self.cur_step,
             .quant_node = f.node,
-            .var_name = vname,
+            .var_sym = vsym,
             .sym_val = f.a,
             .guard_lit = guard,
         });
@@ -290,13 +214,13 @@ pub fn alloc_skolem_for_set(self: *Lowerer, set_id: SymValId) SymError!SymValId 
     assert(set_id < self.vals.items.len);
     return switch (self.vals.items[set_id]) {
         .set_interval => self.mk_int_var(try self.solver.new_int()),
-        .set_const => |sv| switch (self.env.pool.get(sv).tag) {
+        .set_const => |sv| switch (self.pool.get(sv).tag) {
             .inf_nat, .inf_int, .interval => self.mk_int_var(try self.solver.new_int()),
             .set_enum => blk: {
-                const e = self.env.pool.get(sv);
+                const e = self.pool.get(sv);
                 if (e.n == 0) return error.Unsupported;
-                const first = self.env.pool.kid(sv, 0);
-                break :blk switch (self.env.pool.tag(first)) {
+                const first = self.pool.kid(sv, 0);
+                break :blk switch (self.pool.tag(first)) {
                     .int_v => self.mk_int_var(try self.solver.new_int()),
                     .bool_v => self.mk_bool_val(try self.solver.new_bool()),
                     .str_v, .model_v => self.mk_enum_sym(),
@@ -309,41 +233,29 @@ pub fn alloc_skolem_for_set(self: *Lowerer, set_id: SymValId) SymError!SymValId 
     };
 }
 
-// ---------------------------------------------------------------- Exact Deadlock Enabledness
-
-/// Encodes exact `Enabled(cur) <=> \E s' : Next(cur, s')` or returns `error.Unsupported`.
 pub fn encode_next_enabled(self: *Lowerer, cur: []const SymValId) SymError!smt.Lit {
-    assert(cur.len == self.env.var_count());
-    if (self.env.actions.items.len == 0) return smt.lit_false;
+    assert(cur.len == self.model.var_count);
+    if (self.groups.actions.len == 0) return smt.lit_false;
     var disj: std.ArrayList(smt.Lit) = .empty;
     defer disj.deinit(self.gpa);
-    for (self.env.actions.items) |act| {
-        const lit = try self.encode_action_enabled(act.node, act.env, invalid, cur, 0);
+    for (self.groups.actions) |act| {
+        const lit = try self.encode_action_enabled(act.root, invalid, cur);
         try disj.append(self.gpa, lit);
     }
     return self.solver.mk_or(disj.items);
 }
 
-/// Iterative exact enabledness extractor for one action formula (zero recursion).
 pub fn encode_action_enabled(
     self: *Lowerer,
-    root: NodeId,
-    env0: u32,
+    root: ExprId,
     bind0: u32,
     cur: []const SymValId,
-    _: u32,
 ) SymError!smt.Lit {
-    assert(root != invalid);
-    assert(cur.len == self.env.var_count());
+    assert(root < self.model.ir.tags.len);
+    assert(cur.len == self.model.var_count);
     var work: std.ArrayList(EnabledItem) = .empty;
     defer work.deinit(self.gpa);
-    try work.append(self.gpa, .{
-        .node = root,
-        .env = env0,
-        .bind = bind0,
-        .guard = smt.lit_true,
-        .depth = 0,
-    });
+    try work.append(self.gpa, .{ .node = root, .bind = bind0, .guard = smt.lit_true, .depth = 0 });
     var arms: std.ArrayList(smt.Lit) = .empty;
     defer arms.deinit(self.gpa);
     var steps: u32 = 0;
@@ -362,93 +274,93 @@ pub fn step_enabled_item(
     work: *std.ArrayList(EnabledItem),
     arms: *std.ArrayList(smt.Lit),
 ) SymError!void {
-    assert(it.node != invalid);
-    assert(cur.len == self.env.var_count());
-    switch (self.env.node(it.node)) {
-        .label => |lb| try work.append(self.gpa, .{
-            .node = lb.body,
-            .env = it.env,
-            .bind = it.bind,
-            .guard = it.guard,
-            .depth = it.depth,
-        }),
-        .let_in => |li| try self.push_enabled_let(li, it, work),
-        .ident, .apply => {
-            if (try self.expand_enabled_def(it.node, it.env, it.bind)) |exp| {
+    const ir = &self.model.ir;
+    assert(it.node < ir.tags.len);
+    assert(cur.len == self.model.var_count);
+    switch (ir.tags[it.node]) {
+        .let_bind => {
+            const next = try push_let_thunk(self, it.node, it.bind);
+            try work.append(self.gpa, .{
+                .node = next.body,
+                .bind = next.bind,
+                .guard = it.guard,
+                .depth = it.depth + 1,
+            });
+        },
+        .op_call => {
+            if (try self.expand_enabled_def(it.node, it.bind)) |exp| {
                 try work.append(self.gpa, .{
                     .node = exp.node,
-                    .env = exp.env,
                     .bind = exp.bind,
                     .guard = it.guard,
                     .depth = it.depth + 1,
                 });
             } else {
-                const g = try self.encode_conj_enabled(it.node, it.env, it.bind, cur);
+                const g = try self.encode_conj_enabled(it.node, it.bind, cur);
                 try arms.append(self.gpa, try self.solver.mk_and(&.{ it.guard, g }));
             }
         },
-        .if_expr => |ie| {
-            if (self.node_has_prime(ie.cond, it.env, it.bind)) return error.Unsupported;
-            const cl = try self.lower_pred_with_bind(ie.cond, it.env, it.bind, cur, .both);
-            if (self.last_def != smt.lit_true) return error.Unsupported;
-            try work.append(self.gpa, .{
-                .node = ie.then_br,
-                .env = it.env,
-                .bind = it.bind,
-                .guard = try self.solver.mk_and(&.{ it.guard, cl }),
-                .depth = it.depth + 1,
-            });
-            try work.append(self.gpa, .{
-                .node = ie.else_br,
-                .env = it.env,
-                .bind = it.bind,
-                .guard = try self.solver.mk_and(&.{ it.guard, smt.neg(cl) }),
-                .depth = it.depth + 1,
-            });
-        },
-        .op => |o| try self.step_enabled_op(o.kind, o.args, it, cur, work, arms),
-        .quant => |q| try self.step_enabled_exists(q, it, cur, work, arms),
+        .if_expr => try step_enabled_if(self, it, cur, work),
+        .op => try self.step_enabled_op(
+            ir.op_of(it.node),
+            ir.ids_slice(ir.b[it.node], ir.c[it.node]),
+            it,
+            cur,
+            work,
+            arms,
+        ),
+        .quant_ex => try self.step_enabled_exists(it, cur, work, arms),
+        .quant_all => return error.Unsupported,
+        .trap => return error.Unsupported,
         else => {
-            const g = try self.encode_conj_enabled(it.node, it.env, it.bind, cur);
+            const g = try self.encode_conj_enabled(it.node, it.bind, cur);
             try arms.append(self.gpa, try self.solver.mk_and(&.{ it.guard, g }));
         },
     }
 }
 
-pub fn push_enabled_let(
+fn step_enabled_if(
     self: *Lowerer,
-    li: anytype,
     it: EnabledItem,
+    cur: []const SymValId,
     work: *std.ArrayList(EnabledItem),
 ) SymError!void {
-    assert(it.node != invalid);
-    assert(it.env < self.env.cells.items.len);
-    const bh = try self.push_let_binds(li, it.bind, it.env);
+    const ir = &self.model.ir;
+    const cond = ir.a[it.node];
+    const tb = ir.b[it.node];
+    const eb = ir.c[it.node];
+    if (self.node_has_prime(cond, it.bind)) return error.Unsupported;
+    if (ir.tags[tb] == .trap or ir.tags[eb] == .trap) return error.Unsupported;
+    const cl = try self.lower_pred_with_bind(cond, it.bind, cur, .both);
+    if (self.last_def != smt.lit_true) return error.Unsupported;
     try work.append(self.gpa, .{
-        .node = li.body,
-        .env = it.env,
-        .bind = bh,
-        .guard = it.guard,
+        .node = tb,
+        .bind = it.bind,
+        .guard = try self.solver.mk_and(&.{ it.guard, cl }),
+        .depth = it.depth + 1,
+    });
+    try work.append(self.gpa, .{
+        .node = eb,
+        .bind = it.bind,
+        .guard = try self.solver.mk_and(&.{ it.guard, smt.neg(cl) }),
         .depth = it.depth + 1,
     });
 }
 
 pub fn step_enabled_op(
     self: *Lowerer,
-    kind: ast.OpKind,
-    args_r: ast.RangeSlice,
+    kind: core_ir.CoreOp,
+    args: []const ExprId,
     it: EnabledItem,
     cur: []const SymValId,
     work: *std.ArrayList(EnabledItem),
     arms: *std.ArrayList(smt.Lit),
 ) SymError!void {
-    assert(it.node != invalid);
-    assert(cur.len == self.env.var_count());
-    const args = self.env.node_ids(args_r);
-    if (kind == .or_op or kind == .disj_list) {
+    assert(it.node < self.model.ir.tags.len);
+    assert(cur.len == self.model.var_count);
+    if (kind == .or_) {
         for (args) |a| try work.append(self.gpa, .{
             .node = a,
-            .env = it.env,
             .bind = it.bind,
             .guard = it.guard,
             .depth = it.depth + 1,
@@ -459,11 +371,11 @@ pub fn step_enabled_op(
         try arms.append(self.gpa, it.guard);
         return;
     }
-    if (kind == .and_op or kind == .conj_list) {
+    if (kind == .and_) {
         var prime_cnt: u32 = 0;
-        var prime_node: NodeId = invalid;
+        var prime_node: ExprId = invalid;
         for (args) |a| {
-            if (self.node_has_prime(a, it.env, it.bind)) {
+            if (self.node_has_prime(a, it.bind)) {
                 prime_cnt += 1;
                 prime_node = a;
             }
@@ -472,7 +384,7 @@ pub fn step_enabled_op(
             var guard = it.guard;
             for (args) |a| {
                 if (a == prime_node) continue;
-                const gl = try self.lower_pred_with_bind(a, it.env, it.bind, cur, .both);
+                const gl = try self.lower_pred_with_bind(a, it.bind, cur, .both);
                 if (self.last_def != smt.lit_true) return error.Unsupported;
                 guard = try self.solver.mk_and(&.{ guard, gl });
             }
@@ -481,7 +393,6 @@ pub fn step_enabled_op(
             } else {
                 try work.append(self.gpa, .{
                     .node = prime_node,
-                    .env = it.env,
                     .bind = it.bind,
                     .guard = guard,
                     .depth = it.depth + 1,
@@ -490,66 +401,42 @@ pub fn step_enabled_op(
             return;
         }
     }
-    const g = try self.encode_conj_enabled(it.node, it.env, it.bind, cur);
+    const g = try self.encode_conj_enabled(it.node, it.bind, cur);
     try arms.append(self.gpa, try self.solver.mk_and(&.{ it.guard, g }));
 }
 
 pub fn push_param_thunks(
     self: *Lowerer,
-    params: []const ast.Param,
-    args: []const NodeId,
+    params: []const SymId,
+    args: []const ExprId,
     head: u32,
-    env_id: u32,
-    bind_id: u32,
-) SymError!u32 {
-    assert(params.len == args.len);
-    assert(env_id < self.env.cells.items.len);
-    var bh = head;
-    for (params, args) |prm, a| {
-        bh = try self.push_bind(.{
-            .kind = .thunk,
-            .name = prm.name,
-            .next = bh,
-            .a = a,
-            .b = env_id,
-            .c = bind_id,
-        });
-    }
-    return bh;
+    caller_bind: u32,
+) SymError!?u32 {
+    return push_param_thunk_binds(
+        SymBind,
+        self.gpa,
+        &self.model.ir,
+        &self.binds,
+        params,
+        args,
+        head,
+        caller_bind,
+    );
 }
 
-pub fn expand_enabled_def(self: *Lowerer, n: NodeId, env_id: u32, bind_id: u32) SymError!?Expanded {
-    assert(n != invalid);
-    assert(env_id < self.env.cells.items.len);
-    const name, const alias, const args_r = switch (self.env.node(n)) {
-        .ident => |i| .{ i.name, i.module_alias, ast.RangeSlice{} },
-        .apply => |a| .{ a.op_name, a.module_alias, a.args },
-        else => return null,
-    };
-    const args = self.env.node_ids(args_r);
-    if (alias == invalid) {
-        if (self.lookup_bind(bind_id, name)) |lb| {
-            if (lb.kind == .let_def) {
-                const d = self.env.def_of(lb.a);
-                const params = self.env.def_params(lb.a);
-                if (d.is_recursive or d.body == invalid or params.len != args.len) return null;
-                const bh = try self.push_param_thunks(params, args, lb.c, env_id, bind_id);
-                return .{ .node = d.body, .env = lb.b, .bind = bh };
-            }
-            return null;
-        }
-    }
-    const res = self.env.resolve_ref(name, alias, env_id, args) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => return null,
-    };
-    if (res.kind != .sym or res.sym.kind != .def) return null;
-    const d = self.env.def_of(res.sym.id);
-    const rest = args[res.skip..];
-    const params = self.env.def_params(res.sym.id);
-    if (d.is_recursive or d.inst_id != invalid or d.body == invalid or params.len != rest.len) {
-        return null;
-    }
-    const bh = try self.push_param_thunks(params, rest, invalid, env_id, bind_id);
-    return .{ .node = d.body, .env = self.env.scopes.items[res.scope].root, .bind = bh };
+pub fn expand_enabled_def(self: *Lowerer, n: ExprId, bind_id: u32) SymError!?Expanded {
+    const ir = &self.model.ir;
+    assert(n < ir.tags.len);
+    assert(self.pool.consistent());
+    if (ir.tags[n] != .op_call) return null;
+    const sym = ir.a[n];
+    const si = ir.syms[sym];
+    if (si.nxt_phase_lost) return error.Unsupported;
+    if (si.def_idx == invalid or si.def_idx >= self.model.defs.len) return null;
+    const def = self.model.defs[si.def_idx];
+    const params = ir.syms_slice(def.params.start, def.params.len);
+    const args = ir.ids_slice(ir.b[n], ir.c[n]);
+    if (def.is_recursive or params.len != args.len) return null;
+    const bh = (try self.push_param_thunks(params, args, invalid, bind_id)) orelse return null;
+    return .{ .node = def.body, .bind = bh };
 }

@@ -1,55 +1,28 @@
-//! Lowerer: function definition, application and EXCEPT frame steps.
+//! Lowerer: function definition, application, tuple projection and EXCEPT over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
 const smt = @import("smt.zig");
 const value = @import("value.zig");
 
-const Frame = @import("symbolic_types.zig").Frame;
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
 const Range = @import("symbolic_types.zig").Range;
 const SymField = @import("symbolic_types.zig").SymField;
 const SymValId = @import("symbolic_types.zig").SymValId;
 const StrId = intern.StrId;
-const NodeId = ast.NodeId;
 const ValueId = value.ValueId;
-const invalid = schema_mod.invalid;
 const max_fcn_dom = schema_mod.max_fcn_dom;
-const max_except_path = schema_mod.max_except_path;
 const SymError = schema_mod.SymError;
 const composite_len = Lowerer.composite_len;
 
-// ---------------------------------------------------------------- Functions, Records, EXCEPT
-
-pub fn eval_fcn_def(self: *Lowerer, fd: anytype, f: Frame) SymError!void {
-    assert(f.env < self.env.cells.items.len);
-    if (fd.rec_name != invalid) return error.Unsupported;
-    const bs = ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, fd.bounds);
-    if (bs.len != 1 or bs[0].is_tuple or bs[0].names.len != 1) return error.Unsupported;
-    try self.push_frame(.{
-        .kind = .fcn_def_step,
-        .node = f.node,
-        .env = f.env,
-        .bind = f.bind,
-        .pol = .both,
-        .primed = f.primed,
-        .step = 0,
-        .c = @intCast(self.vstack.items.len),
-    });
-    try self.push_eval(bs[0].set_node, f.env, f.bind, .both, f.primed);
-}
-
 pub fn step_fcn_def(self: *Lowerer) SymError!void {
+    const ir = &self.model.ir;
     const f = self.top_frame();
     assert(f.kind == .fcn_def_step);
-    assert(f.env < self.env.cells.items.len);
-    const fd = self.env.node(f.node).fcn_def;
-    const b0 = ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, fd.bounds)[0];
-    const vname = self.env.str_ids(b0.names)[0];
+    assert(ir.tags[f.node] == .fcn_def);
+    const fd = ir.fcn_defs[ir.a[f.node]];
     if (f.step == 0) {
         const dom_id = self.vstack.pop().?;
         f.def_lit = self.get_val_def(dom_id);
@@ -57,7 +30,7 @@ pub fn step_fcn_def(self: *Lowerer) SymError!void {
             return error.Unsupported;
         self.enter_domain_frame(f, qstart, @intCast(self.quant_vals.items.len - qstart));
     }
-    if (try self.push_next_domain_bind(f, vname, fd.body)) return;
+    if (try self.push_next_domain_bind(f, fd.sym, fd.body)) return;
     const qstart = f.a;
     const qlen = f.b;
     const base = f.c;
@@ -77,14 +50,14 @@ pub fn step_fcn_def(self: *Lowerer) SymError!void {
 pub fn mk_fcn_canon(self: *Lowerer, dom: []const ValueId, vs: []const SymValId) SymError!SymValId {
     assert(dom.len == vs.len);
     if (dom.len == 0) return self.add_val(.{ .tuple_v = .{} });
-    if (self.env.pool.is_one_to_n(dom)) {
+    if (self.pool.is_one_to_n(dom)) {
         const start: u32 = @intCast(self.val_ids.items.len);
         try self.val_ids.appendSlice(self.gpa, vs);
         return self.add_val(.{ .tuple_v = .{ .start = start, .len = @intCast(dom.len) } });
     }
     var all_str = true;
     for (dom) |k| {
-        if (self.env.pool.tag(k) != .str_v) {
+        if (self.pool.tag(k) != .str_v) {
             all_str = false;
             break;
         }
@@ -92,7 +65,7 @@ pub fn mk_fcn_canon(self: *Lowerer, dom: []const ValueId, vs: []const SymValId) 
     if (all_str) {
         var tmp: [max_fcn_dom]SymField = undefined;
         if (dom.len > max_fcn_dom) return error.Unsupported;
-        for (dom, vs, 0..) |k, v, i| tmp[i] = .{ .name = self.env.pool.str_of(k), .val = v };
+        for (dom, vs, 0..) |k, v, i| tmp[i] = .{ .name = self.pool.str_of(k), .val = v };
         std.mem.sort(SymField, tmp[0..dom.len], {}, struct {
             fn lt(_: void, a: SymField, b: SymField) bool {
                 return a.name < b.name;
@@ -111,30 +84,29 @@ pub fn step_field_access(self: *Lowerer) SymError!void {
     const f = self.frames.pop().?;
     const rec_id = self.vstack.pop().?;
     assert(rec_id < self.vals.items.len);
-    assert(self.val_defs.items.len == self.vals.items.len);
-    if (self.vals.items[rec_id] != .record_v) return error.Unsupported;
-    const r = self.vals.items[rec_id].record_v;
-    for (0..r.len) |i| {
-        const fld = self.fields.items[r.start + i];
-        if (fld.name == f.a) {
-            const out = try self.with_extra_def(fld.val, self.get_val_def(rec_id));
-            try self.vstack.append(self.gpa, out);
-            return;
-        }
-    }
-    return error.Unsupported;
+    const val = self.lookup_record_field(rec_id, f.a) orelse return error.Unsupported;
+    try self.vstack.append(self.gpa, try self.with_extra_def(val, self.get_val_def(rec_id)));
+}
+
+pub fn step_tuple_proj(self: *Lowerer) SymError!void {
+    const f = self.frames.pop().?;
+    const tup_id = self.vstack.pop().?;
+    assert(tup_id < self.vals.items.len);
+    if (self.vals.items[tup_id] != .tuple_v) return error.Unsupported;
+    const t = self.vals.items[tup_id].tuple_v;
+    if (f.a >= t.len) return error.Unsupported;
+    const elem = self.val_ids.items[t.start + f.a];
+    try self.vstack.append(self.gpa, try self.with_extra_def(elem, self.get_val_def(tup_id)));
 }
 
 pub fn step_fcn_apply(self: *Lowerer) SymError!void {
+    const ir = &self.model.ir;
     const f = self.top_frame();
     assert(f.kind == .fcn_apply_step);
-    assert(f.env < self.env.cells.items.len);
-    assert(self.env.node(f.node) == .fcn_apply);
-    const fa = self.env.node(f.node).fcn_apply;
-    const args = self.env.node_ids(fa.args);
+    assert(ir.tags[f.node] == .fcn_apply);
+    const args = ir.ids_slice(ir.b[f.node], ir.c[f.node]);
     if (f.step < args.len) {
-        const nid = args[f.step];
-        try self.eval_next(f, nid, .both);
+        try self.eval_next(f, args[f.step], .both);
         return;
     }
     const base = f.a;
@@ -170,9 +142,9 @@ pub fn encode_fcn_apply(self: *Lowerer, fcn_id: SymValId, key_id: SymValId) SymE
             if (r.len == 0 or kv != .enum_v) return error.Unsupported;
             break :blk r.len;
         },
-        .fcn_v => |f| blk: {
-            if (f.len == 0) return error.Unsupported;
-            break :blk f.len;
+        .fcn_v => |fc| blk: {
+            if (fc.len == 0) return error.Unsupported;
+            break :blk fc.len;
         },
         else => return error.Unsupported,
     };
@@ -203,137 +175,57 @@ pub fn encode_fcn_apply(self: *Lowerer, fcn_id: SymValId, key_id: SymValId) SymE
 }
 
 pub fn step_except(self: *Lowerer) SymError!void {
+    const ir = &self.model.ir;
     const f = self.top_frame();
     assert(f.kind == .except_step);
-    assert(f.env < self.env.cells.items.len);
-    assert(self.env.node(f.node) == .except);
-    const ex = self.env.node(f.node).except;
-    const upds = ast.AstStore.get_slice(
-        ast.ExceptUpdate,
-        &self.env.store.except_updates,
-        ex.updates,
-    );
-    if (f.a >= upds.len) {
-        _ = self.frames.pop();
-        return;
-    }
-    const upd = upds[f.a];
-    const path = ast.AstStore.get_slice(
-        ast.ExceptPathElem,
-        &self.env.store.except_paths,
-        upd.path,
-    );
-    if (path.len == 0 or path.len > max_except_path) return error.Unsupported;
-    if (f.step == 0) return self.step_except_keys(f, path, upd.value);
-    try self.step_except_apply(f, path);
-}
-
-pub fn step_except_keys(
-    self: *Lowerer,
-    f: *Frame,
-    path: []const ast.ExceptPathElem,
-    val_node: NodeId,
-) SymError!void {
-    assert(f.step == 0);
-    assert(path.len >= 1);
-    assert(path.len <= max_except_path);
-    assert(f.kind == .except_step);
-    if (f.c == 0) {
-        f.b = @intCast(self.except_keys.items.len);
-    } else if (!path[f.c - 1].is_field) {
-        try self.except_keys.append(self.gpa, self.vstack.pop().?);
-    }
-    while (f.c < path.len) {
-        const pe = path[f.c];
-        f.c += 1;
-        if (pe.is_field) {
-            try self.except_keys.append(self.gpa, invalid);
-        } else {
-            try self.push_eval(pe.key_node, f.env, f.bind, .both, f.primed);
+    assert(ir.tags[f.node] == .except_one);
+    const es = ir.except_steps[ir.a[f.node]];
+    if (f.step == 0) {
+        if (!es.is_field) {
+            f.step = 1;
+            try self.push_eval(es.key_or_field, f.bind, .both);
             return;
         }
-    }
-    const keys = self.except_keys.items[f.b..][0..path.len];
-    const base_id = self.vstack.items[self.vstack.items.len - 1];
-    const old_at = (try self.read_except_path_leaf(base_id, path, keys)) orelse {
-        self.except_keys.items.len = f.b;
-        f.a += 1;
-        f.c = 0;
+        const base_id = self.vstack.items[self.vstack.items.len - 1];
+        if (self.vals.items[base_id] != .record_v) return error.Unsupported;
+        const old_at = self.lookup_record_field(base_id, es.key_or_field) orelse {
+            _ = self.frames.pop();
+            return;
+        };
+        const bh = try self.push_bind(.{
+            .kind = .val,
+            .sym = es.val_sym,
+            .next = f.bind,
+            .a = old_at,
+        });
+        f.step = 2;
+        try self.push_eval(es.val_expr, bh, .both);
         return;
-    };
-    const bhead = try self.push_bind(.{
-        .kind = .val,
-        .name = eval.at_name,
-        .next = f.bind,
-        .a = old_at,
-    });
-    f.step = 1;
-    try self.push_eval(val_node, f.env, bhead, .both, f.primed);
-}
-
-pub fn read_except_path_leaf(
-    self: *Lowerer,
-    base_id: SymValId,
-    path: []const ast.ExceptPathElem,
-    keys: []const SymValId,
-) SymError!?SymValId {
-    assert(path.len == keys.len);
-    assert(path.len >= 1);
-    assert(base_id < self.vals.items.len);
-    var cur = base_id;
-    for (path, keys) |pe, key_id| {
-        if (pe.is_field) {
-            cur = self.lookup_record_field(cur, pe.field_name) orelse return null;
-        } else {
-            cur = try self.encode_fcn_apply(cur, key_id);
-        }
     }
-    return cur;
-}
-
-pub fn step_except_apply(
-    self: *Lowerer,
-    f: *Frame,
-    path: []const ast.ExceptPathElem,
-) SymError!void {
-    assert(f.step == 1);
-    assert(path.len >= 1);
-    assert(path.len <= max_except_path);
+    if (f.step == 1) {
+        const key_id = self.vstack.pop().?;
+        const base_id = self.vstack.items[self.vstack.items.len - 1];
+        const old_at = try self.encode_fcn_apply(base_id, key_id);
+        f.a = key_id;
+        const bh = try self.push_bind(.{
+            .kind = .val,
+            .sym = es.val_sym,
+            .next = f.bind,
+            .a = old_at,
+        });
+        f.step = 2;
+        try self.push_eval(es.val_expr, bh, .both);
+        return;
+    }
+    const key_id = f.a;
+    _ = self.frames.pop();
     const new_val = self.vstack.pop().?;
     const base_id = self.vstack.pop().?;
-    const keys = self.except_keys.items[f.b..][0..path.len];
-    var subs: [max_except_path]SymValId = undefined;
-    subs[0] = base_id;
-    for (0..path.len - 1) |i| {
-        const pe = path[i];
-        if (pe.is_field) {
-            subs[i + 1] = self.lookup_record_field(subs[i], pe.field_name) orelse {
-                self.except_keys.items.len = f.b;
-                try self.vstack.append(self.gpa, base_id);
-                f.a += 1;
-                f.c = 0;
-                f.step = 0;
-                return;
-            };
-        } else {
-            subs[i + 1] = try self.encode_fcn_apply(subs[i], keys[i]);
-        }
-    }
-    var acc = new_val;
-    var d: usize = path.len;
-    while (d > 0) {
-        d -= 1;
-        const pe = path[d];
-        acc = if (pe.is_field)
-            try self.update_record_field(subs[d], pe.field_name, acc)
-        else
-            try self.update_fcn_key(subs[d], keys[d], acc);
-    }
-    self.except_keys.items.len = f.b;
-    try self.vstack.append(self.gpa, acc);
-    f.a += 1;
-    f.c = 0;
-    f.step = 0;
+    const out = if (es.is_field)
+        try self.update_record_field(base_id, es.key_or_field, new_val)
+    else
+        try self.update_fcn_key(base_id, key_id, new_val);
+    try self.vstack.append(self.gpa, out);
 }
 
 pub fn lookup_record_field(self: *const Lowerer, rec_id: SymValId, name: StrId) ?SymValId {
@@ -418,7 +310,7 @@ pub fn update_fcn_key(
 }
 
 pub fn mk_const_set_sym(self: *Lowerer, raw: ValueId) SymError!SymValId {
-    const perm = self.env.pool.promote_keep_lazy(raw) catch return error.EvalFailed;
+    const perm = self.pool.promote_keep_lazy(raw) catch return error.EvalFailed;
     return self.add_val(.{ .set_const = perm });
 }
 
@@ -430,19 +322,19 @@ pub fn step_domain(self: *Lowerer) SymError!void {
     const vdef = self.get_val_def(v);
     const out = switch (self.vals.items[v]) {
         .tuple_v => |t| try self.mk_const_set_sym(
-            self.env.pool.mk_interval(1, t.len) catch return error.EvalFailed,
+            self.pool.mk_interval(1, t.len) catch return error.EvalFailed,
         ),
         .record_v, .fcn_v => |r| blk: {
             if (r.len > max_fcn_dom) return error.Unsupported;
             var ks: [max_fcn_dom]ValueId = undefined;
             for (0..r.len) |i| {
                 ks[i] = if (self.vals.items[v] == .record_v)
-                    self.env.pool.mk_str(self.fields.items[r.start + i].name) catch
+                    self.pool.mk_str(self.fields.items[r.start + i].name) catch
                         return error.EvalFailed
                 else
                     self.fcn_entries.items[r.start + i].key;
             }
-            const sv = self.env.pool.mk_set(ks[0..r.len]) catch return error.EvalFailed;
+            const sv = self.pool.mk_set(ks[0..r.len]) catch return error.EvalFailed;
             break :blk try self.mk_const_set_sym(sv);
         },
         else => return error.Unsupported,

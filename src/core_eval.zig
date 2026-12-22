@@ -192,9 +192,9 @@ const Machine = struct {
         return .{ .err = ek };
     }
 
-    fn run(self: *Machine, root: ExprId) EvalError!EvalOutcome {
+    fn run(self: *Machine, root: ExprId, env0: u32) EvalError!EvalOutcome {
         assert(root < self.model.ir.tags.len);
-        try self.push_eval(root, invalid);
+        try self.push_eval(root, env0);
         var pending: ?ValueId = null;
         while (self.frames.items.len > 0) {
             if (self.cfg.step_budget) |b| {
@@ -317,8 +317,13 @@ const Machine = struct {
         const op = ir.op_of(f.expr);
         const args = ir.ids_slice(ir.b[f.expr], ir.c[f.expr]);
         switch (op) {
-            .and_, .or_, .imp => {
-                if (op != .imp and args.len == 0) return .{ .ret = self.pool.mk_bool(op == .and_) };
+            .and_, .or_, .imp, .box_act, .angle_act => {
+                if ((op == .and_ or op == .or_) and args.len == 0) {
+                    return .{ .ret = self.pool.mk_bool(op == .and_) };
+                }
+                if ((op == .box_act or op == .angle_act) and args.len != 2) {
+                    return .{ .err = .bad_type };
+                }
                 return self.push_pair(.short_bool, f.expr, f.env, args[0], @backingInt(op));
             },
             .set_enum => if (args.len == 0) return .{ .ret = self.pool.empty_set },
@@ -348,7 +353,11 @@ const Machine = struct {
         const args = ir.ids_slice(ir.b[f.expr], ir.c[f.expr]);
         if (!ValuePool.is_bool(v)) return .{ .err = .bad_type };
         const b = self.pool.bool_of(v);
-        if (op == .imp) {
+        if (op == .box_act or op == .angle_act) {
+            const is_box = op == .box_act;
+            if (f.step == 1) return .{ .ret = self.pool.mk_bool(if (is_box) b else !b) };
+            if (b == is_box) return .{ .ret = self.pool.mk_bool(is_box) };
+        } else if (op == .imp) {
             if (f.step == 1 or !b) {
                 return .{ .ret = self.pool.mk_bool(if (f.step == 0) true else b) };
             }
@@ -668,6 +677,8 @@ const Machine = struct {
     }
 };
 
+pub const InitBind = struct { sym: SymId, val: ValueId };
+
 pub fn eval_expr(
     gpa: std.mem.Allocator,
     model: *const CoreModel,
@@ -676,6 +687,20 @@ pub fn eval_expr(
     root: ExprId,
     cur: ?[]const ValueId,
     nxt: ?[]const ValueId,
+    cfg: EvalConfig,
+) EvalError!EvalOutcome {
+    return eval_expr_with_binds(gpa, model, pool, ctx, root, cur, nxt, &.{}, cfg);
+}
+
+pub fn eval_expr_with_binds(
+    gpa: std.mem.Allocator,
+    model: *const CoreModel,
+    pool: *ValuePool,
+    ctx: *stdlib.Ctx,
+    root: ExprId,
+    cur: ?[]const ValueId,
+    nxt: ?[]const ValueId,
+    binds: []const InitBind,
     cfg: EvalConfig,
 ) EvalError!EvalOutcome {
     assert(root < model.ir.tags.len);
@@ -694,7 +719,9 @@ pub fn eval_expr(
         m.const_cache = try gpa.alloc(ValueId, model.ir.consts.len);
         @memset(m.const_cache, value.none);
     }
-    return m.run(root);
+    var env0: u32 = invalid;
+    for (binds) |b| env0 = try m.bind_env(env0, b.sym, false, b.val, 0, invalid);
+    return m.run(root, env0);
 }
 
 /// Bounded constant evaluator over CoreIR for `T438` lowerers (replaces `eval_const_bounded`).

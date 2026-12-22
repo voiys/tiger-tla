@@ -1,12 +1,15 @@
-//! The BMC + k-induction `Driver` for `--symbolic` runs and witness collection.
+//! The BMC + k-induction `Driver` for `--symbolic` runs and witness collection over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
+const core_desugar = @import("core_desugar.zig");
+const core_ir = @import("core_ir.zig");
+const core_ir_const = @import("core_ir_const.zig");
 const eval = @import("eval.zig");
-const mem_util = @import("mem_util.zig");
 const replay_mod = @import("symbolic_replay.zig");
 const schema_mod = @import("symbolic_schema.zig");
 const smt = @import("smt.zig");
+const spec_load = @import("spec_load.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
 
@@ -15,23 +18,62 @@ const Lowerer = @import("symbolic_lower.zig").Lowerer;
 const SymValId = @import("symbolic_types.zig").SymValId;
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
+const ValuePool = value.ValuePool;
 const ModelEnv = eval.ModelEnv;
 const invalid = schema_mod.invalid;
 const const_eval_budget = schema_mod.const_eval_budget;
 const SymError = schema_mod.SymError;
 const EnumTable = schema_mod.EnumTable;
 const SchemaPool = schema_mod.SchemaPool;
+const CoreRuntime = schema_mod.CoreRuntime;
 const ConcreteWitness = replay_mod.ConcreteWitness;
-const first_holding_action = replay_mod.first_holding_action;
-const verify_preds_concrete = replay_mod.verify_preds_concrete;
-const first_failing_inv_concrete = replay_mod.first_failing_inv_concrete;
-const format_trace = replay_mod.format_trace;
+
+pub fn init_core_runtime(
+    gpa: Allocator,
+    env: *const ModelEnv,
+    opts: core_desugar.DesugarOpts,
+    rt: *CoreRuntime,
+) SymError!void {
+    assert(env.frozen);
+    assert(!rt.ready);
+    const model = core_desugar.desugar_model_opts(gpa, env, opts) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unsupported, error.Unresolved, error.Cycle => return error.Unsupported,
+    };
+    try rt.init_with_model(gpa, model, env.strings);
+}
+
+pub fn format_trace_from_pool(
+    gpa: Allocator,
+    env: *ModelEnv,
+    src_pool: *const ValuePool,
+    states: []const ValueId,
+    acts: []const i32,
+    diff_trace: bool,
+) SymError![]u8 {
+    const n = env.var_count();
+    assert(n > 0);
+    assert(states.len == acts.len * n);
+    if (acts.len == 0) return gpa.alloc(u8, 0);
+    defer env.reset_scratch();
+    const env_states = try gpa.alloc(ValueId, states.len);
+    defer gpa.free(env_states);
+    for (states, 0..) |sv, i| {
+        env_states[i] = core_ir_const.copy_value_into(gpa, &env.pool, src_pool, sv) catch |e|
+            return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Unsupported, error.EvalFailed => error.EvalFailed,
+            };
+    }
+    return spec_load.format_trace_text(gpa, env, env_states, acts, diff_trace);
+}
 
 pub const Driver = struct {
     gpa: Allocator,
     env: *ModelEnv,
     opts: types.CheckOptions,
     check_deadlock: bool,
+    rt: CoreRuntime = .{},
     enums: EnumTable = .{},
     schemas: SchemaPool = .{},
     var_schemas: []u32 = &.{},
@@ -52,22 +94,45 @@ pub const Driver = struct {
         if (self.var_schemas.len > 0) self.gpa.free(self.var_schemas);
         self.schemas.deinit(self.gpa);
         self.enums.deinit(self.gpa);
-        mem_util.deinit_fields(self, self.gpa);
+        self.rt.deinit(self.gpa);
+        self.bmc_states.deinit(self.gpa);
+        self.ind_states.deinit(self.gpa);
     }
 
     pub fn setup(self: *Driver) SymError!void {
         assert(!self.solvers_ready);
         assert(self.env.frozen);
+        try init_core_runtime(self.gpa, self.env, .{ .include_assumes = true }, &self.rt);
+        const pool = self.rt.pool.?;
         self.var_schemas = try infer_var_schemas(
             self.gpa,
-            self.env,
+            &self.rt.model,
+            &self.rt.groups,
+            pool,
+            &self.rt.std_ctx,
             &self.enums,
             &self.schemas,
             &.{},
         );
-        self.bmc = try Lowerer.init(self.gpa, self.env, &self.enums, &self.schemas);
+        self.bmc = try Lowerer.init(
+            self.gpa,
+            &self.rt.model,
+            &self.rt.groups,
+            pool,
+            &self.rt.std_ctx,
+            &self.enums,
+            &self.schemas,
+        );
         errdefer self.bmc.deinit();
-        self.ind = try Lowerer.init(self.gpa, self.env, &self.enums, &self.schemas);
+        self.ind = try Lowerer.init(
+            self.gpa,
+            &self.rt.model,
+            &self.rt.groups,
+            pool,
+            &self.rt.std_ctx,
+            &self.enums,
+            &self.schemas,
+        );
         self.solvers_ready = true;
     }
 
@@ -83,9 +148,9 @@ pub const Driver = struct {
     }
 
     fn encode_init_pair(self: *Driver, low: *Lowerer, st: []const SymValId) SymError!LitDef {
-        assert(st.len == self.env.var_count());
-        assert(self.env.frozen);
-        return conj_pred_pair(self.gpa, low, self.env.init_preds.items, st, null, true);
+        assert(st.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        return conj_pred_pair(self.gpa, low, self.rt.groups.init, st, null, true);
     }
 
     fn encode_next_pair(
@@ -96,38 +161,37 @@ pub const Driver = struct {
         step: u32,
         record_skolems: bool,
     ) SymError!LitDef {
-        assert(cur.len == self.env.var_count());
-        assert(nxt.len == self.env.var_count());
-        assert(self.env.frozen);
-        if (self.env.actions.items.len == 0) return .{ .lit = smt.lit_false, .def = smt.lit_true };
+        assert(cur.len == self.rt.model.var_count);
+        assert(nxt.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        if (self.rt.groups.actions.len == 0) return .{ .lit = smt.lit_false, .def = smt.lit_true };
         var disj: std.ArrayList(smt.Lit) = .empty;
         defer disj.deinit(self.gpa);
         var def_acc: smt.Lit = smt.lit_true;
-        for (self.env.actions.items) |a| {
-            const lit = try low.lower_pred(a.node, a.env, cur, nxt, .pos, step, record_skolems);
+        for (self.rt.groups.actions) |a| {
+            const lit = try low.lower_pred(a.root, cur, nxt, .pos, step, record_skolems);
             def_acc = try conj_def_pair(low, def_acc, low.last_def);
             try disj.append(self.gpa, lit);
         }
         return .{ .lit = try low.solver.mk_or(disj.items), .def = def_acc };
     }
 
-    /// Lowers each of `preds` over (`cur`, `nxt`) and returns (conjunction, conjoined defs).
     pub fn conj_pred_pair(
         gpa: Allocator,
         low: *Lowerer,
-        preds: []const eval.Pred,
+        preds: []const core_ir.PinsGroup,
         cur: []const SymValId,
         nxt: ?[]const SymValId,
         record_skolems: bool,
     ) SymError!LitDef {
-        assert(cur.len == low.env.var_count());
-        assert(nxt == null or nxt.?.len == low.env.var_count());
+        assert(cur.len == low.model.var_count);
+        assert(nxt == null or nxt.?.len == low.model.var_count);
         if (preds.len == 0) return .{ .lit = smt.lit_true, .def = smt.lit_true };
         var conj: std.ArrayList(smt.Lit) = .empty;
         defer conj.deinit(gpa);
         var def_acc: smt.Lit = smt.lit_true;
         for (preds) |p| {
-            const lit = try low.lower_pred(p.node, p.env, cur, nxt, .pos, 0, record_skolems);
+            const lit = try low.lower_pred(p.root, cur, nxt, .pos, 0, record_skolems);
             def_acc = try conj_def_pair(low, def_acc, low.last_def);
             try conj.append(gpa, lit);
         }
@@ -139,9 +203,9 @@ pub const Driver = struct {
         low: *Lowerer,
         st: []const SymValId,
     ) SymError!LitDef {
-        assert(st.len == self.env.var_count());
-        assert(self.env.frozen);
-        return conj_pred_pair(self.gpa, low, self.env.constraints.items, st, null, false);
+        assert(st.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        return conj_pred_pair(self.gpa, low, self.rt.groups.constraints, st, null, false);
     }
 
     pub fn encode_action_constraints_pair(
@@ -150,11 +214,10 @@ pub const Driver = struct {
         cur: []const SymValId,
         nxt: []const SymValId,
     ) SymError!LitDef {
-        assert(cur.len == self.env.var_count());
-        assert(nxt.len == self.env.var_count());
-        assert(self.env.frozen);
-        const acs = self.env.action_constraints.items;
-        return conj_pred_pair(self.gpa, low, acs, cur, nxt, false);
+        assert(cur.len == self.rt.model.var_count);
+        assert(nxt.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        return conj_pred_pair(self.gpa, low, self.rt.groups.action_constraints, cur, nxt, false);
     }
 
     pub fn encode_all_invs_pos(
@@ -162,26 +225,25 @@ pub const Driver = struct {
         low: *Lowerer,
         st: []const SymValId,
     ) SymError!smt.Lit {
-        assert(st.len == self.env.var_count());
-        assert(self.env.frozen);
-        if (self.env.invariants.items.len == 0) return smt.lit_true;
-        return conj_pred_lits(self.gpa, low, self.env.invariants.items, st, null);
+        assert(st.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        if (self.rt.groups.invariants.len == 0) return smt.lit_true;
+        return conj_pred_lits(self.gpa, low, self.rt.groups.invariants, st, null);
     }
 
-    /// Lowers each of `preds` over (`cur`, `nxt`) and conjoins every (lit and def) pair.
     pub fn conj_pred_lits(
         gpa: Allocator,
         low: *Lowerer,
-        preds: []const eval.Pred,
+        preds: []const core_ir.PinsGroup,
         cur: []const SymValId,
         nxt: ?[]const SymValId,
     ) SymError!smt.Lit {
-        assert(cur.len == low.env.var_count());
-        assert(nxt == null or nxt.?.len == low.env.var_count());
+        assert(cur.len == low.model.var_count);
+        assert(nxt == null or nxt.?.len == low.model.var_count);
         var conj: std.ArrayList(smt.Lit) = .empty;
         defer conj.deinit(gpa);
         for (preds) |p| {
-            const lit = try low.lower_pred(p.node, p.env, cur, nxt, .pos, 0, false);
+            const lit = try low.lower_pred(p.root, cur, nxt, .pos, 0, false);
             try conj.append(gpa, try low.solver.mk_and(&.{ lit, low.last_def }));
         }
         return low.solver.mk_and(conj.items);
@@ -193,14 +255,14 @@ pub const Driver = struct {
         st: []const SymValId,
         used_skolem_out: *bool,
     ) SymError!smt.Lit {
-        assert(st.len == self.env.var_count());
-        assert(self.env.frozen);
+        assert(st.len == self.rt.model.var_count);
+        assert(self.rt.ready);
         used_skolem_out.* = false;
-        if (self.env.invariants.items.len == 0) return smt.lit_false;
+        if (self.rt.groups.invariants.len == 0) return smt.lit_false;
         var disj: std.ArrayList(smt.Lit) = .empty;
         defer disj.deinit(self.gpa);
-        for (self.env.invariants.items) |p| {
-            const lit = try low.lower_pred(p.node, p.env, st, null, .neg, 0, false);
+        for (self.rt.groups.invariants) |p| {
+            const lit = try low.lower_pred(p.root, st, null, .neg, 0, false);
             const eff = try low.solver.mk_and(&.{ lit, low.last_def });
             if (low.used_skolem) used_skolem_out.* = true;
             try disj.append(self.gpa, smt.neg(eff));
@@ -226,7 +288,7 @@ pub const Driver = struct {
 
     pub fn run(self: *Driver) SymError!types.CheckResult {
         assert(self.solvers_ready);
-        assert(self.env.frozen);
+        assert(self.rt.ready);
         const s0_bmc = try self.bmc.alloc_state(self.var_schemas);
         try self.bmc_states.append(self.gpa, s0_bmc);
         const init_p = try self.encode_init_pair(&self.bmc, s0_bmc);
@@ -235,12 +297,8 @@ pub const Driver = struct {
         }
         try self.bmc.solver.assert_lit(init_p.lit);
 
-        // Validate deadlock enabledness encoding upfront if check_deadlock is active.
-        if (self.check_deadlock) {
-            _ = try self.bmc.encode_next_enabled(s0_bmc);
-        }
+        if (self.check_deadlock) _ = try self.bmc.encode_next_enabled(s0_bmc);
 
-        // Check whether Init itself is UNSAT (0 initial states => vacuously safe!).
         const init_st = try self.bmc.solver.solve(&.{});
         if (init_st == .unknown) return self.unknown_result("initial predicate", 0);
         if (init_st == .unsat) return self.proved_result(0);
@@ -283,7 +341,7 @@ pub const Driver = struct {
             try self.bmc.solver.assert_lit(np.lit);
         }
         const cur = self.bmc_states.items[k];
-        if (self.env.invariants.items.len > 0) {
+        if (self.rt.groups.invariants.len > 0) {
             var used_sk = false;
             const bad_inv = try self.encode_any_inv_viol(&self.bmc, cur, &used_sk);
             switch (try self.bmc.solver.solve(&.{bad_inv})) {
@@ -332,7 +390,6 @@ pub const Driver = struct {
             );
             pre_def = ac_sk.def;
             try self.ind.solver.assert_lit(ac_sk.lit);
-            // Simple-path distinctness: s_i != s_k for all 0 <= i < k.
             for (0..k) |i| {
                 const eq = try self.ind.encode_state_eq(self.ind_states.items[i], sk);
                 try self.ind.solver.assert_lit(smt.neg(eq));
@@ -365,11 +422,29 @@ pub const Driver = struct {
         }
     }
 
-    /// Decodes the concrete BMC trace and independently replays EVERY step through `eval.ModelEnv`.
+    fn verify_preds(
+        self: *Driver,
+        preds: []const core_ir.PinsGroup,
+        cur: []const ValueId,
+        nxt: ?[]const ValueId,
+        ws: []const ConcreteWitness,
+    ) SymError!bool {
+        return replay_mod.verify_preds_concrete(
+            self.gpa,
+            &self.rt.model,
+            self.rt.pool.?,
+            &self.rt.std_ctx,
+            preds,
+            cur,
+            nxt,
+            ws,
+        );
+    }
+
     fn replay_and_report(self: *Driver, k: u32, is_deadlock: bool) SymError!types.CheckResult {
         assert(self.bmc.solver.has_model);
         assert(self.bmc_states.items.len == k + 1);
-        const n = self.env.var_count();
+        const n = self.rt.model.var_count;
         const trace_len: usize = k + 1;
         const rows = try self.gpa.alloc(ValueId, trace_len * n);
         defer self.gpa.free(rows);
@@ -384,14 +459,9 @@ pub const Driver = struct {
         var step_ws: std.ArrayList(ConcreteWitness) = .empty;
         defer step_ws.deinit(self.gpa);
         try self.collect_step_witnesses(0, &step_ws);
-        if (!try verify_preds_concrete(
-            self.gpa,
-            self.env,
-            self.env.init_preds.items,
-            rows[0..n],
-            null,
-            step_ws.items,
-        )) return self.replay_mismatch(k, "initial predicate failed concrete replay");
+        if (!try self.verify_preds(self.rt.groups.init, rows[0..n], null, step_ws.items)) {
+            return self.replay_mismatch(k, "initial predicate failed concrete replay");
+        }
         for (0..k) |t| {
             if (try self.replay_verify_step(k, @intCast(t), rows, acts, &step_ws)) |fail_res| {
                 return fail_res;
@@ -411,33 +481,32 @@ pub const Driver = struct {
         step_ws: *std.ArrayList(ConcreteWitness),
     ) SymError!?types.CheckResult {
         assert(acts.len == k + 1);
-        const n = self.env.var_count();
+        const n = self.rt.model.var_count;
         assert(t < k);
         assert(rows.len == (k + 1) * n);
         const cur = rows[t * n .. (t + 1) * n];
         const nxt = rows[(t + 1) * n .. (t + 2) * n];
-        if (!try verify_preds_concrete(
-            self.gpa,
-            self.env,
-            self.env.constraints.items,
-            cur,
-            null,
-            &.{},
-        )) return try self.replay_mismatch(k, "CONSTRAINT failed concrete replay");
+        if (!try self.verify_preds(self.rt.groups.constraints, cur, null, &.{})) {
+            return try self.replay_mismatch(k, "CONSTRAINT failed concrete replay");
+        }
         if (t > 0) {
             const prev = rows[(t - 1) * n .. t * n];
-            if (!try verify_preds_concrete(
-                self.gpa,
-                self.env,
-                self.env.action_constraints.items,
-                prev,
-                cur,
-                &.{},
-            )) return try self.replay_mismatch(k, "ACTION_CONSTRAINT failed concrete replay");
+            if (!try self.verify_preds(self.rt.groups.action_constraints, prev, cur, &.{})) {
+                return try self.replay_mismatch(k, "ACTION_CONSTRAINT failed concrete replay");
+            }
         }
         step_ws.clearRetainingCapacity();
         try self.collect_step_witnesses(t + 1, step_ws);
-        const matched = try first_holding_action(self.gpa, self.env, cur, nxt, step_ws.items);
+        const matched = try replay_mod.first_holding_action(
+            self.gpa,
+            &self.rt.model,
+            self.rt.groups.actions,
+            self.rt.pool.?,
+            &self.rt.std_ctx,
+            cur,
+            nxt,
+            step_ws.items,
+        );
         if (matched < 0) {
             return try self.replay_mismatch(k, "transition step failed concrete replay");
         }
@@ -461,17 +530,30 @@ pub const Driver = struct {
         acts: []const i32,
         last: []const ValueId,
     ) SymError!types.CheckResult {
-        assert(last.len == self.env.var_count());
+        assert(last.len == self.rt.model.var_count);
         assert(acts.len == k + 1);
-        assert(rows.len == (k + 1) * self.env.var_count());
-        const vname = (try first_failing_inv_concrete(self.gpa, self.env, last)) orelse
-            return self.replay_mismatch(
-                k,
-                "invariant violation not confirmed by concrete replay",
-            );
+        assert(rows.len == (k + 1) * self.rt.model.var_count);
+        const vname = (try replay_mod.first_failing_inv_concrete(
+            self.gpa,
+            &self.rt.model,
+            self.rt.pool.?,
+            &self.rt.std_ctx,
+            self.rt.groups.invariants,
+            last,
+        )) orelse return self.replay_mismatch(
+            k,
+            "invariant violation not confirmed by concrete replay",
+        );
         const name_copy = try self.gpa.dupe(u8, self.env.name_text(vname));
         errdefer self.gpa.free(name_copy);
-        const trace = try format_trace(self.gpa, self.env, rows, acts, self.opts.diff_trace);
+        const trace = try format_trace_from_pool(
+            self.gpa,
+            self.env,
+            self.rt.pool.?,
+            rows,
+            acts,
+            self.opts.diff_trace,
+        );
         return .{
             .status = .invariant,
             .violated_name = name_copy,
@@ -484,6 +566,53 @@ pub const Driver = struct {
         };
     }
 
+    fn verify_deadlock_next(
+        self: *Driver,
+        k: u32,
+        last: []const ValueId,
+    ) SymError!?types.CheckResult {
+        const n = self.rt.model.var_count;
+        const env_last = try self.gpa.alloc(ValueId, n);
+        defer self.gpa.free(env_last);
+        for (last, 0..) |lv, i| {
+            env_last[i] = core_ir_const.copy_value_into(
+                self.gpa,
+                &self.env.pool,
+                self.rt.pool.?,
+                lv,
+            ) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Unsupported, error.EvalFailed => error.EvalFailed,
+            };
+        }
+        var succ_rows: std.ArrayList(ValueId) = .empty;
+        defer succ_rows.deinit(self.gpa);
+        var succ_acts: std.ArrayList(u32) = .empty;
+        defer succ_acts.deinit(self.gpa);
+        const prev_budget = self.env.step_budget;
+        self.env.step_budget = const_eval_budget;
+        const next_res = self.env.eval_next(env_last, &succ_rows, &succ_acts);
+        self.env.step_budget = prev_budget;
+        if (next_res) {
+            self.env.reset_scratch();
+            if (succ_acts.items.len > 0) {
+                return try self.replay_mismatch(
+                    k,
+                    "deadlock state has enabled successor in replay",
+                );
+            }
+            return null;
+        } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            self.env.abort();
+            self.env.reset_scratch();
+            return try self.replay_mismatch(
+                k,
+                "deadlock verification failed concrete next-state replay",
+            );
+        }
+    }
+
     fn finish_deadlock_violation(
         self: *Driver,
         k: u32,
@@ -491,51 +620,27 @@ pub const Driver = struct {
         acts: []const i32,
         last: []const ValueId,
     ) SymError!types.CheckResult {
-        assert(last.len == self.env.var_count());
+        const n = self.rt.model.var_count;
+        assert(last.len == n);
         assert(self.solvers_ready);
-        if (!try verify_preds_concrete(
+        if (!try self.verify_preds(self.rt.groups.constraints, last, null, &.{})) {
+            return self.replay_mismatch(k, "deadlock state outside CONSTRAINT");
+        }
+        if (k > 0) {
+            const prev = rows[(k - 1) * n .. k * n];
+            if (!try self.verify_preds(self.rt.groups.action_constraints, prev, last, &.{})) {
+                return self.replay_mismatch(k, "deadlock step outside ACTION_CONSTRAINT");
+            }
+        }
+        if (try self.verify_deadlock_next(k, last)) |fail_res| return fail_res;
+        const trace = try format_trace_from_pool(
             self.gpa,
             self.env,
-            self.env.constraints.items,
-            last,
-            null,
-            &.{},
-        )) return self.replay_mismatch(k, "deadlock state outside CONSTRAINT");
-        if (k > 0) {
-            const prev = rows[(k - 1) * self.env.var_count() .. k * self.env.var_count()];
-            if (!try verify_preds_concrete(
-                self.gpa,
-                self.env,
-                self.env.action_constraints.items,
-                prev,
-                last,
-                &.{},
-            )) return self.replay_mismatch(k, "deadlock step outside ACTION_CONSTRAINT");
-        }
-        // When concrete `eval_next` succeeds within budget (non-huge actions), verify 0 successors!
-        var succ_rows: std.ArrayList(ValueId) = .empty;
-        defer succ_rows.deinit(self.gpa);
-        var succ_acts: std.ArrayList(u32) = .empty;
-        defer succ_acts.deinit(self.gpa);
-        const prev_budget = self.env.step_budget;
-        self.env.step_budget = const_eval_budget;
-        const next_res = self.env.eval_next(last, &succ_rows, &succ_acts);
-        self.env.step_budget = prev_budget;
-        if (next_res) {
-            self.env.reset_scratch();
-            if (succ_acts.items.len > 0) {
-                return self.replay_mismatch(k, "deadlock state has enabled successor in replay");
-            }
-        } else |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            self.env.abort();
-            self.env.reset_scratch();
-            return self.replay_mismatch(
-                k,
-                "deadlock verification failed concrete next-state replay",
-            );
-        }
-        const trace = try format_trace(self.gpa, self.env, rows, acts, self.opts.diff_trace);
+            self.rt.pool.?,
+            rows,
+            acts,
+            self.opts.diff_trace,
+        );
         return .{
             .status = .deadlock,
             .trace_text = trace,
@@ -632,7 +737,7 @@ pub fn collect_lowerer_witnesses(
         };
         try out.append(gpa, .{
             .quant_node = sk.quant_node,
-            .var_name = sk.var_name,
+            .var_sym = sk.var_sym,
             .val = val,
         });
     }

@@ -41,7 +41,7 @@ pub fn close_fresh_item(
 /// Fresh unconstrained symbolic value matching the shape of `tmpl` (arbitrary nesting).
 pub fn alloc_fresh_like(self: *Lowerer, root: SymValId) SymError!SymValId {
     assert(root < self.vals.items.len);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     return self.run_sym_walk(FreshItem, .{ .tmpl = root }, open_fresh_item, close_fresh_item);
 }
 
@@ -119,7 +119,7 @@ pub fn collect_fin_universe(
     out: *std.ArrayList(ValueId),
 ) SymError!bool {
     assert(root < self.vals.items.len);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     var stack: [64]SymValId = undefined;
     var sp: usize = 1;
     stack[0] = root;
@@ -159,7 +159,7 @@ pub fn collect_enum_set_universe(
     out: *std.ArrayList(ValueId),
 ) SymError!bool {
     assert(@as(usize, r.start) + r.len <= self.val_ids.items.len);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     for (0..r.len) |i| {
         const eid = self.val_ids.items[r.start + i];
         if (try self.try_const_value_of(eid)) |cv| {
@@ -172,8 +172,8 @@ pub fn collect_enum_set_universe(
                 try out.appendSlice(self.gpa, self.enums.vals.items);
             },
             .bool_v => {
-                try out.append(self.gpa, self.env.pool.mk_bool(false));
-                try out.append(self.gpa, self.env.pool.mk_bool(true));
+                try out.append(self.gpa, self.pool.mk_bool(false));
+                try out.append(self.gpa, self.pool.mk_bool(true));
             },
             else => return false,
         }
@@ -187,10 +187,10 @@ pub fn canonicalize_universe(
     out: *std.ArrayList(ValueId),
 ) SymError!bool {
     assert(raw.len <= max_fcn_dom * 8);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     if (raw.len == 0) return true;
-    const sv = try self.env.pool.mk_set(raw);
-    return collect_small_set(self.gpa, self.env, sv, max_fcn_dom, out);
+    const sv = try self.pool.mk_set(raw);
+    return collect_small_set(self.gpa, self.pool, sv, max_fcn_dom, out);
 }
 
 pub fn find_in_sorted_keys(
@@ -202,7 +202,7 @@ pub fn find_in_sorted_keys(
     assert(keys.len <= max_fcn_dom * 4);
     for (keys, 0..) |k, i| {
         if (k == target) return i;
-        const eq = self.env.pool.value_eq(k, target) catch |e| switch (e) {
+        const eq = self.pool.value_eq(k, target) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => false,
         };
@@ -347,7 +347,7 @@ pub fn encode_scalar_const_eq(
     assert(usym < self.vals.items.len);
     assert(uk != none_val);
     if (try self.try_const_value_of(elem)) |cv| {
-        const same = try self.env.pool.value_eq(cv, uk);
+        const same = try self.pool.value_eq(cv, uk);
         return if (same) smt.lit_true else smt.lit_false;
     }
     const ve = self.vals.items[elem];
@@ -467,7 +467,7 @@ pub fn collect_cand_sym_elems(
     out: *std.ArrayList(SymValId),
 ) SymError!bool {
     assert(root < self.vals.items.len);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     var stack: [64]SymValId = undefined;
     var sp: usize = 1;
     stack[0] = root;
@@ -524,7 +524,7 @@ pub fn step_cand_item(
 
 pub fn step_cand_const(self: *Lowerer, id: SymValId, out: *std.ArrayList(SymValId)) SymError!bool {
     assert(id < self.vals.items.len);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     var elems: std.ArrayList(ValueId) = .empty;
     defer elems.deinit(self.gpa);
     if (!try self.extract_const_domain(id, &elems)) return false;

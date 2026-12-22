@@ -1,4 +1,4 @@
-//! Prover: CTI handling, concrete replay and triage.
+//! Prover: CTI handling, concrete replay and triage over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -33,7 +33,7 @@ pub fn handle_cti(
     inv_lits: []const smt.Lit,
 ) SymError!ProveResult {
     assert(low.solver.has_model);
-    assert(s0.len == self.env.var_count());
+    assert(s0.len == self.rt.model.var_count);
     assert(s1.len == s0.len);
     const s0_vals = try self.decode_state(low, s0);
     defer self.gpa.free(s0_vals);
@@ -43,14 +43,9 @@ pub fn handle_cti(
     defer self.gpa.free(param_ints);
 
     const vc = (try self.verify_cti(low, s0_vals, s1_vals, act_lits, inv_lits)) orelse {
-        return self.make_unknown(
-            true,
-            "Consecution CTI rejected during concrete replay.",
-            .{},
-        );
+        return self.make_unknown(true, "Consecution CTI rejected during concrete replay.", .{});
     };
     var cti = try self.build_cti_two_state(low, vc, s0_vals, s1_vals);
-    // `finish_with_msg` moves `cti` out (leaving it empty) once it owns the result.
     errdefer if (cti.violated_invariant.len > 0) cti.deinit(self.gpa);
     return self.triage_cti(&cti, vc.act_idx, s0_vals, s1_vals, param_ints);
 }
@@ -65,7 +60,7 @@ pub fn verify_cti(
 ) SymError!?VerifiedCti {
     assert(low.solver.has_model);
     assert(s0_vals.len == s1_vals.len);
-    assert(inv_lits.len == self.env.invariants.items.len);
+    assert(inv_lits.len == self.rt.groups.invariants.len);
     if (self.sym_const_ids.items.len > 0) {
         var act_idx: i32 = -1;
         for (act_lits, 0..) |al, ai| {
@@ -74,7 +69,7 @@ pub fn verify_cti(
                 break;
             }
         }
-        for (self.env.invariants.items, inv_lits) |inv, il| {
+        for (self.rt.groups.invariants, inv_lits) |inv, il| {
             if (!low.solver.model_bool(il)) {
                 return .{ .violated_inv = inv.name, .act_idx = act_idx };
             }
@@ -90,29 +85,39 @@ pub fn verify_cti_concrete(
     s0_vals: []const ValueId,
     s1_vals: []const ValueId,
 ) SymError!?VerifiedCti {
-    assert(s0_vals.len == self.env.var_count());
+    assert(s0_vals.len == self.rt.model.var_count);
     assert(s1_vals.len == s0_vals.len);
     assert(low.solver.has_model);
     if (!try verify_preds_concrete(
         self.gpa,
-        self.env,
-        self.env.invariants.items,
+        &self.rt.model,
+        self.rt.pool.?,
+        &self.rt.std_ctx,
+        self.rt.groups.invariants,
         s0_vals,
         null,
         &.{},
     )) return null;
     if (!try verify_preds_concrete(
         self.gpa,
-        self.env,
-        self.env.constraints.items,
+        &self.rt.model,
+        self.rt.pool.?,
+        &self.rt.std_ctx,
+        self.rt.groups.constraints,
         s0_vals,
         null,
         &.{},
     )) return null;
     const act_idx = try self.find_concrete_action(low, s0_vals, s1_vals, 1);
     if (act_idx < 0) return null;
-    const bad_inv = (try first_failing_inv_concrete(self.gpa, self.env, s1_vals)) orelse
-        return null;
+    const bad_inv = (try first_failing_inv_concrete(
+        self.gpa,
+        &self.rt.model,
+        self.rt.pool.?,
+        &self.rt.std_ctx,
+        self.rt.groups.invariants,
+        s1_vals,
+    )) orelse return null;
     return .{ .violated_inv = bad_inv, .act_idx = act_idx };
 }
 
@@ -123,13 +128,22 @@ pub fn find_concrete_action(
     nxt: []const ValueId,
     step: u32,
 ) SymError!i32 {
-    assert(cur.len == self.env.var_count());
+    assert(cur.len == self.rt.model.var_count);
     assert(nxt.len == cur.len);
     assert(low.solver.has_model);
     var step_ws: std.ArrayList(ConcreteWitness) = .empty;
     defer step_ws.deinit(self.gpa);
     try collect_lowerer_witnesses(self.gpa, low, step, &step_ws);
-    return first_holding_action(self.gpa, self.env, cur, nxt, step_ws.items);
+    return first_holding_action(
+        self.gpa,
+        &self.rt.model,
+        self.rt.groups.actions,
+        self.rt.pool.?,
+        &self.rt.std_ctx,
+        cur,
+        nxt,
+        step_ws.items,
+    );
 }
 
 pub fn triage_cti(
@@ -140,7 +154,7 @@ pub fn triage_cti(
     s1_vals: []const ValueId,
     param_ints: []const i128,
 ) SymError!ProveResult {
-    assert(s0_vals.len == self.env.var_count());
+    assert(s0_vals.len == self.rt.model.var_count);
     assert(s1_vals.len == s0_vals.len);
     assert(cti.violated_invariant.len > 0);
     var tlow = try self.make_lowerer();
@@ -206,7 +220,7 @@ pub fn unroll_triage_step(
 ) SymError!void {
     assert(d >= 1);
     assert(states.items.len == d);
-    assert(self.env.actions.items.len > 0);
+    assert(self.rt.groups.actions.len > 0);
     const prev = states.items[d - 1];
     try tlow.solver.assert_lit(try self.encode_constraints(tlow, prev));
     if (d > 1) {
@@ -217,8 +231,8 @@ pub fn unroll_triage_step(
     errdefer self.gpa.free(td);
     var disj: std.ArrayList(smt.Lit) = .empty;
     defer disj.deinit(self.gpa);
-    for (self.env.actions.items) |a| {
-        try disj.append(self.gpa, try tlow.lower_pred(a.node, a.env, prev, td, .pos, d, true));
+    for (self.rt.groups.actions) |a| {
+        try disj.append(self.gpa, try tlow.lower_pred(a.root, prev, td, .pos, d, true));
     }
     try tlow.solver.assert_lit(try tlow.solver.mk_or(disj.items));
     try states.append(self.gpa, td);
@@ -233,15 +247,15 @@ pub fn check_triage_bmc_bug(
 ) SymError!?ProveResult {
     assert(d >= 1);
     assert(states.len == d + 1);
-    assert(self.env.invariants.items.len > 0);
+    assert(self.rt.groups.invariants.len > 0);
     const cur = states[d];
-    const inv_lits = try self.gpa.alloc(smt.Lit, self.env.invariants.items.len);
+    const inv_lits = try self.gpa.alloc(smt.Lit, self.rt.groups.invariants.len);
     defer self.gpa.free(inv_lits);
     var bad_disj: std.ArrayList(smt.Lit) = .empty;
     defer bad_disj.deinit(self.gpa);
     var used_sk = false;
-    for (self.env.invariants.items, 0..) |inv, ii| {
-        const lit = try tlow.lower_pred(inv.node, inv.env, cur, null, .neg, 0, false);
+    for (self.rt.groups.invariants, 0..) |inv, ii| {
+        const lit = try tlow.lower_pred(inv.root, cur, null, .neg, 0, false);
         if (tlow.used_skolem) used_sk = true;
         inv_lits[ii] = lit;
         try bad_disj.append(self.gpa, smt.neg(lit));
@@ -264,8 +278,15 @@ pub fn find_bmc_viol_inv(
     inv_lits: []const smt.Lit,
 ) SymError!?StrId {
     assert(tlow.solver.has_model);
-    assert(s1_vals.len == self.env.var_count());
-    assert(inv_lits.len == self.env.invariants.items.len);
+    assert(s1_vals.len == self.rt.model.var_count);
+    assert(inv_lits.len == self.rt.groups.invariants.len);
     if (self.sym_const_ids.items.len > 0) return self.first_model_viol_inv(tlow, inv_lits);
-    return first_failing_inv_concrete(self.gpa, self.env, s1_vals);
+    return first_failing_inv_concrete(
+        self.gpa,
+        &self.rt.model,
+        self.rt.pool.?,
+        &self.rt.std_ctx,
+        self.rt.groups.invariants,
+        s1_vals,
+    );
 }

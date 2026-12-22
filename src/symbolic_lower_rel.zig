@@ -135,8 +135,8 @@ pub fn open_rel_set_eq(self: *Lowerer, top: *RelTask, w: *RelWalk) SymError!RelS
     const va = self.vals.items[top.a];
     const vb = self.vals.items[top.b];
     if (va == .set_const and vb == .set_const) {
-        const ta = self.env.pool.get(va.set_const).tag;
-        const tb = self.env.pool.get(vb.set_const).tag;
+        const ta = self.pool.get(va.set_const).tag;
+        const tb = self.pool.get(vb.set_const).tag;
         if ((ta == .inf_nat or ta == .inf_int) and (tb == .inf_nat or tb == .inf_int)) {
             return w.resolve(if (ta == tb) smt.lit_true else smt.lit_false);
         }
@@ -153,7 +153,7 @@ pub fn open_rel_set_eq(self: *Lowerer, top: *RelTask, w: *RelWalk) SymError!RelS
 
 pub fn rel_eq_match_len(self: *const Lowerer, va: SymVal, vb: SymVal) SymError!?usize {
     assert(std.meta.activeTag(va) == std.meta.activeTag(vb));
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     switch (va) {
         .tuple_v => |ta| return if (ta.len == vb.tuple_v.len) ta.len else null,
         .record_v => |ra| {
@@ -169,7 +169,7 @@ pub fn rel_eq_match_len(self: *const Lowerer, va: SymVal, vb: SymVal) SymError!?
             for (0..fa.len) |i| {
                 const ea = self.fcn_entries.items[fa.start + i];
                 const eb = self.fcn_entries.items[vb.fcn_v.start + i];
-                const same = self.env.pool.value_eq(ea.key, eb.key) catch
+                const same = self.pool.value_eq(ea.key, eb.key) catch
                     return error.EvalFailed;
                 if (!same) return null;
             }
@@ -385,7 +385,7 @@ pub fn open_rel_in_const_compound(
     if (e.tag == .fcn_set) {
         var dom: std.ArrayList(ValueId) = .empty;
         defer dom.deinit(self.gpa);
-        if (!try collect_small_set(self.gpa, self.env, e.a, max_fcn_dom, &dom)) {
+        if (!try collect_small_set(self.gpa, self.pool, e.a, max_fcn_dom, &dom)) {
             return error.Unsupported;
         }
         const rng_sym = try self.add_val(.{ .set_const = e.b });
@@ -415,7 +415,7 @@ pub fn open_rel_in_const(
     assert(w.sp > 0);
     assert(sv != none_val);
     assert(x < self.vals.items.len);
-    const e = self.env.pool.get(sv);
+    const e = self.pool.get(sv);
     switch (e.tag) {
         .inf_nat, .inf_int, .interval => {
             return w.resolve(try self.encode_in_const_scalar(x, sv));
@@ -425,7 +425,7 @@ pub fn open_rel_in_const(
             if (w.sp + e.n > w.stack.len) return error.Unsupported;
             w.open(top, .or_all);
             for (0..e.n) |i| {
-                const kv = self.env.pool.kid(sv, @intCast(i));
+                const kv = self.pool.kid(sv, @intCast(i));
                 w.push(.{
                     .kind = .eq,
                     .a = x,
@@ -555,12 +555,12 @@ pub fn fcn_dom_matches(self: *const Lowerer, x: SymValId, dom: []const ValueId) 
     assert(dom.len <= max_fcn_dom);
     switch (self.vals.items[x]) {
         .tuple_v => |t| return t.len == dom.len and
-            (dom.len == 0 or self.env.pool.is_one_to_n(dom)),
+            (dom.len == 0 or self.pool.is_one_to_n(dom)),
         .record_v => |r| {
             if (r.len != dom.len) return false;
             for (0..r.len) |i| {
-                if (self.env.pool.tag(dom[i]) != .str_v or
-                    self.env.pool.str_of(dom[i]) != self.fields.items[r.start + i].name)
+                if (self.pool.tag(dom[i]) != .str_v or
+                    self.pool.str_of(dom[i]) != self.fields.items[r.start + i].name)
                 {
                     return false;
                 }
@@ -571,7 +571,7 @@ pub fn fcn_dom_matches(self: *const Lowerer, x: SymValId, dom: []const ValueId) 
             if (f.len != dom.len) return false;
             for (0..f.len) |i| {
                 const fe = self.fcn_entries.items[f.start + i];
-                const same = self.env.pool.value_eq(fe.key, dom[i]) catch
+                const same = self.pool.value_eq(fe.key, dom[i]) catch
                     return error.EvalFailed;
                 if (!same) return false;
             }
@@ -599,7 +599,7 @@ pub fn push_in_const_compound(
     if (is_rec) {
         const xr = xv.record_v;
         for (0..n) |i| {
-            if (self.fields.items[xr.start + i].name != self.env.pool.kid(sv, @intCast(i))) {
+            if (self.fields.items[xr.start + i].name != self.pool.kid(sv, @intCast(i))) {
                 return w.resolve(smt.lit_false);
             }
         }
@@ -607,7 +607,7 @@ pub fn push_in_const_compound(
     w.open(top, .and_all);
     const set_off: u32 = if (is_rec) n else 0;
     for (0..n) |i| {
-        const fset = self.env.pool.kid(sv, set_off + @as(u32, @intCast(i)));
+        const fset = self.pool.kid(sv, set_off + @as(u32, @intCast(i)));
         const fsym = try self.add_val(.{ .set_const = fset });
         w.push(.{ .kind = .in_set, .a = self.composite_child(xv, i), .b = fsym });
     }

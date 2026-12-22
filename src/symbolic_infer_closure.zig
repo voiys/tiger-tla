@@ -1,16 +1,17 @@
-//! Schema inference: closure-mask verification of inferred schemas.
+//! Schema inference: closure-mask verification of inferred schemas over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
 const schema_mod = @import("symbolic_schema.zig");
 
 const SchemaInfer = @import("symbolic_infer.zig").SchemaInfer;
-const NodeId = ast.NodeId;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
+const CoreOp = core_ir.CoreOp;
 const invalid = schema_mod.invalid;
 const max_call_depth = schema_mod.max_call_depth;
 const SymError = schema_mod.SymError;
-const BoundedStack = schema_mod.BoundedStack;
 const ClosureFrame = SchemaInfer.ClosureFrame;
 const ClosureWalk = SchemaInfer.ClosureWalk;
 const invalid_parent = SchemaInfer.invalid_parent;
@@ -46,13 +47,13 @@ pub fn mask_merge_child(parent: *ClosureFrame, child_m: [2]u64, contribute: bool
 }
 
 pub fn verify_all_closure(self: *SchemaInfer) SymError!void {
-    assert(self.var_schemas.len == self.env.var_count());
+    assert(self.var_schemas.len == self.model.var_count);
     assert(!self.enums.frozen);
-    const nvars = self.env.var_count();
+    const nvars = self.model.var_count;
     if (nvars > 128) return error.Unsupported;
     var init_m: [2]u64 = .{ 0, 0 };
-    for (self.env.init_preds.items) |p| {
-        const pm = try self.eval_closure_mask(p.node, p.env, false);
+    for (self.groups.init) |p| {
+        const pm = try self.eval_closure_mask(p.root, false);
         init_m[0] |= pm[0];
         init_m[1] |= pm[1];
     }
@@ -63,8 +64,8 @@ pub fn verify_all_closure(self: *SchemaInfer) SymError!void {
             return error.Unsupported;
         }
     }
-    for (self.env.actions.items) |a| {
-        const am = try self.eval_closure_mask(a.node, a.env, true);
+    for (self.groups.actions) |a| {
+        const am = try self.eval_closure_mask(a.root, true);
         for (0..nvars) |vi| {
             if (self.schemas.schema_is_bounded(self.var_schemas[vi]) and
                 !mask_has(am, @intCast(vi)))
@@ -73,23 +74,15 @@ pub fn verify_all_closure(self: *SchemaInfer) SymError!void {
             }
         }
     }
-    for (self.env.constraints.items) |p| _ = try self.eval_closure_mask(p.node, p.env, false);
-    for (self.env.action_constraints.items) |p| {
-        _ = try self.eval_closure_mask(p.node, p.env, true);
-    }
+    for (self.groups.constraints) |p| _ = try self.eval_closure_mask(p.root, false);
+    for (self.groups.action_constraints) |p| _ = try self.eval_closure_mask(p.root, true);
 }
 
-pub fn eval_closure_mask(
-    self: *SchemaInfer,
-    root: NodeId,
-    env0: u32,
-    is_next: bool,
-) SymError![2]u64 {
-    assert(root != invalid);
-    assert(env0 < self.env.cells.items.len);
-    assert(self.env.frozen);
+pub fn eval_closure_mask(self: *SchemaInfer, root: ExprId, is_next: bool) SymError![2]u64 {
+    assert(root < self.model.ir.tags.len);
+    assert(self.pool.consistent());
     var w: ClosureWalk = .{};
-    try w.push(.{ .node = root, .env = env0 });
+    try w.push(.{ .node = root });
     var steps: u32 = 0;
     while (w.sp > 0) : (steps += 1) {
         if (steps >= 4096) return error.Unsupported;
@@ -121,81 +114,83 @@ pub fn step_closure_open(
     w: *ClosureWalk,
     is_next: bool,
 ) SymError!?[2]u64 {
+    const ir = &self.model.ir;
     assert(w.sp > 0);
     assert(w.sp <= w.stack.len);
-    assert(top.node != invalid);
-    switch (self.env.node(top.node)) {
-        .label => |lb| {
-            top.node = lb.body;
-            return null;
+    assert(top.node < ir.tags.len);
+    return switch (ir.tags[top.node]) {
+        .let_bind => blk: {
+            const sym = ir.a[top.node];
+            if (ir.syms[sym].nxt_phase_lost or ir.syms[sym].is_rec) return error.Unsupported;
+            top.bind = try self.push_bind(.{
+                .kind = .thunk,
+                .sym = sym,
+                .next = top.bind,
+                .a = ir.b[top.node],
+                .b = top.bind,
+            });
+            top.node = ir.c[top.node];
+            break :blk null;
         },
-        .let_in => |li| {
-            top.bind = (try self.push_infer_let_binds(li, top.env, top.bind)) orelse
-                return error.Unsupported;
-            top.node = li.body;
-            return null;
-        },
-        .ident => |id| return self.step_closure_ident(id, top),
-        .apply => |ap| return self.step_closure_apply(ap, top),
-        .if_expr => |ie| {
+        .local_ref => self.step_closure_local(ir.a[top.node], top),
+        .op_call => self.step_closure_apply(top.node, top),
+        .if_expr => blk: {
             const pidx: u16 = @intCast(w.sp - 1);
-            top.op = .or_comb;
+            const cond = ir.a[top.node];
+            const tb = ir.b[top.node];
+            const eb = ir.c[top.node];
+            const no_other = ir.tags[eb] == .trap;
+            top.op = if (no_other) .and_comb else .or_comb;
             top.stage = 1;
             top.has_child = false;
-            try w.push(top.child(pidx, ie.cond, false));
-            try w.push(top.child(pidx, ie.else_br, true));
-            try w.push(top.child(pidx, ie.then_br, true));
-            return null;
+            top.mask = .{ 0, 0 };
+            try w.push(top.child(pidx, cond, false));
+            if (!no_other) try w.push(top.child(pidx, eb, true));
+            if (ir.tags[tb] != .trap) try w.push(top.child(pidx, tb, !no_other));
+            break :blk null;
         },
-        .case_expr => |ce| return self.step_closure_case(ce, top, w),
-        .quant => |q| return self.step_closure_quant(q, top, w),
-        .op => |o| return self.step_closure_op(o, top, w, is_next),
-        else => return .{ 0, 0 },
-    }
+        .quant_all, .quant_ex => blk: {
+            const is_forall = ir.tags[top.node] == .quant_all;
+            const bh = try self.bind_sym_bound(ir.a[top.node], ir.b[top.node], top.bind);
+            const pidx: u16 = @intCast(w.sp - 1);
+            top.op = .and_comb;
+            top.stage = 1;
+            top.mask = .{ 0, 0 };
+            var body = top.child(pidx, ir.c[top.node], !is_forall);
+            body.bind = bh;
+            try w.push(body);
+            break :blk null;
+        },
+        .op => self.step_closure_op(
+            ir.op_of(top.node),
+            ir.ids_slice(ir.b[top.node], ir.c[top.node]),
+            top,
+            w,
+            is_next,
+        ),
+        else => .{ 0, 0 },
+    };
 }
 
-pub fn step_closure_ident(self: *SchemaInfer, id: anytype, top: *ClosureFrame) SymError!?[2]u64 {
-    assert(id.name != invalid);
-    assert(top.env < self.env.cells.items.len);
-    if (id.module_alias == invalid and top.bind != invalid) {
-        if (self.lookup_bind(top.bind, id.name)) |lb| {
-            if (lb.kind == .val) return .{ 0, 0 };
-            if (top.depth >= max_call_depth) return error.Unsupported;
-            top.depth += 1;
-            if (lb.kind == .thunk) {
-                top.node = lb.a;
-                top.env = lb.b;
-                top.bind = lb.c;
-                return null;
-            }
-            const d = self.env.def_of(lb.a);
-            if (d.is_recursive or d.body == invalid or self.env.def_params(lb.a).len != 0) {
-                return .{ 0, 0 };
-            }
-            top.node = d.body;
-            top.env = lb.b;
-            top.bind = lb.c;
-            return null;
-        }
-    }
-    const nxt = (try self.unwrap_zero_arg_def(id.name, id.module_alias, top.env)) orelse
-        return .{ 0, 0 };
+pub fn step_closure_local(self: *SchemaInfer, sym: SymId, top: *ClosureFrame) SymError!?[2]u64 {
+    assert(sym < self.model.ir.syms.len);
+    if (self.model.ir.syms[sym].nxt_phase_lost) return error.Unsupported;
+    const lb = self.lookup_bind(top.bind, sym) orelse return .{ 0, 0 };
+    if (lb.kind == .val) return .{ 0, 0 };
     if (top.depth >= max_call_depth) return error.Unsupported;
     top.depth += 1;
-    top.node = nxt.node;
-    top.env = nxt.env;
-    top.bind = invalid;
+    top.node = lb.a;
+    top.bind = lb.b;
     return null;
 }
 
-pub fn step_closure_apply(self: *SchemaInfer, ap: anytype, top: *ClosureFrame) SymError!?[2]u64 {
-    assert(top.env < self.env.cells.items.len);
-    assert(self.env.frozen);
-    return switch (try self.resolve_apply_target(ap, top.env, top.bind, top.depth)) {
+pub fn step_closure_apply(self: *SchemaInfer, nid: ExprId, top: *ClosureFrame) SymError!?[2]u64 {
+    assert(nid < self.model.ir.tags.len);
+    assert(self.pool.consistent());
+    return switch (try self.resolve_apply_target(nid, top.bind, top.depth)) {
         .ok => |t| blk: {
             top.depth += 1;
             top.node = t.body;
-            top.env = t.env;
             top.bind = t.bind;
             break :blk null;
         },
@@ -204,68 +199,19 @@ pub fn step_closure_apply(self: *SchemaInfer, ap: anytype, top: *ClosureFrame) S
     };
 }
 
-pub fn step_closure_case(
-    self: *SchemaInfer,
-    ce: anytype,
-    top: *ClosureFrame,
-    w: *ClosureWalk,
-) SymError!?[2]u64 {
-    assert(top.env < self.env.cells.items.len);
-    assert(w.sp <= w.stack.len);
-    const arms = ast.AstStore.get_slice(ast.CaseArm, &self.env.store.case_arms, ce.arms);
-    if (arms.len == 0) return .{ 0, 0 };
-    const pidx: u16 = @intCast(w.sp - 1);
-    const has_other = ce.other != invalid;
-    top.op = if (has_other) .or_comb else .and_comb;
-    top.stage = 1;
-    top.has_child = false;
-    if (has_other) {
-        try w.push(top.child(pidx, ce.other, true));
-    }
-    var k: usize = arms.len;
-    while (k > 0) {
-        k -= 1;
-        try w.push(top.child(pidx, arms[k].guard, false));
-        try w.push(top.child(pidx, arms[k].body, has_other));
-    }
-    return null;
-}
-
-pub fn step_closure_quant(
-    self: *SchemaInfer,
-    q: anytype,
-    top: *ClosureFrame,
-    w: *ClosureWalk,
-) SymError!?[2]u64 {
-    assert(top.env < self.env.cells.items.len);
-    assert(w.sp <= w.stack.len);
-    var bh = top.bind;
-    for (ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, q.bounds)) |b| {
-        bh = try self.bind_ast_bound(b, top.env, bh);
-    }
-    const pidx: u16 = @intCast(w.sp - 1);
-    top.op = .and_comb;
-    top.stage = 1;
-    top.mask = .{ 0, 0 };
-    var body = top.child(pidx, q.body, !q.is_forall);
-    body.bind = bh;
-    try w.push(body);
-    return null;
-}
-
 pub fn step_closure_op(
     self: *SchemaInfer,
-    o: anytype,
+    kind: CoreOp,
+    args: []const ExprId,
     top: *ClosureFrame,
     w: *ClosureWalk,
     is_next: bool,
 ) SymError!?[2]u64 {
-    assert(top.env < self.env.cells.items.len);
+    assert(self.pool.consistent());
     assert(w.sp <= w.stack.len);
-    const args = self.env.node_ids(o.args);
     const pidx: u16 = @intCast(w.sp - 1);
-    switch (o.kind) {
-        .and_op, .conj_list => {
+    switch (kind) {
+        .and_ => {
             if (args.len == 0) return .{ 0, 0 };
             top.op = .and_comb;
             top.stage = 1;
@@ -277,7 +223,7 @@ pub fn step_closure_op(
             }
             return null;
         },
-        .or_op, .disj_list => {
+        .or_ => {
             if (args.len == 0) return .{ 0, 0 };
             top.op = .or_comb;
             top.stage = 1;
@@ -294,50 +240,48 @@ pub fn step_closure_op(
             top.op = .and_comb;
             top.stage = 1;
             top.mask = .{ 0, 0 };
-            for (args) |a| {
-                try w.push(top.child(pidx, a, false));
-            }
+            for (args) |a| try w.push(top.child(pidx, a, false));
             return null;
         },
-        else => return try self.check_closure_atomic(o.kind, args, top.*, is_next),
+        else => return try self.check_closure_atomic(kind, args, top.*, is_next),
     }
 }
 
 pub fn check_closure_atomic(
     self: *SchemaInfer,
-    kind: ast.OpKind,
-    args: []const NodeId,
+    kind: CoreOp,
+    args: []const ExprId,
     fr: ClosureFrame,
     is_next: bool,
 ) SymError![2]u64 {
-    assert(fr.env < self.env.cells.items.len);
+    assert(self.pool.consistent());
     assert(args.len < invalid);
     var m: [2]u64 = .{ 0, 0 };
     if (kind == .eq and args.len == 2) {
         try self.check_closure_eq_side(args[0], args[1], fr, is_next, &m);
         try self.check_closure_eq_side(args[1], args[0], fr, is_next, &m);
     } else if (kind == .in_set and args.len == 2) {
-        if (try self.state_var_of(args[0], fr.env, fr.bind)) |sr| {
+        if (try self.state_var_of(args[0], fr.bind)) |sr| {
             if (sr.primed == is_next) {
-                const e_opt = try self.infer_set_elem_schema_bound(args[1], fr.env, fr.bind);
+                const e_opt = try self.infer_set_elem_schema_bound(args[1], fr.bind);
                 const esid = e_opt orelse return error.Unsupported;
                 const v_sid = self.var_schemas[sr.vi];
-                if (!try self.schemas.schema_contained_in(self.env, esid, v_sid)) {
+                if (!try self.schemas.schema_contained_in(self.pool, esid, v_sid)) {
                     return error.Unsupported;
                 }
                 mask_set(&m, sr.vi);
             }
         }
     } else if (kind == .subseteq and args.len == 2) {
-        if (try self.state_var_of(args[0], fr.env, fr.bind)) |sr| {
+        if (try self.state_var_of(args[0], fr.bind)) |sr| {
             if (sr.primed == is_next and
                 self.schemas.nodes.items[self.var_schemas[sr.vi]].kind == .fin_set)
             {
-                const rsid = (try self.infer_expr_schema_bound(args[1], fr.env, fr.bind)) orelse
+                const rsid = (try self.infer_expr_schema_bound(args[1], fr.bind)) orelse
                     return error.Unsupported;
                 if (self.schemas.nodes.items[rsid].kind != .fin_set or
                     !try self.schemas.schema_contained_in(
-                        self.env,
+                        self.pool,
                         rsid,
                         self.var_schemas[sr.vi],
                     ))
@@ -347,8 +291,6 @@ pub fn check_closure_atomic(
                 mask_set(&m, sr.vi);
             }
         }
-    } else if (kind == .unchanged and args.len == 1 and is_next) {
-        try self.mark_unchanged_mask(args[0], fr.env, fr.bind, &m);
     } else if (kind == .seq_cat) {
         return error.Unsupported;
     }
@@ -357,74 +299,20 @@ pub fn check_closure_atomic(
 
 pub fn check_closure_eq_side(
     self: *SchemaInfer,
-    lhs: NodeId,
-    rhs: NodeId,
+    lhs: ExprId,
+    rhs: ExprId,
     fr: ClosureFrame,
     is_next: bool,
     m: *[2]u64,
 ) SymError!void {
-    assert(lhs != invalid);
-    assert(rhs != invalid);
-    assert(fr.env < self.env.cells.items.len);
-    const sr = (try self.state_var_of(lhs, fr.env, fr.bind)) orelse return;
+    assert(lhs < self.model.ir.tags.len);
+    assert(rhs < self.model.ir.tags.len);
+    const sr = (try self.state_var_of(lhs, fr.bind)) orelse return;
     if (sr.primed != is_next) return;
-    const rsid = (try self.infer_expr_schema_bound(rhs, fr.env, fr.bind)) orelse
+    const rsid = (try self.infer_expr_schema_bound(rhs, fr.bind)) orelse
         return error.Unsupported;
-    if (!try self.schemas.schema_contained_in(self.env, rsid, self.var_schemas[sr.vi])) {
+    if (!try self.schemas.schema_contained_in(self.pool, rsid, self.var_schemas[sr.vi])) {
         return error.Unsupported;
     }
     mask_set(m, sr.vi);
-}
-
-pub fn mark_unchanged_mask(
-    self: *SchemaInfer,
-    root: NodeId,
-    env0: u32,
-    bind0: u32,
-    m: *[2]u64,
-) SymError!void {
-    assert(root != invalid);
-    assert(env0 < self.env.cells.items.len);
-    assert(self.env.frozen);
-    const Item = struct { n: NodeId, e: u32, b: u32, d: u16 };
-    var st: BoundedStack(Item, 64) = .{};
-    _ = st.push(.{ .n = root, .e = env0, .b = bind0, .d = 0 });
-    var steps: u32 = 0;
-    while (st.len > 0) : (steps += 1) {
-        if (steps >= 256) break;
-        const it = st.pop();
-        if (try self.state_var_of(it.n, it.e, it.b)) |sr| {
-            if (!sr.primed) mask_set(m, sr.vi);
-            continue;
-        }
-        switch (self.env.node(it.n)) {
-            .op => |o| if (o.kind == .tuple) {
-                for (self.env.node_ids(o.args)) |a| {
-                    _ = st.push(.{ .n = a, .e = it.e, .b = it.b, .d = it.d });
-                }
-            },
-            .ident => |id| {
-                if (id.module_alias == invalid and it.b != invalid) {
-                    if (self.lookup_bind(it.b, id.name)) |lb| {
-                        if (lb.kind == .thunk and it.d < max_call_depth and
-                            st.push(.{ .n = lb.a, .e = lb.b, .b = lb.c, .d = it.d + 1 }))
-                        {
-                            continue;
-                        }
-                    }
-                }
-                if (try self.unwrap_zero_arg_def(id.name, id.module_alias, it.e)) |nxt| {
-                    if (it.d < max_call_depth) {
-                        _ = st.push(.{
-                            .n = nxt.node,
-                            .e = nxt.env,
-                            .b = invalid,
-                            .d = it.d + 1,
-                        });
-                    }
-                }
-            },
-            else => {},
-        }
-    }
 }

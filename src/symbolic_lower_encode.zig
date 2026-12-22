@@ -34,7 +34,7 @@ pub fn run_sym_walk(
     comptime close_fn: fn (*Lowerer, Item, []const SymValId) SymError!SymValId,
 ) SymError!SymValId {
     assert(self.vals.items.len < invalid);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     var w: Walk(Item, 128, SymValId) = .{ .gpa = self.gpa };
     defer w.deinit();
     w.push(init_item);
@@ -72,7 +72,7 @@ pub fn close_schema_item(
 /// Allocates one fresh symbolic value for schema `sid` (iterative over composite schemas).
 pub fn alloc_for_schema(self: *Lowerer, sid: u32) SymError!SymValId {
     assert(sid < self.schemas.nodes.items.len);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     return self.run_sym_walk(AllocItem, .{ .sid = sid }, open_schema_item, close_schema_item);
 }
 
@@ -142,7 +142,7 @@ pub fn append_composite(
             for (0..n) |i| {
                 const name = switch (meta) {
                     .schema => |sn| self.schemas.fields.items[sn.start + i].name,
-                    .const_val => |v| self.env.pool.kid(v, @intCast(i)),
+                    .const_val => |v| self.pool.kid(v, @intCast(i)),
                     .sym => |sv| self.fields.items[sv.record_v.start + i].name,
                 };
                 self.fields.appendAssumeCapacity(.{ .name = name, .val = kids[i] });
@@ -155,7 +155,7 @@ pub fn append_composite(
             for (0..n) |i| {
                 const key = switch (meta) {
                     .schema => |sn| self.schemas.keys.items[sn.start + i],
-                    .const_val => |v| self.env.pool.kid(v, @intCast(i)),
+                    .const_val => |v| self.pool.kid(v, @intCast(i)),
                     .sym => |sv| self.fcn_entries.items[sv.fcn_v.start + i].key,
                 };
                 self.fcn_entries.appendAssumeCapacity(.{ .key = key, .val = kids[i] });
@@ -185,7 +185,7 @@ pub fn alloc_schema_close(
 }
 
 pub fn alloc_state(self: *Lowerer, var_schemas: []const u32) SymError![]SymValId {
-    assert(var_schemas.len == self.env.var_count());
+    assert(var_schemas.len == self.model.var_count);
     const st = try self.gpa.alloc(SymValId, var_schemas.len);
     errdefer self.gpa.free(st);
     for (var_schemas, 0..) |sid, i| {
@@ -208,7 +208,7 @@ pub fn close_const_item(
 /// Iterative conversion from a constant `ValueId` to a `SymValId` (supports arbitrary nesting).
 pub fn sym_from_const_value(self: *Lowerer, root: ValueId) SymError!SymValId {
     assert(root != none_val);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     return self.run_sym_walk(ConstItem, .{ .val = root }, open_const_val, close_const_item);
 }
 
@@ -217,7 +217,7 @@ pub fn open_const_val(self: *Lowerer, top: *ConstItem, w: *ConstWalk) SymError!b
     assert(w.sp <= w.stack.len);
     assert(top.val != none_val);
     const v = top.val;
-    const e = self.env.pool.get(v);
+    const e = self.pool.get(v);
     switch (e.tag) {
         .bool_v => {
             const l = if (e.i != 0) smt.lit_true else smt.lit_false;
@@ -229,7 +229,7 @@ pub fn open_const_val(self: *Lowerer, top: *ConstItem, w: *ConstWalk) SymError!b
             return true;
         },
         .str_v, .model_v => {
-            const code = try self.enums.intern_val(self.gpa, self.env, v);
+            const code = try self.enums.intern_val(self.gpa, self.pool, v);
             try w.res.append(self.gpa, try self.add_val(.{ .enum_v = .{ .constant = code } }));
             return true;
         },
@@ -241,14 +241,14 @@ pub fn open_const_val(self: *Lowerer, top: *ConstItem, w: *ConstWalk) SymError!b
             var k: usize = e.n;
             while (k > 0) {
                 k -= 1;
-                const kv = self.env.pool.kid(v, off + @as(u32, @intCast(k)));
+                const kv = self.pool.kid(v, off + @as(u32, @intCast(k)));
                 w.push(.{ .val = kv });
             }
             return false;
         },
         else => {
-            if (!self.env.pool.is_set(v)) return error.Unsupported;
-            const perm = self.env.pool.promote_keep_lazy(v) catch |err| switch (err) {
+            if (!self.pool.is_set(v)) return error.Unsupported;
+            const perm = self.pool.promote_keep_lazy(v) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.EvalFailed => return error.EvalFailed,
             };
@@ -260,7 +260,7 @@ pub fn open_const_val(self: *Lowerer, top: *ConstItem, w: *ConstWalk) SymError!b
 
 pub fn close_const_val(self: *Lowerer, v: ValueId, kids: []const SymValId) SymError!SymValId {
     assert(v != none_val);
-    const e = self.env.pool.get(v);
+    const e = self.pool.get(v);
     assert(kids.len == e.n);
     return self.append_composite(
         switch (e.tag) {
@@ -415,7 +415,7 @@ pub fn encode_in_set(self: *Lowerer, x0: SymValId, set0: SymValId) SymError!smt.
 
 pub fn encode_state_eq(self: *Lowerer, a: []const SymValId, b: []const SymValId) SymError!smt.Lit {
     assert(a.len == b.len);
-    assert(a.len == self.env.var_count());
+    assert(a.len == self.model.var_count);
     var parts: std.ArrayList(smt.Lit) = .empty;
     defer parts.deinit(self.gpa);
     try parts.ensureTotalCapacity(self.gpa, a.len);
@@ -533,7 +533,7 @@ pub fn push_ite_children(self: *Lowerer, vt: SymVal, ve: SymVal, w: *IteWalk) Sy
                 k -= 1;
                 const et = self.fcn_entries.items[ft.start + k];
                 const ee = self.fcn_entries.items[fe.start + k];
-                const same = self.env.pool.value_eq(et.key, ee.key) catch
+                const same = self.pool.value_eq(et.key, ee.key) catch
                     return error.EvalFailed;
                 if (!same) return error.Unsupported;
                 w.push(.{ .t = et.val, .e = ee.val });
@@ -577,8 +577,8 @@ pub fn composite_key_cond(
         },
         .record_v => |r| blk: {
             const name = self.fields.items[r.start + i].name;
-            const s = self.env.pool.mk_str(name) catch return error.EvalFailed;
-            const code = try self.enums.intern_val(self.gpa, self.env, s);
+            const s = self.pool.mk_str(name) catch return error.EvalFailed;
+            const code = try self.enums.intern_val(self.gpa, self.pool, s);
             break :blk try self.encode_enum_eq(
                 self.vals.items[key_id].enum_v,
                 .{ .constant = code },

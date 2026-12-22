@@ -3,15 +3,134 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const eval = @import("eval.zig");
+const core_ir = @import("core_ir.zig");
+const core_ir_const = @import("core_ir_const.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
+const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
 const ValueId = value.ValueId;
-const ModelEnv = eval.ModelEnv;
+const ValuePool = value.ValuePool;
+
+pub fn resolve_const_cached(
+    gpa: Allocator,
+    ir: *const core_ir.CoreIr,
+    pool: *ValuePool,
+    cache: []ValueId,
+    ci: u32,
+) SymError!ValueId {
+    assert(ci < ir.consts.len);
+    assert(pool.consistent());
+    if (cache[ci] != none_val) return cache[ci];
+    const cp = ir.const_pool orelse return error.Unsupported;
+    const raw = core_ir_const.copy_value_into(gpa, pool, cp, ir.consts[ci]) catch |e|
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Unsupported, error.EvalFailed => error.Unsupported,
+        };
+    const perm = pool.promote_keep_lazy(raw) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return error.EvalFailed,
+    };
+    cache[ci] = perm;
+    return perm;
+}
+
+pub const CoreRuntime = struct {
+    model: core_ir.CoreModel = .{},
+    groups: CoreGroups = .{},
+    pool: ?*ValuePool = null,
+    std_ctx: stdlib.Ctx = undefined,
+    ready: bool = false,
+
+    pub fn init_with_model(
+        self: *CoreRuntime,
+        gpa: Allocator,
+        model: core_ir.CoreModel,
+        strings: *intern.StringPool,
+    ) SymError!void {
+        assert(!self.ready);
+        assert(strings.buckets.items.len > 0);
+        self.model = model;
+        var model_owned = true;
+        errdefer if (model_owned) self.model.deinit(gpa);
+        self.groups = try CoreGroups.from_model(gpa, &self.model);
+        var groups_owned = true;
+        errdefer if (groups_owned) self.groups.deinit(gpa);
+        const pool = core_ir_const.init_const_pool(gpa, strings) catch |err|
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Unsupported, error.EvalFailed => error.Unsupported,
+            };
+        self.pool = pool;
+        self.std_ctx = stdlib.Ctx.init(gpa, pool);
+        model_owned = false;
+        groups_owned = false;
+        self.ready = true;
+    }
+
+    pub fn deinit(self: *CoreRuntime, gpa: Allocator) void {
+        assert(self.groups.init.len < invalid);
+        assert(self.groups.actions.len < invalid);
+        if (!self.ready) return;
+        self.std_ctx.deinit();
+        if (self.pool) |p| core_ir_const.destroy_const_pool(gpa, p);
+        self.groups.deinit(gpa);
+        self.model.deinit(gpa);
+        self.* = .{};
+    }
+};
+
+pub const CoreGroups = struct {
+    init: []const core_ir.PinsGroup = &.{},
+    actions: []const core_ir.PinsGroup = &.{},
+    invariants: []const core_ir.PinsGroup = &.{},
+    constraints: []const core_ir.PinsGroup = &.{},
+    action_constraints: []const core_ir.PinsGroup = &.{},
+    assumes: []const core_ir.PinsGroup = &.{},
+
+    pub fn from_model(gpa: Allocator, model: *const core_ir.CoreModel) SymError!CoreGroups {
+        assert(model.groups.len < invalid);
+        var out: CoreGroups = .{};
+        errdefer out.deinit(gpa);
+        var lists: [6]std.ArrayList(core_ir.PinsGroup) = @splat(.empty);
+        errdefer for (&lists) |*l| l.deinit(gpa);
+        for (model.groups) |g| {
+            const idx: usize = switch (g.kind) {
+                .init => 0,
+                .action => 1,
+                .invariant => 2,
+                .constraint => 3,
+                .action_constraint => 4,
+                .assume => 5,
+                else => continue,
+            };
+            try lists[idx].append(gpa, g);
+        }
+        out.init = try lists[0].toOwnedSlice(gpa);
+        out.actions = try lists[1].toOwnedSlice(gpa);
+        out.invariants = try lists[2].toOwnedSlice(gpa);
+        out.constraints = try lists[3].toOwnedSlice(gpa);
+        out.action_constraints = try lists[4].toOwnedSlice(gpa);
+        out.assumes = try lists[5].toOwnedSlice(gpa);
+        return out;
+    }
+
+    pub fn deinit(self: *CoreGroups, gpa: Allocator) void {
+        assert(self.init.len < invalid);
+        assert(self.actions.len < invalid);
+        gpa.free(self.init);
+        gpa.free(self.actions);
+        gpa.free(self.invariants);
+        gpa.free(self.constraints);
+        gpa.free(self.action_constraints);
+        gpa.free(self.assumes);
+        self.* = .{};
+    }
+};
 
 pub const invalid = intern.invalid_id;
 pub const none_val = value.none;
@@ -158,27 +277,27 @@ pub fn is_bounded_small_set(pool: *const value.ValuePool, root: ValueId, limit: 
 /// Enumerates a constant finite set `sv` ONLY when size `<= limit` (never `1..10^9`).
 pub fn collect_small_set(
     gpa: Allocator,
-    env: *ModelEnv,
+    pool: *ValuePool,
     sv: ValueId,
     limit: u32,
     out: *std.ArrayList(ValueId),
 ) SymError!bool {
     assert(sv != none_val);
     assert(limit <= 256);
-    if (!env.pool.is_set(sv)) return false;
-    const sz = env.pool.known_size(sv);
+    if (!pool.is_set(sv)) return false;
+    const sz = pool.known_size(sv);
     if (sz > limit) return false;
-    if (sz < 0 and !is_bounded_small_set(&env.pool, sv, limit)) return false;
-    const c = env.pool.elems(sv) catch |err| switch (err) {
+    if (sz < 0 and !is_bounded_small_set(pool, sv, limit)) return false;
+    const c = pool.elems(sv) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EvalFailed => return false,
     };
-    const n = env.pool.elem_count(c);
+    const n = pool.elem_count(c);
     if (n > limit) return false;
     try out.ensureUnusedCapacity(gpa, n);
     var k: u32 = 0;
     while (k < n) : (k += 1) {
-        const perm = env.pool.promote_keep_lazy(env.pool.elem_at(c, k)) catch |err| switch (err) {
+        const perm = pool.promote_keep_lazy(pool.elem_at(c, k)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => return false,
         };
@@ -204,11 +323,11 @@ pub const EnumTable = struct {
         self.frozen = true;
     }
 
-    pub fn intern_val(self: *EnumTable, gpa: Allocator, env: *ModelEnv, v: ValueId) SymError!u32 {
+    pub fn intern_val(self: *EnumTable, gpa: Allocator, pool: *ValuePool, v: ValueId) SymError!u32 {
         assert(v != none_val);
-        const tag = env.pool.tag(v);
+        const tag = pool.tag(v);
         assert(tag == .str_v or tag == .model_v);
-        const perm = env.pool.promote(v) catch |err| switch (err) {
+        const perm = pool.promote(v) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => return error.EvalFailed,
         };
@@ -294,20 +413,20 @@ pub const SchemaPool = struct {
     pub fn add_fcn_canon(
         self: *SchemaPool,
         gpa: Allocator,
-        env: *const ModelEnv,
+        pool: *const ValuePool,
         dom: []const ValueId,
         elem_schema: u32,
     ) SymError!u32 {
         assert(elem_schema < self.nodes.items.len);
         if (dom.len == 0 or dom.len > max_fcn_dom) return error.Unsupported;
-        if (env.pool.is_one_to_n(dom)) {
+        if (pool.is_one_to_n(dom)) {
             var kids: [max_fcn_dom]u32 = undefined;
             for (0..dom.len) |i| kids[i] = elem_schema;
             return self.add_tuple(gpa, kids[0..dom.len]);
         }
         var all_str = true;
         for (dom) |k| {
-            if (env.pool.tag(k) != .str_v) {
+            if (pool.tag(k) != .str_v) {
                 all_str = false;
                 break;
             }
@@ -315,7 +434,7 @@ pub const SchemaPool = struct {
         if (all_str) {
             var flds: [max_fcn_dom]SchemaField = undefined;
             for (dom, 0..) |k, i| {
-                flds[i] = .{ .name = env.pool.str_of(k), .schema = elem_schema };
+                flds[i] = .{ .name = pool.str_of(k), .schema = elem_schema };
             }
             return self.add_record(gpa, flds[0..dom.len]);
         }
@@ -341,7 +460,7 @@ pub const SchemaPool = struct {
     pub fn merge_fin_set(
         self: *SchemaPool,
         gpa: Allocator,
-        env: *ModelEnv,
+        pool: *ValuePool,
         a: u32,
         b: u32,
     ) SymError!u32 {
@@ -357,10 +476,10 @@ pub const SchemaPool = struct {
         defer raw.deinit(gpa);
         try raw.appendSlice(gpa, self.keys.items[na.start..][0..na.len]);
         try raw.appendSlice(gpa, self.keys.items[nb.start..][0..nb.len]);
-        const sv = env.pool.mk_set(raw.items) catch return error.EvalFailed;
+        const sv = pool.mk_set(raw.items) catch return error.EvalFailed;
         var merged: std.ArrayList(ValueId) = .empty;
         defer merged.deinit(gpa);
-        if (!try collect_small_set(gpa, env, sv, max_fcn_dom, &merged)) return error.Unsupported;
+        if (!try collect_small_set(gpa, pool, sv, max_fcn_dom, &merged)) return error.Unsupported;
         return self.add_fin_set(gpa, merged.items);
     }
 
@@ -371,13 +490,13 @@ pub const SchemaPool = struct {
     pub fn merge_schemas(
         self: *SchemaPool,
         gpa: Allocator,
-        env: *ModelEnv,
+        pool: *ValuePool,
         a0: u32,
         b0: u32,
     ) SymError!?u32 {
         assert(a0 < self.nodes.items.len);
         assert(b0 < self.nodes.items.len);
-        assert(env.frozen);
+        assert(pool.consistent());
         var w: MergeWalk = .{ .gpa = gpa };
         defer w.deinit();
         w.push(.{ .a = a0, .b = b0 });
@@ -386,7 +505,7 @@ pub const SchemaPool = struct {
             assert(steps < 2048);
             const top = &w.stack[w.sp - 1];
             if (top.stage == 0) {
-                const st = (try self.open_merge_task(env, top, &w)) orelse return null;
+                const st = (try self.open_merge_task(pool, top, &w)) orelse return null;
                 if (st) w.sp -= 1;
                 continue;
             }
@@ -399,17 +518,17 @@ pub const SchemaPool = struct {
 
     fn keys_equal(
         self: *const SchemaPool,
-        env: *ModelEnv,
+        pool: *ValuePool,
         na: SchemaNode,
         nb: SchemaNode,
     ) error{OutOfMemory}!bool {
         assert(na.kind == nb.kind);
-        assert(env.frozen);
+        assert(pool.consistent());
         if (na.len != nb.len) return false;
         const ka = self.keys.items[na.start..][0..na.len];
         const kb = self.keys.items[nb.start..][0..nb.len];
         for (ka, kb) |a, b| {
-            const eq = env.pool.value_eq(a, b) catch |e| switch (e) {
+            const eq = pool.value_eq(a, b) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => false,
             };
@@ -420,7 +539,7 @@ pub const SchemaPool = struct {
 
     fn open_merge_task(
         self: *SchemaPool,
-        env: *ModelEnv,
+        pool: *ValuePool,
         top: *MergeTask,
         w: *MergeWalk,
     ) SymError!?bool {
@@ -428,7 +547,7 @@ pub const SchemaPool = struct {
         assert(w.sp <= w.stack.len);
         assert(top.a < self.nodes.items.len);
         assert(top.b < self.nodes.items.len);
-        if (top.a == top.b or try self.eql(env, top.a, top.b)) {
+        if (top.a == top.b or try self.eql(pool, top.a, top.b)) {
             try w.res.append(w.gpa, top.a);
             return true;
         }
@@ -438,10 +557,10 @@ pub const SchemaPool = struct {
         switch (na.kind) {
             .int, .bool_t, .enum_t => unreachable,
             .fin_set => {
-                try w.res.append(w.gpa, try self.merge_fin_set(w.gpa, env, top.a, top.b));
+                try w.res.append(w.gpa, try self.merge_fin_set(w.gpa, pool, top.a, top.b));
                 return true;
             },
-            .tuple, .record, .fcn => return try self.push_merge_kids(na, nb, top, w, env),
+            .tuple, .record, .fcn => return try self.push_merge_kids(na, nb, top, w, pool),
         }
     }
 
@@ -451,14 +570,14 @@ pub const SchemaPool = struct {
         nb: SchemaNode,
         top: *MergeTask,
         w: *MergeWalk,
-        env: *ModelEnv,
+        pool: *ValuePool,
     ) error{OutOfMemory}!?bool {
         assert(na.kind == nb.kind);
         assert(w.sp <= w.stack.len);
         assert(na.kind == .tuple or na.kind == .record or na.kind == .fcn);
         if (na.len != nb.len) return null;
         if (na.kind == .fcn) {
-            if (!(try self.keys_equal(env, na, nb)) or w.sp >= w.stack.len) return null;
+            if (!(try self.keys_equal(pool, na, nb)) or w.sp >= w.stack.len) return null;
             w.open_stage(top);
             w.push(.{ .a = na.elem, .b = nb.elem });
             return false;
@@ -519,14 +638,14 @@ pub const SchemaPool = struct {
 
     fn pair_check(
         self: *const SchemaPool,
-        env: *ModelEnv,
+        pool: *ValuePool,
         a0: u32,
         b0: u32,
         mode: PairMode,
     ) error{OutOfMemory}!bool {
         assert(a0 < self.nodes.items.len);
         assert(b0 < self.nodes.items.len);
-        if (mode == .contained) assert(env.frozen);
+        assert(pool.consistent());
         var stack: [128][2]u32 = undefined;
         var sp: usize = 1;
         stack[0] = .{ a0, b0 };
@@ -541,14 +660,14 @@ pub const SchemaPool = struct {
             const nb = self.nodes.items[b];
             if (na.kind != nb.kind) return false;
             if (mode == .eql and na.len != nb.len) return false;
-            if (!try self.step_pair_check(env, na, nb, mode, &stack, &sp)) return false;
+            if (!try self.step_pair_check(pool, na, nb, mode, &stack, &sp)) return false;
         }
         return true;
     }
 
     fn step_pair_check(
         self: *const SchemaPool,
-        env: *ModelEnv,
+        pool: *ValuePool,
         na: SchemaNode,
         nb: SchemaNode,
         mode: PairMode,
@@ -560,11 +679,11 @@ pub const SchemaPool = struct {
         switch (na.kind) {
             .int, .bool_t, .enum_t => return true,
             .fin_set => {
-                if (mode == .eql) return self.keys_equal(env, na, nb);
+                if (mode == .eql) return self.keys_equal(pool, na, nb);
                 for (self.keys.items[na.start..][0..na.len]) |ka| {
                     var found = false;
                     for (self.keys.items[nb.start..][0..nb.len]) |kb| {
-                        const eq = ka == kb or (env.pool.value_eq(ka, kb) catch |e| switch (e) {
+                        const eq = ka == kb or (pool.value_eq(ka, kb) catch |e| switch (e) {
                             error.OutOfMemory => return error.OutOfMemory,
                             else => false,
                         });
@@ -594,7 +713,7 @@ pub const SchemaPool = struct {
                 return true;
             },
             .fcn => {
-                if (!(try self.keys_equal(env, na, nb)) or sp.* >= stack.len) return false;
+                if (!(try self.keys_equal(pool, na, nb)) or sp.* >= stack.len) return false;
                 stack[sp.*] = .{ na.elem, nb.elem };
                 sp.* += 1;
                 return true;
@@ -605,11 +724,11 @@ pub const SchemaPool = struct {
     /// Iterative containment check: true iff every value matching `sub0` also fits `sup0`.
     pub fn schema_contained_in(
         self: *const SchemaPool,
-        env: *ModelEnv,
+        pool: *ValuePool,
         sub0: u32,
         sup0: u32,
     ) error{OutOfMemory}!bool {
-        return self.pair_check(env, sub0, sup0, .contained);
+        return self.pair_check(pool, sub0, sup0, .contained);
     }
 
     pub fn schema_is_bounded(self: *const SchemaPool, sid: u32) bool {
@@ -622,10 +741,10 @@ pub const SchemaPool = struct {
     /// Iterative structural equality check between two schemas.
     pub fn eql(
         self: *const SchemaPool,
-        env: *ModelEnv,
+        pool: *ValuePool,
         a0: u32,
         b0: u32,
     ) error{OutOfMemory}!bool {
-        return self.pair_check(env, a0, b0, .eql);
+        return self.pair_check(pool, a0, b0, .eql);
     }
 };

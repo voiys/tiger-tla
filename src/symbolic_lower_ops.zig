@@ -1,8 +1,8 @@
-//! Lowerer: builtin and operator stepping (boolean, comparison, arithmetic).
+//! Lowerer: builtin and operator stepping (boolean, comparison, arithmetic) over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
 const smt = @import("smt.zig");
@@ -17,8 +17,8 @@ const Range = @import("symbolic_types.zig").Range;
 const SetBinKind = @import("symbolic_types.zig").SetBinKind;
 const SymValId = @import("symbolic_types.zig").SymValId;
 const StrId = intern.StrId;
-const NodeId = ast.NodeId;
-const DefId = ast.DefId;
+const ExprId = core_ir.ExprId;
+const CoreOp = core_ir.CoreOp;
 const ValueId = value.ValueId;
 const invalid = schema_mod.invalid;
 const max_fcn_dom = schema_mod.max_fcn_dom;
@@ -28,73 +28,70 @@ const Polarity = schema_mod.Polarity;
 
 pub fn inline_def(
     self: *Lowerer,
-    did: DefId,
-    denv: u32,
-    dbind: u32,
-    args: []const NodeId,
+    def_idx: u32,
+    args: []const ExprId,
     f: Frame,
 ) SymError!void {
-    assert(did < self.env.store.defs.items.len);
+    const ir = &self.model.ir;
+    assert(def_idx < self.model.defs.len);
     assert(f.kind == .eval_node);
-    const def = self.env.def_of(did);
-    if (def.is_recursive or def.inst_id != invalid or def.body == invalid) {
-        return error.Unsupported;
-    }
-    const params = self.env.def_params(did);
+    const def = self.model.defs[def_idx];
+    if (def.is_recursive) return error.Unsupported;
+    const params = ir.syms_slice(def.params.start, def.params.len);
     if (params.len != args.len) return error.Unsupported;
     if (self.active_defs.items.len >= max_call_depth) return error.Unsupported;
     for (self.active_defs.items) |ad| {
-        if (ad == did) return error.Unsupported;
+        if (ad == def_idx) return error.Unsupported;
     }
-    var bhead = dbind;
-    for (params, args) |prm, arg_node| {
-        if (prm.arity != 0) return error.Unsupported;
+    var bhead: u32 = invalid;
+    for (params, args) |psym, arg_node| {
+        const si = ir.syms[psym];
+        if (si.arity != 0 or si.nxt_phase_lost) return error.Unsupported;
         bhead = try self.push_bind(.{
             .kind = .thunk,
-            .name = prm.name,
+            .sym = psym,
             .next = bhead,
             .a = arg_node,
-            .b = f.env,
-            .c = f.bind,
+            .b = f.bind,
         });
     }
-    try self.active_defs.append(self.gpa, did);
+    try self.active_defs.append(self.gpa, def_idx);
     try self.push_frame(.{
         .kind = .restore_ctx,
         .a = @intCast(self.active_defs.items.len),
         .b = 1,
     });
-    try self.push_eval(def.body, denv, bhead, f.pol, f.primed);
+    try self.push_eval(def.body, bhead, f.pol);
 }
 
-pub fn eval_builtin(self: *Lowerer, bi: u32, args: []const NodeId, f: Frame) SymError!void {
+pub fn eval_builtin(self: *Lowerer, bi: u32, args: []const ExprId, f: Frame) SymError!void {
     assert(bi < stdlib.table.len);
     assert(f.kind == .eval_node);
     const bid = stdlib.table[bi].info.id;
     switch (bid) {
         .boolean_set => {
             if (args.len != 0) return error.Unsupported;
-            const raw = self.env.pool.mk_set(&.{
-                self.env.pool.mk_bool(false),
-                self.env.pool.mk_bool(true),
+            const raw = self.pool.mk_set(&.{
+                self.pool.mk_bool(false),
+                self.pool.mk_bool(true),
             }) catch return error.EvalFailed;
-            const bs = self.env.pool.promote(raw) catch return error.EvalFailed;
+            const bs = self.pool.promote(raw) catch return error.EvalFailed;
             try self.vstack.append(self.gpa, try self.add_val(.{ .set_const = bs }));
         },
         .nat => {
             if (args.len != 0) return error.Unsupported;
-            const ns = self.env.pool.mk_inf(.inf_nat) catch return error.EvalFailed;
+            const ns = self.pool.mk_inf(.inf_nat) catch return error.EvalFailed;
             try self.vstack.append(self.gpa, try self.add_val(.{ .set_const = ns }));
         },
         .int_set => {
             if (args.len != 0) return error.Unsupported;
-            const is = self.env.pool.mk_inf(.inf_int) catch return error.EvalFailed;
+            const is = self.pool.mk_inf(.inf_int) catch return error.EvalFailed;
             try self.vstack.append(self.gpa, try self.add_val(.{ .set_const = is }));
         },
         .len, .head, .tail, .cardinality => {
             if (args.len != 1) return error.Unsupported;
             try self.push_frame(.{ .kind = .builtin_step, .a = bi });
-            try self.push_eval(args[0], f.env, f.bind, .both, f.primed);
+            try self.push_eval(args[0], f.bind, .both);
         },
         else => return self.eval_const_fallback(f),
     }
@@ -134,10 +131,10 @@ pub fn step_builtin(self: *Lowerer) SymError!void {
 
 pub fn encode_cardinality(self: *Lowerer, set_id: SymValId) SymError!SymValId {
     assert(set_id < self.vals.items.len);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     switch (self.vals.items[set_id]) {
         .set_const => |sv| {
-            const sz = self.env.pool.known_size(sv);
+            const sz = self.pool.known_size(sv);
             if (sz < 0) return error.Unsupported;
             return self.mk_int_const(sz);
         },
@@ -163,7 +160,7 @@ pub fn encode_cardinality(self: *Lowerer, set_id: SymValId) SymError!SymValId {
 
 pub fn encode_enum_set_card(self: *Lowerer, r: Range) SymError!SymValId {
     assert(@as(usize, r.start) + r.len <= self.val_ids.items.len);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     if (r.len == 0) return self.mk_int_const(0);
     if (r.len == 1) return self.mk_int_const(1);
     if (r.len > max_fcn_dom) return error.Unsupported;
@@ -185,73 +182,8 @@ pub fn encode_enum_set_card(self: *Lowerer, r: Range) SymError!SymValId {
     return self.mk_int_var(try self.solver.finite_set_card_var(fs));
 }
 
-pub fn push_const_op_table(
-    self: *Lowerer,
-    tstart: u32,
-    tlen: u32,
-    args: []const NodeId,
-    f: Frame,
-) SymError!void {
-    assert(tlen > 0);
-    assert(args.len > 0);
-    assert(f.kind == .eval_node);
-    if (args.len > max_fcn_dom) return error.Unsupported;
-    const base: u32 = @intCast(self.vstack.items.len);
-    try self.push_frame(.{
-        .kind = .const_op_table_step,
-        .node = f.node,
-        .env = f.env,
-        .bind = f.bind,
-        .pol = .both,
-        .primed = f.primed,
-        .a = tstart,
-        .b = tlen,
-        .c = base,
-        .d = @intCast(args.len),
-    });
-    var k: usize = args.len;
-    while (k > 0) {
-        k -= 1;
-        try self.push_eval(args[k], f.env, f.bind, .both, f.primed);
-    }
-}
-
-pub fn step_const_op_table(self: *Lowerer) SymError!void {
-    const f = self.frames.pop().?;
-    assert(f.b > 0);
-    assert(f.d > 0);
-    assert(f.c + f.d <= self.vstack.items.len);
-    const arg_vals = self.vstack.items[f.c..][0..f.d];
-    const args_def = try self.combine_defs(arg_vals);
-    const ents = self.env.const_op_entries.items[f.a..][0..f.b];
-    const first_res = try self.sym_from_const_value(ents[0].val);
-    var acc = try self.alloc_fresh_like(first_res);
-    var acc_def: smt.Lit = smt.lit_false;
-    var k: usize = ents.len;
-    while (k > 0) {
-        k -= 1;
-        const ent = ents[k];
-        if (ent.arity != arg_vals.len) continue;
-        var conj: std.ArrayList(smt.Lit) = .empty;
-        defer conj.deinit(self.gpa);
-        for (0..ent.arity) |i| {
-            const kv = self.env.const_op_vals.items[ent.args_start + i];
-            const ksym = try self.sym_from_const_value(kv);
-            try conj.append(self.gpa, try self.encode_eq(arg_vals[i], ksym));
-        }
-        const cond = try self.solver.mk_and(conj.items);
-        const rsym = try self.sym_from_const_value(ent.val);
-        acc = try self.encode_ite(cond, rsym, acc);
-        acc_def = try self.solver.mk_ite_bool(cond, self.get_val_def(rsym), acc_def);
-    }
-    self.set_val_def(acc, try self.solver.mk_and(&.{ args_def, acc_def }));
-    self.vstack.items.len = f.c;
-    try self.vstack.append(self.gpa, acc);
-}
-
-/// Registers unbounded symbolic integer CONSTANTs and asserts module ASSUME constraints.
 pub fn init_sym_consts(self: *Lowerer, names: []const StrId) SymError!void {
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     assert(self.sym_consts.count() == 0);
     for (names) |nm| {
         const av = try self.solver.new_int();
@@ -259,43 +191,36 @@ pub fn init_sym_consts(self: *Lowerer, names: []const StrId) SymError!void {
         try self.sym_consts.put(self.gpa, nm, sv);
     }
     if (names.len == 0) return;
-    const root_env = self.env.scopes.items[self.env.root_scope].root;
-    const m = self.env.store.modules.items[self.env.root_module];
-    const assumes = ast.AstStore.get_slice(ast.AssumeDecl, &self.env.store.assumes, m.assumes);
-    for (assumes) |a| {
-        if (a.is_axiom) continue;
-        const lit = try self.lower_pred(a.body, root_env, &.{}, null, .pos, 0, false);
+    for (self.groups.assumes) |a| {
+        const lit = try self.lower_pred(a.root, &.{}, null, .pos, 0, false);
+        if (self.last_def != smt.lit_true) return error.Unsupported;
         try self.solver.assert_lit(lit);
     }
 }
 
-// ---------------------------------------------------------------- Operator dispatch & steps
-
 pub fn push_unary_op(
     self: *Lowerer,
     fk: FrameKind,
-    arg: NodeId,
+    arg: ExprId,
     f: Frame,
     pol: Polarity,
 ) SymError!void {
-    assert(arg != invalid);
-    assert(f.env < self.env.cells.items.len);
+    assert(arg < self.model.ir.tags.len);
     assert(f.kind == .eval_node);
     try self.push_frame(.{ .kind = fk });
-    try self.push_eval(arg, f.env, f.bind, pol, f.primed);
+    try self.push_eval(arg, f.bind, pol);
 }
 
 pub fn push_bin_op(
     self: *Lowerer,
     fk: FrameKind,
-    args: []const NodeId,
+    args: []const ExprId,
     f: Frame,
     pol_l: Polarity,
     pol_r: Polarity,
     a: u32,
 ) SymError!void {
     assert(args.len == 2);
-    assert(f.env < self.env.cells.items.len);
     assert(f.kind == .eval_node);
     var cont = f.cont(fk, pol_r).abc(a, 0, 0);
     cont.node = args[1];
@@ -305,29 +230,35 @@ pub fn push_bin_op(
 pub fn push_seq_op(
     self: *Lowerer,
     fk: FrameKind,
-    args_r: ast.RangeSlice,
+    args_start: u32,
+    args_len: u32,
     f: Frame,
     pol: Polarity,
 ) SymError!void {
-    assert(f.env < self.env.cells.items.len);
     assert(f.kind == .eval_node);
-    var cont = f.cont(fk, pol).abc(args_r.start, args_r.len, @intCast(self.vstack.items.len));
+    assert(@as(usize, args_start) + args_len <= self.model.ir.extra_ids.len);
+    var cont = f.cont(fk, pol).abc(args_start, args_len, @intCast(self.vstack.items.len));
     cont.node = invalid;
     try self.push_frame(cont);
 }
 
-pub fn eval_op(self: *Lowerer, kind: ast.OpKind, args_r: ast.RangeSlice, f: Frame) SymError!void {
-    const args = self.env.node_ids(args_r);
+pub fn eval_op(
+    self: *Lowerer,
+    kind: CoreOp,
+    args_start: u32,
+    args_len: u32,
+    f: Frame,
+) SymError!void {
+    const args = self.model.ir.ids_slice(args_start, args_len);
     assert(f.kind == .eval_node);
-    assert(f.env < self.env.cells.items.len);
     assert(args.len < invalid);
     switch (kind) {
         .not_op => try self.push_unary_op(.not_op, args[0], f, f.pol.flip()),
-        .and_op, .conj_list => try self.push_seq_op(.and_seq, args_r, f, f.pol),
-        .or_op, .disj_list => try self.push_seq_op(.or_seq, args_r, f, f.pol),
+        .and_ => try self.push_seq_op(.and_seq, args_start, args_len, f, f.pol),
+        .or_ => try self.push_seq_op(.or_seq, args_start, args_len, f, f.pol),
         .imp => try self.push_bin_op(.imp_step, args, f, f.pol.flip(), f.pol, 0),
         .eqv => try self.push_bin_op(.eqv_step, args, f, .both, .both, 0),
-        .eq, .ne, .lt, .le, .gt, .ge => {
+        .eq, .ne, .lt, .le, .gt, .ge, .tuple_check_len => {
             try self.push_bin_op(.cmp_step, args, f, .both, .both, @backingInt(kind));
         },
         .neg => try self.push_unary_op(.neg_op, args[0], f, .both),
@@ -338,26 +269,15 @@ pub fn eval_op(self: *Lowerer, kind: ast.OpKind, args_r: ast.RangeSlice, f: Fram
             const neg_f: u32 = @intFromBool(kind == .not_in_set);
             try self.push_bin_op(.in_step, args, f, .both, .both, neg_f);
         },
-        .prime => {
-            if (f.primed) return error.Unsupported;
-            try self.push_eval(args[0], f.env, f.bind, f.pol, true);
-        },
-        .unchanged => {
-            var cont = f.cont(.unchanged_step, .both);
-            cont.node = args[0];
-            cont.primed = false;
-            try self.defer_eval(cont, args[0], .both);
-        },
         .box_act, .angle_act => {
             const fk: FrameKind = if (kind == .box_act) .box_act_step else .angle_act_step;
             var cont = f.cont(fk, f.pol);
             cont.node = args[1];
-            cont.primed = false;
             try self.defer_eval(cont, args[0], f.pol);
         },
-        .tuple => try self.push_seq_op(.tuple_step, args_r, f, .both),
-        .set_enum => try self.push_seq_op(.set_enum_step, args_r, f, .both),
-        .cross => try self.push_seq_op(.cross_step, args_r, f, .both),
+        .tuple => try self.push_seq_op(.tuple_step, args_start, args_len, f, .both),
+        .set_enum => try self.push_seq_op(.set_enum_step, args_start, args_len, f, .both),
+        .cross => try self.push_seq_op(.cross_step, args_start, args_len, f, .both),
         .cup, .cap, .set_diff => {
             const sbk: SetBinKind = switch (kind) {
                 .cup => .cup,
@@ -406,7 +326,7 @@ pub fn step_bool_seq(self: *Lowerer) SymError!void {
         }
     }
     if (f.step < f.b) {
-        const nid = self.env.store.node_ids.items[f.a + f.step];
+        const nid = self.model.ir.extra_ids[f.a + f.step];
         try self.eval_next(f, nid, f.pol);
         return;
     }
@@ -429,7 +349,7 @@ pub fn step_bool_seq(self: *Lowerer) SymError!void {
 
 pub fn step_bool_bin(self: *Lowerer, is_imp: bool) SymError!void {
     const f = self.top_frame();
-    assert(f.env < self.env.cells.items.len);
+    assert(f.node < self.model.ir.tags.len);
     assert(f.step <= 1);
     if (f.step == 0) {
         const lhs = self.vstack.pop().?;
@@ -444,8 +364,7 @@ pub fn step_bool_bin(self: *Lowerer, is_imp: bool) SymError!void {
         f.lit = a;
         f.def_lit = a_def;
         f.step = 1;
-        const pol: Polarity = if (is_imp) f.pol else .both;
-        try self.push_eval(f.node, f.env, f.bind, pol, f.primed);
+        try self.push_eval(f.node, f.bind, if (is_imp) f.pol else .both);
         return;
     }
     const a = f.lit;
@@ -465,12 +384,11 @@ pub fn step_bool_bin(self: *Lowerer, is_imp: bool) SymError!void {
 
 pub fn pop_bin_operands(
     self: *Lowerer,
-    force_primed: bool,
 ) SymError!?struct { lhs: SymValId, rhs: SymValId, a: u32 } {
     const f = self.top_frame();
     assert(f.step <= 1);
     assert(self.frames.items.len > 0);
-    if (try self.begin_operand(f, force_primed)) return null;
+    if (try self.begin_operand(f)) return null;
     const a = f.a;
     _ = self.frames.pop();
     const rhs = self.vstack.pop().?;
@@ -481,13 +399,24 @@ pub fn pop_bin_operands(
 }
 
 pub fn step_cmp(self: *Lowerer) SymError!void {
-    const ops = (try self.pop_bin_operands(false)) orelse return;
-    const kind: ast.OpKind = @fromBackingInt(@intCast(ops.a));
+    const ops = (try self.pop_bin_operands()) orelse return;
+    const kind: CoreOp = @fromBackingInt(@intCast(ops.a));
     const lhs = ops.lhs;
     const rhs = ops.rhs;
     const lit = switch (kind) {
         .eq => try self.encode_eq(lhs, rhs),
         .ne => smt.neg(try self.encode_eq(lhs, rhs)),
+        .tuple_check_len => blk: {
+            if (self.vals.items[lhs] != .tuple_v or self.vals.items[rhs] != .int_v) {
+                break :blk smt.lit_false;
+            }
+            const ri = self.vals.items[rhs].int_v;
+            if (ri.len != 0) return error.Unsupported;
+            break :blk if (self.vals.items[lhs].tuple_v.len == ri.offset)
+                smt.lit_true
+            else
+                smt.lit_false;
+        },
         .lt, .le, .gt, .ge => blk: {
             if (self.vals.items[lhs] != .int_v or self.vals.items[rhs] != .int_v) {
                 return error.Unsupported;
@@ -522,8 +451,8 @@ pub fn step_neg(self: *Lowerer) SymError!void {
 }
 
 pub fn step_arith(self: *Lowerer) SymError!void {
-    const ops = (try self.pop_bin_operands(false)) orelse return;
-    const kind: ast.OpKind = @fromBackingInt(@intCast(ops.a));
+    const ops = (try self.pop_bin_operands()) orelse return;
+    const kind: CoreOp = @fromBackingInt(@intCast(ops.a));
     const lhs = ops.lhs;
     const rhs = ops.rhs;
     if (self.vals.items[lhs] != .int_v or self.vals.items[rhs] != .int_v) {
@@ -561,42 +490,35 @@ pub fn const_pow(self: *Lowerer, a: LinExpr, b: LinExpr) SymError!SymValId {
     if (a.len != 0 or b.len != 0 or b.offset < 0 or b.offset > 62) return error.Unsupported;
     var res: i128 = 1;
     var i: i128 = 0;
-    while (i < b.offset) : (i += 1) {
-        res = try smt.checked_mul(res, a.offset);
-    }
+    while (i < b.offset) : (i += 1) res = try smt.checked_mul(res, a.offset);
     return self.mk_int_const(res);
 }
 
-/// Advances `f` to its next step and queues `node` for evaluation in `f`'s env and bind.
-pub fn eval_next(self: *Lowerer, f: *Frame, node: NodeId, pol: Polarity) SymError!void {
+pub fn eval_next(self: *Lowerer, f: *Frame, node: ExprId, pol: Polarity) SymError!void {
     assert(f == self.top_frame());
-    assert(node != invalid);
+    assert(node < self.model.ir.tags.len);
     f.step += 1;
-    try self.push_eval(node, f.env, f.bind, pol, f.primed);
+    try self.push_eval(node, f.bind, pol);
 }
 
-/// First visit (step 0) of a two-operand frame: moves it to step 1 and queues the
-/// frame's node for evaluation (primed if `force_primed` or the frame is). Returns
-/// false, doing nothing, on any later visit.
-pub fn begin_operand(self: *Lowerer, f: *Frame, force_primed: bool) SymError!bool {
+pub fn begin_operand(self: *Lowerer, f: *Frame) SymError!bool {
     assert(f == self.top_frame());
     if (f.step != 0) return false;
     f.step = 1;
-    try self.push_eval(f.node, f.env, f.bind, .both, force_primed or f.primed);
+    try self.push_eval(f.node, f.bind, .both);
     return true;
 }
 
 pub fn step_bin_bool_rel(
     self: *Lowerer,
-    rel: enum { in_set, unchanged, subseteq },
+    rel: enum { in_set, subseteq },
 ) SymError!void {
-    const ops = (try self.pop_bin_operands(rel == .unchanged)) orelse return;
+    const ops = (try self.pop_bin_operands()) orelse return;
     const negate = rel == .in_set and ops.a != 0;
     const lhs = ops.lhs;
     const rhs = ops.rhs;
     const raw = switch (rel) {
         .in_set => try self.encode_in_set(lhs, rhs),
-        .unchanged => try self.encode_eq(lhs, rhs),
         .subseteq => try self.encode_subseteq(lhs, rhs),
     };
     const out = if (negate) smt.neg(raw) else raw;
@@ -610,12 +532,18 @@ pub fn step_box_angle(self: *Lowerer) SymError!void {
     if (f.step == 0) {
         const act_v = self.vstack.pop().?;
         if (self.vals.items[act_v] != .bool_v) return error.Unsupported;
-        f.lit = self.vals.items[act_v].bool_v;
-        f.def_lit = self.get_val_def(act_v);
+        const act_lit = self.vals.items[act_v].bool_v;
+        const act_def = self.get_val_def(act_v);
+        const is_box = f.kind == .box_act_step;
+        if ((is_box and act_lit == smt.lit_true) or (!is_box and act_lit == smt.lit_false)) {
+            _ = self.frames.pop();
+            try self.vstack.append(self.gpa, try self.mk_bool_val_def(act_lit, act_def));
+            return;
+        }
+        f.lit = act_lit;
+        f.def_lit = act_def;
         f.step = 1;
-        var unch = f.cont(.unchanged_step, .both);
-        unch.primed = false;
-        try self.defer_eval(unch, f.node, .both);
+        try self.push_eval(f.node, f.bind, .both);
         return;
     }
     const is_box = f.kind == .box_act_step;
@@ -623,12 +551,16 @@ pub fn step_box_angle(self: *Lowerer) SymError!void {
     const act_def = f.def_lit;
     _ = self.frames.pop();
     const unch_v = self.vstack.pop().?;
-    assert(self.vals.items[unch_v] == .bool_v);
+    if (self.vals.items[unch_v] != .bool_v) return error.Unsupported;
     const ulit = self.vals.items[unch_v].bool_v;
     const out = if (is_box)
         try self.solver.mk_or(&.{ act_lit, ulit })
     else
         try self.solver.mk_and(&.{ act_lit, smt.neg(ulit) });
-    const out_def = try self.solver.mk_and(&.{ act_def, self.get_val_def(unch_v) });
+    const guard_unch = if (is_box) smt.neg(act_lit) else act_lit;
+    const out_def = try self.solver.mk_and(&.{
+        act_def,
+        try self.solver.mk_imp(guard_unch, self.get_val_def(unch_v)),
+    });
     try self.vstack.append(self.gpa, try self.mk_bool_val_def(out, out_def));
 }

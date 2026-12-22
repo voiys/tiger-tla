@@ -1,10 +1,9 @@
-//! The `prove_model` engine (`Prover`): initiation/consecution checks and setup.
+//! The `prove_model` engine (`Prover`): initiation/consecution checks over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
-const mem_util = @import("mem_util.zig");
 const prover_types = @import("symbolic_prover_types.zig");
 const replay_mod = @import("symbolic_replay.zig");
 const schema_mod = @import("symbolic_schema.zig");
@@ -12,6 +11,7 @@ const smt = @import("smt.zig");
 const value = @import("value.zig");
 
 const collect_lowerer_witnesses = @import("symbolic_driver.zig").collect_lowerer_witnesses;
+const init_core_runtime = @import("symbolic_driver.zig").init_core_runtime;
 const Driver = @import("symbolic_driver.zig").Driver;
 const infer_var_schemas = @import("symbolic_infer.zig").infer_var_schemas;
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
@@ -23,6 +23,7 @@ const ModelEnv = eval.ModelEnv;
 const SymError = schema_mod.SymError;
 const EnumTable = schema_mod.EnumTable;
 const SchemaPool = schema_mod.SchemaPool;
+const CoreRuntime = schema_mod.CoreRuntime;
 const ConcreteWitness = replay_mod.ConcreteWitness;
 const verify_preds_concrete = replay_mod.verify_preds_concrete;
 const first_failing_inv_concrete = replay_mod.first_failing_inv_concrete;
@@ -38,6 +39,7 @@ pub const Prover = struct {
     gpa: Allocator,
     env: *ModelEnv,
     opts: ProveOptions,
+    rt: CoreRuntime = .{},
     enums: EnumTable = .{},
     schemas: SchemaPool = .{},
     var_schemas: []u32 = &.{},
@@ -49,16 +51,26 @@ pub const Prover = struct {
         if (self.var_schemas.len > 0) self.gpa.free(self.var_schemas);
         self.schemas.deinit(self.gpa);
         self.enums.deinit(self.gpa);
-        mem_util.deinit_fields(self, self.gpa);
+        self.rt.deinit(self.gpa);
+        self.sym_const_ids.deinit(self.gpa);
     }
 
     pub fn setup(self: *Prover) SymError!void {
         assert(self.env.frozen);
         assert(self.var_schemas.len == 0);
         try self.resolve_sym_consts();
-        self.var_schemas = try infer_var_schemas(
+        try init_core_runtime(
             self.gpa,
             self.env,
+            .{ .sym_int_consts = self.sym_const_ids.items, .include_assumes = true },
+            &self.rt,
+        );
+        self.var_schemas = try infer_var_schemas(
+            self.gpa,
+            &self.rt.model,
+            &self.rt.groups,
+            self.rt.pool.?,
+            &self.rt.std_ctx,
             &self.enums,
             &self.schemas,
             self.sym_const_ids.items,
@@ -78,9 +90,17 @@ pub const Prover = struct {
     }
 
     pub fn make_lowerer(self: *Prover) SymError!Lowerer {
-        assert(self.var_schemas.len == self.env.var_count());
+        assert(self.var_schemas.len == self.rt.model.var_count);
         assert(self.schemas.nodes.items.len > 0);
-        var low = try Lowerer.init(self.gpa, self.env, &self.enums, &self.schemas);
+        var low = try Lowerer.init(
+            self.gpa,
+            &self.rt.model,
+            &self.rt.groups,
+            self.rt.pool.?,
+            &self.rt.std_ctx,
+            &self.enums,
+            &self.schemas,
+        );
         errdefer low.deinit();
         if (self.opts.smt_budget) |b| low.solver.budget = b;
         try low.init_sym_consts(self.sym_const_ids.items);
@@ -88,8 +108,8 @@ pub const Prover = struct {
     }
 
     pub fn run(self: *Prover) SymError!ProveResult {
-        assert(self.var_schemas.len == self.env.var_count());
-        assert(self.env.invariants.items.len > 0);
+        assert(self.var_schemas.len == self.rt.model.var_count);
+        assert(self.rt.groups.invariants.len > 0);
         if (try self.check_initiation()) |init_res| return init_res;
         return self.check_consecution();
     }
@@ -99,16 +119,16 @@ pub const Prover = struct {
         low: *Lowerer,
         st: []const SymValId,
     ) SymError!Driver.LitDef {
-        assert(st.len == self.env.var_count());
-        assert(self.env.frozen);
-        return Driver.conj_pred_pair(self.gpa, low, self.env.init_preds.items, st, null, true);
+        assert(st.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        return Driver.conj_pred_pair(self.gpa, low, self.rt.groups.init, st, null, true);
     }
 
     pub fn encode_constraints(self: *Prover, low: *Lowerer, st: []const SymValId) SymError!smt.Lit {
-        assert(st.len == self.env.var_count());
-        assert(self.env.frozen);
-        if (self.env.constraints.items.len == 0) return smt.lit_true;
-        return Driver.conj_pred_lits(self.gpa, low, self.env.constraints.items, st, null);
+        assert(st.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        if (self.rt.groups.constraints.len == 0) return smt.lit_true;
+        return Driver.conj_pred_lits(self.gpa, low, self.rt.groups.constraints, st, null);
     }
 
     pub fn encode_action_constraints(
@@ -117,12 +137,11 @@ pub const Prover = struct {
         cur: []const SymValId,
         nxt: []const SymValId,
     ) SymError!smt.Lit {
-        assert(cur.len == self.env.var_count());
-        assert(nxt.len == self.env.var_count());
-        assert(self.env.frozen);
-        if (self.env.action_constraints.items.len == 0) return smt.lit_true;
-        const acs = self.env.action_constraints.items;
-        return Driver.conj_pred_lits(self.gpa, low, acs, cur, nxt);
+        assert(cur.len == self.rt.model.var_count);
+        assert(nxt.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        if (self.rt.groups.action_constraints.len == 0) return smt.lit_true;
+        return Driver.conj_pred_lits(self.gpa, low, self.rt.groups.action_constraints, cur, nxt);
     }
 
     pub fn encode_constraints_pair(
@@ -130,9 +149,9 @@ pub const Prover = struct {
         low: *Lowerer,
         st: []const SymValId,
     ) SymError!Driver.LitDef {
-        assert(st.len == self.env.var_count());
-        assert(self.env.frozen);
-        return Driver.conj_pred_pair(self.gpa, low, self.env.constraints.items, st, null, false);
+        assert(st.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        return Driver.conj_pred_pair(self.gpa, low, self.rt.groups.constraints, st, null, false);
     }
 
     pub fn encode_action_constraints_pair(
@@ -141,11 +160,17 @@ pub const Prover = struct {
         cur: []const SymValId,
         nxt: []const SymValId,
     ) SymError!Driver.LitDef {
-        assert(cur.len == self.env.var_count());
-        assert(nxt.len == self.env.var_count());
-        assert(self.env.frozen);
-        const acs = self.env.action_constraints.items;
-        return Driver.conj_pred_pair(self.gpa, low, acs, cur, nxt, false);
+        assert(cur.len == self.rt.model.var_count);
+        assert(nxt.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        return Driver.conj_pred_pair(
+            self.gpa,
+            low,
+            self.rt.groups.action_constraints,
+            cur,
+            nxt,
+            false,
+        );
     }
 
     pub fn encode_all_invs_pos(
@@ -153,9 +178,9 @@ pub const Prover = struct {
         low: *Lowerer,
         st: []const SymValId,
     ) SymError!smt.Lit {
-        assert(st.len == self.env.var_count());
-        assert(self.env.invariants.items.len > 0);
-        return Driver.conj_pred_lits(self.gpa, low, self.env.invariants.items, st, null);
+        assert(st.len == self.rt.model.var_count);
+        assert(self.rt.groups.invariants.len > 0);
+        return Driver.conj_pred_lits(self.gpa, low, self.rt.groups.invariants, st, null);
     }
 
     pub fn encode_state_eq_concrete(
@@ -164,7 +189,7 @@ pub const Prover = struct {
         st: []const SymValId,
         vals: []const ValueId,
     ) SymError!smt.Lit {
-        assert(st.len == self.env.var_count());
+        assert(st.len == self.rt.model.var_count);
         assert(vals.len == st.len);
         assert(st.len > 0);
         var conj: std.ArrayList(smt.Lit) = .empty;
@@ -177,8 +202,8 @@ pub const Prover = struct {
     }
 
     fn check_initiation(self: *Prover) SymError!?ProveResult {
-        assert(self.env.invariants.items.len > 0);
-        assert(self.var_schemas.len == self.env.var_count());
+        assert(self.rt.groups.invariants.len > 0);
+        assert(self.var_schemas.len == self.rt.model.var_count);
         var low = try self.make_lowerer();
         defer low.deinit();
         const s0 = try low.alloc_state(self.var_schemas);
@@ -195,13 +220,13 @@ pub const Prover = struct {
         }
         try low.solver.assert_lit(init_p.lit);
 
-        const inv_count = self.env.invariants.items.len;
+        const inv_count = self.rt.groups.invariants.len;
         const inv_lits = try self.gpa.alloc(smt.Lit, inv_count);
         defer self.gpa.free(inv_lits);
         var bad_disj: std.ArrayList(smt.Lit) = .empty;
         defer bad_disj.deinit(self.gpa);
-        for (self.env.invariants.items, 0..) |inv, i| {
-            const lit = try low.lower_pred(inv.node, inv.env, s0, null, .neg, 0, false);
+        for (self.rt.groups.invariants, 0..) |inv, i| {
+            const lit = try low.lower_pred(inv.root, s0, null, .neg, 0, false);
             const eff = try low.solver.mk_and(&.{ lit, low.last_def });
             inv_lits[i] = eff;
             try bad_disj.append(self.gpa, smt.neg(eff));
@@ -225,8 +250,8 @@ pub const Prover = struct {
         inv_lits: []const smt.Lit,
     ) SymError!ProveResult {
         assert(low.solver.has_model);
-        assert(s0.len == self.env.var_count());
-        assert(inv_lits.len == self.env.invariants.items.len);
+        assert(s0.len == self.rt.model.var_count);
+        assert(inv_lits.len == self.rt.groups.invariants.len);
         const s0_vals = try self.decode_state(low, s0);
         defer self.gpa.free(s0_vals);
 
@@ -238,7 +263,6 @@ pub const Prover = struct {
             );
         };
         var cti = try self.build_cti_init(low, vname, s0_vals);
-        // `finish_with_msg` moves `cti` out (leaving it empty) once it owns the result.
         errdefer if (cti.violated_invariant.len > 0) cti.deinit(self.gpa);
         const msg = try std.fmt.allocPrint(
             self.gpa,
@@ -248,8 +272,6 @@ pub const Prover = struct {
         return self.finish_with_msg(.init_violated, false, false, msg, &cti);
     }
 
-    /// Builds the result for `triage`, taking ownership of `msg` and moving `cti` out, and
-    /// renders its text trace.
     pub fn finish_with_msg(
         self: *Prover,
         triage: CtiTriage,
@@ -258,14 +280,14 @@ pub const Prover = struct {
         msg: []u8,
         cti: ?*CtiResult,
     ) SymError!ProveResult {
-        assert(self.env.invariants.items.len > 0);
+        assert(self.rt.groups.invariants.len > 0);
         assert(msg.len > 0);
         assert(cti == null or cti.?.violated_invariant.len > 0);
         var res: ProveResult = .{
             .triage = triage,
             .initiation_proved = init_ok,
             .consecution_proved = cons_ok,
-            .invariants_checked = @intCast(self.env.invariants.items.len),
+            .invariants_checked = @intCast(self.rt.groups.invariants.len),
             .message = msg,
         };
         if (cti) |c| {
@@ -282,7 +304,7 @@ pub const Prover = struct {
         low: *Lowerer,
         inv_lits: []const smt.Lit,
     ) ?StrId {
-        for (self.env.invariants.items, inv_lits) |inv, lit| {
+        for (self.rt.groups.invariants, inv_lits) |inv, lit| {
             if (!low.solver.model_bool(lit)) return inv.name;
         }
         return null;
@@ -295,27 +317,36 @@ pub const Prover = struct {
         inv_lits: []const smt.Lit,
     ) SymError!?StrId {
         assert(low.solver.has_model);
-        assert(s0_vals.len == self.env.var_count());
-        assert(inv_lits.len == self.env.invariants.items.len);
+        assert(s0_vals.len == self.rt.model.var_count);
+        assert(inv_lits.len == self.rt.groups.invariants.len);
         if (self.sym_const_ids.items.len > 0) return self.first_model_viol_inv(low, inv_lits);
         var step_ws: std.ArrayList(ConcreteWitness) = .empty;
         defer step_ws.deinit(self.gpa);
         try collect_lowerer_witnesses(self.gpa, low, 0, &step_ws);
         if (!try verify_preds_concrete(
             self.gpa,
-            self.env,
-            self.env.init_preds.items,
+            &self.rt.model,
+            self.rt.pool.?,
+            &self.rt.std_ctx,
+            self.rt.groups.init,
             s0_vals,
             null,
             step_ws.items,
         )) return null;
-        return first_failing_inv_concrete(self.gpa, self.env, s0_vals);
+        return first_failing_inv_concrete(
+            self.gpa,
+            &self.rt.model,
+            self.rt.pool.?,
+            &self.rt.std_ctx,
+            self.rt.groups.invariants,
+            s0_vals,
+        );
     }
 
     fn check_consecution(self: *Prover) SymError!ProveResult {
-        assert(self.env.invariants.items.len > 0);
-        assert(self.var_schemas.len == self.env.var_count());
-        if (self.env.actions.items.len == 0) return self.make_proved();
+        assert(self.rt.groups.invariants.len > 0);
+        assert(self.var_schemas.len == self.rt.model.var_count);
+        if (self.rt.groups.actions.len == 0) return self.make_proved();
         var low = try self.make_lowerer();
         defer low.deinit();
         const s0 = try low.alloc_state(self.var_schemas);
@@ -326,11 +357,11 @@ pub const Prover = struct {
         try low.solver.assert_lit(try self.encode_all_invs_pos(&low, s0));
         try low.solver.assert_lit(try self.encode_constraints(&low, s0));
 
-        const act_lits = try self.gpa.alloc(smt.Lit, self.env.actions.items.len);
+        const act_lits = try self.gpa.alloc(smt.Lit, self.rt.groups.actions.len);
         defer self.gpa.free(act_lits);
         var act_def: smt.Lit = smt.lit_true;
-        for (self.env.actions.items, 0..) |a, ai| {
-            act_lits[ai] = try low.lower_pred(a.node, a.env, s0, s1, .pos, 1, true);
+        for (self.rt.groups.actions, 0..) |a, ai| {
+            act_lits[ai] = try low.lower_pred(a.root, s0, s1, .pos, 1, true);
             act_def = try Driver.conj_def_pair(&low, act_def, low.last_def);
         }
         const act_disj = try low.solver.mk_or(act_lits);
@@ -338,13 +369,13 @@ pub const Prover = struct {
         const ac_s1 = try self.encode_action_constraints_pair(&low, s0, s1);
         const post_def = try Driver.conj_def_pair(&low, c_s1.def, ac_s1.def);
 
-        const inv_lits = try self.gpa.alloc(smt.Lit, self.env.invariants.items.len);
+        const inv_lits = try self.gpa.alloc(smt.Lit, self.rt.groups.invariants.len);
         defer self.gpa.free(inv_lits);
         var post_bad_disj: std.ArrayList(smt.Lit) = .empty;
         defer post_bad_disj.deinit(self.gpa);
         if (post_def != smt.lit_true) try post_bad_disj.append(self.gpa, smt.neg(post_def));
-        for (self.env.invariants.items, 0..) |inv, ii| {
-            const lit = try low.lower_pred(inv.node, inv.env, s1, null, .neg, 0, false);
+        for (self.rt.groups.invariants, 0..) |inv, ii| {
+            const lit = try low.lower_pred(inv.root, s1, null, .neg, 0, false);
             const eff = try low.solver.mk_and(&.{ lit, low.last_def });
             inv_lits[ii] = eff;
             try post_bad_disj.append(self.gpa, smt.neg(eff));
@@ -386,9 +417,9 @@ pub const Prover = struct {
         inv_lits: []const smt.Lit,
     ) SymError!ProveResult {
         assert(low.solver.has_model);
-        assert(s0.len == self.env.var_count());
+        assert(s0.len == self.rt.model.var_count);
         assert(s1.len == s0.len);
-        assert(inv_lits.len == self.env.invariants.items.len);
+        assert(inv_lits.len == self.rt.groups.invariants.len);
         if (act_def != smt.lit_true and !low.solver.model_bool(act_def)) {
             return self.make_unknown(
                 true,

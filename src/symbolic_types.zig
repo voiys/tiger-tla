@@ -1,9 +1,8 @@
-//! Symbolic value pool types, lowering frames and shared bind-list helpers.
+//! Symbolic value pool types, lowering frames and shared bind-list helpers over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const eval = @import("eval.zig");
+const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
 const smt = @import("smt.zig");
@@ -11,25 +10,12 @@ const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const StrId = intern.StrId;
-const NodeId = ast.NodeId;
-const DefId = ast.DefId;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 const ValueId = value.ValueId;
-const ModelEnv = eval.ModelEnv;
 const invalid = schema_mod.invalid;
 const SymError = schema_mod.SymError;
 const Polarity = schema_mod.Polarity;
-
-pub fn active_def_override(
-    env: *const ModelEnv,
-    did: DefId,
-    env_id: u32,
-    qualified: bool,
-) @TypeOf(env.def_over.get(did)) {
-    const ov = env.def_over.get(did) orelse return null;
-    const not_root = env.scope_of(env_id) != env.root_scope;
-    if ((ov.root_only and not_root) or (ov.skip_qualified and qualified)) return null;
-    return ov;
-}
 
 pub fn push_bind_entry(
     T: type,
@@ -37,7 +23,7 @@ pub fn push_bind_entry(
     list: *std.ArrayList(T),
     b: T,
 ) SymError!u32 {
-    assert(b.name != invalid);
+    assert(b.sym != invalid);
     assert(list.items.len < invalid);
     const id: u32 = @intCast(list.items.len);
     try list.append(gpa, b);
@@ -48,18 +34,45 @@ pub fn lookup_bind_entry(
     T: type,
     items: []const T,
     head: u32,
-    name: StrId,
+    sym: SymId,
 ) ?T {
-    assert(name != invalid);
+    assert(sym != invalid);
     var cur = head;
     var guard: u32 = 0;
     while (cur != invalid) : (guard += 1) {
         assert(guard <= items.len);
         const b = items[cur];
-        if (b.name == name) return b;
+        if (b.sym == sym) return b;
         cur = b.next;
     }
     return null;
+}
+
+pub fn push_param_thunk_binds(
+    T: type,
+    gpa: Allocator,
+    ir: *const core_ir.CoreIr,
+    list: *std.ArrayList(T),
+    params: []const SymId,
+    args: []const ExprId,
+    head: u32,
+    caller_bind: u32,
+) SymError!?u32 {
+    assert(params.len == args.len);
+    assert(ir.syms.len < invalid);
+    var bh = head;
+    for (params, args) |psym, a| {
+        const si = ir.syms[psym];
+        if (si.arity != 0 or si.nxt_phase_lost) return null;
+        bh = try push_bind_entry(T, gpa, list, .{
+            .kind = .thunk,
+            .sym = psym,
+            .next = bh,
+            .a = a,
+            .b = caller_bind,
+        });
+    }
+    return bh;
 }
 
 pub const SymValId = u32;
@@ -115,21 +128,20 @@ pub const SymVal = union(enum) {
     set_powerset: SymValId,
 };
 
-pub const SymBindKind = enum(u8) { val, thunk, let_def };
+pub const SymBindKind = enum(u8) { val, thunk };
 
 pub const SymBind = struct {
     kind: SymBindKind,
-    name: StrId,
+    sym: SymId,
     next: u32,
     a: u32 = 0,
     b: u32 = 0,
-    c: u32 = 0,
 };
 
 pub const SkolemEntry = struct {
     step: u32,
-    quant_node: NodeId,
-    var_name: StrId,
+    quant_node: ExprId,
+    var_sym: SymId,
     sym_val: SymValId,
     guard_lit: smt.Lit,
 };
@@ -145,11 +157,9 @@ pub const FrameKind = enum(u8) {
     neg_op,
     arith_step,
     in_step,
-    unchanged_step,
     box_act_step,
     angle_act_step,
     if_step,
-    case_step,
     tuple_step,
     record_step,
     rec_set_step,
@@ -160,6 +170,7 @@ pub const FrameKind = enum(u8) {
     fcn_def_step,
     fcn_apply_step,
     field_access_step,
+    tuple_proj_step,
     except_step,
     quant_finite_step,
     quant_skolem_step,
@@ -171,7 +182,6 @@ pub const FrameKind = enum(u8) {
     set_filter_step,
     set_map_step,
     choose_step,
-    const_op_table_step,
     fcn_single_step,
     fcn_combine_step,
     restore_ctx,
@@ -179,11 +189,9 @@ pub const FrameKind = enum(u8) {
 
 pub const Frame = struct {
     kind: FrameKind,
-    node: NodeId = invalid,
-    env: u32 = invalid,
+    node: ExprId = invalid,
     bind: u32 = invalid,
     pol: Polarity = .pos,
-    primed: bool = false,
     step: u32 = 0,
     a: u32 = 0,
     b: u32 = 0,
@@ -192,18 +200,15 @@ pub const Frame = struct {
     lit: smt.Lit = smt.lit_true,
     def_lit: smt.Lit = smt.lit_true,
 
-    /// A continuation of this frame: same node, env, bind and primed flag, new kind and
-    /// polarity, no scratch state.
+    /// A continuation of this frame: same node, bind and new kind and polarity, no scratch state.
     pub fn cont(f: Frame, kind: FrameKind, pol: Polarity) Frame {
         assert(kind != .eval_node);
-        assert(f.env != invalid);
+        assert(f.node != invalid);
         return .{
             .kind = kind,
             .node = f.node,
-            .env = f.env,
             .bind = f.bind,
             .pol = pol,
-            .primed = f.primed,
         };
     }
 

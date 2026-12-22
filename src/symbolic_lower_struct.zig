@@ -1,9 +1,8 @@
-//! Lowerer: conditional, tuple, record and set-constructor frame steps.
+//! Lowerer: conditional, tuple, record and set-constructor frame steps over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const intern = @import("intern.zig");
+const core_ir = @import("core_ir.zig");
 const schema_mod = @import("symbolic_schema.zig");
 const smt = @import("smt.zig");
 const value = @import("value.zig");
@@ -14,54 +13,33 @@ const Range = @import("symbolic_types.zig").Range;
 const SetBinKind = @import("symbolic_types.zig").SetBinKind;
 const SymField = @import("symbolic_types.zig").SymField;
 const SymValId = @import("symbolic_types.zig").SymValId;
-const StrId = intern.StrId;
-const NodeId = ast.NodeId;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 const ValueId = value.ValueId;
-const invalid = schema_mod.invalid;
 const max_fcn_dom = schema_mod.max_fcn_dom;
 const SymError = schema_mod.SymError;
 const collect_small_set = schema_mod.collect_small_set;
 
 pub fn step_if(self: *Lowerer) SymError!void {
+    const ir = &self.model.ir;
     const f = self.top_frame();
     assert(f.kind == .if_step);
-    assert(f.env < self.env.cells.items.len);
-    assert(f.step <= 3);
-    const ie = self.env.node(f.node).if_expr;
-    if (f.step == 0) {
-        const cv = self.vstack.pop().?;
-        if (self.vals.items[cv] != .bool_v) return error.Unsupported;
-        const clit = self.vals.items[cv].bool_v;
-        const cdef = self.get_val_def(cv);
-        if (clit == smt.lit_true or clit == smt.lit_false) {
-            const br = if (clit == smt.lit_true) ie.then_br else ie.else_br;
-            if (cdef == smt.lit_true) {
-                const fc = f.*;
-                _ = self.frames.pop();
-                try self.push_eval(br, fc.env, fc.bind, fc.pol, fc.primed);
-                return;
-            }
-            f.def_lit = cdef;
-            f.step = 3;
-            try self.push_eval(br, f.env, f.bind, f.pol, f.primed);
-            return;
-        }
-        f.lit = clit;
-        f.def_lit = cdef;
-        f.step = 1;
-        try self.push_eval(ie.then_br, f.env, f.bind, f.pol, f.primed);
-        return;
-    }
+    assert(f.node < ir.tags.len);
+    assert(f.step <= 4);
+    if (f.step == 0) return step_if_cond(self, f, ir.b[f.node], ir.c[f.node]);
     if (f.step == 1) {
         f.step = 2;
-        try self.push_eval(ie.else_br, f.env, f.bind, f.pol, f.primed);
+        try self.push_eval(ir.c[f.node], f.bind, f.pol);
         return;
     }
-    if (f.step == 3) {
-        const cdef = f.def_lit;
+    if (f.step == 3 or f.step == 4) {
+        const eff_def = if (f.step == 4)
+            try self.solver.mk_and(&.{ f.def_lit, f.lit })
+        else
+            f.def_lit;
         _ = self.frames.pop();
         const bv = self.vstack.pop().?;
-        try self.vstack.append(self.gpa, try self.with_extra_def(bv, cdef));
+        try self.vstack.append(self.gpa, try self.with_extra_def(bv, eff_def));
         return;
     }
     const clit = f.lit;
@@ -79,62 +57,41 @@ pub fn step_if(self: *Lowerer) SymError!void {
     try self.vstack.append(self.gpa, out);
 }
 
-pub fn step_case(self: *Lowerer) SymError!void {
-    const f = self.top_frame();
-    assert(self.env.node(f.node) == .case_expr);
-    const ce = self.env.node(f.node).case_expr;
-    const arms = ast.AstStore.get_slice(ast.CaseArm, &self.env.store.case_arms, ce.arms);
-    const total = arms.len * 2 + @as(usize, if (ce.other != invalid) 1 else 0);
-    if (f.step < total) {
-        const idx = f.step;
-        const nid = if (idx < arms.len * 2)
-            (if (idx % 2 == 0) arms[idx / 2].guard else arms[idx / 2].body)
-        else
-            ce.other;
-        try self.eval_next(f, nid, .both);
+fn step_if_cond(self: *Lowerer, f: *Frame, tb: ExprId, eb: ExprId) SymError!void {
+    const ir = &self.model.ir;
+    const t_trap = ir.tags[tb] == .trap;
+    const e_trap = ir.tags[eb] == .trap;
+    if (t_trap and e_trap) return error.Unsupported;
+    const cv = self.vstack.pop().?;
+    if (self.vals.items[cv] != .bool_v) return error.Unsupported;
+    const clit = self.vals.items[cv].bool_v;
+    const cdef = self.get_val_def(cv);
+    if (clit == smt.lit_true or clit == smt.lit_false) {
+        const br = if (clit == smt.lit_true) tb else eb;
+        if (ir.tags[br] == .trap) return error.EvalFailed;
+        if (cdef == smt.lit_true) {
+            const fc = f.*;
+            _ = self.frames.pop();
+            try self.push_eval(br, fc.bind, fc.pol);
+            return;
+        }
+        f.def_lit = cdef;
+        f.step = 3;
+        try self.push_eval(br, f.bind, f.pol);
         return;
     }
-    const base = f.a;
-    _ = self.frames.pop();
-    const items = self.vstack.items[base..];
-    assert(items.len == total);
-    assert(arms.len >= 1);
-    var acc: SymValId = if (ce.other != invalid)
-        items[total - 1]
-    else
-        try self.alloc_fresh_like(items[1]);
-    var acc_def: smt.Lit = if (ce.other != invalid)
-        self.get_val_def(items[total - 1])
-    else
-        smt.lit_false;
-    var k: usize = arms.len;
-    while (k > 0) {
-        k -= 1;
-        const gv = items[k * 2];
-        const bv = items[k * 2 + 1];
-        if (self.vals.items[gv] != .bool_v) return error.Unsupported;
-        const g_lit = self.vals.items[gv].bool_v;
-        acc = try self.encode_ite(g_lit, bv, acc);
-        const g_def = self.get_val_def(gv);
-        const b_def = self.get_val_def(bv);
-        acc_def = try self.solver.mk_and(&.{
-            g_def,
-            try self.solver.mk_ite_bool(g_lit, b_def, acc_def),
-        });
-    }
-    const res_sv = try self.add_val(self.vals.items[acc]);
-    self.set_val_def(res_sv, acc_def);
-    self.vstack.items.len = base;
-    try self.vstack.append(self.gpa, res_sv);
+    f.lit = if (t_trap) smt.neg(clit) else clit;
+    f.def_lit = cdef;
+    f.step = if (e_trap or t_trap) 4 else 1;
+    try self.push_eval(if (t_trap) eb else tb, f.bind, f.pol);
 }
 
 pub fn step_list_build(self: *Lowerer) SymError!void {
     const f = self.top_frame();
     assert(f.kind == .tuple_step or f.kind == .set_enum_step or f.kind == .cross_step);
-    assert(f.env < self.env.cells.items.len);
     assert(f.c <= self.vstack.items.len);
     if (f.step < f.b) {
-        const nid = self.env.store.node_ids.items[f.a + f.step];
+        const nid = self.model.ir.extra_ids[f.a + f.step];
         try self.eval_next(f, nid, .both);
         return;
     }
@@ -160,11 +117,10 @@ pub fn step_list_build(self: *Lowerer) SymError!void {
 pub fn step_record_build(self: *Lowerer) SymError!void {
     const f = self.top_frame();
     assert(f.kind == .record_step or f.kind == .rec_set_step);
-    assert(f.env < self.env.cells.items.len);
     assert(f.c <= self.vstack.items.len);
     if (f.step < f.b) {
-        const fn_node = self.env.store.field_nodes.items[f.a + f.step];
-        try self.eval_next(f, fn_node.node, .both);
+        const fd = self.model.ir.fields[f.a + f.step];
+        try self.eval_next(f, fd.expr, .both);
         return;
     }
     const is_set = f.kind == .rec_set_step;
@@ -177,7 +133,7 @@ pub fn step_record_build(self: *Lowerer) SymError!void {
     var tmp: [max_fcn_dom]SymField = undefined;
     for (0..rlen) |i| {
         tmp[i] = .{
-            .name = self.env.store.field_nodes.items[rstart + i].name,
+            .name = self.model.ir.fields[rstart + i].name,
             .val = self.vstack.items[base + i],
         };
     }
@@ -198,9 +154,8 @@ pub fn step_record_build(self: *Lowerer) SymError!void {
 pub fn step_set_bin(self: *Lowerer) SymError!void {
     const f = self.top_frame();
     assert(f.kind == .set_bin_step);
-    assert(f.env < self.env.cells.items.len);
     assert(f.step <= 1);
-    if (try self.begin_operand(f, false)) return;
+    if (try self.begin_operand(f)) return;
     const sbk: SetBinKind = @fromBackingInt(@intCast(f.a));
     _ = self.frames.pop();
     const b = self.vstack.pop().?;
@@ -213,9 +168,8 @@ pub fn step_set_bin(self: *Lowerer) SymError!void {
 pub fn step_fcn_set(self: *Lowerer) SymError!void {
     const f = self.top_frame();
     assert(f.kind == .fcn_set_step);
-    assert(f.env < self.env.cells.items.len);
     assert(f.step <= 1);
-    if (try self.begin_operand(f, false)) return;
+    if (try self.begin_operand(f)) return;
     _ = self.frames.pop();
     const rng = self.vstack.pop().?;
     const dom = self.vstack.pop().?;
@@ -248,7 +202,7 @@ pub fn step_big_union(self: *Lowerer) SymError!void {
         .set_const => |sv| {
             var elems: std.ArrayList(ValueId) = .empty;
             defer elems.deinit(self.gpa);
-            if (!try collect_small_set(self.gpa, self.env, sv, max_fcn_dom, &elems)) {
+            if (!try collect_small_set(self.gpa, self.pool, sv, max_fcn_dom, &elems)) {
                 return error.Unsupported;
             }
             for (elems.items) |ev| {
@@ -271,17 +225,17 @@ pub fn step_big_union(self: *Lowerer) SymError!void {
     for (parts.items) |ps| {
         const ok = try self.materialize_over_universe(ps, univ.items, cur[0..univ.items.len]);
         if (ok != smt.lit_true) return error.Unsupported;
-        for (0..univ.items.len) |i| {
-            acc[i] = try self.solver.mk_or(&.{ acc[i], cur[i] });
-        }
+        for (0..univ.items.len) |i| acc[i] = try self.solver.mk_or(&.{ acc[i], cur[i] });
     }
     const start: u32 = @intCast(self.set_elems.items.len);
     try self.set_elems.ensureUnusedCapacity(self.gpa, univ.items.len);
     for (univ.items, 0..) |uk, i| {
         self.set_elems.appendAssumeCapacity(.{ .key = uk, .lit = acc[i] });
     }
-    const ulen: u32 = @intCast(univ.items.len);
-    const fsv = try self.add_val(.{ .fin_set_v = .{ .start = start, .len = ulen } });
+    const fsv = try self.add_val(.{ .fin_set_v = .{
+        .start = start,
+        .len = @intCast(univ.items.len),
+    } });
     self.set_val_def(fsv, self.get_val_def(outer));
     try self.vstack.append(self.gpa, fsv);
 }
@@ -326,7 +280,6 @@ pub fn extract_fin_domain(
     }
 }
 
-/// Starts iterating a quantifier domain of `qlen` values stored from `qstart` in `quant_vals`.
 pub fn enter_domain_frame(self: *Lowerer, f: *Frame, qstart: u32, qlen: u32) void {
     assert(f.step == 0);
     assert(qstart + qlen <= self.quant_vals.items.len);
@@ -336,9 +289,7 @@ pub fn enter_domain_frame(self: *Lowerer, f: *Frame, qstart: u32, qlen: u32) voi
     f.c = @intCast(self.vstack.items.len);
 }
 
-/// Binds `vname` to the next domain value of `f` and schedules `body` under that binding.
-/// Returns false once every domain value has been visited (results are on `vstack`).
-pub fn push_next_domain_bind(self: *Lowerer, f: *Frame, vname: StrId, body: NodeId) SymError!bool {
+pub fn push_next_domain_bind(self: *Lowerer, f: *Frame, vsym: SymId, body: ExprId) SymError!bool {
     assert(f.step >= 1);
     const idx = f.step - 1;
     if (idx >= f.b) return false;
@@ -346,12 +297,12 @@ pub fn push_next_domain_bind(self: *Lowerer, f: *Frame, vname: StrId, body: Node
     const ksym = try self.sym_from_const_value(kv);
     const bhead = try self.push_bind(.{
         .kind = .val,
-        .name = vname,
+        .sym = vsym,
         .next = f.bind,
         .a = ksym,
     });
     f.step += 1;
-    try self.push_eval(body, f.env, bhead, .both, f.primed);
+    try self.push_eval(body, bhead, .both);
     return true;
 }
 
@@ -379,14 +330,12 @@ pub fn begin_domain_step(
 }
 
 pub fn step_set_filter(self: *Lowerer) SymError!void {
+    const ir = &self.model.ir;
     const f = self.top_frame();
     assert(f.kind == .set_filter_step);
-    assert(f.env < self.env.cells.items.len);
-    assert(self.env.node(f.node) == .set_filter);
-    const sf = self.env.node(f.node).set_filter;
-    const vname = self.env.str_ids(sf.bound.names)[0];
+    assert(ir.tags[f.node] == .set_filter);
     try self.begin_domain_step(f, false, false);
-    if (try self.push_next_domain_bind(f, vname, sf.pred)) return;
+    if (try self.push_next_domain_bind(f, ir.a[f.node], ir.c[f.node])) return;
     const qstart = f.a;
     const qlen = f.b;
     const base = f.c;
@@ -417,15 +366,12 @@ pub fn step_set_filter(self: *Lowerer) SymError!void {
 }
 
 pub fn step_set_map(self: *Lowerer) SymError!void {
+    const ir = &self.model.ir;
     const f = self.top_frame();
     assert(f.kind == .set_map_step);
-    assert(f.env < self.env.cells.items.len);
-    assert(self.env.node(f.node) == .set_map);
-    const sm = self.env.node(f.node).set_map;
-    const b0 = ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, sm.bounds)[0];
-    const vname = self.env.str_ids(b0.names)[0];
+    assert(ir.tags[f.node] == .set_map);
     try self.begin_domain_step(f, true, false);
-    if (try self.push_next_domain_bind(f, vname, sm.elem)) return;
+    if (try self.push_next_domain_bind(f, ir.a[f.node], ir.c[f.node])) return;
     const qstart = f.a;
     const qlen = f.b;
     const base = f.c;
@@ -443,14 +389,12 @@ pub fn step_set_map(self: *Lowerer) SymError!void {
 }
 
 pub fn step_choose(self: *Lowerer) SymError!void {
+    const ir = &self.model.ir;
     const f = self.top_frame();
     assert(f.kind == .choose_step);
-    assert(f.env < self.env.cells.items.len);
-    assert(self.env.node(f.node) == .choose);
-    const ch = self.env.node(f.node).choose;
-    const vname = self.env.str_ids(ch.bound.names)[0];
+    assert(ir.tags[f.node] == .choose);
     try self.begin_domain_step(f, false, true);
-    if (try self.push_next_domain_bind(f, vname, ch.body)) return;
+    if (try self.push_next_domain_bind(f, ir.a[f.node], ir.c[f.node])) return;
     try self.finish_choose(f.*);
 }
 
@@ -486,7 +430,7 @@ pub fn step_fcn_single(self: *Lowerer) SymError!void {
     assert(self.frames.items.len > 0);
     assert(self.vstack.items.len >= 1);
     const f = self.top_frame();
-    if (try self.begin_operand(f, false)) return;
+    if (try self.begin_operand(f)) return;
     _ = self.frames.pop();
     const val_id = self.vstack.pop().?;
     const key_id = self.vstack.pop().?;
@@ -500,7 +444,7 @@ pub fn step_fcn_combine(self: *Lowerer) SymError!void {
     assert(self.frames.items.len > 0);
     assert(self.vstack.items.len >= 1);
     const f = self.top_frame();
-    if (try self.begin_operand(f, false)) return;
+    if (try self.begin_operand(f)) return;
     _ = self.frames.pop();
     const rhs = self.vstack.pop().?;
     const lhs = self.vstack.pop().?;
@@ -521,10 +465,10 @@ pub fn step_fcn_combine(self: *Lowerer) SymError!void {
             try vals.append(self.gpa, rv);
         }
     }
-    const sorted_set = self.env.pool.mk_set(keys.items) catch return error.EvalFailed;
+    const sorted_set = self.pool.mk_set(keys.items) catch return error.EvalFailed;
     var skeys: std.ArrayList(ValueId) = .empty;
     defer skeys.deinit(self.gpa);
-    if (!try collect_small_set(self.gpa, self.env, sorted_set, max_fcn_dom, &skeys)) {
+    if (!try collect_small_set(self.gpa, self.pool, sorted_set, max_fcn_dom, &skeys)) {
         return error.Unsupported;
     }
     var svals: [max_fcn_dom]SymValId = undefined;
@@ -546,18 +490,17 @@ pub fn append_fcn_entries(
 ) SymError!void {
     assert(fid < self.vals.items.len);
     assert(keys.items.len == vals.items.len);
-    assert(self.env.frozen);
+    assert(self.pool.consistent());
     switch (self.vals.items[fid]) {
         .tuple_v => |t| for (0..t.len) |i| {
-            const kv = self.env.pool.mk_int_in(.perm, @intCast(i + 1)) catch
-                return error.EvalFailed;
+            const kv = self.pool.mk_int_in(.perm, @intCast(i + 1)) catch return error.EvalFailed;
             try keys.append(self.gpa, kv);
             try vals.append(self.gpa, self.val_ids.items[t.start + i]);
         },
         .record_v => |r| for (0..r.len) |i| {
             const fl = self.fields.items[r.start + i];
-            const sv = self.env.pool.mk_str(fl.name) catch return error.EvalFailed;
-            const perm = self.env.pool.promote(sv) catch return error.EvalFailed;
+            const sv = self.pool.mk_str(fl.name) catch return error.EvalFailed;
+            const perm = self.pool.promote(sv) catch return error.EvalFailed;
             try keys.append(self.gpa, perm);
             try vals.append(self.gpa, fl.val);
         },

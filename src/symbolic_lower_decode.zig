@@ -1,11 +1,10 @@
-//! Lowerer: primed-variable scans, bound lowering helpers and model decoding.
+//! Lowerer: primed-variable scans, bound lowering helpers and model decoding over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
-const smt = @import("smt.zig");
 const value = @import("value.zig");
 
 const LinExpr = @import("symbolic_types.zig").LinExpr;
@@ -13,7 +12,7 @@ const Lowerer = @import("symbolic_lower.zig").Lowerer;
 const SymVal = @import("symbolic_types.zig").SymVal;
 const SymValId = @import("symbolic_types.zig").SymValId;
 const StrId = intern.StrId;
-const NodeId = ast.NodeId;
+const ExprId = core_ir.ExprId;
 const ValueId = value.ValueId;
 const invalid = schema_mod.invalid;
 const max_fcn_dom = schema_mod.max_fcn_dom;
@@ -23,34 +22,22 @@ const Polarity = schema_mod.Polarity;
 const DecodeItem = Lowerer.DecodeItem;
 const PrimeScanItem = Lowerer.PrimeScanItem;
 const composite_len = Lowerer.composite_len;
+const smt = @import("smt.zig");
 
-pub fn primed_var_index(self: *Lowerer, n: NodeId, env_id: u32) SymError!?u32 {
-    assert(n != invalid);
-    assert(env_id < self.env.cells.items.len);
-    const e = self.env.node(n);
-    if (e != .op or e.op.kind != .prime) return null;
-    const inner = self.env.node_ids(e.op.args)[0];
-    const ie = self.env.node(inner);
-    if (ie != .ident) return null;
-    const res = self.env.resolve_ref(
-        ie.ident.name,
-        ie.ident.module_alias,
-        env_id,
-        &.{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => return null,
-    };
-    if (res.kind == .sym and res.sym.kind == .variable) return self.env.var_index.get(res.name);
+pub fn primed_var_index(self: *Lowerer, n: ExprId) ?u32 {
+    const ir = &self.model.ir;
+    assert(n < ir.tags.len);
+    if (ir.tags[n] == .state_var and ir.b[n] == 1) return ir.a[n];
     return null;
 }
 
-pub fn node_has_prime(self: *Lowerer, root: NodeId, env0: u32, bind0: u32) bool {
-    assert(root != invalid);
-    assert(env0 < self.env.cells.items.len);
+pub fn node_has_prime(self: *Lowerer, root: ExprId, bind0: u32) bool {
+    const ir = &self.model.ir;
+    assert(root < ir.tags.len);
+    assert(self.pool.consistent());
     var stack: [128]PrimeScanItem = undefined;
     var sp: usize = 1;
-    stack[0] = .{ .node = root, .env = env0, .bind = bind0, .depth = 0 };
+    stack[0] = .{ .node = root, .bind = bind0, .depth = 0 };
     var steps: u32 = 0;
     while (sp > 0) : (steps += 1) {
         if (steps >= 1024) return true;
@@ -65,15 +52,14 @@ pub fn node_has_prime(self: *Lowerer, root: NodeId, env0: u32, bind0: u32) bool 
 pub fn push_prime_item(
     stack: *[128]PrimeScanItem,
     sp: *usize,
-    nid: NodeId,
-    env_id: u32,
+    nid: ExprId,
     bind_id: u32,
     depth: u16,
 ) bool {
     assert(nid != invalid);
     assert(sp.* <= stack.len);
     if (sp.* >= stack.len) return false;
-    stack[sp.*] = .{ .node = nid, .env = env_id, .bind = bind_id, .depth = depth };
+    stack[sp.*] = .{ .node = nid, .bind = bind_id, .depth = depth };
     sp.* += 1;
     return true;
 }
@@ -84,52 +70,92 @@ pub fn step_prime_scan(
     stack: *[128]PrimeScanItem,
     sp: *usize,
 ) bool {
-    assert(it.node != invalid);
-    assert(it.env < self.env.cells.items.len);
-    switch (self.env.node(it.node)) {
-        .op => |o| {
-            if (o.kind == .prime or o.kind == .unchanged or o.kind == .box_act or
-                o.kind == .angle_act) return true;
-            for (self.env.node_ids(o.args)) |a| {
-                if (!push_prime_item(stack, sp, a, it.env, it.bind, it.depth)) return true;
+    const ir = &self.model.ir;
+    assert(it.node < ir.tags.len);
+    assert(self.pool.consistent());
+    switch (ir.tags[it.node]) {
+        .state_var => return ir.b[it.node] == 1,
+        .op => {
+            const k = ir.op_of(it.node);
+            if (k == .box_act or k == .angle_act) return true;
+            for (ir.ids_slice(ir.b[it.node], ir.c[it.node])) |a| {
+                if (!push_prime_item(stack, sp, a, it.bind, it.depth)) return true;
             }
         },
-        .ident, .apply => {
-            const ne = self.env.node(it.node);
-            if (ne == .apply) {
-                for (self.env.node_ids(ne.apply.args)) |a| {
-                    if (!push_prime_item(stack, sp, a, it.env, it.bind, it.depth)) return true;
-                }
-            }
-            if (self.expand_enabled_def(it.node, it.env, it.bind) catch return true) |exp| {
-                if (!push_prime_item(stack, sp, exp.node, exp.env, exp.bind, it.depth + 1)) {
-                    return true;
-                }
-            }
-        },
-        .if_expr => |ie| {
-            if (!push_prime_item(stack, sp, ie.cond, it.env, it.bind, it.depth)) return true;
-            if (!push_prime_item(stack, sp, ie.then_br, it.env, it.bind, it.depth)) return true;
-            if (!push_prime_item(stack, sp, ie.else_br, it.env, it.bind, it.depth)) return true;
-        },
-        .quant => |q| {
-            if (!push_prime_item(stack, sp, q.body, it.env, it.bind, it.depth)) return true;
-            const bs = ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, q.bounds);
-            for (bs) |b| {
-                if (b.set_node != invalid) {
-                    if (!push_prime_item(stack, sp, b.set_node, it.env, it.bind, it.depth)) {
-                        return true;
-                    }
+        .local_ref => {
+            const sym = ir.a[it.node];
+            if (ir.syms[sym].nxt_phase_lost) return true;
+            if (it.bind != invalid) {
+                if (self.lookup_bind(it.bind, sym)) |lb| {
+                    if (lb.kind == .thunk and
+                        !push_prime_item(stack, sp, lb.a, lb.b, it.depth + 1)) return true;
                 }
             }
         },
-        .let_in => |li| {
-            if (!push_prime_item(stack, sp, li.body, it.env, it.bind, it.depth + 1)) {
-                return true;
+        .op_call => {
+            for (ir.ids_slice(ir.b[it.node], ir.c[it.node])) |a| {
+                if (!push_prime_item(stack, sp, a, it.bind, it.depth)) return true;
+            }
+            if (self.expand_enabled_def(it.node, it.bind) catch return true) |exp| {
+                if (!push_prime_item(stack, sp, exp.node, exp.bind, it.depth + 1)) return true;
             }
         },
-        .label => |lb| {
-            if (!push_prime_item(stack, sp, lb.body, it.env, it.bind, it.depth)) return true;
+        .builtin_call, .fcn_apply => {
+            if (ir.tags[it.node] == .fcn_apply and
+                !push_prime_item(stack, sp, ir.a[it.node], it.bind, it.depth)) return true;
+            for (ir.ids_slice(ir.b[it.node], ir.c[it.node])) |a| {
+                if (!push_prime_item(stack, sp, a, it.bind, it.depth)) return true;
+            }
+        },
+        .field_get, .tuple_proj => {
+            if (!push_prime_item(stack, sp, ir.a[it.node], it.bind, it.depth)) return true;
+        },
+        .if_expr => {
+            for ([_]ExprId{ ir.a[it.node], ir.b[it.node], ir.c[it.node] }) |a| {
+                if (!push_prime_item(stack, sp, a, it.bind, it.depth)) return true;
+            }
+        },
+        else => return step_prime_scan_compound(self, it, stack, sp),
+    }
+    return false;
+}
+
+fn step_prime_scan_compound(
+    self: *Lowerer,
+    it: PrimeScanItem,
+    stack: *[128]PrimeScanItem,
+    sp: *usize,
+) bool {
+    const ir = &self.model.ir;
+    assert(it.node < ir.tags.len);
+    assert(self.pool.consistent());
+    switch (ir.tags[it.node]) {
+        .quant_all, .quant_ex, .choose, .set_filter, .set_map => {
+            if (!push_prime_item(stack, sp, ir.b[it.node], it.bind, it.depth)) return true;
+            if (!push_prime_item(stack, sp, ir.c[it.node], it.bind, it.depth)) return true;
+        },
+        .let_bind => {
+            const sym = ir.a[it.node];
+            if (ir.syms[sym].nxt_phase_lost) return true;
+            if (!push_prime_item(stack, sp, ir.b[it.node], it.bind, it.depth)) return true;
+            if (!push_prime_item(stack, sp, ir.c[it.node], it.bind, it.depth + 1)) return true;
+        },
+        .record, .record_set => {
+            for (ir.fields_slice(ir.a[it.node], ir.b[it.node])) |f| {
+                if (!push_prime_item(stack, sp, f.expr, it.bind, it.depth)) return true;
+            }
+        },
+        .fcn_def => {
+            const fd = ir.fcn_defs[ir.a[it.node]];
+            if (!push_prime_item(stack, sp, fd.set_expr, it.bind, it.depth)) return true;
+            if (!push_prime_item(stack, sp, fd.body, it.bind, it.depth)) return true;
+        },
+        .except_one => {
+            const es = ir.except_steps[ir.a[it.node]];
+            if (!push_prime_item(stack, sp, es.base, it.bind, it.depth)) return true;
+            if (!es.is_field and
+                !push_prime_item(stack, sp, es.key_or_field, it.bind, it.depth)) return true;
+            if (!push_prime_item(stack, sp, es.val_expr, it.bind, it.depth)) return true;
         },
         else => {},
     }
@@ -138,36 +164,31 @@ pub fn step_prime_scan(
 
 pub fn lower_pred_with_bind(
     self: *Lowerer,
-    node: NodeId,
-    env_id: u32,
+    node: ExprId,
     bind_id: u32,
     cur: []const SymValId,
     pol: Polarity,
 ) SymError!smt.Lit {
-    assert(node != invalid);
-    assert(env_id < self.env.cells.items.len);
-    const sv = try self.lower_expr_with_bind(node, env_id, bind_id, cur, pol);
+    assert(node < self.model.ir.tags.len);
+    assert(self.pool.consistent());
+    const sv = try self.lower_expr_with_bind(node, bind_id, cur, pol);
     return self.expect_bool_lit(sv);
 }
 
 pub fn lower_expr_with_bind(
     self: *Lowerer,
-    node: NodeId,
-    env_id: u32,
+    node: ExprId,
     bind_id: u32,
     cur: []const SymValId,
     pol: Polarity,
 ) SymError!SymValId {
-    assert(node != invalid);
-    assert(env_id < self.env.cells.items.len);
+    assert(node < self.model.ir.tags.len);
     assert(self.val_defs.items.len == self.vals.items.len);
     self.cur_state = cur;
     self.nxt_state = null;
     self.record_skolems = false;
-    return self.run_lowering(node, env_id, bind_id, pol);
+    return self.run_lowering(node, bind_id, pol);
 }
-
-// ---------------------------------------------------------------- Model decoding (iterative!)
 
 pub fn eval_lin_model(self: *const Lowerer, e: LinExpr) SymError!i128 {
     assert(self.solver.has_model);
@@ -217,16 +238,13 @@ pub fn decode_sym_leaf(self: *Lowerer, sv: SymVal, res: *std.ArrayList(ValueId))
     assert(self.solver.has_model);
     switch (sv) {
         .bool_v => |l| {
-            try res.append(self.gpa, self.env.pool.mk_bool(self.solver.model_bool(l)));
+            try res.append(self.gpa, self.pool.mk_bool(self.solver.model_bool(l)));
             return true;
         },
         .int_v => |le| {
             const iv = try self.eval_lin_model(le);
-            if (iv < value.tlc_int_min or iv > value.tlc_int_max) {
-                return error.ArithmeticOverflow;
-            }
-            const vid = self.env.pool.mk_int_in(.perm, @intCast(iv)) catch
-                return error.EvalFailed;
+            if (iv < value.tlc_int_min or iv > value.tlc_int_max) return error.ArithmeticOverflow;
+            const vid = self.pool.mk_int_in(.perm, @intCast(iv)) catch return error.EvalFailed;
             try res.append(self.gpa, vid);
             return true;
         },
@@ -246,8 +264,8 @@ pub fn decode_sym_leaf(self: *Lowerer, sv: SymVal, res: *std.ArrayList(ValueId))
                 const el = self.set_elems.items[r.start + i];
                 if (self.solver.model_bool(el.lit)) try elems.append(self.gpa, el.key);
             }
-            const raw = self.env.pool.mk_set(elems.items) catch return error.EvalFailed;
-            const perm = self.env.pool.promote(raw) catch |err| switch (err) {
+            const raw = self.pool.mk_set(elems.items) catch return error.EvalFailed;
+            const perm = self.pool.promote(raw) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.EvalFailed => return error.EvalFailed,
             };
@@ -288,11 +306,11 @@ pub fn finish_decode_composite(
 ) SymError!ValueId {
     assert(items.len <= max_fcn_dom);
     const raw = switch (sv) {
-        .tuple_v => self.env.pool.mk_tuple(items) catch return error.EvalFailed,
+        .tuple_v => self.pool.mk_tuple(items) catch return error.EvalFailed,
         .record_v => |r| blk: {
             var names: [max_fcn_dom]StrId = undefined;
             for (0..r.len) |i| names[i] = self.fields.items[r.start + i].name;
-            break :blk self.env.pool.mk_record_sorted(
+            break :blk self.pool.mk_record_sorted(
                 .scratch,
                 names[0..r.len],
                 items,
@@ -301,7 +319,7 @@ pub fn finish_decode_composite(
         .fcn_v => |f| blk: {
             var keys: [max_fcn_dom]ValueId = undefined;
             for (0..f.len) |i| keys[i] = self.fcn_entries.items[f.start + i].key;
-            break :blk self.env.pool.mk_fcn_sorted(
+            break :blk self.pool.mk_fcn_sorted(
                 .scratch,
                 keys[0..f.len],
                 items,
@@ -309,7 +327,7 @@ pub fn finish_decode_composite(
         },
         else => unreachable,
     };
-    return self.env.pool.promote(raw) catch |err| switch (err) {
+    return self.pool.promote(raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EvalFailed => return error.EvalFailed,
     };

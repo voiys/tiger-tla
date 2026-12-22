@@ -1,4 +1,4 @@
-//! Prover: reachability results, state decoding and counterexample formatting.
+//! Prover: reachability results, state decoding and counterexample formatting over CoreIR.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -10,6 +10,7 @@ const smt = @import("smt.zig");
 const value = @import("value.zig");
 
 const collect_lowerer_witnesses = @import("symbolic_driver.zig").collect_lowerer_witnesses;
+const format_trace_from_pool = @import("symbolic_driver.zig").format_trace_from_pool;
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
 const Prover = @import("symbolic_prover.zig").Prover;
 const SymValId = @import("symbolic_types.zig").SymValId;
@@ -19,7 +20,6 @@ const invalid = schema_mod.invalid;
 const SymError = schema_mod.SymError;
 const ConcreteWitness = replay_mod.ConcreteWitness;
 const verify_preds_concrete = replay_mod.verify_preds_concrete;
-const format_trace = replay_mod.format_trace;
 const VarBinding = prover_types.VarBinding;
 const VarDiff = prover_types.VarDiff;
 const CtiResult = prover_types.CtiResult;
@@ -35,7 +35,7 @@ pub fn decode_and_verify_reach(
     extra_row: ?[]const ValueId,
     last_act: ?i32,
 ) SymError!?ReachTrace {
-    const n = self.env.var_count();
+    const n = self.rt.model.var_count;
     assert(tlow.solver.has_model);
     assert(states.len == d + 1);
     assert((extra_row == null) == (last_act == null));
@@ -76,8 +76,8 @@ pub fn finish_bmc_reachable(
     assert(tlow.solver.has_model);
     assert(d >= 1);
     assert(states.len == d + 1);
-    assert(inv_lits.len == self.env.invariants.items.len);
-    const n = self.env.var_count();
+    assert(inv_lits.len == self.rt.groups.invariants.len);
+    const n = self.rt.model.var_count;
     const rt = (try self.decode_and_verify_reach(tlow, states, d, null, null)) orelse
         return self.finish_triage_unknown(old_cti, d, .verify_failed);
     defer self.gpa.free(rt.rows);
@@ -92,9 +92,10 @@ pub fn finish_bmc_reachable(
     new_cti.reach_depth = d - 1;
     new_cti.triage_depth_explored = d;
     if (self.opts.include_reach_trace) {
-        new_cti.reach_trace_text = try format_trace(
+        new_cti.reach_trace_text = try format_trace_from_pool(
             self.gpa,
             self.env,
+            self.rt.pool.?,
             rt.rows,
             rt.acts,
             self.opts.diff_trace,
@@ -107,7 +108,7 @@ pub fn finish_bmc_reachable(
 
 pub fn wrap_reachable_result(self: *Prover, cti: *CtiResult, reach_d: u32) SymError!ProveResult {
     assert(cti.violated_invariant.len > 0);
-    assert(self.env.invariants.items.len > 0);
+    assert(self.rt.groups.invariants.len > 0);
     const msg = try std.fmt.allocPrint(
         self.gpa,
         "Consecution failed on {s} and CTI pre-state s0 is REACHABLE in {d} step(s).",
@@ -116,13 +117,12 @@ pub fn wrap_reachable_result(self: *Prover, cti: *CtiResult, reach_d: u32) SymEr
     return self.finish_with_msg(.reachable_bug, true, false, msg, cti);
 }
 
-/// Checks whether `s0_vals` has no predecessor `prev` via `Constraints /\ Next`.
 pub fn check_garden_of_eden(
     self: *Prover,
     s0_vals: []const ValueId,
     param_ints: []const i128,
 ) SymError!bool {
-    assert(s0_vals.len == self.env.var_count());
+    assert(s0_vals.len == self.rt.model.var_count);
     assert(param_ints.len == self.sym_const_ids.items.len);
     var plow = try self.make_lowerer();
     defer plow.deinit();
@@ -135,8 +135,8 @@ pub fn check_garden_of_eden(
     try plow.solver.assert_lit(try self.encode_constraints(&plow, prev));
     var disj: std.ArrayList(smt.Lit) = .empty;
     defer disj.deinit(self.gpa);
-    for (self.env.actions.items) |a| {
-        const al = try plow.lower_pred(a.node, a.env, prev, tgt, .pos, 1, false);
+    for (self.rt.groups.actions) |a| {
+        const al = try plow.lower_pred(a.root, prev, tgt, .pos, 1, false);
         try disj.append(self.gpa, al);
     }
     try plow.solver.assert_lit(try plow.solver.mk_or(disj.items));
@@ -155,7 +155,7 @@ pub fn finish_reachable(
 ) SymError!ProveResult {
     assert(tlow.solver.has_model);
     assert(states.len == d + 1);
-    assert(s1_vals.len == self.env.var_count());
+    assert(s1_vals.len == self.rt.model.var_count);
     const rt = (try self.decode_and_verify_reach(tlow, states, d, s1_vals, cti_act)) orelse
         return self.finish_triage_unknown(cti, d, .verify_failed);
     defer self.gpa.free(rt.rows);
@@ -163,9 +163,10 @@ pub fn finish_reachable(
     cti.reach_depth = d;
     cti.triage_depth_explored = d;
     if (self.opts.include_reach_trace) {
-        cti.reach_trace_text = try format_trace(
+        cti.reach_trace_text = try format_trace_from_pool(
             self.gpa,
             self.env,
+            self.rt.pool.?,
             rt.rows,
             rt.acts,
             self.opts.diff_trace,
@@ -181,7 +182,7 @@ pub fn verify_reach_prefix(
     rows: []const ValueId,
     acts: []i32,
 ) SymError!bool {
-    const n = self.env.var_count();
+    const n = self.rt.model.var_count;
     assert(rows.len >= (d + 1) * n);
     assert(acts.len >= d + 1);
     assert(tlow.solver.has_model);
@@ -190,8 +191,10 @@ pub fn verify_reach_prefix(
     try collect_lowerer_witnesses(self.gpa, tlow, 0, &step_ws);
     if (!try verify_preds_concrete(
         self.gpa,
-        self.env,
-        self.env.init_preds.items,
+        &self.rt.model,
+        self.rt.pool.?,
+        &self.rt.std_ctx,
+        self.rt.groups.init,
         rows[0..n],
         null,
         step_ws.items,
@@ -208,7 +211,7 @@ pub fn verify_reach_prefix(
 
 pub fn finish_unreachable(self: *Prover, cti: *CtiResult) SymError!ProveResult {
     assert(cti.violated_invariant.len > 0);
-    assert(self.env.invariants.items.len > 0);
+    assert(self.rt.groups.invariants.len > 0);
     const msg = if (cti.unreachable_exact)
         try std.fmt.allocPrint(
             self.gpa,
@@ -231,7 +234,7 @@ pub fn finish_triage_unknown(
     why: smt.UnknownReason,
 ) SymError!ProveResult {
     assert(cti.violated_invariant.len > 0);
-    assert(self.env.invariants.items.len > 0);
+    assert(self.rt.groups.invariants.len > 0);
     const msg = try std.fmt.allocPrint(
         self.gpa,
         "Consecution failed on {s}, but triage returned unknown ({s}) at depth {d}.",
@@ -241,12 +244,12 @@ pub fn finish_triage_unknown(
 }
 
 pub fn make_proved(self: *Prover) SymError!ProveResult {
-    assert(self.env.invariants.items.len > 0);
-    assert(self.var_schemas.len == self.env.var_count());
+    assert(self.rt.groups.invariants.len > 0);
+    assert(self.var_schemas.len == self.rt.model.var_count);
     const msg = try std.fmt.allocPrint(
         self.gpa,
         "Proved inductive invariant ({d} invariant(s)): Initiation and Consecution both hold.",
-        .{self.env.invariants.items.len},
+        .{self.rt.groups.invariants.len},
     );
     return self.finish_with_msg(.proved, true, true, msg, null);
 }
@@ -258,20 +261,20 @@ pub fn make_unknown(
     args: anytype,
 ) SymError!ProveResult {
     assert(fmt.len > 0);
-    assert(self.env.frozen);
+    assert(self.rt.ready);
     const msg = try std.fmt.allocPrint(self.gpa, fmt, args);
     return .{
         .triage = .unknown,
         .initiation_proved = init_proved,
         .consecution_proved = false,
-        .invariants_checked = @intCast(self.env.invariants.items.len),
+        .invariants_checked = @intCast(self.rt.groups.invariants.len),
         .message = msg,
     };
 }
 
 pub fn decode_state(self: *Prover, low: *Lowerer, st: []const SymValId) SymError![]ValueId {
     assert(low.solver.has_model);
-    assert(st.len == self.env.var_count());
+    assert(st.len == self.rt.model.var_count);
     assert(st.len > 0);
     const out = try self.gpa.alloc(ValueId, st.len);
     errdefer self.gpa.free(out);
@@ -310,7 +313,7 @@ pub fn build_cti_init(
     s0_vals: []const ValueId,
 ) SymError!CtiResult {
     assert(vname != invalid);
-    assert(s0_vals.len == self.env.var_count());
+    assert(s0_vals.len == self.rt.model.var_count);
     assert(low.solver.has_model);
     const inv_copy = try self.gpa.dupe(u8, self.env.name_text(vname));
     errdefer self.gpa.free(inv_copy);
@@ -337,7 +340,7 @@ pub fn build_cti_two_state(
     const inv_copy = try self.gpa.dupe(u8, self.env.name_text(vc.violated_inv));
     errdefer self.gpa.free(inv_copy);
     const act_copy: ?[]u8 = if (vc.act_idx >= 0) blk: {
-        const a = self.env.actions.items[@intCast(vc.act_idx)];
+        const a = self.rt.groups.actions[@intCast(vc.act_idx)];
         break :blk try self.gpa.dupe(u8, self.env.name_text(a.name));
     } else null;
     errdefer if (act_copy) |a| self.gpa.free(a);
@@ -359,8 +362,9 @@ pub fn build_cti_two_state(
 }
 
 pub fn format_state_bindings(self: *Prover, vals: []const ValueId) SymError![]VarBinding {
-    assert(vals.len == self.env.var_count());
+    assert(vals.len == self.rt.model.var_count);
     assert(vals.len > 0);
+    const pool = self.rt.pool.?;
     var list = try self.gpa.alloc(VarBinding, vals.len);
     var built: usize = 0;
     errdefer {
@@ -369,9 +373,9 @@ pub fn format_state_bindings(self: *Prover, vals: []const ValueId) SymError![]Va
     }
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(self.gpa);
-    for (self.env.vars.items, vals, 0..) |v, val, i| {
+    for (self.rt.model.var_names, vals, 0..) |v, val, i| {
         buf.clearRetainingCapacity();
-        self.env.pool.format_value(val, &buf) catch return error.EvalFailed;
+        pool.format_value(val, &buf) catch return error.EvalFailed;
         const nm = try self.gpa.dupe(u8, self.env.name_text(v));
         errdefer self.gpa.free(nm);
         const vs = try self.gpa.dupe(u8, buf.items);
@@ -391,13 +395,14 @@ pub fn build_diff_vars(
     assert(s0_vals.len == s1_vals.len);
     assert(pre.len == post.len);
     assert(s0_vals.len == pre.len);
+    const pool = self.rt.pool.?;
     var list: std.ArrayList(VarDiff) = .empty;
     errdefer {
         for (list.items) |*d| d.deinit(self.gpa);
         list.deinit(self.gpa);
     }
     for (s0_vals, s1_vals, 0..) |v0, v1, i| {
-        const same = v0 == v1 or (self.env.pool.value_eq(v0, v1) catch |e| switch (e) {
+        const same = v0 == v1 or (pool.value_eq(v0, v1) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => false,
         });

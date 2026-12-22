@@ -45,6 +45,7 @@ pub const Work = union(enum) {
     finish_tquant: struct { sym: core_ir.SymId, is_forall: bool, loc: core_ir.SrcLoc },
     finish_tuple_binds: struct { tsym: core_ir.SymId, ss: u32, count: u32, loc: core_ir.SrcLoc },
     finish_eq_swap: core_ir.SrcLoc,
+    finish_ov_table: struct { table_start: u32, table_len: u32, count: u32, loc: core_ir.SrcLoc },
 };
 
 pub fn dispatch_finish(d: anytype, w: Work) !void {
@@ -149,8 +150,64 @@ fn dispatch_extra(d: anytype, w: Work) !void {
             const e = try d.ir.emit_op(d.gpa, .eq, &.{ a[1], a[0] }, loc);
             try d.out.append(d.gpa, e);
         },
+        .finish_ov_table => |ft| try finish_ov_table(
+            d,
+            ft.table_start,
+            ft.table_len,
+            ft.count,
+            ft.loc,
+        ),
         else => unreachable,
     }
+}
+
+fn finish_ov_table(
+    d: anytype,
+    table_start: u32,
+    table_len: u32,
+    count: u32,
+    loc: core_ir.SrcLoc,
+) !void {
+    assert(table_len > 0);
+    assert(count > 0);
+    const args = d.pop_out(count);
+    var arg_syms: std.ArrayList(core_ir.SymId) = .empty;
+    defer arg_syms.deinit(d.gpa);
+    for (0..count) |_| {
+        const s = try d.ir.add_sym(d.gpa, .{ .name = invalid, .kind = .binder });
+        try arg_syms.append(d.gpa, s);
+    }
+    const trap_msg = d.env.strings.lookup("No matching constant operator override.") orelse 0;
+    var acc = try d.ir.emit_trap(d.gpa, trap_msg, loc);
+    const ents = d.env.const_op_entries.items[table_start..][0..table_len];
+    var ei: usize = ents.len;
+    while (ei > 0) {
+        ei -= 1;
+        const ent = ents[ei];
+        if (ent.arity != count) continue;
+        var eqs: std.ArrayList(ExprId) = .empty;
+        defer eqs.deinit(d.gpa);
+        for (0..ent.arity) |j| {
+            const ref = try d.ir.emit(d.gpa, .local_ref, arg_syms.items[j], 0, 0, loc);
+            const kv = d.env.const_op_vals.items[ent.args_start + j];
+            const ci = try d.add_env_const(kv);
+            const ke = try d.ir.emit(d.gpa, .const_val, ci, 0, 0, loc);
+            try eqs.append(d.gpa, try d.ir.emit_op(d.gpa, .eq, &.{ ref, ke }, loc));
+        }
+        const cond = if (eqs.items.len == 1)
+            eqs.items[0]
+        else
+            try d.ir.emit_op(d.gpa, .and_, eqs.items, loc);
+        const vi = try d.add_env_const(ent.val);
+        const ve = try d.ir.emit(d.gpa, .const_val, vi, 0, 0, loc);
+        acc = try d.ir.emit(d.gpa, .if_expr, cond, ve, acc, loc);
+    }
+    var j: usize = count;
+    while (j > 0) {
+        j -= 1;
+        acc = try d.ir.emit(d.gpa, .let_bind, arg_syms.items[j], args[j], acc, loc);
+    }
+    try d.out.append(d.gpa, acc);
 }
 
 fn finish_tuple_binds(

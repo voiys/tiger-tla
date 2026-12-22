@@ -344,10 +344,10 @@ test "soundness P0: record field names pre-scanned and EnumTable frozen rejects 
     var enums: EnumTable = .{};
     defer enums.deinit(gpa);
     const a_id = h.env.pool.mk_str(try h.env.strings.intern(gpa, "a")) catch unreachable;
-    _ = try enums.intern_val(gpa, &h.env, a_id);
+    _ = try enums.intern_val(gpa, &h.env.pool, a_id);
     enums.freeze();
     const late_id = h.env.pool.mk_str(try h.env.strings.intern(gpa, "late_str")) catch unreachable;
-    try testing.expectError(error.Unsupported, enums.intern_val(gpa, &h.env, late_id));
+    try testing.expectError(error.Unsupported, enums.intern_val(gpa, &h.env.pool, late_id));
 }
 
 test "soundness P1: deadlock enabledness eliminates witness vars and fails loud on replay errors" {
@@ -543,4 +543,107 @@ test "soundness P0: prove consecution catches partial fault on disabled branch a
     defer rp_cons.deinit(gpa);
     try testing.expectEqual(CtiTriage.unknown, rp_cons.triage);
     try testing.expect(!rp_cons.consecution_proved);
+}
+
+fn expect_sym_case(
+    tla: []const u8,
+    cfg: []const u8,
+    depth: u32,
+    deadlock: bool,
+    want_status: types.CheckStatus,
+    want_proved: ?bool,
+) !void {
+    const gpa = testing.allocator;
+    var rs = try test_symbolic(tla, cfg, .{
+        .symbolic = true,
+        .symbolic_depth = depth,
+        .check_deadlock = deadlock,
+    });
+    defer rs.deinit(gpa);
+    try testing.expectEqual(want_status, rs.status);
+    if (want_proved) |wp| try testing.expectEqual(wp, rs.symbolic_proved);
+}
+
+fn expect_prove_case(tla: []const u8, cfg: []const u8, want: ?CtiTriage) !void {
+    const gpa = testing.allocator;
+    var rp = try test_prove(tla, cfg, .{});
+    defer rp.deinit(gpa);
+    if (want) |w| {
+        try testing.expectEqual(w, rp.triage);
+    } else {
+        try testing.expect(rp.triage != .proved);
+    }
+}
+
+test "soundness A-T438-3: box_act, angle_act, non-record EXCEPT, and param/LET Skolem replay" {
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    const angle_tla =
+        \\---- MODULE AngleBoolFalseProof ----
+        \\VARIABLE x
+        \\Init == x = TRUE
+        \\Next == <<x' = FALSE>>_x
+        \\Inv == x = TRUE
+        \\====
+    ;
+    try expect_sym_case(angle_tla, cfg, 2, false, .invariant, false);
+    try expect_prove_case(angle_tla, cfg, .reachable_bug);
+
+    const box_tla =
+        \\---- MODULE BoxInt ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Step == x < 3 /\ x' = x + 1
+        \\Next == [Step]_x
+        \\Inv == x <= 3
+        \\====
+    ;
+    try expect_sym_case(box_tla, cfg, 4, false, .ok, true);
+    try expect_sym_case(box_tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", 4, true, .ok, true);
+
+    const exc_tla =
+        \\---- MODULE ExceptInt ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 1
+        \\Next == UNCHANGED x
+        \\Inv == [x EXCEPT !.a = 99] = 1
+        \\====
+    ;
+    try expect_sym_case(exc_tla, cfg, 2, false, .runtime_error, false);
+    try expect_prove_case(exc_tla, cfg, null);
+
+    const skolem_cases = [_][]const u8{
+        \\---- MODULE ParamSkolemB0 ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 0
+        \\AddBig(k) == \E d \in Nat : d >= k /\ x' = x + d
+        \\Next == (x = 0 /\ AddBig(10)) \/ (x = 1 /\ AddBig(20))
+        \\Inv == x < 5
+        \\====
+        ,
+        \\---- MODULE ParamSkolemB1 ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 1
+        \\AddBig(k) == \E d \in Nat : d >= k /\ x' = x + d
+        \\Next == (x = 0 /\ AddBig(10)) \/ (x = 1 /\ AddBig(20))
+        \\Inv == x < 5
+        \\====
+        ,
+        \\---- MODULE LetSkolem ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x = 0 /\ (LET k == x + 10 IN \E d \in Nat : d >= k /\ x' = x + d)
+        \\Inv == x < 5
+        \\====
+        ,
+    };
+    for (skolem_cases) |tla| {
+        try expect_sym_case(tla, cfg, 2, false, .invariant, false);
+        try expect_prove_case(tla, cfg, .reachable_bug);
+    }
 }

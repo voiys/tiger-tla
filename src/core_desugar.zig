@@ -33,6 +33,11 @@ const LowerReq = ana.LowerReq;
 
 pub const DesugarError = res_mod.ResError;
 
+pub const DesugarOpts = struct {
+    sym_int_consts: []const StrId = &.{},
+    include_assumes: bool = false,
+};
+
 const DefTask = struct {
     def_id: DefId,
     scope: u32,
@@ -62,19 +67,44 @@ const Desugar = struct {
     def_map: std.AutoHashMapUnmanaged(DefKey, SymId) = .empty,
     case_trap_id: StrId = invalid,
     groups: std.ArrayList(core_ir.PinsGroup) = .empty,
+    opts: DesugarOpts = .{},
+    sym_consts: std.AutoHashMapUnmanaged(StrId, SymId) = .empty,
 
     fn deinit(self: *Desugar) void {
         assert(self.env.frozen);
         self.ir.deinit(self.gpa);
         self.res.deinit();
         inline for (.{
-            "work", "out", "tmp_syms", "tmp_names", "defs", "def_queue", "def_map", "groups",
+            "work",
+            "out",
+            "tmp_syms",
+            "tmp_names",
+            "defs",
+            "def_queue",
+            "def_map",
+            "groups",
+            "sym_consts",
         }) |nm| {
             @field(self, nm).deinit(self.gpa);
         }
     }
 
-    fn add_env_const(self: *Desugar, v: value.ValueId) DesugarError!core_ir.ConstIdx {
+    fn sym_int_const_id(self: *Desugar, name: StrId) DesugarError!?SymId {
+        assert(name != invalid);
+        assert(self.env.frozen);
+        const ci = std.mem.indexOfScalar(StrId, self.opts.sym_int_consts, name) orelse return null;
+        const gop = try self.sym_consts.getOrPut(self.gpa, name);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = try self.ir.add_sym(self.gpa, .{
+                .name = name,
+                .kind = .param_val,
+                .def_idx = @intCast(ci),
+            });
+        }
+        return gop.value_ptr.*;
+    }
+
+    pub fn add_env_const(self: *Desugar, v: value.ValueId) DesugarError!core_ir.ConstIdx {
         const cp = self.ir.const_pool orelse return error.Unsupported;
         const cv = core_ir_const.copy_value_into(self.gpa, cp, &self.env.pool, v) catch |e| {
             return switch (e) {
@@ -316,17 +346,23 @@ const Desugar = struct {
                 if (phase == .nxt) return error.Unsupported;
                 try self.lower_unch(args[0], env_ref, loc);
             },
+            .box_act, .angle_act => {
+                assert(args.len == 2);
+                if (phase == .nxt) return error.Unsupported;
+                const ck: CoreOp = if (kind == .box_act) .box_act else .angle_act;
+                try self.push_w(.{ .finish_op = .{ .kind = ck, .count = 2, .loc = loc } });
+                try self.lower_unch(args[1], env_ref, loc);
+                try self.push_lowers(&.{args[0]}, env_ref, phase);
+            },
             .conj_list, .disj_list => {
                 const is_and = kind == .conj_list;
                 if (args.len == 0) {
                     return self.emit_push(.bool_lit, @intFromBool(is_and), 0, 0, loc);
                 }
                 const ck: CoreOp = if (is_and) .and_ else .or_;
-                try self.push_w(.{ .finish_op = .{
-                    .kind = ck,
-                    .count = @intCast(args.len),
-                    .loc = loc,
-                } });
+                try self.push_w(.{
+                    .finish_op = .{ .kind = ck, .count = @intCast(args.len), .loc = loc },
+                });
                 try self.push_lowers(args, env_ref, phase);
             },
             else => {
@@ -349,13 +385,14 @@ const Desugar = struct {
             self.ids_of(e.op.args)
         else
             &.{arg};
-        if (kids.len == 0) return self.emit_push(.bool_lit, 1, 0, 0, loc);
+        if (kids.len == 0) {
+            const lit = try self.ir.emit(self.gpa, .bool_lit, 1, 0, 0, loc);
+            return self.push_w(.{ .push_expr = lit });
+        }
         if (kids.len > 1) {
-            try self.push_w(.{ .finish_op = .{
-                .kind = .and_,
-                .count = @intCast(kids.len),
-                .loc = loc,
-            } });
+            try self.push_w(.{
+                .finish_op = .{ .kind = .and_, .count = @intCast(kids.len), .loc = loc },
+            });
         }
         var k = kids.len;
         while (k > 0) {
@@ -439,6 +476,11 @@ const Desugar = struct {
     ) DesugarError!void {
         assert(r.kind == .sym);
         assert(env_ref != invalid);
+        if (r.sym.kind == .constant and self.opts.sym_int_consts.len > 0 and ua.len == 0) {
+            if (try self.sym_int_const_id(r.name)) |sid| {
+                return self.emit_push(.local_ref, sid, 0, 0, loc);
+            }
+        }
         if (r.scope != invalid) {
             if (self.res.res_override_in(r, self.res.scope_of(env_ref), r.skip > 0)) |ov| {
                 return self.lower_ov(ov, ua, env_ref, phase, loc);
@@ -541,6 +583,15 @@ const Desugar = struct {
             const ci = try self.add_env_const(ov.val);
             return self.emit_push(.const_val, ci, 0, 0, loc);
         }
+        if (ov.table_len > 0 and ua.len > 0) {
+            try self.push_w(.{ .finish_ov_table = .{
+                .table_start = ov.table_start,
+                .table_len = ov.table_len,
+                .count = @intCast(ua.len),
+                .loc = loc,
+            } });
+            return self.push_lowers(ua, env_ref, phase);
+        }
         if (ov.builtin != invalid) {
             try self.push_w(.{ .finish_builtin = .{
                 .bi = ov.builtin,
@@ -606,6 +657,18 @@ const Desugar = struct {
         }
     }
 
+    fn collect_assumes(self: *Desugar) DesugarError!void {
+        assert(self.env.root_module < self.env.store.modules.items.len);
+        const root_env = self.env.scopes.items[self.env.root_scope].root;
+        const m = self.env.store.modules.items[self.env.root_module];
+        const assumes = AstStore.get_slice(ast.AssumeDecl, &self.env.store.assumes, m.assumes);
+        for (assumes) |a| {
+            if (!a.is_axiom and a.body != invalid) {
+                try self.add_group(.assume, a.name, a.body, root_env);
+            }
+        }
+    }
+
     pub fn add_group(
         self: *Desugar,
         kind: core_ir.PinsKind,
@@ -638,6 +701,14 @@ pub fn desugar_model(
     gpa: std.mem.Allocator,
     env: *const eval.ModelEnv,
 ) DesugarError!core_ir.CoreModel {
+    return desugar_model_opts(gpa, env, .{});
+}
+
+pub fn desugar_model_opts(
+    gpa: std.mem.Allocator,
+    env: *const eval.ModelEnv,
+    opts: DesugarOpts,
+) DesugarError!core_ir.CoreModel {
     assert(env.frozen);
     assert(env.cells.items.len >= env.cells_frozen);
     var d: Desugar = .{
@@ -645,12 +716,14 @@ pub fn desugar_model(
         .env = env,
         .res = res_mod.ResCtx.init(gpa, env),
         .ir = try core_ir.CoreIrBuilder.init(gpa),
+        .opts = opts,
     };
     defer d.deinit();
     d.ir.const_pool = core_ir_const.init_const_pool(gpa, env.strings) catch |e| {
         return if (e == error.OutOfMemory) error.OutOfMemory else error.Unsupported;
     };
     try ana.collect_groups(&d, env);
+    if (opts.include_assumes) try d.collect_assumes();
     try d.drain_defs();
     const vc: u16 = @intCast(env.vars.items.len);
     var model: core_ir.CoreModel = .{
