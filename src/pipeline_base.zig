@@ -17,6 +17,7 @@ const intern = @import("intern.zig");
 const live_lower = @import("pipeline_live_lower.zig");
 const liveness = @import("liveness.zig");
 const simulate = @import("simulate.zig");
+const typecheck = @import("typecheck.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
 
@@ -285,6 +286,7 @@ pub const Model = struct {
     env: eval.ModelEnv,
     root: ast.ModuleId,
     enabled: EnabledMap,
+    var_type_hints: ?typecheck.TypedHints = null,
     env_ready: bool,
 
     pub fn create(gpa: Allocator) OomError!*Model {
@@ -295,6 +297,7 @@ pub const Model = struct {
         ast.CfgSpec.init_in_place(&m.cfg);
         m.root = invalid;
         m.enabled = .empty;
+        m.var_type_hints = null;
         m.env_ready = false;
         assert(m.store.nodes.items.len == 0);
         assert(m.cfg.invariants.items.len == 0);
@@ -305,6 +308,10 @@ pub const Model = struct {
         assert(m.store.nodes.items.len == m.store.locs.items.len);
         if (m.env_ready) assert(m.env.store == &m.store);
         if (m.env_ready) m.env.deinit();
+        if (m.var_type_hints) |*hints| {
+            hints.deinit(gpa);
+            m.var_type_hints = null;
+        }
         m.enabled.deinit(gpa);
         m.cfg.deinit(gpa);
         m.store.deinit(gpa);

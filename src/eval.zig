@@ -33,6 +33,7 @@ const m_init = @import("eval_init.zig");
 const m_setup = @import("eval_setup.zig");
 const m_setup_syms = @import("eval_setup_syms.zig");
 const stdlib = @import("stdlib.zig");
+const typecheck = @import("typecheck.zig");
 const m_sany_a = @import("eval_sany_a.zig");
 const value = @import("value.zig");
 const m_sany_b = @import("eval_sany_b.zig");
@@ -243,6 +244,8 @@ pub const ModelEnv = struct {
     auto_sym_alias: StrId = invalid,
     /// Original unsplit next-state relation root (preserved for static analyses like auto-sym).
     next_root: ?Pred = null,
+    /// Optional Snowcat variable type hints (null when untyped or typecheck had errors).
+    var_type_hints: ?typecheck.TypedHints = null,
 
     const LvlBind = eval_levels.LvlBind;
     const lvl_lookup = eval_levels.lvl_lookup;

@@ -580,6 +580,15 @@ fn buffers_outcome(
         ) };
     };
     m.root = loaded.root;
+    const root_name = m.strings.get(m.store.modules.items[m.root].name);
+    const hint_src = [_]module_loader.SourceSlice{.{
+        .name = @constCast(root_name),
+        .bytes = @constCast(tla_src),
+    }};
+    pipe_load.attach_var_type_hints(gpa, m, loaded.modules.items, &hint_src) catch |err| {
+        loaded.deinit(gpa);
+        return err;
+    };
     loaded.deinit(gpa);
     const cfg_src = cfg_src_opt orelse return .{ .result = try failure(
         gpa,
@@ -589,7 +598,6 @@ fn buffers_outcome(
     ) };
     if (try parse_cfg(gpa, m, cfg_src)) |r| return .{ .result = r };
     assert(m.root < m.store.modules.items.len);
-    const root_name = m.strings.get(m.store.modules.items[m.root].name);
     assert(root_name.len > 0);
     const mod_slices = [_]cache.ModuleSlice{.{ .name = root_name, .bytes = tla_src }};
     return run_model_ext(gpa, io, m, opts, &mod_slices, cfg_src);

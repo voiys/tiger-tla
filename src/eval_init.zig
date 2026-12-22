@@ -188,6 +188,10 @@ pub fn deinit(self: *ModelEnv) void {
     }) |map| map.deinit(gpa);
     if (self.op_memo.len > 0) gpa.free(self.op_memo);
     self.compiled.deinit(gpa);
+    if (self.var_type_hints) |*hints| {
+        hints.deinit(gpa);
+        self.var_type_hints = null;
+    }
     self.ctx.deinit();
     self.pool.deinit();
 }

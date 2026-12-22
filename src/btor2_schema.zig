@@ -53,7 +53,14 @@ pub fn build_schema(
         return schema_from_lower(arena, env, model, dst_pool, &retained);
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Bail => return fallback_infer_schema(arena, model, dst_pool, std_ctx, env.strings),
+        error.Bail => return fallback_infer_schema(
+            arena,
+            model,
+            dst_pool,
+            std_ctx,
+            env.strings,
+            if (env.var_type_hints) |*h| h else null,
+        ),
     }
 }
 

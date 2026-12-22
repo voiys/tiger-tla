@@ -1,0 +1,146 @@
+{
+  "schema": "ttla-conformance/v1",
+  "suite": "tlaps-bench-conformance",
+  "cases": [
+    {
+      "id": "instance_multilevel_ok",
+      "spec": "tools/conformance/specs/MultiLevelInst.tla",
+      "cfg": "tools/conformance/specs/MultiLevelInstOk.cfg",
+      "mode": "check",
+      "expected_status": "ok",
+      "distinct_states": 4,
+      "depth": 4,
+      "tags": ["instance", "with", "shadowing", "let", "local"]
+    },
+    {
+      "id": "instance_multilevel_bad",
+      "spec": "tools/conformance/specs/MultiLevelInst.tla",
+      "cfg": "tools/conformance/specs/MultiLevelInstBad.cfg",
+      "mode": "check",
+      "expected_status": "invariant",
+      "distinct_states": 1,
+      "depth": 1,
+      "tags": ["instance", "with", "shadowing", "negative"]
+    },
+    {
+      "id": "refinement_mapping_ok",
+      "spec": "tools/conformance/specs/RefMapCounter.tla",
+      "cfg": "tools/conformance/specs/RefMapOk.cfg",
+      "mode": "check",
+      "expected_status": "ok",
+      "distinct_states": 7,
+      "depth": 7,
+      "tags": ["refinement", "property", "stuttering", "instance"]
+    },
+    {
+      "id": "refinement_mapping_bad",
+      "spec": "tools/conformance/specs/RefMapCounter.tla",
+      "cfg": "tools/conformance/specs/RefMapBad.cfg",
+      "mode": "check",
+      "expected_status": "action_property",
+      "distinct_states": 2,
+      "depth": 2,
+      "tags": ["refinement", "property", "mutant", "negative"]
+    },
+    {
+      "id": "fairness_sf_ok",
+      "spec": "tools/conformance/specs/FairnessContrast.tla",
+      "cfg": "tools/conformance/specs/FairnessSfOk.cfg",
+      "mode": "check",
+      "expected_status": "ok",
+      "distinct_states": 3,
+      "depth": 3,
+      "tags": ["fairness", "liveness", "sf", "eventually_always"]
+    },
+    {
+      "id": "fairness_wf_bug",
+      "spec": "tools/conformance/specs/FairnessContrast.tla",
+      "cfg": "tools/conformance/specs/FairnessWfBug.cfg",
+      "mode": "check",
+      "expected_status": "property",
+      "distinct_states": 3,
+      "depth": 3,
+      "tags": ["fairness", "liveness", "wf", "negative"]
+    },
+    {
+      "id": "liveness_inf_often_ok",
+      "spec": "tools/conformance/specs/Oscillator.tla",
+      "cfg": "tools/conformance/specs/OscillatorOk.cfg",
+      "mode": "check",
+      "expected_status": "ok",
+      "distinct_states": 2,
+      "depth": 2,
+      "tags": ["fairness", "liveness", "inf_often", "wf"]
+    },
+    {
+      "id": "liveness_ev_always_bug",
+      "spec": "tools/conformance/specs/Oscillator.tla",
+      "cfg": "tools/conformance/specs/OscillatorBug.cfg",
+      "mode": "check",
+      "expected_status": "property",
+      "distinct_states": 2,
+      "depth": 2,
+      "tags": ["fairness", "liveness", "eventually_always", "negative"]
+    },
+    {
+      "id": "fairness_instance_ok",
+      "spec": "tools/conformance/specs/FairInst.tla",
+      "cfg": "tools/conformance/specs/FairInstOk.cfg",
+      "mode": "check",
+      "expected_status": "ok",
+      "distinct_states": 3,
+      "depth": 3,
+      "tags": ["fairness", "liveness", "instance", "with", "wf"]
+    },
+    {
+      "id": "fairness_instance_bug",
+      "spec": "tools/conformance/specs/FairInst.tla",
+      "cfg": "tools/conformance/specs/FairInstBug.cfg",
+      "mode": "check",
+      "expected_status": "property",
+      "distinct_states": 3,
+      "depth": 3,
+      "tags": ["fairness", "liveness", "instance", "with", "negative"]
+    },
+    {
+      "id": "holdout_multi_wf_ok",
+      "spec": "bench/holdout/MultiWfFairness.tla",
+      "cfg": "bench/holdout/MultiWfFairness.cfg",
+      "mode": "check",
+      "expected_status": "ok",
+      "distinct_states": 480,
+      "depth": 16,
+      "tags": ["fairness", "liveness", "wf", "holdout"]
+    },
+    {
+      "id": "holdout_multi_wf_bug",
+      "spec": "bench/holdout/MultiWfFairness.tla",
+      "cfg": "bench/holdout/MultiWfFairnessBug.cfg",
+      "mode": "check",
+      "expected_status": "property",
+      "distinct_states": 480,
+      "depth": 16,
+      "tags": ["fairness", "liveness", "wf", "holdout", "negative"]
+    },
+    {
+      "id": "pluscal_proc_fair_safety",
+      "spec": "tools/conformance/specs/PcalProcFair.tla",
+      "cfg": "tools/conformance/specs/PcalProcFairOk.cfg",
+      "mode": "pcal_check",
+      "expected_status": "ok",
+      "distinct_states": 81,
+      "depth": 9,
+      "tags": ["pluscal", "multiprocess", "procedure", "either", "with", "fairness"]
+    },
+    {
+      "id": "pluscal_proc_fair_unfair_bug",
+      "spec": "tools/conformance/specs/PcalProcFair.tla",
+      "cfg": "tools/conformance/specs/PcalProcFairBug.cfg",
+      "mode": "pcal_check",
+      "expected_status": "property",
+      "distinct_states": 81,
+      "depth": 9,
+      "tags": ["pluscal", "multiprocess", "procedure", "fairness", "negative"]
+    }
+  ]
+}
