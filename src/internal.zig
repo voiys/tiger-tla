@@ -214,7 +214,6 @@ pub const por_analyzer_action = @import("por_analyzer_action.zig");
 pub const por_analyzer_expr = @import("por_analyzer_expr.zig");
 pub const por_domains = @import("por_domains.zig");
 pub const por_domains_infer = @import("por_domains_infer.zig");
-pub const por_scope = @import("por_scope.zig");
 pub const por_types = @import("por_types.zig");
 pub const por_verify = @import("por_verify.zig");
 pub const auto_symmetry = @import("auto_symmetry.zig");

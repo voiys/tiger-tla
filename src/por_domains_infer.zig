@@ -1,139 +1,108 @@
-//! Action-preservation checks that confirm inferred variable domains for POR.
+//! Action-preservation checks that confirm inferred variable domains for POR over CoreIR.
+//!
+//! Zero imports of `ast.zig` or `eval.zig`.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const eval = @import("eval.zig");
-const intern = @import("intern.zig");
-const value = @import("value.zig");
-const AstStore = ast.AstStore;
-const NodeId = ast.NodeId;
-const StrId = intern.StrId;
-const ModelEnv = eval.ModelEnv;
-const invalid = intern.invalid_id;
-const none = value.none;
-
+const core_ir = @import("core_ir.zig");
 const por_domains = @import("por_domains.zig");
 const por_types = @import("por_types.zig");
+const value = @import("value.zig");
 
+const CoreOp = core_ir.CoreOp;
+const EvalCtx = por_domains.EvalCtx;
+const ExprId = core_ir.ExprId;
+const ValKind = por_types.ValKind;
 const VarDomain = por_types.VarDomain;
-const as_primed_var_no_bound = por_domains.as_primed_var_no_bound;
 const domains_equal = por_domains.domains_equal;
-const expand_goal_soft = por_domains.expand_goal_soft;
+const eval_const_set = por_domains.eval_const_set;
 const eval_fcn_const_domain = por_domains.eval_fcn_const_domain;
+const expr_val_kind = por_domains.expr_val_kind;
 const infer_init_domains = por_domains.infer_init_domains;
+const inline_zero_arg_def = por_domains.inline_zero_arg_def;
 const max_inline_depth = por_types.max_inline_depth;
 const max_por_vars = por_types.max_por_vars;
-const resolve_var_no_bound = por_domains.resolve_var_no_bound;
+const none = value.none;
+const set_elem_val_kind = por_domains.set_elem_val_kind;
 const set_expr_member_domain = por_domains.set_expr_member_domain;
-
-fn unchanged_mentions_var(
-    env: *ModelEnv,
-    root: NodeId,
-    cur_env: u32,
-    vi: u32,
-) error{OutOfMemory}!bool {
-    assert(root != invalid);
-    assert(vi < env.var_count());
-    var work: [64]struct { node: NodeId, env: u32, depth: u8 } = undefined;
-    var wsp: usize = 1;
-    work[0] = .{ .node = root, .env = cur_env, .depth = 0 };
-    var steps: u32 = 0;
-    while (wsp > 0 and steps < 128) : (steps += 1) {
-        wsp -= 1;
-        const it = work[wsp];
-        switch (env.node(it.node)) {
-            .op => |o| if (o.kind == .tuple) {
-                for (env.node_ids(o.args)) |arg| {
-                    if (wsp >= work.len) return false;
-                    work[wsp] = .{ .node = arg, .env = it.env, .depth = it.depth };
-                    wsp += 1;
-                }
-            },
-            .ident => {
-                if (try resolve_var_no_bound(env, it.node, it.env)) |v| {
-                    if (v == vi) return true;
-                } else if (it.depth < max_inline_depth and wsp < work.len) {
-                    if (try expand_goal_soft(env, it.node, it.env)) |ex| {
-                        work[wsp] = .{ .node = ex.node, .env = ex.env, .depth = it.depth + 1 };
-                        wsp += 1;
-                    }
-                }
-            },
-            .apply => if (it.depth < max_inline_depth and wsp < work.len) {
-                if (try expand_goal_soft(env, it.node, it.env)) |ex| {
-                    work[wsp] = .{ .node = ex.node, .env = ex.env, .depth = it.depth + 1 };
-                    wsp += 1;
-                }
-            },
-            else => {},
-        }
-    }
-    return false;
-}
+const state_var_with_phase = por_domains.state_var_with_phase;
 
 fn rhs_preserves_domain(
-    env: *ModelEnv,
+    ec: EvalCtx,
     vi: u32,
     dom: VarDomain,
-    root: NodeId,
-    cur_env: u32,
+    root: ExprId,
+    check_val_kind: bool,
 ) error{OutOfMemory}!bool {
-    assert(vi < env.var_count());
+    const ir = &ec.model.ir;
+    assert(vi < ec.model.var_count);
     assert(dom.kind != .none);
-    assert(dom.keys != none);
+    assert(dom.kind == .scalar or dom.keys != none);
+    if (dom.kind == .scalar) {
+        return expr_val_kind(ir, ec.pool, root, &por_types.empty_var_domains, .unknown) ==
+            dom.val_kind;
+    }
     var cur = root;
-    const ce = cur_env;
     var hop: u8 = 0;
     while (hop < max_inline_depth) : (hop += 1) {
-        if (try resolve_var_no_bound(env, cur, ce)) |v| return v == vi;
-        switch (env.node(cur)) {
-            .label => |lb| {
-                cur = lb.body;
-                continue;
-            },
-            .except => |ex| {
-                cur = ex.base;
-                continue;
-            },
-            else => {
-                if (try eval_fcn_const_domain(env, cur, ce)) |d| {
-                    return domains_equal(&env.pool, dom, d);
-                }
-                return false;
-            },
+        if (state_var_with_phase(ir, cur, .cur)) |v| return v == vi;
+        if (ir.tags[cur] == .except_one) {
+            const es = ir.except_steps[ir.a[cur]];
+            if (check_val_kind and dom.val_kind != .unknown) {
+                const evk = expr_val_kind(
+                    ir,
+                    ec.pool,
+                    es.val_expr,
+                    &por_types.empty_var_domains,
+                    dom.val_kind,
+                );
+                if (evk != dom.val_kind) return false;
+            }
+            cur = es.base;
+            continue;
         }
+        if (try eval_fcn_const_domain(ec, cur)) |d| {
+            if (!try domains_equal(ec.pool, dom, d)) return false;
+            return !check_val_kind or dom.val_kind == .unknown or d.val_kind == dom.val_kind;
+        }
+        return false;
     }
     return false;
 }
 
 fn leaf_preserves_domain(
-    env: *ModelEnv,
-    kind: ast.OpKind,
-    args: []const NodeId,
-    cur_env: u32,
+    ec: EvalCtx,
+    op: CoreOp,
+    args: []const ExprId,
     vi: u32,
     dom: VarDomain,
+    check_val_kind: bool,
 ) error{OutOfMemory}!bool {
-    assert(vi < env.var_count());
+    const ir = &ec.model.ir;
+    assert(vi < ec.model.var_count);
     assert(dom.kind != .none);
-    assert(dom.keys != none);
-    switch (kind) {
-        .unchanged => return try unchanged_mentions_var(env, args[0], cur_env, vi),
+    assert(dom.kind == .scalar or dom.keys != none);
+    if (args.len != 2) return false;
+    switch (op) {
         .eq => {
-            if (try as_primed_var_no_bound(env, args[0], cur_env)) |v| {
-                return v == vi and try rhs_preserves_domain(env, vi, dom, args[1], cur_env);
+            if (state_var_with_phase(ir, args[0], .nxt)) |v| {
+                return v == vi and try rhs_preserves_domain(ec, vi, dom, args[1], check_val_kind);
             }
-            if (try as_primed_var_no_bound(env, args[1], cur_env)) |v| {
-                return v == vi and try rhs_preserves_domain(env, vi, dom, args[0], cur_env);
+            if (state_var_with_phase(ir, args[1], .nxt)) |v| {
+                return v == vi and try rhs_preserves_domain(ec, vi, dom, args[0], check_val_kind);
             }
             return false;
         },
         .in_set => {
-            if (try as_primed_var_no_bound(env, args[0], cur_env)) |v| {
+            if (state_var_with_phase(ir, args[0], .nxt)) |v| {
                 if (v != vi) return false;
-                const d = (try set_expr_member_domain(env, args[1], cur_env)) orelse return false;
-                return domains_equal(&env.pool, dom, d);
+                if (dom.kind == .scalar) {
+                    const sv = (try eval_const_set(ec, args[1])) orelse return false;
+                    return (try set_elem_val_kind(ec.pool, sv)) == dom.val_kind;
+                }
+                const d = (try set_expr_member_domain(ec, args[1])) orelse return false;
+                if (!try domains_equal(ec.pool, dom, d)) return false;
+                return !check_val_kind or dom.val_kind == .unknown or d.val_kind == dom.val_kind;
             }
             return false;
         },
@@ -141,19 +110,8 @@ fn leaf_preserves_domain(
     }
 }
 
-fn bound_shadows_var(env: *const ModelEnv, bounds_r: ast.RangeSlice, var_name: StrId) bool {
-    assert(var_name != invalid);
-    assert(env.frozen);
-    const bs = AstStore.get_slice(ast.Bound, &env.store.bounds, bounds_r);
-    for (bs) |b| {
-        for (env.str_ids(b.names)) |nm| if (nm == var_name) return true;
-    }
-    return false;
-}
-
 const DomCheckFrame = struct {
-    node: NodeId,
-    env: u32,
+    expr: ExprId,
     depth: u8,
     step: u8 = 0,
     is_and: bool = false,
@@ -164,8 +122,7 @@ fn push_dom_children(
     work: *[64]DomCheckFrame,
     wsp: *usize,
     parent: *DomCheckFrame,
-    kids: []const NodeId,
-    env_id: u32,
+    kids: []const ExprId,
     depth: u8,
     is_and: bool,
 ) bool {
@@ -179,54 +136,13 @@ fn push_dom_children(
     var k = kids.len;
     while (k > 0) {
         k -= 1;
-        work[wsp.*] = .{ .node = kids[k], .env = env_id, .depth = depth };
+        work[wsp.*] = .{ .expr = kids[k], .depth = depth };
         wsp.* += 1;
     }
     return true;
 }
 
-fn step_dom_case(
-    env: *ModelEnv,
-    c: anytype,
-    work: *[64]DomCheckFrame,
-    wsp: *usize,
-    f: *DomCheckFrame,
-    res: *[64]bool,
-    rsp: *usize,
-) error{OutOfMemory}!bool {
-    assert(wsp.* > 0);
-    assert(rsp.* < res.len);
-    assert(f.env < env.cells.items.len);
-    const arms = AstStore.get_slice(ast.CaseArm, &env.store.case_arms, c.arms);
-    const total = arms.len + @intFromBool(c.other != invalid);
-    if (total == 0) {
-        wsp.* -= 1;
-        res[rsp.*] = false;
-        rsp.* += 1;
-        return true;
-    }
-    if (total > std.math.maxInt(u8) or wsp.* + total > work.len) return false;
-    f.step = 1;
-    f.is_and = false;
-    f.n_kids = @intCast(total);
-    if (c.other != invalid) {
-        work[wsp.*] = .{ .node = c.other, .env = f.env, .depth = f.depth };
-        wsp.* += 1;
-    }
-    var k = arms.len;
-    while (k > 0) {
-        k -= 1;
-        work[wsp.*] = .{ .node = arms[k].body, .env = f.env, .depth = f.depth };
-        wsp.* += 1;
-    }
-    return true;
-}
-
-fn reduce_dom_frame(
-    f: DomCheckFrame,
-    res: *[64]bool,
-    rsp: *usize,
-) void {
+fn reduce_dom_frame(f: DomCheckFrame, res: *[64]bool, rsp: *usize) void {
     assert(f.n_kids > 0);
     assert(rsp.* >= f.n_kids);
     assert(rsp.* <= res.len);
@@ -242,37 +158,29 @@ fn reduce_dom_frame(
 }
 
 fn step_dom_open(
-    env: *ModelEnv,
+    ec: EvalCtx,
     vi: u32,
     dom: VarDomain,
+    check_val_kind: bool,
     work: *[64]DomCheckFrame,
     wsp: *usize,
     res: *[64]bool,
     rsp: *usize,
 ) error{OutOfMemory}!bool {
+    const ir = &ec.model.ir;
     assert(wsp.* > 0);
     assert(rsp.* < res.len);
-    assert(vi < env.var_count());
+    assert(vi < ec.model.var_count);
     const f = &work[wsp.* - 1];
-    switch (env.node(f.node)) {
-        .label => |lb| f.node = lb.body,
-        .quant => |q| if (!q.is_forall and
-            !bound_shadows_var(env, q.bounds, env.vars.items[vi]))
-        {
-            f.node = q.body;
-        } else {
-            wsp.* -= 1;
-            res[rsp.*] = false;
-            rsp.* += 1;
-        },
-        .ident, .apply => {
-            const ex = if (f.depth < max_inline_depth)
-                try expand_goal_soft(env, f.node, f.env)
+    switch (ir.tags[f.expr]) {
+        .quant_ex => f.expr = ir.c[f.expr],
+        .op_call => {
+            const body = if (f.depth < max_inline_depth)
+                inline_zero_arg_def(ec.model, f.expr)
             else
                 null;
-            if (ex) |e| {
-                f.node = e.node;
-                f.env = e.env;
+            if (body) |b| {
+                f.expr = b;
                 f.depth += 1;
             } else {
                 wsp.* -= 1;
@@ -280,26 +188,24 @@ fn step_dom_open(
                 rsp.* += 1;
             }
         },
-        .if_expr => |i| {
-            const br = [_]NodeId{ i.then_br, i.else_br };
-            if (!push_dom_children(work, wsp, f, &br, f.env, f.depth, false)) return false;
+        .if_expr => {
+            const br = [_]ExprId{ ir.b[f.expr], ir.c[f.expr] };
+            if (!push_dom_children(work, wsp, f, &br, f.depth, false)) return false;
         },
-        .case_expr => |c| return step_dom_case(env, c, work, wsp, f, res, rsp),
-        .op => |o| {
-            const args = env.node_ids(o.args);
-            const is_and = o.kind == .and_op or o.kind == .conj_list;
-            const is_or = o.kind == .or_op or o.kind == .disj_list;
-            if (is_and or is_or) {
+        .op => {
+            const op = ir.op_of(f.expr);
+            const args = ir.ids_slice(ir.b[f.expr], ir.c[f.expr]);
+            if (op == .and_ or op == .or_) {
                 if (args.len == 0) {
                     wsp.* -= 1;
                     res[rsp.*] = false;
                     rsp.* += 1;
-                } else if (!push_dom_children(work, wsp, f, args, f.env, f.depth, is_and)) {
+                } else if (!push_dom_children(work, wsp, f, args, f.depth, op == .and_)) {
                     return false;
                 }
             } else {
                 wsp.* -= 1;
-                res[rsp.*] = try leaf_preserves_domain(env, o.kind, args, f.env, vi, dom);
+                res[rsp.*] = try leaf_preserves_domain(ec, op, args, vi, dom, check_val_kind);
                 rsp.* += 1;
             }
         },
@@ -313,20 +219,20 @@ fn step_dom_open(
 }
 
 fn action_preserves_domain(
-    env: *ModelEnv,
-    root: NodeId,
-    root_env: u32,
+    ec: EvalCtx,
+    root: ExprId,
     vi: u32,
     dom: VarDomain,
+    check_val_kind: bool,
 ) error{OutOfMemory}!bool {
-    assert(vi < env.var_count());
+    assert(vi < ec.model.var_count);
     assert(dom.kind != .none);
-    assert(dom.keys != none);
+    assert(dom.kind == .scalar or dom.keys != none);
     var work: [64]DomCheckFrame = undefined;
     var res: [64]bool = undefined;
     var wsp: usize = 1;
     var rsp: usize = 0;
-    work[0] = .{ .node = root, .env = root_env, .depth = 0 };
+    work[0] = .{ .expr = root, .depth = 0 };
     var steps: u32 = 0;
     while (wsp > 0 and steps < 512) : (steps += 1) {
         const f = work[wsp - 1];
@@ -336,26 +242,39 @@ fn action_preserves_domain(
             continue;
         }
         if (rsp >= res.len) return false;
-        if (!try step_dom_open(env, vi, dom, &work, &wsp, &res, &rsp)) return false;
+        if (!try step_dom_open(ec, vi, dom, check_val_kind, &work, &wsp, &res, &rsp)) return false;
     }
     return wsp == 0 and rsp == 1 and res[0];
 }
 
-pub fn infer_var_domains(env: *ModelEnv) error{OutOfMemory}![max_por_vars]VarDomain {
-    assert(env.frozen);
-    assert(env.var_count() <= max_por_vars);
-    const err_len = env.pool.err_msg.items.len;
-    defer env.pool.restore_err_len(err_len);
-    var doms = try infer_init_domains(env);
+pub fn infer_var_domains(ec: EvalCtx) error{OutOfMemory}![max_por_vars]VarDomain {
+    const model = ec.model;
+    assert(model.var_count <= max_por_vars);
+    assert(ec.pool.consistent());
+    const err_len = ec.pool.err_msg.items.len;
+    defer ec.pool.restore_err_len(err_len);
+    var doms = try infer_init_domains(ec);
     var vi: u32 = 0;
-    while (vi < env.var_count()) : (vi += 1) {
+    while (vi < model.var_count) : (vi += 1) {
         if (doms[vi].kind == .none) continue;
-        for (env.actions.items) |act| {
-            if (!try action_preserves_domain(env, act.node, act.env, vi, doms[vi])) {
+        var keep_vk = doms[vi].val_kind != .unknown;
+        for (model.groups) |g| {
+            if (g.kind != .action) continue;
+            if (doms[vi].kind == .scalar) {
+                if (!try action_preserves_domain(ec, g.root, vi, doms[vi], true)) {
+                    doms[vi] = .{};
+                    keep_vk = false;
+                    break;
+                }
+            } else if (!try action_preserves_domain(ec, g.root, vi, doms[vi], false)) {
                 doms[vi] = .{};
+                keep_vk = false;
                 break;
+            } else if (keep_vk and !try action_preserves_domain(ec, g.root, vi, doms[vi], true)) {
+                keep_vk = false;
             }
         }
+        if (doms[vi].kind == .fcn_set and !keep_vk) doms[vi].val_kind = ValKind.unknown;
     }
     return doms;
 }

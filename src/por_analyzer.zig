@@ -1,46 +1,46 @@
-//! Iterative read/write-mask AST analyzer driving the POR dependence graph.
+//! Iterative read/write-mask CoreIR analyzer driving the POR dependence graph.
+//!
+//! Zero imports of `ast.zig` or `eval.zig`. Zero recursion.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const eval = @import("eval.zig");
-const intern = @import("intern.zig");
+const core_ir = @import("core_ir.zig");
 const value = @import("value.zig");
-const NodeId = ast.NodeId;
-const StrId = intern.StrId;
-const ValueId = value.ValueId;
-const ModelEnv = eval.ModelEnv;
-const invalid = intern.invalid_id;
-const none = value.none;
 
 const action_ops = @import("por_analyzer_action.zig");
 const expr_ops = @import("por_analyzer_expr.zig");
-const por_scope = @import("por_scope.zig");
+const por_domains = @import("por_domains.zig");
 const por_types = @import("por_types.zig");
 
 const ActionMask = por_types.ActionMask;
+const BoundEntry = por_types.BoundEntry;
 const BranchFrame = por_types.BranchFrame;
-const ScopeOps = por_scope.ScopeOps;
+const CoreModel = core_ir.CoreModel;
+const EvalCtx = por_domains.EvalCtx;
+const ExprId = core_ir.ExprId;
 const SlotTable = por_types.SlotTable;
+const SymId = core_ir.SymId;
+const ValueId = value.ValueId;
 const VarDomain = por_types.VarDomain;
 const WorkItem = por_types.WorkItem;
 const empty_var_domains = por_types.empty_var_domains;
+const invalid = core_ir.invalid_id;
 const max_bound_names = por_types.max_bound_names;
 const max_branch_depth = por_types.max_branch_depth;
 const max_por_vars = por_types.max_por_vars;
 const max_walk_steps = por_types.max_walk_steps;
 const max_work_items = por_types.max_work_items;
+const none = value.none;
 
 pub const Analyzer = struct {
-    env: *ModelEnv,
+    ec: EvalCtx,
     slots: *SlotTable,
+    analyzing_action: bool,
     discover_only: bool,
     var_domains: *const [max_por_vars]VarDomain = &empty_var_domains,
     work: [max_work_items]WorkItem = undefined,
     wsp: usize = 0,
-    bound: [max_bound_names]StrId = undefined,
-    bound_is_thunk: [max_bound_names]bool = undefined,
-    bound_dom: [max_bound_names]ValueId = undefined,
+    bound: [max_bound_names]BoundEntry = undefined,
     bsp: usize = 0,
     branches: [max_branch_depth]BranchFrame = undefined,
     brsp: usize = 0,
@@ -53,18 +53,6 @@ pub const Analyzer = struct {
     closed: bool = true,
     has_enabled: bool = false,
     has_fallible_op: bool = false,
-    /// Set when a step that cannot return an error (shared `ScopeOps`) hit
-    /// `error.OutOfMemory`; `run` turns it into the error on the next step boundary.
-    oom_pending: bool = false,
-
-    pub const bound_thunk = ScopeOps.bound_thunk;
-    pub const is_bound = ScopeOps.is_bound;
-    pub const resolve_var = ScopeOps.resolve_var;
-    pub const as_primed_var = ScopeOps.as_primed_var;
-    pub const step_except = ScopeOps.step_except;
-    pub const push_bound_names = ScopeOps.push_bound_names;
-    pub const step_quant = ScopeOps.step_quant;
-    pub const step_single_bound = ScopeOps.step_single_bound;
 
     pub fn push(self: *Analyzer, w: WorkItem) void {
         assert(self.wsp <= self.work.len);
@@ -81,29 +69,25 @@ pub const Analyzer = struct {
     }
 
     pub fn run(
-        env: *ModelEnv,
+        ec: EvalCtx,
         slots: *SlotTable,
-        root: NodeId,
-        root_env: u32,
+        root: ExprId,
         is_action: bool,
         discover_only: bool,
         var_domains: *const [max_por_vars]VarDomain,
     ) error{OutOfMemory}!ActionMask {
-        assert(root != invalid);
-        assert(root_env < env.cells.items.len);
+        assert(root < ec.model.ir.tags.len);
+        assert(ec.pool.consistent());
         var a: Analyzer = .{
-            .env = env,
+            .ec = ec,
             .slots = slots,
+            .analyzing_action = is_action,
             .discover_only = discover_only,
             .var_domains = var_domains,
         };
-        const err_len = env.pool.err_msg.items.len;
-        defer env.pool.restore_err_len(err_len);
-        a.push(.{
-            .kind = if (is_action) .action else .expr,
-            .node = root,
-            .env = root_env,
-        });
+        const err_len = ec.pool.err_msg.items.len;
+        defer ec.pool.restore_err_len(err_len);
+        a.push(.{ .kind = if (is_action) .action else .expr, .expr = root });
         var steps: u32 = 0;
         while (a.wsp > 0 and steps < max_walk_steps) : (steps += 1) {
             a.wsp -= 1;
@@ -113,11 +97,9 @@ pub const Analyzer = struct {
                 .pop_depth => a.depth -= 1,
                 .branch_next => a.step_branch_next(),
                 .branch_end => a.step_branch_end(),
-                .unchanged => try a.step_unchanged(w.node, w.env),
-                .action => try a.step_action(w.node, w.env),
-                .expr => try a.step_expr(w.node, w.env, w.primed),
+                .action => try a.step_action(w.expr),
+                .expr => try a.step_expr(w.expr),
             }
-            if (a.oom_pending) return error.OutOfMemory;
         }
         if (a.wsp > 0 or a.brsp > 0) a.closed = false;
         const all_vars: u64 = if (slots.n_vars == max_por_vars)
@@ -130,6 +112,7 @@ pub const Analyzer = struct {
         return .{
             .read = a.read_cur | a.read_nxt,
             .write = total_write,
+            .unchanged = a.conj_unchanged,
             .closed = a.closed,
             .has_enabled = a.has_enabled,
             .pure_stutter = pure_stutter,
@@ -182,45 +165,63 @@ pub const Analyzer = struct {
             top.unch_inter & self.conj_unchanged;
     }
 
-    pub fn bound_dom_of(self: *const Analyzer, name: StrId) ValueId {
-        assert(name != invalid);
+    pub fn bound_entry_of(self: *const Analyzer, sym: SymId) ?BoundEntry {
+        assert(sym != invalid);
         assert(self.bsp <= self.bound.len);
         var k = self.bsp;
         while (k > 0) {
             k -= 1;
-            if (self.bound[k] == name) return self.bound_dom[k];
+            if (self.bound[k].sym == sym) return self.bound[k];
         }
-        return none;
+        return null;
     }
 
-    pub fn bound_arg_domain(self: *const Analyzer, node: NodeId, env_id: u32) ValueId {
-        assert(node != invalid);
-        assert(env_id < self.env.cells.items.len);
-        const e = self.env.node(node);
-        if (e == .ident and e.ident.module_alias == invalid) {
-            return self.bound_dom_of(e.ident.name);
-        }
-        return none;
-    }
-
-    pub fn push_bound_names_doms(
-        self: *Analyzer,
-        names: []const StrId,
-        doms: []const ValueId,
-    ) bool {
-        assert(names.len == doms.len);
+    pub fn is_bound(self: *const Analyzer, sym: SymId) bool {
+        assert(sym != invalid);
         assert(self.bsp <= self.bound.len);
-        if (self.bsp + names.len > self.bound.len or self.wsp + 1 >= self.work.len) {
+        return self.bound_entry_of(sym) != null;
+    }
+
+    pub fn bound_dom_of(self: *const Analyzer, sym: SymId) ValueId {
+        assert(sym != invalid);
+        assert(self.bsp <= self.bound.len);
+        if (self.bound_entry_of(sym)) |be| return be.dom;
+        return none;
+    }
+
+    pub fn bound_arg_domain(self: *const Analyzer, id: ExprId) ValueId {
+        const ir = &self.ec.model.ir;
+        assert(id < ir.tags.len);
+        assert(self.bsp <= self.bound.len);
+        if (ir.tags[id] == .local_ref) return self.bound_dom_of(ir.a[id]);
+        return none;
+    }
+
+    pub fn push_bound_one(self: *Analyzer, sym: SymId, dom: ValueId) bool {
+        assert(sym != invalid);
+        assert(self.bsp <= self.bound.len);
+        if (self.bsp + 1 > self.bound.len or self.wsp + 1 >= self.work.len) {
             self.closed = false;
             return false;
         }
-        for (names, doms) |nm, d| {
-            self.bound[self.bsp] = nm;
-            self.bound_is_thunk[self.bsp] = false;
-            self.bound_dom[self.bsp] = d;
+        self.bound[self.bsp] = .{ .sym = sym, .dom = dom };
+        self.bsp += 1;
+        self.push(.{ .kind = .pop_bound, .count = 1 });
+        return true;
+    }
+
+    pub fn push_bound_many(self: *Analyzer, syms: []const SymId, doms: []const ValueId) bool {
+        assert(syms.len == doms.len);
+        assert(self.bsp <= self.bound.len);
+        if (self.bsp + syms.len > self.bound.len or self.wsp + 1 >= self.work.len) {
+            self.closed = false;
+            return false;
+        }
+        for (syms, doms) |s, d| {
+            self.bound[self.bsp] = .{ .sym = s, .dom = d };
             self.bsp += 1;
         }
-        self.push(.{ .kind = .pop_bound, .count = @intCast(names.len) });
+        self.push(.{ .kind = .pop_bound, .count = @intCast(syms.len) });
         return true;
     }
 
@@ -258,21 +259,24 @@ pub const Analyzer = struct {
         assert(vi < self.slots.n_vars);
         assert(self.wsp <= self.work.len);
         if (self.discover_only) {
-            self.slots.register_key(&self.env.pool, vi, kv);
+            self.slots.register_key(self.ec.pool, vi, kv);
             return;
         }
-        const mask = self.slots.key_mask(&self.env.pool, vi, kv);
+        const mask = self.slots.key_mask(self.ec.pool, vi, kv);
         if (primed) self.read_nxt |= mask else self.read_cur |= mask;
     }
 
-    pub const step_unchanged = action_ops.step_unchanged;
+    pub fn model_ptr(self: *const Analyzer) *const CoreModel {
+        assert(self.ec.model.var_count >= 1);
+        assert(self.ec.pool.consistent());
+        return self.ec.model;
+    }
+
     pub const step_action = action_ops.step_action;
-    pub const step_action_case = action_ops.step_action_case;
     pub const step_action_op = action_ops.step_action_op;
     pub const step_action_eq = action_ops.step_action_eq;
     pub const step_var_except_write = action_ops.step_var_except_write;
     pub const record_except_head = action_ops.record_except_head;
-    pub const try_expand_call = action_ops.try_expand_call;
     pub const step_expr = expr_ops.step_expr;
     pub const is_key_in_var_domain = expr_ops.is_key_in_var_domain;
     pub const is_fcn_apply_total = expr_ops.is_fcn_apply_total;
@@ -282,10 +286,7 @@ pub const Analyzer = struct {
     pub const step_field_access = expr_ops.step_field_access;
     pub const step_expr_op = expr_ops.step_expr_op;
     pub const step_let = expr_ops.step_let;
-    pub const bound_dom_for_node = expr_ops.bound_dom_for_node;
-    pub const step_ref = expr_ops.step_ref;
-    pub const step_sym = expr_ops.step_sym;
-    pub const step_def_sym = expr_ops.step_def_sym;
+    pub const step_op_call = expr_ops.step_op_call;
     pub const eval_const_key = expr_ops.eval_const_key;
     pub const expr_uses_bound = expr_ops.expr_uses_bound;
 };

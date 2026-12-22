@@ -203,7 +203,6 @@ const bfs_mods = [_][]const u8{
     "por_analyzer_expr",
     "por_domains",
     "por_domains_infer",
-    "por_scope",
     "por_types",
     "por_verify",
     "auto_symmetry",

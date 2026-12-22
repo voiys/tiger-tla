@@ -1,5 +1,8 @@
-//! Static read/write mask analysis: `MaskAnalyzer` state and worklist types.
+//! Static read/write mask analysis: `MaskAnalyzer` state, scope helpers, and worklist types.
+const std = @import("std");
+const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const AstStore = ast.AstStore;
 const NodeId = ast.NodeId;
 const intern = @import("intern.zig");
 const StrId = intern.StrId;
@@ -8,7 +11,6 @@ const eval = @import("eval.zig");
 const ModelEnv = eval.ModelEnv;
 const ir_mask_refs = @import("general_ir_mask_refs.zig");
 const ir_mask_step = @import("general_ir_mask_step.zig");
-const por = @import("por.zig");
 
 // ==================================================================== static mask analyzer
 
@@ -62,14 +64,175 @@ pub const MaskAnalyzer = struct {
     pub const analyze_inner = ir_mask_step.analyze_inner;
     pub const run_analyze = ir_mask_step.run_analyze;
 
-    pub const bound_thunk = por.ScopeOps.bound_thunk;
-    pub const is_bound = por.ScopeOps.is_bound;
-    pub const resolve_var = por.ScopeOps.resolve_var;
-    pub const as_primed_var = por.ScopeOps.as_primed_var;
-    pub const step_except = por.ScopeOps.step_except;
-    pub const push_bound_names = por.ScopeOps.push_bound_names;
-    pub const step_quant = por.ScopeOps.step_quant;
-    pub const step_single_bound = por.ScopeOps.step_single_bound;
+    pub fn bound_thunk(self: *const MaskAnalyzer, name: StrId) ?bool {
+        assert(name != invalid);
+        assert(self.bsp <= self.bound.len);
+        var k = self.bsp;
+        while (k > 0) {
+            k -= 1;
+            if (self.bound[k] == name) return self.bound_is_thunk[k];
+        }
+        return null;
+    }
+
+    pub fn is_bound(self: *const MaskAnalyzer, name: StrId) bool {
+        assert(name != invalid);
+        assert(self.bsp <= self.bound.len);
+        return self.bound_thunk(name) != null;
+    }
+
+    pub fn resolve_var(
+        self: *MaskAnalyzer,
+        name: StrId,
+        alias: StrId,
+        env: u32,
+    ) error{OutOfMemory}!?u32 {
+        assert(name != invalid);
+        assert(env < self.env.cells.items.len);
+        var cur_name = name;
+        var cur_alias = alias;
+        var cur_env = env;
+        var hop: u32 = 0;
+        while (hop < 16) : (hop += 1) {
+            if (cur_alias == invalid and self.is_bound(cur_name)) return null;
+            const res = self.env.resolve_ref(cur_name, cur_alias, cur_env, &.{}) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => return null,
+                };
+            if (res.kind == .sym and res.sym.kind == .variable) {
+                return self.env.var_index.get(res.name);
+            }
+            if (res.kind == .expr) {
+                const e = self.env.node(res.node);
+                if (e == .ident) {
+                    cur_name = e.ident.name;
+                    cur_alias = e.ident.module_alias;
+                    cur_env = res.env;
+                    continue;
+                }
+            }
+            return null;
+        }
+        return null;
+    }
+
+    pub fn as_primed_var(
+        self: *MaskAnalyzer,
+        n: NodeId,
+        env: u32,
+    ) error{OutOfMemory}!?u32 {
+        assert(n != invalid);
+        assert(env < self.env.cells.items.len);
+        const e = self.env.node(n);
+        if (e != .op or e.op.kind != .prime) return null;
+        const inner = self.env.node_ids(e.op.args)[0];
+        const ie = self.env.node(inner);
+        if (ie != .ident) return null;
+        return try self.resolve_var(ie.ident.name, ie.ident.module_alias, env);
+    }
+
+    pub fn step_except(
+        self: *MaskAnalyzer,
+        base: NodeId,
+        updates_r: ast.RangeSlice,
+        env: u32,
+        primed: bool,
+    ) void {
+        assert(base != invalid);
+        assert(env < self.env.cells.items.len);
+        self.push(.{ .kind = .expr, .node = base, .env = env, .primed = primed });
+        const ups = AstStore.get_slice(ast.ExceptUpdate, &self.env.store.except_updates, updates_r);
+        for (ups) |up| {
+            self.push(.{ .kind = .expr, .node = up.value, .env = env, .primed = primed });
+            const path = AstStore.get_slice(
+                ast.ExceptPathElem,
+                &self.env.store.except_paths,
+                up.path,
+            );
+            for (path) |pe| {
+                if (!pe.is_field) {
+                    self.push(.{
+                        .kind = .expr,
+                        .node = pe.key_node,
+                        .env = env,
+                        .primed = primed,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn push_bound_names(self: *MaskAnalyzer, names: []const StrId, is_thunk: bool) bool {
+        assert(self.bsp <= self.bound.len);
+        assert(names.len <= std.math.maxInt(u16));
+        if (self.bsp + names.len > self.bound.len or self.wsp + 1 >= self.work.len) {
+            self.mark_opaque();
+            return false;
+        }
+        for (names) |nm| {
+            self.bound[self.bsp] = nm;
+            self.bound_is_thunk[self.bsp] = is_thunk;
+            self.bsp += 1;
+        }
+        self.push(.{ .kind = .pop_bound, .count = @intCast(names.len) });
+        return true;
+    }
+
+    pub fn step_quant(
+        self: *MaskAnalyzer,
+        bounds_r: ast.RangeSlice,
+        body: NodeId,
+        env: u32,
+        is_action: bool,
+        primed: bool,
+    ) void {
+        assert(body != invalid);
+        assert(env < self.env.cells.items.len);
+        const bs = AstStore.get_slice(ast.Bound, &self.env.store.bounds, bounds_r);
+        var names_buf: [32]StrId = undefined;
+        var nc: usize = 0;
+        for (bs) |b| {
+            const nms = self.env.str_ids(b.names);
+            if (nc + nms.len > names_buf.len) {
+                self.mark_opaque();
+                return;
+            }
+            @memcpy(names_buf[nc .. nc + nms.len], nms);
+            nc += nms.len;
+        }
+        if (self.push_bound_names(names_buf[0..nc], false)) {
+            self.push(.{
+                .kind = if (is_action) .action else .expr,
+                .node = body,
+                .env = env,
+                .primed = primed,
+            });
+        }
+        for (bs) |b| {
+            if (b.set_node != invalid) {
+                self.push(.{ .kind = .expr, .node = b.set_node, .env = env, .primed = primed });
+            }
+        }
+    }
+
+    pub fn step_single_bound(
+        self: *MaskAnalyzer,
+        b: ast.Bound,
+        body: NodeId,
+        env: u32,
+        primed: bool,
+    ) void {
+        assert(body != invalid);
+        assert(env < self.env.cells.items.len);
+        const nms = self.env.str_ids(b.names);
+        if (self.push_bound_names(nms, false)) {
+            self.push(.{ .kind = .expr, .node = body, .env = env, .primed = primed });
+        }
+        if (b.set_node != invalid) {
+            self.push(.{ .kind = .expr, .node = b.set_node, .env = env, .primed = primed });
+        }
+    }
     pub const push = ir_mask_step.push;
     pub const mark_opaque = ir_mask_step.mark_opaque;
     pub const note_oom = ir_mask_step.note_oom;

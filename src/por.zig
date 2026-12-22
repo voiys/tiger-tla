@@ -11,28 +11,34 @@
 //!   - C3: checked at runtime in `general_bfs.zig` via the strict BFS depth proviso (every
 //!         successor of `C` is strictly absent from the frozen visited prefix `V_{<= d}`).
 //!
-//! Zero runtime recursion: all AST walks and Union-Find operations use bounded iterative loops.
+//! Analyzes `core_ir.CoreModel` produced by read-only `core_desugar.desugar_model`; never mutates
+//! `env.cells`, `env.scopes`, or `env.pool`. Zero runtime recursion.
 
 const std = @import("std");
 const assert = std.debug.assert;
+const core_desugar = @import("core_desugar.zig");
+const core_ir = @import("core_ir.zig");
 const eval = @import("eval.zig");
+const stdlib = @import("stdlib.zig");
 const types = @import("types.zig");
 const ModelEnv = eval.ModelEnv;
 
 const por_analyzer = @import("por_analyzer.zig");
+const por_domains = @import("por_domains.zig");
 const por_domains_infer = @import("por_domains_infer.zig");
-const por_scope = @import("por_scope.zig");
 const por_types = @import("por_types.zig");
 const por_verify = @import("por_verify.zig");
 
 pub const max_por_actions = por_types.max_por_actions;
 pub const max_por_slots = por_types.max_por_slots;
 pub const max_por_vars = por_types.max_por_vars;
-pub const ScopeOps = por_scope.ScopeOps;
 pub const verify_counterexample_trace = por_verify.verify_counterexample_trace;
 
 const ActionMask = por_types.ActionMask;
 const Analyzer = por_analyzer.Analyzer;
+const CoreModel = core_ir.CoreModel;
+const EvalCtx = por_domains.EvalCtx;
+const PinsGroup = core_ir.PinsGroup;
 const SlotTable = por_types.SlotTable;
 const empty_var_domains = por_types.empty_var_domains;
 const infer_var_domains = por_domains_infer.infer_var_domains;
@@ -85,8 +91,8 @@ pub const PorPlan = struct {
         return .{ .eligible = false, .fallback_reason = reason };
     }
 
-    /// Builds a certified Mode B POR plan from a frozen `ModelEnv`, or returns an ineligible plan
-    /// with a static explanation string so the caller falls back cleanly to Mode A.
+    /// Builds a certified Mode B POR plan from a frozen `ModelEnv` via read-only CoreIR
+    /// desugaring, or returns an ineligible plan with a static explanation string.
     pub fn build(
         gpa: std.mem.Allocator,
         env: *ModelEnv,
@@ -95,21 +101,83 @@ pub const PorPlan = struct {
         assert(env.frozen);
         assert(env.pool.consistent());
         if (precheck_ineligible(env, opts)) |reason| return ineligible(reason);
-        defer env.reset_scratch();
-        var slots = SlotTable.init(env.var_count());
-        if (try discover_slots(env, &slots)) |reason| return ineligible(reason);
+        var model = core_desugar.desugar_model(gpa, env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return ineligible("CoreIR desugar unsupported"),
+        };
+        defer model.deinit(gpa);
+        const pool = model.ir.const_pool orelse return ineligible("CoreIR constant pool missing");
+        if (model.var_count == 0 or model.var_count > max_por_vars) {
+            return ineligible("variable count outside 1..64");
+        }
+        var ctx = stdlib.Ctx.init(gpa, pool);
+        defer ctx.deinit();
+        const ec: EvalCtx = .{ .gpa = gpa, .model = &model, .pool = pool, .ctx = &ctx };
+        var act_groups: [max_por_actions]PinsGroup = undefined;
+        const n_acts = collect_kind(&model, .action, &act_groups);
+        if (n_acts != env.actions.items.len or n_acts < 2) {
+            return ineligible("CoreIR action mismatch");
+        }
+        var slots = SlotTable.init(model.var_count);
+        if (try discover_slots(ec, &slots, act_groups[0..n_acts])) |reason| {
+            return ineligible(reason);
+        }
         var inv_read_mask: u128 = 0;
-        if (try analyze_invariants(env, &slots, &inv_read_mask)) |reason| {
+        if (try analyze_invariants(ec, &slots, &inv_read_mask)) |reason| {
             return ineligible(reason);
         }
         var act_masks: [max_por_actions]ActionMask = undefined;
-        const n_acts = env.actions.items.len;
-        if (try analyze_actions(env, &slots, act_masks[0..n_acts])) |reason| {
-            return ineligible(reason);
+        if (try analyze_actions(ec, env, &slots, act_groups[0..n_acts], act_masks[0..n_acts])) |r| {
+            return ineligible(r);
         }
         return build_components(gpa, act_masks[0..n_acts], inv_read_mask, slots.total_slots);
     }
 };
+
+fn collect_kind(model: *const CoreModel, kind: core_ir.PinsKind, out: []PinsGroup) usize {
+    assert(model.groups.len < std.math.maxInt(u16));
+    assert(out.len > 0);
+    var n: usize = 0;
+    for (model.groups) |g| {
+        if (g.kind != kind) continue;
+        if (n >= out.len) return out.len + 1;
+        out[n] = g;
+        n += 1;
+    }
+    return n;
+}
+
+fn pins_covered(slots: *const SlotTable, g: PinsGroup, m: ActionMask) bool {
+    assert(slots.n_vars >= 1);
+    assert(slots.n_vars <= max_por_vars);
+    const pins_all = g.read_cur | g.read_nxt | g.write_nxt;
+    var vi: u32 = 0;
+    while (vi < slots.n_vars) : (vi += 1) {
+        const bit = @as(u64, 1) << @intCast(vi);
+        if ((pins_all & bit) == 0) continue;
+        const covered = ((m.read | m.write) & slots.var_all_mask[vi]) != 0 or
+            (m.unchanged & bit) != 0;
+        if (!covered) return false;
+    }
+    return true;
+}
+
+fn compiled_masks_covered(slots: *const SlotTable, ca: anytype, m: ActionMask) bool {
+    assert(slots.n_vars >= 1);
+    assert(slots.n_vars <= max_por_vars);
+    var vi: u32 = 0;
+    while (vi < slots.n_vars) : (vi += 1) {
+        const bit = @as(u64, 1) << @intCast(vi);
+        const vmask = slots.var_all_mask[vi];
+        if ((ca.read_nxt_mask & bit) != 0 and (m.write & vmask) == 0) return false;
+        if ((ca.write_mask & bit) != 0 and (m.write & vmask) == 0 and (m.unchanged & bit) == 0) {
+            return false;
+        }
+        if ((ca.read_cur_mask & bit) != 0 and ((m.read | m.write) & vmask) == 0 and
+            (m.unchanged & bit) == 0) return false;
+    }
+    return true;
+}
 
 fn precheck_ineligible(env: *const ModelEnv, opts: types.CheckOptions) ?[]const u8 {
     assert(env.frozen);
@@ -148,53 +216,69 @@ fn precheck_ineligible(env: *const ModelEnv, opts: types.CheckOptions) ?[]const 
     return null;
 }
 
-fn discover_slots(env: *ModelEnv, slots: *SlotTable) error{OutOfMemory}!?[]const u8 {
-    assert(env.frozen);
-    assert(slots.n_vars == env.var_count());
+fn discover_slots(
+    ec: EvalCtx,
+    slots: *SlotTable,
+    act_groups: []const PinsGroup,
+) error{OutOfMemory}!?[]const u8 {
+    assert(slots.n_vars == ec.model.var_count);
+    assert(act_groups.len >= 2);
     const ed = &empty_var_domains;
-    for (env.invariants.items) |inv| {
-        const res = try Analyzer.run(env, slots, inv.node, inv.env, false, true, ed);
+    for (ec.model.groups) |g| {
+        if (g.kind != .invariant) continue;
+        const res = try Analyzer.run(ec, slots, g.root, false, true, ed);
         if (res.has_enabled) return "ENABLED operator present in invariant";
-        if (!res.closed) return "invariant masks not statically closed";
+        if (!res.closed or g.impure) return "invariant masks not statically closed";
     }
-    for (env.actions.items) |act| {
-        const res = try Analyzer.run(env, slots, act.node, act.env, true, true, ed);
+    for (act_groups) |g| {
+        const res = try Analyzer.run(ec, slots, g.root, true, true, ed);
         if (res.has_enabled) return "ENABLED operator present in action";
     }
     return null;
 }
 
 fn analyze_invariants(
-    env: *ModelEnv,
+    ec: EvalCtx,
     slots: *SlotTable,
     inv_read_mask: *u128,
 ) error{OutOfMemory}!?[]const u8 {
-    assert(env.frozen);
+    assert(slots.n_vars == ec.model.var_count);
     assert(inv_read_mask.* == 0);
     const ed = &empty_var_domains;
-    for (env.invariants.items) |inv| {
-        const res = try Analyzer.run(env, slots, inv.node, inv.env, false, false, ed);
+    for (ec.model.groups) |g| {
+        if (g.kind != .invariant) continue;
+        const res = try Analyzer.run(ec, slots, g.root, false, false, ed);
         if (res.has_enabled) return "ENABLED operator present in invariant";
-        if (!res.closed) return "invariant masks not statically closed";
+        if (!res.closed or g.impure or !pins_covered(slots, g, res)) {
+            return "invariant masks not statically closed";
+        }
         inv_read_mask.* |= res.read;
     }
     return null;
 }
 
 fn analyze_actions(
-    env: *ModelEnv,
+    ec: EvalCtx,
+    env: *const ModelEnv,
     slots: *SlotTable,
+    act_groups: []const PinsGroup,
     out: []ActionMask,
 ) error{OutOfMemory}!?[]const u8 {
-    assert(out.len == env.actions.items.len);
+    assert(out.len == act_groups.len);
     assert(out.len >= 2);
     assert(out.len <= max_por_actions);
-    const var_domains = try infer_var_domains(env);
+    const var_domains = try infer_var_domains(ec);
     var closed_count: usize = 0;
-    for (env.actions.items, 0..) |act, i| {
-        var m = try Analyzer.run(env, slots, act.node, act.env, true, false, &var_domains);
+    for (act_groups, 0..) |g, i| {
+        var m = try Analyzer.run(ec, slots, g.root, true, false, &var_domains);
         if (m.has_enabled) return "ENABLED operator present in action";
-        if (!env.compiled.actions[i].masks_closed) m.closed = false;
+        const ca = env.compiled.actions[i];
+        if (!ca.masks_closed or g.impure or !pins_covered(slots, g, m) or
+            !compiled_masks_covered(slots, ca, m))
+        {
+            m.closed = false;
+            m.pure_stutter = false;
+        }
         if (m.closed) closed_count += 1;
         out[i] = m;
     }

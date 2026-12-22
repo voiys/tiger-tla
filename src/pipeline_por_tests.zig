@@ -350,6 +350,60 @@ test "por: primed LET, primed op param, CONSTANT op override, and fallible stutt
     try testing.expectEqual(types.CheckStatus.runtime_error, rm_b.status);
 }
 
+test "por: A-T438-1 regressions (quantified op_call phase loss & fallible pure_stutter)" {
+    const gpa = testing.allocator;
+    const cfg_inv = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    const tla_qop =
+        \\---- MODULE QuantOpCallPor ----
+        \\EXTENDS Integers
+        \\VARIABLES x, y, z
+        \\SetOne(v) == v' = 1
+        \\Init == x = 0 /\ y = 0 /\ z = 0
+        \\A == x = 0 /\ (\A i \in {1} : SetOne(x)) /\ y' = 1 /\ UNCHANGED z
+        \\B == x = 0 /\ z = 0 /\ z' = 1 /\ UNCHANGED <<x, y>>
+        \\C == x = 1 /\ UNCHANGED <<x, y, z>>
+        \\Next == A \/ B \/ C
+        \\Inv == ~(x = 1 /\ z = 1)
+        \\====
+    ;
+    var rq_a = check_por_spec(tla_qop, cfg_inv, .{ .tier_mode = .force_general });
+    defer rq_a.deinit(gpa);
+    var rq_b = check_por_spec(tla_qop, cfg_inv, .{ .por = true });
+    defer rq_b.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, rq_a.status);
+    try testing.expectEqual(types.CheckStatus.invariant, rq_b.status);
+
+    const guards = [_][]const u8{
+        "(2147483647 + 1 > 0)",
+        "(1 + \"a\" = 2)",
+        "((IF 1 THEN 1 ELSE 2) = 1)",
+        "((\\E i \\in x : TRUE) = TRUE)",
+        "([x EXCEPT ![1] = 2] = 0)",
+        "(x = \"a\")",
+        "(DOMAIN x = {})",
+    };
+    for (guards) |g| {
+        const spec = try std.fmt.allocPrint(
+            gpa,
+            "---- MODULE FallibleGuardPor ----\n" ++
+                "EXTENDS Integers\nVARIABLES x, y\n" ++
+                "Init == x = 0 /\\ y = 0\n" ++
+                "A == x < 2 /\\ x' = x + 1 /\\ UNCHANGED y\n" ++
+                "B == x = 1 /\\ {s} /\\ UNCHANGED <<x, y>>\n" ++
+                "C == x = 2 /\\ UNCHANGED <<x, y>>\n" ++
+                "Next == A \\/ B \\/ C\nInv == y = 0\n====\n",
+            .{g},
+        );
+        defer gpa.free(spec);
+        var ra = check_por_spec(spec, cfg_inv, .{ .tier_mode = .force_general });
+        defer ra.deinit(gpa);
+        var rb = check_por_spec(spec, cfg_inv, .{ .por = true });
+        defer rb.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.runtime_error, ra.status);
+        try testing.expectEqual(types.CheckStatus.runtime_error, rb.status);
+    }
+}
+
 test "SYMMETRY invariant violation without TypeOK returns violation cleanly without panic" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

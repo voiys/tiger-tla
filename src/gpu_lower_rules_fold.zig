@@ -1,13 +1,13 @@
 //! Post-pass folding of straight-line `GpuAction`s into `GpuBitRule`/`GpuDeltaRule`s.
 
-const ast = @import("ast.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const intern = @import("intern.zig");
 const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
 const std = @import("std");
 
 const assert = std.debug.assert;
-const none = ast.invalid_id;
+const none = intern.invalid_id;
 const WordKind = gpu_ir.WordKind;
 const WordVal = gpu_ir.WordVal;
 const GpuOp = gpu_ir.GpuOp;

@@ -1,11 +1,14 @@
 //! Shared POR types: key slots, action masks, work items and variable domains.
+//!
+//! Operates purely on `core_ir.CoreIr` identifiers; zero imports of `ast.zig` or `eval.zig`.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
-const NodeId = ast.NodeId;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 const ValueId = value.ValueId;
 const invalid = intern.invalid_id;
 const none = value.none;
@@ -19,6 +22,7 @@ pub const max_work_items: usize = 256;
 pub const max_bound_names: usize = 64;
 pub const max_branch_depth: usize = 32;
 pub const max_walk_steps: u32 = 4096;
+pub const const_eval_budget: u64 = 256;
 
 comptime {
     assert(max_por_vars <= max_por_slots);
@@ -99,6 +103,7 @@ pub const SlotTable = struct {
 pub const ActionMask = struct {
     read: u128 = 0,
     write: u128 = 0,
+    unchanged: u64 = 0,
     closed: bool = true,
     has_enabled: bool = false,
     pure_stutter: bool = false,
@@ -107,7 +112,6 @@ pub const ActionMask = struct {
 pub const WorkKind = enum(u8) {
     expr,
     action,
-    unchanged,
     pop_bound,
     pop_depth,
     branch_next,
@@ -116,10 +120,13 @@ pub const WorkKind = enum(u8) {
 
 pub const WorkItem = struct {
     kind: WorkKind,
-    node: NodeId = invalid,
-    env: u32 = invalid,
-    primed: bool = false,
+    expr: ExprId = invalid,
     count: u16 = 0,
+};
+
+pub const BoundEntry = struct {
+    sym: SymId,
+    dom: ValueId = none,
 };
 
 pub const BranchFrame = struct {
@@ -130,11 +137,14 @@ pub const BranchFrame = struct {
     unch_first: bool,
 };
 
-pub const DomainKind = enum(u8) { none, fcn_set, rec_fields };
+pub const ValKind = enum(u8) { unknown, bool_, int_, str_ };
+
+pub const DomainKind = enum(u8) { none, fcn_set, rec_fields, scalar };
 
 pub const VarDomain = struct {
     kind: DomainKind = .none,
     keys: ValueId = none,
+    val_kind: ValKind = .unknown,
 };
 
 pub const empty_var_domains: [max_por_vars]VarDomain = @splat(VarDomain{});

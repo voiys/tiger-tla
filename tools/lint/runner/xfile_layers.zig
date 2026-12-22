@@ -62,7 +62,6 @@ pub const legacy_layer_edges = [_]EdgePin{
     .{ .from = "src/eval_calls_b.zig", .to = "src/general_ir.zig" },
     .{ .from = "src/eval_entry.zig", .to = "src/general_ir.zig" },
     .{ .from = "src/eval_setup_props.zig", .to = "src/general_ir.zig" },
-    .{ .from = "src/general_ir_mask.zig", .to = "src/por.zig" },
 };
 
 pub const Config = struct {
