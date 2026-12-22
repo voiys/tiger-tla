@@ -7,6 +7,7 @@ const testing = std.testing;
 const general_bfs = @import("general_bfs.zig");
 const gb_ck_par_init = @import("general_bfs_ck_par_init.zig");
 const gb_ck_relaxed = @import("general_bfs_ck_relaxed.zig");
+const gb_common = @import("general_bfs_common.zig");
 const pr_shard = @import("packed_row_leaf_shard.zig");
 const th = @import("general_bfs_test_helpers.zig");
 const types = @import("types.zig");
@@ -386,6 +387,12 @@ test "relaxed BFS: mid-level entry guard blocks non-empty next_packed or head > 
         try testing.expect(!ck.can_relaxed_level(8));
         ck.frontier.?.next_packed.clearRetainingCapacity();
         try testing.expect(ck.can_relaxed_level(8));
+        const over = gb_common.relaxed_max_entry_states + 1;
+        const add = over - ck.total_distinct;
+        try ck.parent.appendNTimes(testing.allocator, 0, add);
+        try ck.step.appendNTimes(testing.allocator, 0, add);
+        ck.total_distinct = over;
+        try testing.expect(!ck.can_relaxed_level(8));
         ck.head = 0;
     }
     const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";

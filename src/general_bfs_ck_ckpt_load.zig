@@ -594,6 +594,7 @@ pub fn can_relaxed_level(self: *const Checker, frontier_len: u32) bool {
     if (self.head != front.first or front.next_packed.items.len != 0) return false;
     if (self.narrow_streak < gb_common.relaxed_narrow_streak_min) return false;
     if (frontier_len >= gb_common.relaxed_narrow_per_worker * self.opts.workers) return false;
+    if (self.count() > gb_common.relaxed_max_entry_states) return false;
     return self.count() >= gb_common.relaxed_min_states or
         self.vm.interp_steps >= gb_common.relaxed_min_vm_steps;
 }

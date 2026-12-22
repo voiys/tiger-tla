@@ -1,13 +1,13 @@
 //! Zero-copy chunked frontier bags and epoch-recycled segment pool for `aot.Engine`.
 //!
 //! Each worker appends newly discovered states into a private fixed-capacity `Seg`
-//! (`seg_cap = 8192` states, power of 2, `>= 2 * aot.max_fresh`). When a segment fills,
+//! (`seg_cap = 32768` states, power of 2, `>= 2 * aot.max_fresh`). When a segment fills,
 //! `roll_worker_out` seals it into that worker's disjoint `SegBag` and acquires a recycled
 //! or newly allocated `Seg` without halting peer workers.
 //!
 //! Segments return to `free_segs` only at the single-threaded level barrier in `gather`,
 //! so `acquire_seg` is a pop-only atomic fetch-add with zero ABA and zero mutexes.
-//! Excess free segments above `free_pool_max_bytes` (32 MiB) are freed at the barrier.
+//! Excess free segments above `free_pool_max_bytes` (4 MiB) are freed at the barrier.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -320,7 +320,18 @@ pub const BagPool = struct {
         self.morsels.clearRetainingCapacity();
         const total = self.curr_bag.len;
         if (total == 0) return;
-        const chunk: u32 = @intCast(std.math.clamp(total / (@as(u64, active) * 8), 16, 512));
+        if (active == 1) {
+            for (self.curr_segs.items, 0..) |seg, sid_usize| {
+                try self.morsels.append(self.gpa, .{
+                    .seg_id = @intCast(sid_usize),
+                    .lo = 0,
+                    .hi = seg.len,
+                });
+            }
+            assert(self.morsels.items.len == self.curr_segs.items.len);
+            return;
+        }
+        const chunk: u32 = @intCast(std.math.clamp(total / (@as(u64, active) * 8), 64, 2048));
         for (self.curr_segs.items, 0..) |seg, sid_usize| {
             const sid: u32 = @intCast(sid_usize);
             var lo: u32 = 0;
@@ -443,4 +454,35 @@ test "aot_frontier_bag: SegBag append, splice, recycle cap, and zero-copy morsel
     pool.recycle_curr_capped(0);
     try t.expectEqual(@as(usize, 0), pool.free_segs.items.len);
     try t.expectEqual(@as(usize, 0), pool.free_pool_bytes());
+}
+
+test "aot_frontier_bag: build_morsels uses whole segs at 1w and clamps 64..2048 at >1w" {
+    const t = std.testing;
+    var pool = try BagPool.init(t.allocator, 1, 1);
+    defer pool.deinit();
+
+    const s0 = try pool.roll_worker_out(0, 0);
+    for (0..1000) |i| s0.data[i] = @intCast(i);
+    try t.expect(pool.seal_worker(0, 1000));
+    try t.expectEqual(@as(u64, 1000), try pool.splice_out_bags());
+
+    try pool.build_morsels(1);
+    try t.expectEqual(@as(usize, 1), pool.morsels.items.len);
+    try t.expectEqual(@as(u32, 0), pool.morsels.items[0].lo);
+    try t.expectEqual(@as(u32, 1000), pool.morsels.items[0].hi);
+
+    // total=1000, active=4 -> 1000/32=31 -> clamped to 64 -> ceil(1000/64)=16 morsels.
+    try pool.build_morsels(4);
+    try t.expectEqual(@as(usize, 16), pool.morsels.items.len);
+    try t.expectEqual(@as(u32, 64), pool.morsels.items[0].hi - pool.morsels.items[0].lo);
+
+    pool.recycle_curr();
+    const s1 = try pool.roll_worker_out(0, 0);
+    for (0..seg_cap) |i| s1.data[i] = @intCast(i);
+    try t.expect(pool.seal_worker(0, seg_cap));
+    try t.expectEqual(@as(u64, seg_cap), try pool.splice_out_bags());
+    // total=32768, active=2 -> 32768/16=2048 -> capped at 2048 -> 16 morsels.
+    try pool.build_morsels(2);
+    try t.expectEqual(@as(usize, seg_cap / 2048), pool.morsels.items.len);
+    try t.expectEqual(@as(u32, 2048), pool.morsels.items[0].hi - pool.morsels.items[0].lo);
 }

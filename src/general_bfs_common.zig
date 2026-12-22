@@ -159,6 +159,7 @@ pub const parallel_commit_min_staged: usize = plan.GeneralThresholds.parallel_co
 pub const relaxed_narrow_streak_min: u32 = plan.GeneralThresholds.relaxed_narrow_streak_min;
 pub const relaxed_narrow_per_worker: u32 = plan.GeneralThresholds.relaxed_narrow_per_worker;
 pub const relaxed_min_states: u32 = plan.GeneralThresholds.relaxed_min_states;
+pub const relaxed_max_entry_states: u32 = plan.GeneralThresholds.relaxed_max_entry_states;
 pub const relaxed_min_vm_steps: u64 = plan.GeneralThresholds.relaxed_min_vm_steps;
 
 pub const PendingSucc = struct {

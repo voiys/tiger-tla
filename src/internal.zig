@@ -238,6 +238,7 @@ pub const general_bfs_ck_par_commit = @import("general_bfs_ck_par_commit.zig");
 pub const general_bfs_ck_par_init = @import("general_bfs_ck_par_init.zig");
 pub const general_bfs_ck_par_packed = @import("general_bfs_ck_par_packed.zig");
 pub const general_bfs_ck_relaxed = @import("general_bfs_ck_relaxed.zig");
+pub const general_bfs_ck_relaxed_ce = @import("general_bfs_ck_relaxed_ce.zig");
 pub const general_bfs_ck_relaxed_store = @import("general_bfs_ck_relaxed_store.zig");
 pub const general_bfs_ck_run = @import("general_bfs_ck_run.zig");
 pub const general_bfs_ck_store = @import("general_bfs_ck_store.zig");

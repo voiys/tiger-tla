@@ -66,8 +66,8 @@ test "aot table sizing, 62.5% load factor, byte-capped growth, and seg_cap invar
     try testing.expectEqual(@as(u64, 32768), aot.grow_limit(1 << 16, 1));
     try testing.expectEqual(@as(u64, 10485760), aot.grow_limit(1 << 24, 1));
     try testing.expectEqual(@as(u64, 10485760), aot.grow_limit(1 << 24, 2));
-    try testing.expectEqual(@as(u64, 4), aot.grow_factor(2 * 1024 * 1024));
-    try testing.expectEqual(@as(u64, 2), aot.grow_factor(4 * 1024 * 1024));
+    try testing.expectEqual(@as(u64, 4), aot.grow_factor(8 * 1024 * 1024));
+    try testing.expectEqual(@as(u64, 2), aot.grow_factor(16 * 1024 * 1024));
     try testing.expectEqual(@as(u64, 2), aot.grow_factor(256 * 1024 * 1024));
     try testing.expect(std.math.isPowerOfTwo(aot.seg_cap));
     try testing.expect(aot.seg_cap >= aot.max_fresh * 2);
@@ -128,12 +128,15 @@ test "aot lazy worker seg reservation and streaming 8 MiB chunked rehash" {
     const s1 = eng.slots();
     try eng.grow();
     try testing.expectEqual(s1, MockLib.rehash_slots.load(.monotonic));
-    try testing.expectEqual(s1 * 2, eng.slots());
+    try testing.expectEqual(s1 * 4, eng.slots());
+    const s2 = eng.slots();
+    try eng.grow();
+    try testing.expectEqual(s2 * 2, eng.slots());
 }
 
 test "aot parallel morsel seed parity, rollover, and smallest failing index determinism" {
     const gpa = testing.allocator;
-    const n_inits: usize = 10_000;
+    const n_inits: usize = aot.seg_cap + 1808;
     const inits = try gpa.alloc(gpu_ir.WordVal, n_inits);
     defer gpa.free(inits);
     for (inits, 0..) |*s, i| s.* = .{ @intCast(i + 1), 0, 0, 0, 0, 0, 0, 0 };
@@ -241,7 +244,7 @@ test "aot parallel morsel seed parity, rollover, and smallest failing index dete
     for (seen_buf) |*s| s.* = .init(0);
     ParitySeed.seen = seen_buf;
 
-    // 1w rolls over (10_000 > seg_cap = 8192) across 2 segments.
+    // 1w rolls over (n_inits > seg_cap) across 2 segments.
     const lib1: Library = .{
         .work = MockLib.work,
         .seed = ParitySeed.seed_ok,
@@ -365,7 +368,7 @@ test "aot mid-morsel status_grow zero-copy leftovers expand every state exactly 
     try testing.expectEqual(@as(u64, total), eng.bags.curr_bag.len);
 }
 
-test "aot free pool obeys 32 MiB cap and roll_out OOM propagates without leaks" {
+test "aot free pool obeys free_pool_max_bytes cap and roll_out OOM propagates without leaks" {
     const seg_n = (bag.free_pool_max_bytes / bag.seg_bytes(8)) + 8;
     var pool = try bag.BagPool.init(testing.allocator, 1, 8);
     defer pool.deinit();

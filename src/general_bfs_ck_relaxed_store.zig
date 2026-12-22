@@ -18,20 +18,20 @@ const SlabList = pr_shard.SlabList;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_pool = @import("general_bfs_pool.zig");
-const gb_sym_util = @import("general_bfs_sym_util.zig");
 const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const BfsError = general_bfs.BfsError;
-const Failure = gb_sym_util.Failure;
 const GeneralWorkerPool = gb_pool.GeneralWorkerPool;
-const ValueId = value.ValueId;
 
 pub const can_atomic64: bool = pr_shard.can_atomic64;
 pub const slot_empty: u64 = pr_shard.slot_empty;
 pub const slot_claiming: u64 = pr_shard.slot_claiming;
 pub const atomic_batch_sz: u32 = pr_shard.atomic_batch_sz;
-pub const flag_prev_expanded: u32 = 1;
-pub const flag_expanded: u32 = 2;
+pub const depth_mask: u32 = 0x3FFF_FFFF;
+pub const flag_prev_expanded: u32 = 1 << 30;
+pub const flag_expanded: u32 = 1 << 31;
+pub const max_canon_slabs: usize = 4096;
+pub const total_canon_cap: u32 = 3584 + (max_canon_slabs - 3) * 4096;
 
 pub inline fn make_id(wid: u6, local_idx: u24) u32 {
     return (@as(u32, wid) << 24) | @as(u32, local_idx);
@@ -49,28 +49,128 @@ pub const st_mono = pr_shard.st_mono;
 const cas_claim = pr_shard.cas_claim;
 
 pub const CanonState = struct {
-    fp: Fp128,
-    acc: Fp128,
-    depth: u32,
+    fp_lo: u64,
     parent_cid: u32,
+    parent_act: i32,
+    depth_flags: std.atomic.Value(u32),
+    out_deg: std.atomic.Value(u32),
     last_gen: std.atomic.Value(u32),
-    flags: std.atomic.Value(u32),
+
+    pub inline fn depth(self: *const CanonState) u32 {
+        return ld_mono(u32, &self.depth_flags) & depth_mask;
+    }
+
+    pub inline fn flags_raw(self: *const CanonState) u32 {
+        return self.depth_flags.raw & ~depth_mask;
+    }
 };
 
-pub const TraceNode = struct {
-    parent_sid: u32,
-    orig_sid: u32,
-    parent_act: i32,
-    depth: u32,
-    cidx: u32,
+comptime {
+    assert(@sizeOf(CanonState) == 32);
+    assert(total_canon_cap <= 0x00FF_FFFF);
+}
+
+const CanonLoc = struct { slab: u16, inner: usize };
+
+inline fn canon_slab_cap(slab: u16) usize {
+    return switch (slab) {
+        0 => 512,
+        1 => 1024,
+        2 => 2048,
+        else => 4096,
+    };
+}
+
+inline fn canon_slab_loc(idx: u32) CanonLoc {
+    assert(idx < total_canon_cap);
+    if (idx < 512) return .{ .slab = 0, .inner = idx };
+    if (idx < 1536) return .{ .slab = 1, .inner = idx - 512 };
+    if (idx < 3584) return .{ .slab = 2, .inner = idx - 1536 };
+    const off = idx - 3584;
+    return .{ .slab = @intCast(3 + (off >> 12)), .inner = off & 4095 };
+}
+
+pub const CanonSlabList = struct {
+    slabs: [max_canon_slabs]std.atomic.Value(?[*]CanonState) = @splat(.init(null)),
+
+    pub fn deinit(self: *CanonSlabList, gpa: std.mem.Allocator, len: u32) void {
+        if (len == 0) return;
+        const last = canon_slab_loc(len - 1).slab;
+        for (self.slabs[0 .. last + 1], 0..) |*sl, k| {
+            if (sl.raw) |ptr| gpa.free(ptr[0..canon_slab_cap(@intCast(k))]);
+            sl.raw = null;
+        }
+    }
+
+    pub fn ensure_slot(
+        self: *CanonSlabList,
+        gpa: std.mem.Allocator,
+        idx: u32,
+        rss: *std.atomic.Value(usize),
+    ) (error{ OutOfMemory, LeafTableFull })!*CanonState {
+        const loc = canon_slab_loc(idx);
+        const ptr = self.slabs[loc.slab].raw orelse blk: {
+            const cap = canon_slab_cap(loc.slab);
+            const bytes = cap * @sizeOf(CanonState);
+            const prev = rss.fetchAdd(bytes, .monotonic);
+            if (prev > pr_shard.pool_rss_limit_bytes or
+                bytes > pr_shard.pool_rss_limit_bytes - prev)
+            {
+                _ = rss.fetchSub(bytes, .monotonic);
+                return error.LeafTableFull;
+            }
+            const buf = gpa.alloc(CanonState, cap) catch |err| {
+                _ = rss.fetchSub(bytes, .monotonic);
+                return err;
+            };
+            st_rel(?[*]CanonState, &self.slabs[loc.slab], buf.ptr);
+            break :blk buf.ptr;
+        };
+        return &ptr[loc.inner];
+    }
+
+    pub inline fn get_acq(self: *const CanonSlabList, idx: u32) *const CanonState {
+        const loc = canon_slab_loc(idx);
+        return &ld_acq(?[*]CanonState, &self.slabs[loc.slab]).?[loc.inner];
+    }
+
+    pub inline fn get_var_acq(self: *const CanonSlabList, idx: u32) *CanonState {
+        const loc = canon_slab_loc(idx);
+        return &ld_acq(?[*]CanonState, &self.slabs[loc.slab]).?[loc.inner];
+    }
 };
+
+fn free_slab_list(
+    T: type,
+    list: *SlabList(T),
+    gpa: std.mem.Allocator,
+    rss: *std.atomic.Value(usize),
+) void {
+    for (&list.slabs, 0..) |*sl, k| {
+        if (sl.raw) |ptr| {
+            const cap = pr_shard.slab_cap(@intCast(k));
+            gpa.free(ptr[0..cap]);
+            _ = rss.fetchSub(cap * @sizeOf(T), .monotonic);
+        }
+        sl.raw = null;
+    }
+}
 
 pub const RowSlab = struct {
     slabs: [pr_shard.max_shard_slabs]std.atomic.Value(?[*]LeafId) = @splat(.init(null)),
 
-    pub fn deinit(self: *RowSlab, gpa: std.mem.Allocator, stride: usize) void {
+    pub fn deinit(
+        self: *RowSlab,
+        gpa: std.mem.Allocator,
+        stride: usize,
+        rss: *std.atomic.Value(usize),
+    ) void {
         for (&self.slabs, 0..) |*sl, k| {
-            if (sl.raw) |ptr| gpa.free(ptr[0 .. pr_shard.slab_cap(@intCast(k)) * stride]);
+            if (sl.raw) |ptr| {
+                const cap = pr_shard.slab_cap(@intCast(k)) * stride;
+                gpa.free(ptr[0..cap]);
+                _ = rss.fetchSub(cap * @sizeOf(LeafId), .monotonic);
+            }
             sl.raw = null;
         }
     }
@@ -110,10 +210,10 @@ pub const RowSlab = struct {
 
 pub const CanonShard = struct {
     len: std.atomic.Value(u32) = .init(0),
-    items: SlabList(CanonState) = .{},
+    items: CanonSlabList = .{},
 
     pub fn deinit(self: *CanonShard, gpa: std.mem.Allocator) void {
-        self.items.deinit(gpa);
+        self.items.deinit(gpa, self.len.raw);
         self.* = .{};
     }
 
@@ -125,7 +225,7 @@ pub const CanonShard = struct {
         rss: *std.atomic.Value(usize),
     ) (error{ OutOfMemory, LeafTableFull })!u32 {
         const idx = self.len.raw;
-        if (idx >= pr_shard.total_slab_cap) return error.LeafTableFull;
+        if (idx >= total_canon_cap) return error.LeafTableFull;
         const dst = try self.items.ensure_slot(gpa, idx, rss);
         dst.* = st;
         st_rel(u32, &self.len, idx + 1);
@@ -133,33 +233,37 @@ pub const CanonShard = struct {
     }
 };
 
-pub const TraceShard = struct {
+pub const RowBank = struct {
     len: std.atomic.Value(u32) = .init(0),
-    nodes: SlabList(TraceNode) = .{},
     rows: RowSlab = .{},
+    accs: SlabList(Fp128) = .{},
 
-    pub fn deinit(self: *TraceShard, gpa: std.mem.Allocator, stride: usize) void {
-        self.nodes.deinit(gpa);
-        self.rows.deinit(gpa, stride);
+    pub fn deinit(
+        self: *RowBank,
+        gpa: std.mem.Allocator,
+        stride: usize,
+        rss: *std.atomic.Value(usize),
+    ) void {
+        self.rows.deinit(gpa, stride, rss);
+        free_slab_list(Fp128, &self.accs, gpa, rss);
         self.* = .{};
     }
 
     pub fn append(
-        self: *TraceShard,
+        self: *RowBank,
         gpa: std.mem.Allocator,
-        wid: u6,
-        node: TraceNode,
         row_slots: []const LeafId,
+        acc: Fp128,
         rss: *std.atomic.Value(usize),
     ) (error{ OutOfMemory, LeafTableFull })!u32 {
         const idx = self.len.raw;
         if (idx >= pr_shard.total_slab_cap) return error.LeafTableFull;
         const dst_row = try self.rows.ensure_row(gpa, idx, row_slots.len, rss);
-        const dst_node = try self.nodes.ensure_slot(gpa, idx, rss);
+        const dst_acc = try self.accs.ensure_slot(gpa, idx, rss);
         @memcpy(dst_row, row_slots);
-        dst_node.* = node;
+        dst_acc.* = acc;
         st_rel(u32, &self.len, idx + 1);
-        return make_id(wid, @intCast(idx));
+        return idx;
     }
 };
 
@@ -207,7 +311,7 @@ pub const RelaxedFpIndex = struct {
                 if (cur == slot_empty) return null;
                 if (ld_mono(u64, &bkt.slots[lane].fp_hi) == fp.hi) {
                     const cid: u32 = @intCast(cur - 2);
-                    if (shards[id_wid(cid)].items.get_acq(id_slot(cid)).fp.eql(fp)) return cid;
+                    if (shards[id_wid(cid)].items.get_acq(id_slot(cid)).fp_lo == fp.lo) return cid;
                 }
             }
             step += 1;
@@ -225,9 +329,9 @@ pub const RelaxedFpIndex = struct {
         sl: *RelaxedFpSlot,
         gpa: std.mem.Allocator,
         fp: Fp128,
-        acc: Fp128,
         depth: u32,
         parent_cid: u32,
+        parent_act: i32,
         wid: u6,
         limit: usize,
         guard: usize,
@@ -235,6 +339,7 @@ pub const RelaxedFpIndex = struct {
         shards: []CanonShard,
         rss: *std.atomic.Value(usize),
     ) (error{ OutOfMemory, IndexFull, LeafTableFull })!?InsertRes {
+        assert(depth <= depth_mask);
         while (true) {
             var cur = ld_acq(u64, &sl.meta);
             while (cur == slot_claiming) {
@@ -244,7 +349,7 @@ pub const RelaxedFpIndex = struct {
             if (cur >= 2) {
                 if (ld_mono(u64, &sl.fp_hi) == fp.hi) {
                     const cid: u32 = @intCast(cur - 2);
-                    if (shards[id_wid(cid)].items.get_acq(id_slot(cid)).fp.eql(fp)) {
+                    if (shards[id_wid(cid)].items.get_acq(id_slot(cid)).fp_lo == fp.lo) {
                         return .{ .cid = cid, .is_new = false };
                     }
                 }
@@ -255,12 +360,12 @@ pub const RelaxedFpIndex = struct {
             if (!cas_claim(&sl.meta)) continue;
             errdefer st_rel(u64, &sl.meta, slot_empty);
             const cid = try shards[wid].append(gpa, wid, .{
-                .fp = fp,
-                .acc = acc,
-                .depth = depth,
+                .fp_lo = fp.lo,
                 .parent_cid = parent_cid,
+                .parent_act = parent_act,
+                .depth_flags = .init(depth),
+                .out_deg = .init(0),
                 .last_gen = .init(0),
-                .flags = .init(0),
             }, rss);
             st_mono(u64, &sl.fp_hi, fp.hi);
             st_rel(u64, &sl.meta, @as(u64, cid) + 2);
@@ -273,9 +378,9 @@ pub const RelaxedFpIndex = struct {
         self: *RelaxedFpIndex,
         gpa: std.mem.Allocator,
         fp: Fp128,
-        acc: Fp128,
         depth: u32,
         parent_cid: u32,
+        parent_act: i32,
         wid: u6,
         wcount: u32,
         local_ins: *u32,
@@ -295,9 +400,9 @@ pub const RelaxedFpIndex = struct {
                     &bkt.slots[lane],
                     gpa,
                     fp,
-                    acc,
                     depth,
                     parent_cid,
+                    parent_act,
                     wid,
                     limit,
                     guard,
@@ -313,7 +418,7 @@ pub const RelaxedFpIndex = struct {
         }
     }
 
-    pub fn grow_from_shards(
+    pub fn grow_from_buckets(
         self: *RelaxedFpIndex,
         gpa: std.mem.Allocator,
         shards: []const CanonShard,
@@ -325,12 +430,20 @@ pub const RelaxedFpIndex = struct {
         const min_keys = @max(@as(u64, self.max_load()) * 2, self.idx.size + guard * 2 + 256);
         var next = try RelaxedFpIndex.alloc(gpa, min_keys);
         next.table_grows = self.table_grows + 1;
-        for (shards[0..wcount], 0..) |*sh, wid| {
-            for (0..sh.len.raw) |i| {
-                const e = sh.items.get_acq(@intCast(i));
-                next.place_empty(e.fp, make_id(@intCast(wid), @intCast(i)));
+        for (self.idx.buckets) |*bkt| {
+            inline for (0..4) |lane| {
+                const cur = bkt.slots[lane].meta.raw;
+                if (cur >= 2) {
+                    const cid: u32 = @intCast(cur - 2);
+                    const fp: Fp128 = .{
+                        .lo = shards[id_wid(cid)].items.get_acq(id_slot(cid)).fp_lo,
+                        .hi = bkt.slots[lane].fp_hi.raw,
+                    };
+                    next.place_empty(fp, cid);
+                }
             }
         }
+        assert(next.idx.size == self.idx.size);
         next.idx.atomic_size.store(next.idx.size, .monotonic);
         self.idx.discard_old_chunked(gpa);
         self.* = next;
@@ -363,135 +476,6 @@ pub fn fail_better(a: RelaxedFail, b: RelaxedFail) bool {
     return a.sid < b.sid;
 }
 
-fn check_constraint_err_meta(
-    ck: *Checker,
-    last_row: []const ValueId,
-    ch: []const ValueId,
-    ai: i32,
-) BfsError!?Failure {
-    assert(last_row.len == ck.n);
-    assert(ch.len == ck.n);
-    const env = ck.env;
-    _ = ck.all_hold_compiled(
-        env.constraints.items,
-        env.compiled.constraints,
-        ch,
-        null,
-        last_row,
-    ) catch |err| {
-        const pfx = "Evaluating state constraint failed.\n";
-        return try ck.spec_eval_failure(err, pfx, no_parent, ch, ai);
-    };
-    _ = ck.all_hold_compiled(
-        env.action_constraints.items,
-        env.compiled.action_constraints,
-        last_row,
-        ch,
-        null,
-    ) catch |err| {
-        const pfx = "Evaluating action constraint failed.\n";
-        return try ck.spec_eval_failure(err, pfx, no_parent, ch, ai);
-    };
-    return null;
-}
-
-fn check_inv_and_act_meta(
-    ck: *Checker,
-    bf: RelaxedFail,
-    last_row: []const ValueId,
-    ch: []const ValueId,
-) BfsError!Failure {
-    assert(last_row.len == ck.n);
-    assert(ch.len == ck.n);
-    const env = ck.env;
-    var which: usize = 0;
-    const bad_inv = ck.first_false_compiled(
-        env.invariants.items,
-        env.compiled.invariants,
-        ch,
-        null,
-        &which,
-        null,
-        null,
-    ) catch |err| {
-        const at: Checker.Succ = .{
-            .sid = bf.sid,
-            .lvl = bf.d_v,
-            .s = last_row,
-            .t = ch,
-            .ai = bf.ai,
-        };
-        var f = try ck.invariant_failure(err, env.invariants.items[which], at, bf.in_model);
-        f.queue_adjust = 0;
-        return f;
-    };
-    if (bad_inv) {
-        var f = try ck.violation(
-            .invariant,
-            env.invariants.items[which],
-            no_parent,
-            ch,
-            bf.ai,
-            0,
-        );
-        f.violated_inv_idx = @intCast(which);
-        return f;
-    }
-    const bad_act = ck.first_false_compiled(
-        env.implied_actions.items,
-        env.compiled.implied_actions,
-        last_row,
-        ch,
-        &which,
-        null,
-        null,
-    ) catch |err| {
-        const pfx = "Evaluating action property failed.\n";
-        return ck.spec_eval_failure(err, pfx, no_parent, ch, bf.ai);
-    };
-    if (bad_act) {
-        return ck.violation(
-            .action_property,
-            env.implied_actions.items[which],
-            no_parent,
-            ch,
-            bf.ai,
-            0,
-        );
-    }
-    return .{ .status = .runtime_error, .message = try ck.gpa.dupe(u8, "Unknown failure.") };
-}
-
-pub fn build_failure_meta(
-    ck: *Checker,
-    bf: RelaxedFail,
-    last_row: []const ValueId,
-    extra: ?[]const ValueId,
-) BfsError!Failure {
-    assert(last_row.len == ck.n);
-    const env = ck.env;
-    if (bf.kind == .deadlock) {
-        return .{ .status = .deadlock, .message = try ck.gpa.dupe(u8, "Deadlock reached.") };
-    }
-    if (bf.kind == .next_err) {
-        var rows: std.ArrayList(ValueId) = .empty;
-        var acts: std.ArrayList(u32) = .empty;
-        defer rows.deinit(env.gpa);
-        defer acts.deinit(env.gpa);
-        for (0..env.actions.items.len) |ai| {
-            ck.expand_replay_action(@intCast(ai), last_row, &rows, &acts) catch |err| {
-                return ck.spec_eval_failure(err, "", no_parent, null, -1);
-            };
-        }
-        return .{ .status = .runtime_error, .message = try ck.gpa.dupe(u8, "Next err.") };
-    }
-    const ch = extra.?;
-    if (bf.kind == .constraint_err) {
-        if (try check_constraint_err_meta(ck, last_row, ch, bf.ai)) |f| return f;
-    }
-    return check_inv_and_act_meta(ck, bf, last_row, ch);
-}
-
 fn alloc_deques(gpa: std.mem.Allocator, wcount: u32) BfsError![]chase_lev.ChaseLevDeque {
     assert(wcount >= 1);
     const deques = try gpa.alloc(chase_lev.ChaseLevDeque, wcount);
@@ -522,8 +506,9 @@ pub const RelaxedCtx = struct {
     cur_bank: u1 = 0,
     cur_depth: u32 = 0,
     visited: RelaxedFpIndex,
-    canon_shards: [max_general_workers]CanonShard = @splat(.{}),
-    trace_shards: [max_general_workers]TraceShard = @splat(.{}),
+    canon_shards: []CanonShard,
+    seed_orig: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    banks: [2][max_general_workers]RowBank = @splat(@splat(.{})),
     deques: [2][]chase_lev.ChaseLevDeque,
     pending_items: []?chase_lev.Item,
     best_fails: []?RelaxedFail,
@@ -563,6 +548,9 @@ pub const RelaxedCtx = struct {
         );
         var visited = try RelaxedFpIndex.alloc(gpa, min_keys);
         errdefer visited.deinit(gpa);
+        const canon_shards = try gpa.alloc(CanonShard, wcount);
+        errdefer gpa.free(canon_shards);
+        @memset(canon_shards, .{});
         const dq0 = try alloc_deques(gpa, wcount);
         errdefer free_deques(gpa, dq0);
         const dq1 = try alloc_deques(gpa, wcount);
@@ -588,6 +576,7 @@ pub const RelaxedCtx = struct {
             .deadlock = dl,
             .prev_distinct = ck.total_distinct,
             .visited = visited,
+            .canon_shards = canon_shards,
             .deques = .{ dq0, dq1 },
             .pending_items = pending,
             .best_fails = fails,
@@ -605,22 +594,27 @@ pub const RelaxedCtx = struct {
             if (f_opt) |f| if (f.child_slots.len > 0) gpa.free(f.child_slots);
         }
         gpa.free(self.best_fails);
-        for (self.canon_shards[0..self.wcount]) |*sh| sh.deinit(gpa);
-        for (self.trace_shards[0..self.wcount]) |*sh| sh.deinit(gpa, self.stride);
+        for (self.canon_shards) |*sh| sh.deinit(gpa);
+        gpa.free(self.canon_shards);
+        self.seed_orig.deinit(gpa);
+        for (&self.banks) |*bank| {
+            for (bank[0..self.wcount]) |*b| b.deinit(gpa, self.stride, &self.slab_rss);
+        }
         self.visited.deinit(gpa);
         gpa.destroy(self);
     }
-
     pub inline fn get_canon(self: *const RelaxedCtx, cid: u32) *CanonState {
         return self.canon_shards[id_wid(cid)].items.get_var_acq(id_slot(cid));
     }
-    pub inline fn get_trace(self: *const RelaxedCtx, sid: u32) *const TraceNode {
-        return self.trace_shards[id_wid(sid)].nodes.get_acq(id_slot(sid));
+    pub inline fn get_row(self: *const RelaxedCtx, row_id: u32) []const LeafId {
+        return self.banks[self.cur_bank][id_wid(row_id)].rows.get_row_acq(
+            id_slot(row_id),
+            self.stride,
+        );
     }
-    pub inline fn get_row(self: *const RelaxedCtx, sid: u32) []const LeafId {
-        return self.trace_shards[id_wid(sid)].rows.get_row_acq(id_slot(sid), self.stride);
+    pub inline fn get_acc(self: *const RelaxedCtx, row_id: u32) Fp128 {
+        return self.banks[self.cur_bank][id_wid(row_id)].accs.get_acq(id_slot(row_id)).*;
     }
-
     fn seed_prev_fp(
         self: *RelaxedCtx,
         fp: Fp128,
@@ -629,12 +623,12 @@ pub const RelaxedCtx = struct {
         const wid: u6 = @intCast(idx.* % self.wcount);
         idx.* += 1;
         const cid = try self.canon_shards[wid].append(self.ck.gpa, wid, .{
-            .fp = fp,
-            .acc = .zero,
-            .depth = 0,
+            .fp_lo = fp.lo,
             .parent_cid = no_parent,
+            .parent_act = -1,
+            .depth_flags = .init(flag_prev_expanded),
+            .out_deg = .init(0),
             .last_gen = .init(0),
-            .flags = .init(flag_prev_expanded),
         }, &self.slab_rss);
         self.visited.place_empty(fp, cid);
     }
@@ -645,6 +639,7 @@ pub const RelaxedCtx = struct {
         assert(ck.frontier != null);
         assert(ck.head == ck.frontier.?.first);
         assert(ck.frontier.?.next_packed.items.len == 0);
+        assert(lvl <= depth_mask);
         self.cur_bank = 0;
         self.cur_depth = lvl;
         self.next_count.store(0, .monotonic);
@@ -675,21 +670,16 @@ pub const RelaxedCtx = struct {
             const cur = ck.read_packed_row(sid, &slot_buf);
             const acc = packed_row.slot_fp_full(&ck.packed_schema, &ck.packed_leaves, cur);
             const fp = fast_fpset_mod.mix128(acc);
-            const cid = self.visited.lookup(fp, self.canon_shards[0..self.wcount]).?;
+            const cid = self.visited.lookup(fp, self.canon_shards).?;
             const cs = self.get_canon(cid);
-            cs.acc = acc;
-            cs.depth = lvl;
             cs.parent_cid = no_parent;
-            cs.flags.raw = 0;
+            cs.parent_act = -1;
+            cs.depth_flags.raw = lvl;
+            cs.out_deg.raw = 0;
+            try self.seed_orig.put(ck.gpa, cid, sid);
             const wid: u6 = @intCast((sid - ck.head) % self.wcount);
-            const rsid = try self.trace_shards[wid].append(ck.gpa, wid, .{
-                .parent_sid = no_parent,
-                .orig_sid = sid,
-                .parent_act = -1,
-                .depth = lvl,
-                .cidx = cid,
-            }, cur, &self.slab_rss);
-            try self.deques[0][wid].push(.{ .sid = rsid, .depth = lvl });
+            const ridx = try self.banks[0][wid].append(ck.gpa, cur, acc, &self.slab_rss);
+            try self.deques[0][wid].push(.{ .sid = cid, .depth = make_id(wid, @intCast(ridx)) });
         }
         self.in_flight.store(level_end - ck.head, .release);
     }
@@ -733,18 +723,3 @@ pub const RelaxedCtx = struct {
         _ = self.min_fail_depth.fetchMin(d_v, .acq_rel);
     }
 };
-
-pub fn mat_promote(ck: *Checker, slots: []const LeafId, out: *std.ArrayList(ValueId)) !void {
-    assert(slots.len == ck.packed_schema.total_slots);
-    var mat_buf: [packed_row.max_vars]ValueId = undefined;
-    const rv = @import("general_bfs_dispatch.zig").materialize_row_buf(
-        &ck.packed_schema,
-        &ck.packed_leaves,
-        null,
-        &ck.env.pool,
-        slots,
-        &mat_buf,
-    ) catch return error.OutOfMemory;
-    try out.ensureUnusedCapacity(ck.gpa, rv.len);
-    for (rv) |v| out.appendAssumeCapacity(ck.env.pool.promote(v) catch return error.OutOfMemory);
-}

@@ -60,6 +60,16 @@ pub fn SlabList(T: type) type {
                 sl.raw = null;
             }
         }
+        pub fn deinit_rss(self: *Self, gpa: Allocator, rss: *Rss) void {
+            for (&self.slabs, 0..) |*sl, k| {
+                if (sl.raw) |ptr| {
+                    const cap = slab_cap(@intCast(k));
+                    gpa.free(ptr[0..cap]);
+                    _ = rss.fetchSub(cap * @sizeOf(T), .monotonic);
+                }
+                sl.raw = null;
+            }
+        }
         pub fn ensure_slab(self: *Self, gpa: Allocator, slab: u5, rss: *Rss) ![*]T {
             return self.ensure_slab_capped(gpa, slab, rss, pool_rss_limit_bytes);
         }
@@ -194,6 +204,12 @@ pub const LeafNodeArena = struct {
         self.entries.deinit(gpa);
         self.ids.deinit(gpa);
         self.* = .{};
+    }
+    pub fn reset_free(self: *LeafNodeArena, gpa: Allocator, rss: *Rss) void {
+        self.entries.deinit_rss(gpa, rss);
+        self.ids.deinit_rss(gpa, rss);
+        self.entry_len = 0;
+        self.id_len = 0;
     }
     fn alloc_ids(self: *LeafNodeArena, gpa: Allocator, count: usize, rss: *Rss) !u32 {
         if (count == 0) return 0;

@@ -38,7 +38,9 @@ pub fn assign_except_one(
     assert(bits <= 511);
     var need_base_task = false;
     if (try self.resolve_place(rhs.with(step.base))) |base_pl| {
-        if (base_pl.dom == pl.dom and base_pl.off == pl.off and base_pl.source == .current) {
+        if (base_pl.dom == pl.dom and base_pl.off == pl.off and
+            (base_pl.source == .current or (patch and base_pl.source == .next)))
+        {
             if (!patch) try self.emit(.{ .unchanged = self.dom_mask(pl.off, bits) });
         } else if (try self.dom_exact_equal(base_pl.dom, pl.dom)) {
             try self.emit_copy_raw_place(base_pl, pl, bits, patch);

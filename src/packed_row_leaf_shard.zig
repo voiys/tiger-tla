@@ -449,10 +449,12 @@ pub const ShardedLeafPool = struct {
                 if (ld_acq(ValueId, &e.val_id) == none) {
                     const p = try promote_shard_node(gpa, master_pool, &s.nodes, e.node_root, e.fp);
                     st_rel(ValueId, &e.val_id, p);
+                    e.node_root = node_none;
                 }
                 self.promoted_lens[sid] = i + 1;
             }
             st_rel(bool, &s.has_unpromoted, false);
+            s.nodes.reset_free(gpa, &self.total_rss_bytes);
         }
     }
 };

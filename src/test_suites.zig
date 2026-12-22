@@ -303,7 +303,10 @@ const bfs_mods = [_][]const u8{
     "cache_tests_a",
     "cache_tests_b",
 } ++ split_mods("general_bfs_compact_", "init par par_commit rec tbl") ++
-    split_mods("general_bfs_ck_", "ckpt_load ckpt_save par_init relaxed relaxed_store") ++
+    split_mods(
+        "general_bfs_ck_",
+        "ckpt_load ckpt_save par_init relaxed relaxed_ce relaxed_store",
+    ) ++
     split_mods("general_bfs_tests_", "relaxed") ++
     split_mods("liveness_ufscc", " _shared") ++
     split_mods("dst_", "t437_tests");
