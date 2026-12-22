@@ -77,8 +77,6 @@ const Desugar = struct {
     groups: std.ArrayList(core_ir.PinsGroup) = .empty,
     opts: DesugarOpts = .{},
     sym_consts: std.AutoHashMapUnmanaged(StrId, SymId) = .empty,
-    work_origins: std.ArrayList(ana.AstOrigin) = .empty,
-    cur_origin: ana.AstOrigin = .{},
 
     fn deinit(self: *Desugar) void {
         assert(self.env.frozen);
@@ -467,7 +465,6 @@ const Desugar = struct {
         ua: []const NodeId,
         env_ref: u32,
         phase: Phase,
-        qualified: bool,
         loc: SrcLoc,
     ) DesugarError!void {
         assert(r.kind == .sym);
@@ -645,6 +642,7 @@ const Desugar = struct {
                     .name = p.name,
                     .kind = .param_val,
                     .arity = p.arity,
+                    .def_in_nxt = dt.phase == .nxt,
                 });
                 try ps.append(self.gpa, psym);
                 penv = try self.res.bind(penv, .sym_val, p.name, psym, p.arity);

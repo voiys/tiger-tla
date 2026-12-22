@@ -47,30 +47,26 @@ pub fn compile_expr_enabled(
         self.aborted = true;
         return;
     }
-    if (mi.closed and mi.read_nxt == 0) {
-        if (can_inline_enabled(self, args[0])) {
-            self.tasks.items[ti] = t.child(.{
-                .kind = .enabled_guard,
-                .expr = args[0],
-                .primed = false,
-            });
-            return;
-        }
-        if (t.bind_limit == 0 and (self.tag_of(args[0]) == .op or
-            self.tag_of(args[0]) == .op_call or self.tag_of(args[0]) == .let_bind))
-        {
-            const ridx: u16 = @intCast(self.rec_defs.items.len);
-            try self.rec_defs.append(self.gpa, .{
-                .kind = .enabled_act,
-                .arity = 0,
-                .is_recursive = false,
-            });
-            try self.rec_exprs.append(self.gpa, args[0]);
-            try self.rec_caps.append(self.gpa, .{});
-            _ = self.tasks.pop();
-            _ = try self.emit(.{ .op = .eval_enabled, .a = ridx, .b = 0 }, t.expr);
-            return;
-        }
+    if (mi.closed and mi.read_nxt == 0 and can_inline_enabled(self, args[0])) {
+        self.tasks.items[ti] = t.child(.{
+            .kind = .enabled_guard,
+            .expr = args[0],
+            .primed = false,
+        });
+        return;
+    }
+    if (mi.closed and t.bind_limit == 0) {
+        const ridx: u16 = @intCast(self.rec_defs.items.len);
+        try self.rec_defs.append(self.gpa, .{
+            .kind = .enabled_act,
+            .arity = 0,
+            .is_recursive = false,
+        });
+        try self.rec_exprs.append(self.gpa, args[0]);
+        try self.rec_caps.append(self.gpa, .{});
+        _ = self.tasks.pop();
+        _ = try self.emit(.{ .op = .eval_enabled, .a = ridx, .b = 0 }, t.expr);
+        return;
     }
     self.aborted = true;
 }

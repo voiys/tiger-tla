@@ -2,7 +2,9 @@
 //! Zero imports of `ast.zig` or `eval.zig`.
 const std = @import("std");
 const assert = std.debug.assert;
+const community = @import("community.zig");
 const core_ir = @import("core_ir.zig");
+const general_ir = @import("general_ir.zig");
 const ir_common = @import("general_ir_common.zig");
 const ir_comp = @import("general_ir_comp.zig");
 const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
@@ -28,34 +30,101 @@ pub fn is_cheap_set_expr(self: *const Compiler, expr0: ExprId) bool {
     };
 }
 
+fn rec_op_read_var(inst: ir_types.Inst) ?u16 {
+    assert(@backingInt(inst.op) < std.enums.values(Op).len);
+    assert(ir_common.max_rec_defs <= std.math.maxInt(u16));
+    return switch (inst.op) {
+        .load_cur_var => inst.a,
+        .load_cur_var_idx1,
+        .load_cur_var_idx2,
+        .load_cur_var_field,
+        .load_cur_var_idx1_field,
+        .load_cur_var_idx2_field,
+        => if ((inst.flags & 1) == 0) inst.a else null,
+        else => null,
+    };
+}
+
+fn rec_op_impure(inst: ir_types.Inst) bool {
+    assert(@backingInt(inst.op) < std.enums.values(Op).len);
+    assert(ir_common.max_rec_defs <= std.math.maxInt(u16));
+    return switch (inst.op) {
+        .load_cur_var_idx1, .load_cur_var_idx2, .load_cur_var_field => (inst.flags & 1) != 0,
+        .load_cur_var_idx1_field, .load_cur_var_idx2_field => (inst.flags & 1) != 0,
+        .load_nxt_var, .eq_cur_nxt_var, .eq_nxt_var_except1, .eq_fcn_except1 => true,
+        .load_cur_slot, .check_cur_fcn, .bit_test_slot, .eq_cur_bitset_const => true,
+        .in_cur_bitset, .check_packed_type, .check_packed_type_idx1 => true,
+        .load_packed_const, .load_schema_dom_idx1 => true,
+        .except_var_begin, .except_var_step, .except_var_slot => true,
+        .except_var_write, .except_var_end => true,
+        .choice_disj, .choice_iter_init, .choice_iter_bitset => true,
+        .choice_powerset_init, .guard_check => true,
+        .assign_nxt, .assign_nxt_set_add, .bitset_nxt_upd, .assign_nxt_in => true,
+        .unchanged_var, .unchanged_mask, .emit_action => true,
+        .fallback_ast, .eval_enabled, .load_def_cache => true,
+        .call_builtin => blk: {
+            if (inst.a >= stdlib.table.len) break :blk true;
+            const info = stdlib.table[inst.a].info;
+            break :blk info.id == .tlc_get or info.id == .tlc_set or
+                info.id == .random_element or community.is_impure(info.id) or
+                (info.kind == .impure and info.id != .assert_op);
+        },
+        else => false,
+    };
+}
+
 pub fn mark_pure_rec_defs(self: *Compiler) void {
     const count = self.rec_defs.items.len;
     assert(count <= ir_common.max_rec_defs);
-    for (self.rec_defs.items) |*rd| {
-        if (rd.entry == invalid_pc or rd.code_len == 0) {
-            rd.is_pure = false;
+    assert(self.code.items.len == self.spans.items.len);
+    if (count == 0) return;
+    var impure: [ir_common.max_rec_defs]bool = @splat(false);
+    var rmask: [ir_common.max_rec_defs]u64 = @splat(0);
+    for (self.rec_defs.items, 0..) |rd, i| {
+        const def_imp = rd.kind == .def and rd.def_id < self.model.defs.len and
+            self.def_of(rd.def_id).impure;
+        if (rd.entry == invalid_pc or rd.code_len == 0 or rd.arity > 4 or
+            rd.kind == .enabled_act or rd.primed or def_imp)
+        {
+            impure[i] = true;
             continue;
         }
-        var pure = true;
         for (self.code.items[rd.entry..][0..rd.code_len]) |inst| {
-            switch (inst.op) {
-                .fallback_ast, .eval_enabled, .load_def_cache => pure = false,
-                .load_cur_var,
-                .load_cur_var_idx1,
-                .load_cur_var_idx2,
-                .load_cur_var_field,
-                .load_cur_var_idx1_field,
-                .load_cur_var_idx2_field,
-                => if (inst.a < 64) {
-                    rd.read_cur_mask |= @as(u64, 1) << @intCast(inst.a);
-                } else {
-                    pure = false;
-                },
-                .load_nxt_var => pure = false,
-                else => {},
+            if (rec_op_read_var(inst)) |vi| {
+                if (vi >= general_ir.max_mask_vars) {
+                    impure[i] = true;
+                    break;
+                }
+                rmask[i] |= @as(u64, 1) << @intCast(vi);
+            } else if (rec_op_impure(inst)) {
+                impure[i] = true;
+                break;
             }
         }
-        rd.is_pure = pure;
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (self.rec_defs.items, 0..) |rd, i| {
+            if (impure[i]) continue;
+            for (self.code.items[rd.entry..][0..rd.code_len]) |inst| {
+                if (inst.op != .call_def) continue;
+                if (inst.flags != 0 or inst.a >= count or impure[inst.a]) {
+                    impure[i] = true;
+                    changed = true;
+                    break;
+                }
+                const next_m = rmask[i] | rmask[inst.a];
+                if (next_m != rmask[i]) {
+                    rmask[i] = next_m;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for (self.rec_defs.items, 0..) |*rd, i| {
+        rd.is_pure = !impure[i];
+        rd.read_cur_mask = if (impure[i]) 0 else rmask[i];
     }
 }
 

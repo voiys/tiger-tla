@@ -476,7 +476,6 @@ pub fn compile_action_quant(self: *Compiler, ti: usize) error{OutOfMemory}!void 
         return self.start_action_quant(ti);
     }
     const slot: u16 = t.slot;
-    const saved_local: u16 = @intCast(t.aux1);
     const bbase: u32 = t.aux2;
     const is_dom = t.aux3 != 0;
     const set_expr = ci.b[t.expr];
@@ -493,7 +492,6 @@ pub fn compile_action_quant(self: *Compiler, ti: usize) error{OutOfMemory}!void 
             return;
         };
         _ = self.tasks.pop();
-        try self.push_task(.{ .kind = .pop_local, .slot = saved_local });
         try self.push_task(.{ .kind = .pop_binds, .aux1 = bbase });
         try self.push_at(.action, body, false, head);
         return;

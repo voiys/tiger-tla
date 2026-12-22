@@ -38,19 +38,35 @@ pub fn is_simple_primed_assign(self: *const Compiler, expr: ExprId) bool {
     return rmi.read_nxt == 0 and rmi.write == 0;
 }
 
-fn rhs_refs_impure_thunk(self: *const Compiler, rhs: ExprId, bl0: u16) bool {
+const ThunkState = enum { pure, may_error, has_nxt };
+
+fn expr_thunk_state(self: *const Compiler, root: ExprId, bl_root: u16) ThunkState {
     const ci = self.ir();
-    var cur_b = bl0;
-    var hops: u16 = 0;
-    while (cur_b != 0 and hops < 128) : (hops += 1) {
-        const b = self.binds.items[cur_b - 1];
-        cur_b = b.prev;
-        if (b.kind != .thunk or !self.expr_refs_sym(rhs, b.sym)) continue;
-        if (b.expr >= ci.tags.len or ci.meta[b.expr].flags.may_error) return true;
-        const tmi = self.analyze_mask(b.expr, true);
-        if (tmi.read_nxt != 0 or tmi.write != 0 or !tmi.pure_total) return true;
+    var stk: [32]struct { expr: ExprId, bl: u16 } = undefined;
+    var sp: usize = 1;
+    stk[0] = .{ .expr = root, .bl = bl_root };
+    var saw_err = false;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 256) : (steps += 1) {
+        sp -= 1;
+        const item = stk[sp];
+        var cur_b = item.bl;
+        var hops: u16 = 0;
+        while (cur_b != 0 and hops < 128) : (hops += 1) {
+            const b = self.binds.items[cur_b - 1];
+            cur_b = b.prev;
+            if (b.kind != .thunk or !self.expr_refs_sym(item.expr, b.sym)) continue;
+            if (b.expr >= ci.tags.len) return .has_nxt;
+            const tmi = self.analyze_mask(b.expr, true);
+            if (tmi.read_nxt != 0 or tmi.write != 0) return .has_nxt;
+            if (ci.meta[b.expr].flags.may_error or !tmi.pure_total) saw_err = true;
+            if (sp >= stk.len) return .has_nxt;
+            stk[sp] = .{ .expr = b.expr, .bl = b.bind_base };
+            sp += 1;
+        }
     }
-    return false;
+    if (sp > 0) return .has_nxt;
+    return if (saw_err) .may_error else .pure;
 }
 
 pub fn order_action_conj_args(
@@ -163,7 +179,9 @@ fn collect_enabled_parts(
     for (conjs[0..cn]) |a| {
         if (self.is_simple_primed_assign(a)) {
             const rhs = self.ir().ids_slice(self.ir().b[a], self.ir().c[a])[1];
-            if (self.ir().meta[rhs].flags.may_error or rhs_refs_impure_thunk(self, rhs, bl)) {
+            const ts = expr_thunk_state(self, rhs, bl);
+            if (ts == .has_nxt) return null;
+            if (self.ir().meta[rhs].flags.may_error or ts == .may_error) {
                 if (pn >= parts.len) return null;
                 parts[pn] = .{ .expr = rhs, .is_guard = false };
                 pn += 1;
@@ -172,6 +190,7 @@ fn collect_enabled_parts(
         }
         const ami = self.analyze_mask(a, true);
         if (ami.read_nxt == 0 and ami.write == 0) {
+            if (expr_thunk_state(self, a, bl) == .has_nxt) return null;
             if (pn >= parts.len) return null;
             parts[pn] = .{ .expr = a, .is_guard = true };
             pn += 1;

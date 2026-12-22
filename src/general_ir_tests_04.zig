@@ -569,3 +569,172 @@ test "general_ir: A-T438-4b regressions (all 13 P0/P1 blockers)" {
         try testing.expect(try env.eval_pred(env.invariants.items[0], succs.items[0..n], null));
     }
 }
+
+test "general_ir: ENABLED action with IF and primed LET compiles and evaluates" {
+    const gpa = testing.allocator;
+    const tla =
+        \\---- MODULE EnPrimedLetRepro ----
+        \\EXTENDS Naturals
+        \\VARIABLES dirty, curr, lo, buff, out
+        \\FillBuffer ==
+        \\  LET diskPosA == lo' IN
+        \\  /\ buff' = [i \in 0..1 |-> diskPosA + i]
+        \\  /\ out' = diskPosA
+        \\Seek(pos) ==
+        \\  /\ curr' = pos
+        \\  /\ IF pos < lo \/ pos >= lo + 2 THEN
+        \\       /\ ~dirty
+        \\       /\ lo' = (pos \div 2) * 2
+        \\       /\ FillBuffer
+        \\     ELSE
+        \\       UNCHANGED <<lo, buff, out>>
+        \\  /\ UNCHANGED dirty
+        \\Init ==
+        \\  /\ dirty = FALSE
+        \\  /\ curr = 0
+        \\  /\ lo = 2
+        \\  /\ buff = [i \in 0..1 |-> 0]
+        \\  /\ out = 0
+        \\Next ==
+        \\  \/ Seek(curr)
+        \\  \/ \E p \in 0..2 : Seek(p)
+        \\SeekCurrPossibleWhenNotDirty == ~dirty => ENABLED Seek(curr)
+        \\====
+    ;
+    const cfg =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT SeekCurrPossibleWhenNotDirty
+    ;
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla, cfg);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+    var vm: VmExec = .{ .disable_jit = true };
+    defer vm.deinit(gpa);
+    var inits = try load_init_rows(gpa, env);
+    defer inits.deinit(gpa);
+    const n = env.var_count();
+    const row = inits.items[0..n];
+    try testing.expect(env.compiled.invariants.len == 1);
+    const entry = env.compiled.invariants[0].entry;
+    try testing.expect(entry != invalid_pc);
+    const res = try vm.eval_bool(&env.compiled, entry, env, row, null);
+    try testing.expectEqual(general_ir.EvalBoolResult{ .ok = true }, res);
+}
+
+test "general_ir: MCKVsnap nested action quant slot lifetime" {
+    const gpa = testing.allocator;
+    const kv_tla =
+        \\---- MODULE KvSlotRepro ----
+        \\VARIABLES pc, read_keys, write_keys
+        \\Init == pc = [t \in {1, 2} |-> "START"]
+        \\  /\ read_keys = [t \in {1, 2} |-> {}]
+        \\  /\ write_keys = [t \in {1, 2} |-> {}]
+        \\Start(t) == /\ pc[t] = "START"
+        \\  /\ \E rk \in (SUBSET {1, 2}) \ {{}} :
+        \\       \E wk \in (SUBSET {1, 2}) \ {{}} :
+        \\         /\ read_keys' = [read_keys EXCEPT ![t] = rk]
+        \\         /\ write_keys' = [write_keys EXCEPT ![t] = wk]
+        \\  /\ pc' = [pc EXCEPT ![t] = "READ"]
+        \\Next == \E t \in {1, 2} : Start(t)
+        \\InvKeysSet == \A t \in {1, 2} : read_keys[t] \subseteq {1, 2}
+        \\====
+    ;
+    const kv_cfg =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvKeysSet
+    ;
+    var kv: TestModel = undefined;
+    try kv.init_loaded_in_place(gpa, kv_tla, kv_cfg);
+    defer kv.deinit(gpa);
+    var vm: VmExec = .{ .disable_jit = true };
+    defer vm.deinit(gpa);
+    var inits = try load_init_rows(gpa, &kv.env);
+    defer inits.deinit(gpa);
+    const n = kv.env.var_count();
+    var succs: std.ArrayList(ValueId) = .empty;
+    defer succs.deinit(gpa);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(gpa);
+    const ae = kv.env.compiled.actions[0].fast_body_entry;
+    try testing.expect(ae != invalid_pc);
+    const ar = try vm.exec_action(
+        &kv.env.compiled,
+        ae,
+        &kv.env,
+        inits.items[0..n],
+        n,
+        &succs,
+        &acts,
+        0,
+    );
+    try testing.expectEqual(general_ir.ActionResult.done, ar);
+    var off: usize = 0;
+    while (off + n <= succs.items.len) : (off += n) {
+        const ok = try kv.env.eval_pred(
+            kv.env.invariants.items[0],
+            succs.items[off .. off + n],
+            null,
+        );
+        try testing.expect(ok);
+    }
+}
+
+test "general_ir: EWD998 action purity prevents false rec_def caching" {
+    const gpa = testing.allocator;
+    const ewd_tla =
+        \\---- MODULE EwdPureRepro ----
+        \\EXTENDS Integers
+        \\VARIABLES active, counter, pending
+        \\Init == active = [i \in {0, 1} |-> TRUE]
+        \\  /\ counter = [i \in {0, 1} |-> 0]
+        \\  /\ pending = [i \in {0, 1} |-> 0]
+        \\Send(i) == active[i]
+        \\  /\ counter' = [counter EXCEPT ![i] = @ + 1]
+        \\  /\ \E j \in {0, 1} \ {i} : pending' = [pending EXCEPT ![j] = @ + 1]
+        \\  /\ UNCHANGED active
+        \\Deact(i) == active[i] /\ active' = [active EXCEPT ![i] = FALSE]
+        \\  /\ UNCHANGED <<counter, pending>>
+        \\Next == \E i \in {0, 1} : Send(i) \/ Deact(i)
+        \\StepOk == \E i \in {0, 1} : Send(i) \/ Deact(i)
+        \\====
+    ;
+    const ewd_cfg =
+        \\INIT Init
+        \\NEXT Next
+        \\ACTION_CONSTRAINT StepOk
+    ;
+    var ew: TestModel = undefined;
+    try ew.init_loaded_in_place(gpa, ewd_tla, ewd_cfg);
+    defer ew.deinit(gpa);
+    for (ew.env.compiled.rec_defs) |rd| {
+        if (rd.kind == .def) try testing.expect(!rd.is_pure);
+    }
+    var vm: VmExec = .{ .disable_jit = true };
+    defer vm.deinit(gpa);
+    var ew_inits = try load_init_rows(gpa, &ew.env);
+    defer ew_inits.deinit(gpa);
+    const en = ew.env.var_count();
+    const erow = ew_inits.items[0..en];
+    var e_succs: std.ArrayList(ValueId) = .empty;
+    defer e_succs.deinit(gpa);
+    var e_acts: std.ArrayList(u32) = .empty;
+    defer e_acts.deinit(gpa);
+    try ew.env.eval_next(erow, &e_succs, &e_acts);
+    const ac_ent = ew.env.compiled.action_constraints[0].entry;
+    if (ac_ent != invalid_pc) {
+        var soff: usize = 0;
+        while (soff + en <= e_succs.items.len) : (soff += en) {
+            const r = try vm.eval_bool(
+                &ew.env.compiled,
+                ac_ent,
+                &ew.env,
+                erow,
+                e_succs.items[soff .. soff + en],
+            );
+            try testing.expectEqual(general_ir.EvalBoolResult{ .ok = true }, r);
+        }
+    }
+}

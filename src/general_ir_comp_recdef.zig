@@ -38,6 +38,99 @@ pub fn get_or_register_rec_def(
     return idx;
 }
 
+fn push_expr_small(stk: *[32]ExprId, sp: *usize, items: []const ExprId) void {
+    assert(sp.* <= stk.len);
+    assert(items.len <= std.math.maxInt(u32));
+    for (items) |e| {
+        if (e != invalid and sp.* < stk.len) {
+            stk[sp.*] = e;
+            sp.* += 1;
+        }
+    }
+}
+
+fn has_memo_worthy_body(self: *const Compiler, root: ExprId) bool {
+    const ci = self.ir();
+    assert(root < ci.tags.len);
+    assert(self.model.var_names.len == self.model.var_count);
+    var stk: [32]ExprId = undefined;
+    var sp: usize = 1;
+    stk[0] = root;
+    var steps: u32 = 0;
+    var def_hops: u8 = 0;
+    while (sp > 0 and steps < 48) : (steps += 1) {
+        sp -= 1;
+        const e = stk[sp];
+        switch (ci.tags[e]) {
+            .fcn_def,
+            .let_bind,
+            .set_filter,
+            .set_map,
+            .record_set,
+            .quant_all,
+            .quant_ex,
+            .choose,
+            => return true,
+            .if_expr => push_expr_small(&stk, &sp, &.{ ci.a[e], ci.b[e], ci.c[e] }),
+            .op, .builtin_call => push_expr_small(&stk, &sp, ci.ids_slice(ci.b[e], ci.c[e])),
+            .record => {
+                for (ci.fields_slice(ci.a[e], ci.b[e])) |f| {
+                    push_expr_small(&stk, &sp, &.{f.expr});
+                }
+            },
+            .apply_expr, .fcn_apply => {
+                push_expr_small(&stk, &sp, &.{ci.a[e]});
+                push_expr_small(&stk, &sp, ci.ids_slice(ci.b[e], ci.c[e]));
+            },
+            .field_get, .tuple_proj => push_expr_small(&stk, &sp, &.{ci.a[e]}),
+            .op_call => {
+                const sinfo = ci.syms[ci.a[e]];
+                if (def_hops < 4 and sinfo.def_idx != invalid and
+                    sinfo.def_idx < self.model.defs.len)
+                {
+                    const callee = self.def_of(sinfo.def_idx);
+                    if (!callee.is_recursive and callee.body != invalid) {
+                        def_hops += 1;
+                        push_expr_small(&stk, &sp, &.{callee.body});
+                    }
+                }
+                push_expr_small(&stk, &sp, ci.ids_slice(ci.b[e], ci.c[e]));
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn emit_call_def_with_args(
+    self: *Compiler,
+    def_idx: u32,
+    args: []const ExprId,
+    is_recursive: bool,
+    t: Task,
+) error{OutOfMemory}!bool {
+    assert(def_idx < self.model.defs.len);
+    assert(args.len <= 4);
+    const rd_idx = (try self.get_or_register_rec_def(
+        def_idx,
+        @intCast(args.len),
+        is_recursive,
+    )) orelse return false;
+    _ = self.tasks.pop();
+    try self.push_task(.{
+        .kind = .emit_call_def,
+        .expr = t.expr,
+        .primed = t.primed,
+        .slot = rd_idx,
+    });
+    var k = args.len;
+    while (k > 0) {
+        k -= 1;
+        try self.push_child(t, .{ .kind = .expr, .expr = args[k] });
+    }
+    return true;
+}
+
 pub fn try_compile_def_special(
     self: *Compiler,
     def_idx: u32,
@@ -47,31 +140,15 @@ pub fn try_compile_def_special(
     assert(def_idx < self.model.defs.len);
     const def = self.def_of(def_idx);
     const params = self.def_params(def_idx);
-    if (params.len != args.len or params.len > 4) return false;
-    if (def.impure) return false;
-    if (def.is_recursive) {
-        const rd_idx = (try self.get_or_register_rec_def(
-            def_idx,
-            @intCast(params.len),
-            true,
-        )) orelse return false;
-        _ = self.tasks.pop();
-        try self.push_task(.{
-            .kind = .emit_call_def,
-            .expr = t.expr,
-            .primed = t.primed,
-            .slot = rd_idx,
-        });
-        var k = args.len;
-        while (k > 0) {
-            k -= 1;
-            try self.push_child(t, .{ .kind = .expr, .expr = args[k] });
-        }
-        return true;
-    }
-    if (params.len == 0 and !t.primed and def.level <= 2 and !self.is_action_unit) {
+    if (params.len != args.len or params.len > 4 or def.impure) return false;
+    if (def.is_recursive) return emit_call_def_with_args(self, def_idx, args, true, t);
+    if (self.is_action_unit) return false;
+    if (params.len == 0 and !t.primed and def.level <= 2) {
         const btag = self.tag_of(def.body);
-        if (btag == .fcn_def or btag == .let_bind or btag == .set_filter or btag == .set_map) {
+        const memo_hit = btag == .fcn_def or btag == .let_bind or btag == .set_filter or
+            btag == .set_map or ((btag == .if_expr or btag == .op_call or btag == .record) and
+            has_memo_worthy_body(self, def.body));
+        if (memo_hit) {
             const rd_idx = (try self.get_or_register_rec_def(def_idx, 0, false)) orelse
                 return false;
             _ = self.tasks.pop();
@@ -79,26 +156,24 @@ pub fn try_compile_def_special(
             return true;
         }
     }
-    if (params.len == 0 and t.primed and self.allow_nxt_reads and !self.is_action_unit) {
+    if (params.len == 0 and t.primed and self.allow_nxt_reads) {
         const rd_idx = (try self.get_or_register_rec_def(def_idx, 0, false)) orelse return false;
         _ = self.tasks.pop();
         _ = try self.emit(.{ .op = .call_def, .flags = 1, .a = rd_idx, .b = 0 }, t.expr);
         return true;
     }
-    if (params.len == 1 and !t.primed and has_quant_or_let(self, def.body) and
-        (arg_safe_cbv(self, args[0], t.bind_limit) or
-            param_is_strict(self, def.body, params[0])))
+    if (params.len >= 1 and !t.primed and def.level == 0 and
+        has_memo_worthy_body(self, def.body))
     {
-        const rd_idx = (try self.get_or_register_rec_def(def_idx, 1, false)) orelse return false;
-        _ = self.tasks.pop();
-        try self.push_task(.{
-            .kind = .emit_call_def,
-            .expr = t.expr,
-            .primed = t.primed,
-            .slot = rd_idx,
-        });
-        try self.push_child(t, .{ .kind = .expr, .expr = args[0] });
-        return true;
+        const args_ok = if (params.len == 1)
+            arg_safe_cbv(self, args[0], t.bind_limit) or param_is_strict(self, def.body, params[0])
+        else blk: {
+            for (args) |a| {
+                if (!arg_safe_cbv(self, a, t.bind_limit)) break :blk false;
+            }
+            break :blk true;
+        };
+        if (args_ok) return emit_call_def_with_args(self, def_idx, args, false, t);
     }
     return false;
 }
@@ -187,39 +262,6 @@ fn param_is_strict(self: *const Compiler, root: ExprId, sym: SymId) bool {
                         sp += 1;
                     }
                 } else if (is_eager_strict_op(op)) push_strict_args(ci, oa, &stk, &sp);
-            },
-            else => {},
-        }
-    }
-    return false;
-}
-
-fn has_quant_or_let(self: *const Compiler, root: ExprId) bool {
-    const ci = self.ir();
-    var stk: [64]ExprId = undefined;
-    var sp: usize = 1;
-    stk[0] = root;
-    var steps: u32 = 0;
-    while (sp > 0 and steps < 64) : (steps += 1) {
-        sp -= 1;
-        const e = stk[sp];
-        switch (ci.tags[e]) {
-            .quant_all, .quant_ex, .let_bind, .choose, .set_filter, .set_map, .fcn_def => {
-                return true;
-            },
-            .op, .builtin_call, .op_call => {
-                for (ci.ids_slice(ci.b[e], ci.c[e])) |k| {
-                    if (sp < stk.len) {
-                        stk[sp] = k;
-                        sp += 1;
-                    }
-                }
-            },
-            .if_expr => if (sp + 3 <= stk.len) {
-                stk[sp] = ci.a[e];
-                stk[sp + 1] = ci.b[e];
-                stk[sp + 2] = ci.c[e];
-                sp += 3;
             },
             else => {},
         }
@@ -362,6 +404,7 @@ pub fn compile_enabled_act_def(self: *Compiler, idx: u16) error{OutOfMemory}!voi
     }
     self.rec_defs.items[idx].entry = entry;
     self.rec_defs.items[idx].code_len = @intCast(self.code.items.len - entry);
+    self.rec_defs.items[idx].num_locals = self.max_unit_local;
 }
 
 comptime {

@@ -121,14 +121,6 @@ pub const Work = union(enum) {
     finish_ov_table: struct { table_start: u32, table_len: u32, count: u32, loc: core_ir.SrcLoc },
 };
 
-pub fn emit_int_push(d: anytype, v: i64, loc: core_ir.SrcLoc) !void {
-    assert(d.ir.tags.items.len == d.ir.locs.items.len);
-    const id = try d.ir.emit_int(d.gpa, v, loc);
-    try record_origin(d, id, d.cur_origin);
-    try d.out.append(d.gpa, id);
-    assert(d.out.items.len > 0);
-}
-
 pub fn dispatch_finish(d: anytype, w: Work) !void {
     assert(d.ir.tags.items.len == d.ir.locs.items.len);
     switch (w) {
