@@ -650,6 +650,7 @@ fn finish_extended_program(
         .word_kind = word_kind,
         .total_bits = total_bits,
         .state_mask = state_mask,
+        .workers = opts.workers,
     }, env, diag);
     return assemble_extended_program(
         scratch,

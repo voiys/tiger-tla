@@ -337,6 +337,7 @@ pub const Compiler = struct {
     pub const resolve_fold_combiner = ir_comp_recfold.resolve_fold_combiner;
     pub const try_compile_rec_set_fold = ir_comp_recfold.try_compile_rec_set_fold;
     pub const try_compile_rec_def_set_fold = ir_comp_recfold.try_compile_rec_def_set_fold;
+    pub const try_compile_rec_body_set_fold = ir_comp_recfold.try_compile_rec_body_set_fold;
     pub const step_rec_set_fold = ir_comp_recfold.step_rec_set_fold;
 
     pub const try_compile_eq_nxt_var_except1 = ir_comp_setempty.try_compile_eq_nxt_var_except1;

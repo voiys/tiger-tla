@@ -318,6 +318,7 @@ pub const gpu_lower_dyn = @import("gpu_lower_dyn.zig");
 pub const gpu_lower_emit = @import("gpu_lower_emit.zig");
 pub const gpu_lower_except = @import("gpu_lower_except.zig");
 pub const gpu_lower_init = @import("gpu_lower_init.zig");
+pub const gpu_lower_init_par = @import("gpu_lower_init_par.zig");
 pub const gpu_lower_jitsym = @import("gpu_lower_jitsym.zig");
 pub const gpu_lower_layout = @import("gpu_lower_layout.zig");
 pub const gpu_lower_multi = @import("gpu_lower_multi.zig");

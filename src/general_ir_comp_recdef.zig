@@ -202,6 +202,11 @@ pub fn try_compile_def_special(
     const params = self.def_params(def_idx);
     if (params.len != args.len or params.len > 8 or def.impure) return false;
     if (def.is_recursive) {
+        if (!t.primed and def.level == 0 and params.len >= 1 and params.len <= 4 and
+            rec_args_ok(self, def, params, args, t.bind_limit))
+        {
+            if (try emit_call_def_with_args(self, def_idx, args, true, t)) return true;
+        }
         if (self.tasks.items.len > 0 and
             try self.try_compile_rec_def_set_fold(self.tasks.items.len - 1))
         {
@@ -394,7 +399,9 @@ pub fn compile_one_rec_def(self: *Compiler, idx: u16) error{OutOfMemory}!void {
             }
             self.next_local = @intCast(params.len);
             self.max_unit_local = self.next_local;
-            try self.push_at(.expr, def.body, false, head);
+            if (!try self.try_compile_rec_body_set_fold(def_idx, head)) {
+                try self.push_at(.expr, def.body, false, head);
+            }
             try self.run_tasks();
             if (self.aborted) {
                 _ = try self.rollback_checked();

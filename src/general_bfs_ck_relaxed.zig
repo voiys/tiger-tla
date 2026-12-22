@@ -409,6 +409,30 @@ fn drain_level_worker(ctx: *grs.RelaxedCtx, wid: u6, id: u32, local_fp_ins: *u32
     }
 }
 
+fn promote_and_sync_workers(ctx: *grs.RelaxedCtx) bool {
+    assert(ctx.pool.workers.len == ctx.wcount);
+    if (!ctx.ck.packed_leaves.has_unpromoted_shards()) return true;
+    ctx.ck.packed_leaves.promote_new_shard_leaves(ctx.ck.gpa, &ctx.ck.env.pool) catch |err| {
+        if (err == error.OutOfMemory) {
+            ctx.oom_flag.store(true, .release);
+        } else {
+            ctx.need_serial_flag.store(true, .release);
+        }
+        ctx.abort_flag.store(true, .release);
+        ctx.level_done_flag.store(true, .monotonic);
+        return false;
+    };
+    for (ctx.pool.workers[0..ctx.wcount]) |*w| {
+        w.env.pool.sync_worker(&ctx.ck.env.pool, null) catch {
+            ctx.oom_flag.store(true, .release);
+            ctx.abort_flag.store(true, .release);
+            ctx.level_done_flag.store(true, .monotonic);
+            return false;
+        };
+    }
+    return true;
+}
+
 fn finish_level_barrier(ctx: *grs.RelaxedCtx) void {
     assert(ctx.wcount >= 1);
     if (@atomicLoad(bool, &ctx.ck.env.ctx.stop_requested, .acquire)) {
@@ -427,6 +451,7 @@ fn finish_level_barrier(ctx: *grs.RelaxedCtx) void {
         ctx.level_done_flag.store(true, .monotonic);
         return;
     }
+    if (!promote_and_sync_workers(ctx)) return;
     const old_bank = ctx.cur_bank;
     ctx.cur_bank = 1 - old_bank;
     ctx.cur_depth += 1;
@@ -452,6 +477,7 @@ fn run_worker(ctx: *grs.RelaxedCtx, id: u32) void {
         drain_level_worker(ctx, wid, id, &local_fp_ins);
         ctx.visited.flush_local_ins(&local_fp_ins);
         ctx.ck.packed_leaves.flush_worker_leaf_ins(&w.local_leaf_ins);
+        w.env.reset_scratch();
         ctx.barrier.wait();
         if (id == 0) finish_level_barrier(ctx);
         ctx.barrier.wait();
@@ -549,7 +575,10 @@ fn handle_pause(ck: *Checker, ctx: *grs.RelaxedCtx, wcount: u32) BfsError!bool {
             return if (err == error.OutOfMemory) error.OutOfMemory else false;
         };
         if (!try ck.packed_leaves.grow_sharded_index(ck.gpa, wcount)) return false;
-        for (ctx.pool.workers) |*w| clear_leaf_full(w);
+        for (ctx.pool.workers) |*w| {
+            clear_leaf_full(w);
+            try w.env.pool.sync_worker(&ck.env.pool, null);
+        }
         ctx.leaf_grow_flag.store(false, .monotonic);
     }
     if (ctx.table_grow_flag.load(.acquire)) {

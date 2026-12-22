@@ -562,3 +562,51 @@ test "relaxed BFS: converging same-level implied_actions keeps deterministic dep
         try testing.expectEqual(r1.depth, r4.depth);
     }
 }
+
+const nested_set_spec =
+    \\---- MODULE RelaxedNestedSets ----
+    \\EXTENDS Naturals
+    \\VARIABLES board
+    \\Init == board = {{<<0, 0>>, <<0, 1>>}, {<<1, 0>>}, {<<2, 0>>, <<2, 1>>, <<2, 2>>}}
+    \\Shift ==
+    \\  \E p \in board :
+    \\    \E q \in { { <<t[1], (t[2] + 1) % 4>> : t \in p } } :
+    \\      /\ q \notin board
+    \\      /\ board' = (board \ {p}) \cup {q}
+    \\Next == Shift
+    \\====
+;
+
+test "relaxed BFS: multi-level nested set leaves promote and free shard arenas per level" {
+    if (comptime is_free or !build_options.enable_threads) return;
+    var m: th.Model = undefined;
+    const cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    try th.open_model(&m, nested_set_spec, cfg);
+    defer m.deinit();
+    var r1 = try m.check(.{ .workers = 1, .check_deadlock = false });
+    defer r1.deinit(testing.allocator);
+    var ck = try Checker.init(
+        testing.allocator,
+        &m.env,
+        .{ .workers = 2, .check_deadlock = false },
+        false,
+        false,
+        null,
+    );
+    defer ck.deinit();
+    if (try ck.run_initial_phase()) |_| return error.TestUnexpectedResult;
+    try testing.expect(ck.packed_active);
+    const lvl = ck.frontier.?.level;
+    const f_opt = try gb_ck_relaxed.run_relaxed_bfs(&ck, ck.current_level_end(lvl), lvl, false);
+    try testing.expect(!ck.need_restart_unpacked);
+    try testing.expect(!ck.packed_leaves.has_unpromoted_shards());
+    if (ck.packed_leaves.sharded) |sh| {
+        for (&sh.shards) |*s| try testing.expectEqual(@as(u32, 0), s.nodes.entry_len);
+    }
+    var r2 = try ck.result(f_opt orelse try ck.finish_ok());
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqual(r1.status, r2.status);
+    try testing.expectEqual(r1.distinct, r2.distinct);
+    try testing.expectEqual(r1.generated, r2.generated);
+    try testing.expectEqual(r1.depth, r2.depth);
+}

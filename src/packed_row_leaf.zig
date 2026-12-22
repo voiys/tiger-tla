@@ -248,6 +248,11 @@ pub const PackedLeafPool = struct {
         return true;
     }
 
+    pub fn has_unpromoted_shards(self: *const PackedLeafPool) bool {
+        const sh = self.sharded orelse return false;
+        return sh.has_unpromoted();
+    }
+
     pub fn promote_new_shard_leaves(
         self: *PackedLeafPool,
         gpa: std.mem.Allocator,

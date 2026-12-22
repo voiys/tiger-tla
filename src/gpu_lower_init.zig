@@ -12,10 +12,10 @@ const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const dompool_mod = @import("gpu_lower_dompool.zig");
+const init_par = @import("gpu_lower_init_par.zig");
 const layout_mod = @import("gpu_lower_layout.zig");
 const lower = @import("gpu_lower.zig");
 const lower_types = @import("gpu_lower_types.zig");
-const sim_eval = @import("gpu_sim_eval.zig");
 const static_mod = @import("gpu_lower_static.zig");
 const value = @import("value.zig");
 
@@ -24,10 +24,10 @@ const WordVal = gpu_ir.WordVal;
 const Err = lower_types.Err;
 const Term = lower_types.Term;
 const Id = value.ValueId;
-const max_init_fields: usize = 512;
-const max_init_conjuncts: usize = 256;
+const max_init_fields = init_par.max_init_fields;
+const max_init_conjuncts = init_par.max_init_conjuncts;
 const max_unroll_elems: u32 = 32;
-const max_bt_nodes: u64 = 16 * 1024 * 1024;
+const max_bt_nodes = init_par.max_bt_nodes;
 
 pub const InitCtx = struct {
     gpa: Allocator,
@@ -39,25 +39,14 @@ pub const InitCtx = struct {
     word_kind: WordKind,
     total_bits: u32,
     state_mask: WordVal,
+    workers: u32 = 1,
 };
 
-const ChoiceField = struct {
-    off: u16,
-    width: u16,
-    base: u64 = 0,
-    count: u32,
-    codes: []const u64 = &.{},
-
-    fn code_at(self: ChoiceField, i: u32) u64 {
-        assert(i < self.count);
-        assert(self.codes.len == 0 or self.codes.len == self.count);
-        return if (self.codes.len == 0) self.base + i else self.codes[i];
-    }
-};
-
+const ChoiceField = init_par.ChoiceField;
 const FTerm = struct { tm: Term, bound_mask: WordVal, covered_vars: u64 };
-const Filter = struct { ops: ir.Range, fast: ?gpu_ir.GpuFastPred = null, rm: WordVal, me: bool };
-const Sched = struct { pre: []const Filter, flat: []const Filter, ranges: []ir.Range };
+const Filter = init_par.Filter;
+const Sched = init_par.Sched;
+const eval_filters = init_par.eval_filters;
 const DecompTask = struct { dom: lower_types.DomId, off: u16, set_v: Id };
 
 const InitBuilder = struct {
@@ -515,21 +504,6 @@ fn make_eval_prog(c: *const lower.ExtCompiler) gpu_ir.GpuProgram {
     };
 }
 
-fn eval_filters(prog: *const gpu_ir.GpuProgram, list: []const Filter, w: WordVal) ?bool {
-    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    assert(list.len <= max_init_conjuncts);
-    for (list) |f| {
-        const res = if (f.fast) |fp|
-            sim_eval.eval_fast_pred(prog, fp, w)
-        else
-            sim_eval.eval_predicate(prog, w, f.ops);
-        if (!(res catch |err| switch (err) {
-            error.Bail => return null,
-        })) return false;
-    }
-    return true;
-}
-
 fn order_fields(
     ic: InitCtx,
     fixed_mask: WordVal,
@@ -664,41 +638,18 @@ fn bt_enum(
     ord: []const usize,
     sc: Sched,
 ) Err!?[]const WordVal {
-    const wk = b.ic.word_kind;
-    const fields = b.fields.items;
-    assert(fields.len == ord.len);
-    assert(fields.len == sc.ranges.len);
-    var buf: std.ArrayList(WordVal) = .empty;
-    defer buf.deinit(b.ic.gpa);
-    var idxs: [max_init_fields]u32 = @splat(0);
-    var depth: usize = 0;
-    var word = b.fixed_word;
-    var nodes: u64 = 0;
-    while (true) {
-        if (depth == fields.len) {
-            if (buf.items.len >= gpu_ir.max_init_states) return null;
-            try buf.append(b.ic.gpa, word);
-            if (depth == 0) break;
-            depth -= 1;
-            continue;
-        }
-        const f = fields[ord[depth]];
-        if (idxs[depth] >= f.count) {
-            idxs[depth] = 0;
-            if (depth == 0) break;
-            depth -= 1;
-            continue;
-        }
-        nodes += 1;
-        if (nodes > max_bt_nodes) return null;
-        word = gpu_ir.word_set_field(wk, word, f.off, f.width, f.code_at(idxs[depth]));
-        idxs[depth] += 1;
-        const rg = sc.ranges[depth];
-        const ok = eval_filters(prog, sc.flat[rg.start..][0..rg.len], word) orelse return null;
-        if (!ok) continue;
-        depth += 1;
-    }
-    return if (buf.items.len == 0) null else try b.ic.scratch.dupe(WordVal, buf.items);
+    return init_par.bt_enum_parallel(
+        b.ic.gpa,
+        b.ic.scratch,
+        b.ic.word_kind,
+        b.fixed_word,
+        b.fields.items,
+        prog,
+        ord,
+        sc,
+        b.ic.workers,
+        max_bt_nodes,
+    );
 }
 
 pub fn pack_rows_into_words(

@@ -441,6 +441,103 @@ fn install_rec_def_fold(
     return true;
 }
 
+const MatchedDefFold = struct {
+    set_idx: usize,
+    set_ref_expr: ExprId,
+    base_expr: ExprId,
+    item_expr: ExprId,
+    e_sym: SymId,
+    fc: FoldComb,
+    acc_first: bool,
+};
+
+fn match_rec_def_fold_body(
+    self: *const Compiler,
+    def_idx: u32,
+    rec_sym: SymId,
+) ?MatchedDefFold {
+    const ci = self.ir();
+    const def = self.def_of(def_idx);
+    const params = self.def_params(def_idx);
+    if (!def.is_recursive or def.impure or params.len == 0 or params.len > 8) return null;
+    if (ci.tags[def.body] != .if_expr) return null;
+    var set_idx: usize = params.len;
+    for (params, 0..) |p, k| {
+        if (is_empty_cmp_sym(self, ci.a[def.body], p)) {
+            set_idx = k;
+            break;
+        }
+    }
+    if (set_idx == params.len) return null;
+    const s_sym = params[set_idx];
+    const base_expr = ci.b[def.body];
+    const else_br = ci.c[def.body];
+    if (ci.tags[else_br] != .let_bind) return null;
+    const e_sym = ci.a[else_br];
+    const ch = ci.b[else_br];
+    if (ci.tags[ch] != .choose) return null;
+    if (ci.tags[ci.b[ch]] != .local_ref or ci.a[ci.b[ch]] != s_sym) return null;
+    if (ci.tags[ci.c[ch]] != .bool_lit or ci.a[ci.c[ch]] == 0) return null;
+    const comb = ci.c[else_br];
+    const fc = resolve_any_comb(self, comb) orelse return null;
+    const args = ci.ids_slice(ci.b[comb], ci.c[comb]);
+    if (args.len != 2) return null;
+    const r0 = match_rec_def_call_diff(self, args[0], rec_sym, params, set_idx, e_sym);
+    const r1 = match_rec_def_call_diff(self, args[1], rec_sym, params, set_idx, e_sym);
+    const item_expr, const acc_first = if (r1 and !r0)
+        .{ args[0], false }
+    else if (r0 and !r1)
+        .{ args[1], true }
+    else
+        return null;
+    if (self.expr_refs_any_sym(item_expr, &.{ s_sym, rec_sym })) return null;
+    if (self.expr_refs_any_sym(base_expr, &.{ s_sym, rec_sym, e_sym })) return null;
+    return .{
+        .set_idx = set_idx,
+        .set_ref_expr = ci.b[ch],
+        .base_expr = base_expr,
+        .item_expr = item_expr,
+        .e_sym = e_sym,
+        .fc = fc,
+        .acc_first = acc_first,
+    };
+}
+
+pub fn try_compile_rec_body_set_fold(
+    self: *Compiler,
+    def_idx: u32,
+    param_head: u16,
+) error{OutOfMemory}!bool {
+    assert(def_idx < self.model.defs.len);
+    if (self.inline_depth >= ir_common.max_inline_depth) return false;
+    const def = self.def_of(def_idx);
+    const m = match_rec_def_fold_body(self, def_idx, def.sym) orelse return false;
+    const saved = self.next_local;
+    const s0 = self.alloc_locals(4) orelse return false;
+    const cidx: u32 = @intCast(self.rf_ctxs.items.len);
+    try self.rf_ctxs.append(self.gpa, .{
+        .is_def_fold = true,
+        .acc_first = m.acc_first,
+        .comb_is_builtin = m.fc.is_builtin,
+        .comb_op = m.fc.op,
+        .comb_builtin = m.fc.builtin,
+        .set_expr = m.set_ref_expr,
+        .base_expr = m.base_expr,
+        .item_expr = m.item_expr,
+        .x_sym = m.e_sym,
+        .p_sym = invalid,
+        .call_bl = param_head,
+        .primed = false,
+        .saved_local = saved,
+        .slot0 = s0,
+        .bind_base = @intCast(self.binds.items.len),
+        .param_head = param_head,
+    });
+    self.inline_depth += 1;
+    try self.push_task(.{ .kind = .rec_set_fold, .expr = def.body, .primed = false, .aux1 = cidx });
+    return true;
+}
+
 pub fn try_compile_rec_def_set_fold(self: *Compiler, ti: usize) error{OutOfMemory}!bool {
     const t = self.task_at(ti);
     const ci = self.ir();
@@ -449,54 +546,22 @@ pub fn try_compile_rec_def_set_fold(self: *Compiler, ti: usize) error{OutOfMemor
     const rec_sym = ci.a[t.expr];
     const sinfo = ci.syms[rec_sym];
     if (sinfo.def_idx == invalid or sinfo.def_idx >= self.model.defs.len) return false;
-    const def = self.def_of(sinfo.def_idx);
     const params = self.def_params(sinfo.def_idx);
     const cargs = ci.ids_slice(ci.b[t.expr], ci.c[t.expr]);
-    if (!def.is_recursive or def.impure or params.len == 0 or params.len > 4) return false;
-    if (params.len != cargs.len or ci.tags[def.body] != .if_expr) return false;
-    var set_idx: usize = params.len;
-    for (params, 0..) |p, k| {
-        if (is_empty_cmp_sym(self, ci.a[def.body], p)) {
-            set_idx = k;
-            break;
-        }
-    }
-    if (set_idx == params.len) return false;
-    const s_sym = params[set_idx];
-    const base_expr = ci.b[def.body];
-    const else_br = ci.c[def.body];
-    if (ci.tags[else_br] != .let_bind) return false;
-    const e_sym = ci.a[else_br];
-    const ch = ci.b[else_br];
-    if (ci.tags[ch] != .choose) return false;
-    if (ci.tags[ci.b[ch]] != .local_ref or ci.a[ci.b[ch]] != s_sym) return false;
-    if (ci.tags[ci.c[ch]] != .bool_lit or ci.a[ci.c[ch]] == 0) return false;
-    const comb = ci.c[else_br];
-    const fc = resolve_any_comb(self, comb) orelse return false;
-    const args = ci.ids_slice(ci.b[comb], ci.c[comb]);
-    if (args.len != 2) return false;
-    const r0 = match_rec_def_call_diff(self, args[0], rec_sym, params, set_idx, e_sym);
-    const r1 = match_rec_def_call_diff(self, args[1], rec_sym, params, set_idx, e_sym);
-    const item_expr, const acc_first = if (r1 and !r0)
-        .{ args[0], false }
-    else if (r0 and !r1)
-        .{ args[1], true }
-    else
-        return false;
-    if (self.expr_refs_any_sym(item_expr, &.{ s_sym, rec_sym })) return false;
-    if (self.expr_refs_any_sym(base_expr, &.{ s_sym, rec_sym, e_sym })) return false;
+    if (params.len == 0 or params.len > 4 or params.len != cargs.len) return false;
+    const m = match_rec_def_fold_body(self, sinfo.def_idx, rec_sym) orelse return false;
     return install_rec_def_fold(
         self,
         ti,
         t,
         params,
         cargs,
-        set_idx,
-        base_expr,
-        item_expr,
-        e_sym,
-        fc,
-        acc_first,
+        m.set_idx,
+        m.base_expr,
+        m.item_expr,
+        m.e_sym,
+        m.fc,
+        m.acc_first,
     );
 }
 

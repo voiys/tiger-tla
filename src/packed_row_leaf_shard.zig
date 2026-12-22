@@ -434,6 +434,12 @@ pub const ShardedLeafPool = struct {
         dst_yield.record_u32(&self.index.atomic_size.raw, self.index.size);
         self.base_indexed = @intCast(base_fps.len);
     }
+    pub fn has_unpromoted(self: *const ShardedLeafPool) bool {
+        for (&self.shards) |*s| {
+            if (ld_acq(bool, &s.has_unpromoted)) return true;
+        }
+        return false;
+    }
     pub fn promote_new(
         self: *ShardedLeafPool,
         gpa: std.mem.Allocator,
