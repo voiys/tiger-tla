@@ -3,15 +3,14 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ExprWork = std.ArrayList(ExprTask);
-const ast = @import("ast.zig");
-const none = ast.invalid_id;
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
+const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const DiffQuantSet = ctx_mod.DiffQuantSet;
 const ExtCtx = ctx_mod.ExtCtx;
 const SeqSetSrc = ctx_mod.SeqSetSrc;
 const no_quant_bit = ctx_mod.no_quant_bit;
-const dompool_mod = @import("gpu_lower_dompool.zig");
-const map_eval_err = dompool_mod.map_eval_err;
 const gpu_ir = @import("gpu_ir.zig");
 const GpuOp = gpu_ir.GpuOp;
 const WordVal = gpu_ir.WordVal;
@@ -20,6 +19,7 @@ const ExtCompiler = lower.ExtCompiler;
 const max_items = lower.max_items;
 const lower_types = @import("gpu_lower_types.zig");
 const BitItem = lower_types.BitItem;
+const CoreBound = lower_types.CoreBound;
 const DomId = lower_types.DomId;
 const Err = lower_types.Err;
 const ExprTask = lower_types.ExprTask;
@@ -30,8 +30,9 @@ const SetMapNarrowState = lower_types.SetMapNarrowState;
 const SetMaskState = lower_types.SetMaskState;
 const Term = lower_types.Term;
 const ValKind = lower_types.ValKind;
-const max_work = lower_types.max_work;
 const value = @import("value.zig");
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 const Id = value.ValueId;
 
 pub fn compile_bitset_quant(
@@ -39,12 +40,12 @@ pub fn compile_bitset_quant(
     work: *ExprWork,
     t: Term,
     is_forall: bool,
-    b0: ast.Bound,
+    b0: CoreBound,
     items: []const BitItem,
     body: Term,
     last_kind: *ValKind,
 ) Err!void {
-    assert(body.node < self.ctx.store.nodes.items.len);
+    assert(body.node < self.ctx.node_count());
     if (self.prime_depth > 0) return error.Bail;
     for (items) |it| if (it.source != .current) return error.Bail;
     // Static-fold check: emit one word-mask test when all elements are constant.
@@ -103,8 +104,8 @@ pub fn compile_bitset_quant(
 /// Resolves `(ConstSet \ BitSet) \ C1 \ ... \ Ck` to enumerated elements minus every constant
 /// diff layer, paired with negated bit offsets (`no_quant_bit` when absent from `BitSet`).
 pub fn resolve_diff_quant_set(self: *ExtCompiler, root: Term) Err!?DiffQuantSet {
-    assert(root.node < self.ctx.store.nodes.items.len);
-    assert(root.env < self.ctx.env.cells.items.len);
+    assert(root.node < self.ctx.node_count());
+    assert(root.env < self.ctx.cell_count());
     var diffs: [16][]const Id = undefined;
     var depth: usize = 0;
     var cur = root;
@@ -113,19 +114,17 @@ pub fn resolve_diff_quant_set(self: *ExtCompiler, root: Term) Err!?DiffQuantSet 
     for (0..32) |_| {
         const t = try self.ctx.expand(cur);
         const n = self.ctx.expr(t);
-        if (n != .op or n.op.kind != .set_diff) return null;
-        const xs = self.ctx.args(n.op.args);
-        if (xs.len != 2) return null;
-        if (try self.ctx.eval_const(t.with(xs[0]))) |lv| {
+        if (n != .op or n.op.kind != .set_diff or n.op.args.len != 2) return null;
+        if (try self.ctx.eval_const(t.with(n.op.args[0]))) |lv| {
             base_lv = lv;
-            bitems = (try self.resolve_bit_set(t.with(xs[1]))) orelse return null;
+            bitems = (try self.resolve_bit_set(t.with(n.op.args[1]))) orelse return null;
             break;
         }
         if (depth >= diffs.len) return null;
-        const rv = (try self.ctx.eval_const(t.with(xs[1]))) orelse return null;
+        const rv = (try self.ctx.eval_const(t.with(n.op.args[1]))) orelse return null;
         diffs[depth] = try self.ctx.enumerate_set(rv, max_items);
         depth += 1;
-        cur = t.with(xs[0]);
+        cur = t.with(n.op.args[0]);
     }
     if (base_lv == none) return null;
     if (self.prime_depth > 0) return null;
@@ -172,13 +171,13 @@ pub fn compile_multi_quant(
     work: *ExprWork,
     t: Term,
     is_forall: bool,
-    bounds: []const ast.Bound,
-    body_node: ast.NodeId,
+    bounds: []const CoreBound,
+    body_node: ExprId,
     last_kind: *ValKind,
 ) Err!void {
     assert(bounds.len >= 2);
     assert(bounds.len <= 8);
-    assert(body_node < self.ctx.store.nodes.items.len);
+    assert(body_node < self.ctx.node_count());
     if (self.prime_depth > 0) return error.Bail;
     const mq = try self.ctx.gpa.create(MultiQuantState);
     mq.* = .{ .is_forall = is_forall, .bounds = bounds, .body_node = body_node };
@@ -265,11 +264,11 @@ pub fn push_quant_frame(
     sp: *usize,
     t: Term,
     set_t: Term,
-    b: ast.Bound,
+    b: CoreBound,
     b_idx: usize,
 ) Err!void {
     assert(sp.* < 8);
-    assert(set_t.env < self.ctx.env.cells.items.len);
+    assert(set_t.env < self.ctx.cell_count());
     if (b.set_node == none) return error.Bail;
     if (try self.resolve_bit_set(set_t.with(b.set_node))) |bitems| {
         for (bitems) |bi| if (bi.source != .current) return error.Bail;
@@ -312,18 +311,19 @@ pub fn compile_set_filter_node(
     self: *ExtCompiler,
     work: *ExprWork,
     t: Term,
-    sf: @FieldType(ast.Expr, "set_filter"),
+    bound: CoreBound,
+    pred: ExprId,
     last_kind: *ValKind,
 ) Err!void {
-    assert(sf.pred < self.ctx.store.nodes.items.len);
-    if (sf.bound.set_node == none) return error.Bail;
-    if (try self.resolve_const_set_elems(t.with(sf.bound.set_node), 64)) |elems| {
+    assert(pred < self.ctx.node_count());
+    if (bound.set_node == none) return error.Bail;
+    if (try self.resolve_const_set_elems(t.with(bound.set_node), 64)) |elems| {
         try self.emit(.{ .push = 0 });
         const sm = try self.ctx.gpa.create(SetMaskState);
         sm.* = .{
             .items = elems,
-            .bound = sf.bound,
-            .pred = t.with(sf.pred),
+            .bound = bound,
+            .pred = t.with(pred),
             .out_kind = .{ .narrow_set = elems },
         };
         last_kind.* = sm.out_kind;
@@ -331,7 +331,7 @@ pub fn compile_set_filter_node(
         assert(elems.len <= 64);
         return;
     }
-    const bitems = (try self.resolve_bit_set(t.with(sf.bound.set_node))) orelse
+    const bitems = (try self.resolve_bit_set(t.with(bound.set_node))) orelse
         return error.Bail;
     if (bitems.len > 64) return error.Bail;
     const elems = try self.ctx.gpa.alloc(Id, bitems.len);
@@ -341,8 +341,8 @@ pub fn compile_set_filter_node(
     for (bitems, 0..) |bi, i| {
         try prog.op(self.read_bit_item_op(bi));
         try prog.jump(0, .if_false);
-        const bt = try self.ctx.bind_bound(t, sf.bound, bi.val);
-        try prog.sub(bt.with(sf.pred), .boolean, .boolean);
+        const bt = try self.ctx.bind_bound(t, bound, bi.val);
+        try prog.sub(bt.with(pred), .boolean, .boolean);
         try prog.jump(1, .if_false);
         try prog.op(.{ .push = @as(u64, 1) << @intCast(i) });
         try prog.op(.set_union);
@@ -359,15 +359,15 @@ pub fn compile_set_map_node(
     self: *ExtCompiler,
     work: *ExprWork,
     t: Term,
-    sm: @FieldType(ast.Expr, "set_map"),
+    b0: CoreBound,
+    elem: ExprId,
     hint: ?ValKind,
     last_kind: *ValKind,
 ) Err!void {
-    const bounds = self.ctx.bounds(sm.bounds);
-    if (bounds.len != 1 or bounds[0].set_node == none) return error.Bail;
-    assert(sm.elem < self.ctx.store.nodes.items.len);
-    const items = (try self.resolve_bit_set(t.with(bounds[0].set_node))) orelse
-        return self.compile_set_map_non_bitems(work, t, bounds[0], sm.elem, hint, last_kind);
+    if (b0.set_node == none) return error.Bail;
+    assert(elem < self.ctx.node_count());
+    const items = (try self.resolve_bit_set(t.with(b0.set_node))) orelse
+        return self.compile_set_map_non_bitems(work, t, b0, elem, hint, last_kind);
     var any_next = self.prime_depth > 0;
     for (items) |it| if (it.source == .next) {
         any_next = true;
@@ -381,8 +381,8 @@ pub fn compile_set_map_node(
     var all_const = true;
     if (any_next) mapped_ui = try self.ctx.gpa.alloc(u8, items.len);
     for (items, 0..) |it, ii| {
-        const bt = try self.ctx.bind_bound(t, bounds[0], it.val);
-        const mv = (try self.ctx.eval_const(bt.with(sm.elem))) orelse {
+        const bt = try self.ctx.bind_bound(t, b0, it.val);
+        const mv = (try self.ctx.eval_const(bt.with(elem))) orelse {
             all_const = false;
             break;
         };
@@ -402,8 +402,8 @@ pub fn compile_set_map_node(
     if (!all_const) {
         const sms: SetMapNarrowState = .{
             .t = t,
-            .b0 = bounds[0],
-            .elem_node = sm.elem,
+            .b0 = b0,
+            .elem_node = elem,
             .hint = hint,
         };
         return self.compile_set_map_bitems_dyn(work, sms, items, last_kind);
@@ -450,12 +450,12 @@ pub fn compile_set_map_non_bitems(
     self: *ExtCompiler,
     work: *ExprWork,
     t: Term,
-    b0: ast.Bound,
-    elem_node: ast.NodeId,
+    b0: CoreBound,
+    elem_node: ExprId,
     hint: ?ValKind,
     last_kind: *ValKind,
 ) Err!void {
-    assert(elem_node < self.ctx.store.nodes.items.len);
+    assert(elem_node < self.ctx.node_count());
     if (b0.set_node == none) return error.Bail;
     if (hint != null and hint.? == .narrow_set and hint.?.narrow_set.len > 0) {
         if (try self.resolve_const_set_elems(t.with(b0.set_node), 64)) |elems| {
@@ -481,8 +481,8 @@ pub fn compile_set_map_non_bitems(
 }
 
 pub fn resolve_seq_set_src(self: *ExtCompiler, raw: Term) Err!?SeqSetSrc {
-    assert(raw.node < self.ctx.store.nodes.items.len);
-    assert(raw.env < self.ctx.env.cells.items.len);
+    assert(raw.node < self.ctx.node_count());
+    assert(raw.env < self.ctx.cell_count());
     const t = try self.ctx.expand(raw);
     if (try self.resolve_place(t)) |pl| {
         const dn = self.pool.nodes.items[pl.dom];
@@ -496,8 +496,8 @@ pub fn resolve_seq_set_src(self: *ExtCompiler, raw: Term) Err!?SeqSetSrc {
         };
     }
     const n = self.ctx.expr(t);
-    if (n == .apply and try self.ctx.is_builtin_named(t, n.apply, "SelectSeq")) {
-        const xs = self.ctx.args(n.apply.args);
+    if (n == .builtin_call and self.ctx.is_builtin_named(n.builtin_call.bi, "SelectSeq")) {
+        const xs = n.builtin_call.args;
         if (xs.len != 2) return null;
         const pl = (try self.resolve_place(t.with(xs[0]))) orelse return null;
         const dn = self.pool.nodes.items[pl.dom];
@@ -515,26 +515,21 @@ pub fn resolve_seq_set_src(self: *ExtCompiler, raw: Term) Err!?SeqSetSrc {
 }
 
 pub fn resolve_seq_dom_src(self: *ExtCompiler, raw: Term) Err!?SeqSetSrc {
-    assert(raw.node < self.ctx.store.nodes.items.len);
-    assert(raw.env < self.ctx.env.cells.items.len);
+    assert(raw.node < self.ctx.node_count());
+    assert(raw.env < self.ctx.cell_count());
     const st = try self.ctx.expand(raw);
     const sn = self.ctx.expr(st);
-    if (sn == .op and sn.op.kind == .domain) {
-        const xs = self.ctx.args(sn.op.args);
-        if (xs.len == 1) return self.resolve_seq_set_src(st.with(xs[0]));
+    if (sn == .op and sn.op.kind == .domain and sn.op.args.len == 1) {
+        return self.resolve_seq_set_src(st.with(sn.op.args[0]));
     }
-    if (sn == .op and sn.op.kind == .dot_dot) {
-        const xs = self.ctx.args(sn.op.args);
-        if (xs.len == 2) {
-            const lv = (try self.ctx.eval_const(st.with(xs[0]))) orelse return null;
-            if (self.ctx.env.pool.tag(lv) != .int_v or self.ctx.env.pool.int_of(lv) != 1) {
-                return null;
-            }
-            const ht = try self.ctx.expand(st.with(xs[1]));
-            const hn = self.ctx.expr(ht);
-            if (hn == .apply and try self.ctx.is_builtin_named(ht, hn.apply, "Len")) {
-                const la = self.ctx.args(hn.apply.args);
-                if (la.len == 1) return self.resolve_seq_set_src(ht.with(la[0]));
+    if (sn == .op and sn.op.kind == .dot_dot and sn.op.args.len == 2) {
+        const lv = (try self.ctx.eval_const(st.with(sn.op.args[0]))) orelse return null;
+        if (self.ctx.pool.tag(lv) != .int_v or self.ctx.pool.int_of(lv) != 1) return null;
+        const ht = try self.ctx.expand(st.with(sn.op.args[1]));
+        const hn = self.ctx.expr(ht);
+        if (hn == .builtin_call and self.ctx.is_builtin_named(hn.builtin_call.bi, "Len")) {
+            if (hn.builtin_call.args.len == 1) {
+                return self.resolve_seq_set_src(ht.with(hn.builtin_call.args[0]));
             }
         }
     }
@@ -542,17 +537,16 @@ pub fn resolve_seq_dom_src(self: *ExtCompiler, raw: Term) Err!?SeqSetSrc {
 }
 
 pub fn unwrap_op_term(ctx: ExtCtx, raw: Term) Err!Term {
-    assert(raw.node < ctx.store.nodes.items.len);
-    assert(raw.env < ctx.env.cells.items.len);
+    assert(raw.node < ctx.node_count());
+    assert(raw.env < ctx.cell_count());
     var cur = raw;
     for (0..32) |_| {
         const n = ctx.expr(cur);
-        if (n != .ident) return cur;
-        const nxt = ctx.expand_name(cur, n.ident.name, n.ident.module_alias, .{}) catch |err|
-            switch (err) {
-                error.Bail => return cur,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
+        if (n != .local_ref) return cur;
+        const nxt = ctx.expand_call(cur, n.local_ref, &.{}) catch |err| switch (err) {
+            error.Bail => return cur,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
         cur = nxt orelse return cur;
     }
     return cur;
@@ -561,33 +555,27 @@ pub fn unwrap_op_term(ctx: ExtCtx, raw: Term) Err!Term {
 pub fn eval_select_seq_mask(self: *ExtCompiler, test_raw: Term, univ: []const Id) Err!?u64 {
     assert(univ.len > 0);
     assert(univ.len <= 64);
-    assert(test_raw.node < self.ctx.store.nodes.items.len);
+    assert(test_raw.node < self.ctx.node_count());
     const tt = try unwrap_op_term(self.ctx, test_raw);
     const tn = self.ctx.expr(tt);
-    var param_name: ast.StrId = none;
-    var body_node: ast.NodeId = none;
+    var param_sym: SymId = none;
+    var body_node: ExprId = none;
     var base_env: u32 = tt.env;
     if (tn == .lambda) {
-        const ps = ast.AstStore.get_slice(ast.Param, &self.ctx.store.params, tn.lambda.params);
-        if (ps.len != 1 or ps[0].arity != 0) return null;
-        param_name = ps[0].name;
+        if (tn.lambda.syms.len != 1 or self.ctx.sym_info(tn.lambda.syms[0]).arity != 0) {
+            return null;
+        }
+        param_sym = tn.lambda.syms[0];
         body_node = tn.lambda.body;
-    } else if (tn == .ident) {
-        const r = self.ctx.env.resolve_ref(
-            tn.ident.name,
-            tn.ident.module_alias,
-            tt.env,
-            &.{},
-        ) catch |err| return map_eval_err(err);
-        const resolved = try self.resolve_unary_op_ref(r);
-        if (resolved == null) return null;
-        param_name = resolved.?.param;
-        body_node = resolved.?.body;
-        base_env = resolved.?.env;
+    } else if (tn == .op_call and tn.op_call.args.len == 0) {
+        const resolved = (try self.resolve_unary_op_ref(tt, tn.op_call.sym)) orelse return null;
+        param_sym = resolved.param;
+        body_node = resolved.body;
+        base_env = resolved.env;
     } else return null;
     var mask: u64 = 0;
     for (univ, 0..) |el, idx| {
-        const e2 = try self.ctx.emit_cell(base_env, param_name, .val, el, 0);
+        const e2 = try self.ctx.emit_cell(base_env, param_sym, .val, el, 0);
         const ok = (try self.eval_static_filter(.{ .node = body_node, .env = e2 })) orelse
             return null;
         if (ok) mask |= @as(u64, 1) << @intCast(idx);
@@ -597,35 +585,29 @@ pub fn eval_select_seq_mask(self: *ExtCompiler, test_raw: Term, univ: []const Id
 
 pub fn resolve_unary_op_ref(
     self: *ExtCompiler,
-    r: anytype,
-) Err!?struct { param: ast.StrId, body: ast.NodeId, env: u32 } {
-    assert(self.ctx.env.frozen);
-    assert(self.ctx.store.defs.items.len < max_work);
-    var did: ast.DefId = none;
+    t: Term,
+    sym: SymId,
+) Err!?struct { param: SymId, body: ExprId, env: u32 } {
+    assert(sym < self.ctx.model.ir.syms.len);
+    assert(t.env < self.ctx.cell_count());
+    var def_idx: u32 = none;
     var base_env: u32 = 0;
-    switch (r.kind) {
-        .sym => if (r.sym.kind == .def) {
-            const td = (try self.ctx.resolve_override_def(
-                r.sym.id,
-                r.scope,
-            )) orelse return null;
-            did = td.def;
-            base_env = self.ctx.env.scopes.items[td.scope].root;
-        } else return null,
-        .local => {
-            const c = self.ctx.env.cells.items[r.cell];
-            if (c.kind == .op_let or c.kind == .op_def) {
-                did = c.a;
-                base_env = c.b;
-            } else return null;
-        },
-        else => return null,
+    if (self.ctx.lookup_local(t, sym)) |ci| {
+        const c = self.ctx.cells.items[ci];
+        if (c.kind != .op_def) return null;
+        def_idx = c.a;
+        base_env = c.b;
+    } else {
+        const si = self.ctx.sym_info(sym);
+        if (si.kind != .user_def or si.def_idx == none) return null;
+        def_idx = si.def_idx;
+        base_env = 0;
     }
-    const d = self.ctx.store.defs.items[did];
-    if (d.body == none or d.is_recursive or d.inst_id != none) return null;
-    const ps = ast.AstStore.get_slice(ast.Param, &self.ctx.store.params, d.params);
-    if (ps.len != 1 or ps[0].arity != 0) return null;
-    return .{ .param = ps[0].name, .body = d.body, .env = base_env };
+    const d = self.ctx.def_at(def_idx);
+    if (d.is_recursive) return null;
+    const ps = self.ctx.def_params(d);
+    if (ps.len != 1 or self.ctx.sym_info(ps[0]).arity != 0) return null;
+    return .{ .param = ps[0], .body = d.body, .env = base_env };
 }
 
 pub fn seq_elem_univ(self: *ExtCompiler, dom: DomId) Err!?struct {

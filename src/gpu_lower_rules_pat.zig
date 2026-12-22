@@ -1,18 +1,21 @@
 //! Reject-pattern invariant folding: expands junctions and quantifiers into mask paths.
 
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const intern = @import("intern.zig");
 const lower = @import("gpu_lower.zig");
+const lower_types = @import("gpu_lower_types.zig");
 const std = @import("std");
 const value = @import("value.zig");
 
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const Id = value.ValueId;
-const none = ast.invalid_id;
+const ExprId = core_ir.ExprId;
+const none = intern.invalid_id;
 const WordVal = gpu_ir.WordVal;
 const Err = lower.Err;
 const Term = lower.Term;
+const CoreBound = lower_types.CoreBound;
 const ExtCompiler = lower.ExtCompiler;
 const FoldVal = ExtCompiler.FoldVal;
 
@@ -24,7 +27,7 @@ const PatState = struct {
 const PatPath = struct { pending: ?*const PatCond, pat: PatState = .{} };
 
 pub fn try_fold_reject_patterns(self: *ExtCompiler, root: Term) Err!?gpu_ir.GpuFastPred {
-    assert(root.node < self.ctx.store.nodes.items.len);
+    assert(root.node < self.ctx.node_count());
     assert(self.pattern_masks.items.len == self.pattern_values.items.len);
     const start = self.pattern_masks.items.len;
     var ok = false;
@@ -69,8 +72,8 @@ fn pat_push_cond(
     want: bool,
     next: ?*const PatCond,
 ) Allocator.Error!*const PatCond {
-    assert(t.node < self.ctx.store.nodes.items.len);
-    assert(t.env < self.ctx.env.cells.items.len);
+    assert(t.node < self.ctx.node_count());
+    assert(t.env < self.ctx.cell_count());
     const item = try self.ctx.gpa.create(PatCond);
     item.* = .{ .term = t, .want = want, .next = next };
     return item;
@@ -89,55 +92,22 @@ fn pat_push_path(
     try paths.append(self.ctx.gpa, item);
 }
 
-fn pat_bind_cartesian(
-    self: *ExtCompiler,
-    base: Term,
-    names: []const ast.StrId,
-    elems: []const Id,
-    out: *std.ArrayList(Term),
-) Err!void {
-    assert(names.len > 0);
-    assert(out.items.len <= 256);
-    var acc: std.ArrayList(Term) = .empty;
-    defer acc.deinit(self.ctx.gpa);
-    var tmp: std.ArrayList(Term) = .empty;
-    defer tmp.deinit(self.ctx.gpa);
-    try acc.append(self.ctx.gpa, base);
-    for (names) |nm| {
-        tmp.clearRetainingCapacity();
-        for (acc.items) |item| {
-            for (elems) |el| {
-                if (out.items.len + tmp.items.len >= 256) return error.Bail;
-                const e = try self.ctx.emit_cell(item.env, nm, .val, el, 0);
-                try tmp.append(self.ctx.gpa, .{ .node = item.node, .env = e });
-            }
-        }
-        std.mem.swap(std.ArrayList(Term), &acc, &tmp);
-    }
-    try out.appendSlice(self.ctx.gpa, acc.items);
-}
-
 fn pat_bind_bound(
     self: *ExtCompiler,
     cur: *std.ArrayList(Term),
     next_list: *std.ArrayList(Term),
     outer: Term,
-    b: ast.Bound,
+    b: CoreBound,
 ) Err!void {
     assert(b.set_node != none);
     assert(cur.items.len <= 256);
     next_list.clearRetainingCapacity();
     const sv = (try self.ctx.eval_const(outer.with(b.set_node))) orelse return error.Bail;
     const elems = try self.ctx.enumerate_set(sv, 64);
-    const names = ast.AstStore.get_slice(ast.StrId, &self.ctx.store.str_ids, b.names);
     for (cur.items) |base| {
-        if (b.is_tuple) {
-            for (elems) |el| {
-                if (next_list.items.len >= 256) return error.Bail;
-                try next_list.append(self.ctx.gpa, try self.ctx.bind_bound(base, b, el));
-            }
-        } else {
-            try pat_bind_cartesian(self, base, names, elems, next_list);
+        for (elems) |el| {
+            if (next_list.items.len >= 256) return error.Bail;
+            try next_list.append(self.ctx.gpa, try self.ctx.bind_bound(base, b, el));
         }
     }
     std.mem.swap(std.ArrayList(Term), cur, next_list);
@@ -146,20 +116,17 @@ fn pat_bind_bound(
 fn pat_expand_quant(
     self: *ExtCompiler,
     t: Term,
-    q: @FieldType(ast.Expr, "quant"),
+    bound: CoreBound,
+    body: ExprId,
 ) Err![]const Term {
-    const bounds = ast.AstStore.get_slice(ast.Bound, &self.ctx.store.bounds, q.bounds);
-    assert(bounds.len > 0);
-    assert(q.body < self.ctx.store.nodes.items.len);
+    assert(bound.set_node != none);
+    assert(body < self.ctx.node_count());
     var cur: std.ArrayList(Term) = .empty;
     defer cur.deinit(self.ctx.gpa);
     var next_list: std.ArrayList(Term) = .empty;
     defer next_list.deinit(self.ctx.gpa);
-    try cur.append(self.ctx.gpa, t.with(q.body));
-    for (bounds) |b| {
-        if (b.set_node == none) return error.Bail;
-        try pat_bind_bound(self, &cur, &next_list, t, b);
-    }
+    try cur.append(self.ctx.gpa, t.with(body));
+    try pat_bind_bound(self, &cur, &next_list, t, bound);
     return try self.ctx.gpa.dupe(Term, cur.items);
 }
 
@@ -195,27 +162,35 @@ fn pat_step(
     pat: PatState,
     paths: *std.ArrayList(PatPath),
 ) Err!void {
-    assert(cond.term.node < self.ctx.store.nodes.items.len);
+    assert(cond.term.node < self.ctx.node_count());
     assert(paths.items.len <= max_pat_paths);
     const t = try self.ctx.expand(cond.term);
     const n = self.ctx.expr(t);
     if (n == .quant) {
-        const terms = try pat_expand_quant(self, t, n.quant);
+        if (n.quant.bound.set_node == none) return error.Bail;
+        const terms = try pat_expand_quant(self, t, n.quant.bound, n.quant.body);
         return pat_junction(self, paths, pat, cond.next, terms, cond.want, n.quant.is_forall);
     }
     if (n == .op) {
-        const xs = self.ctx.args(n.op.args);
+        const xs = n.op.args;
         switch (n.op.kind) {
             .not_op => {
                 const c = try pat_push_cond(self, t.with(xs[0]), !cond.want, cond.next);
                 return pat_push_path(self, paths, .{ .pending = c, .pat = pat });
             },
-            .and_op, .conj_list, .or_op, .disj_list => {
+            .and_, .or_ => {
                 if (xs.len > 256) return error.Bail;
                 const terms = try self.ctx.gpa.alloc(Term, xs.len);
                 for (xs, terms) |a, *dst| dst.* = t.with(a);
-                const is_all = n.op.kind == .and_op or n.op.kind == .conj_list;
-                return pat_junction(self, paths, pat, cond.next, terms, cond.want, is_all);
+                return pat_junction(
+                    self,
+                    paths,
+                    pat,
+                    cond.next,
+                    terms,
+                    cond.want,
+                    n.op.kind == .and_,
+                );
             },
             .imp => {
                 const right = try pat_push_cond(self, t.with(xs[1]), cond.want, cond.next);
@@ -240,7 +215,7 @@ fn pat_leaf_merge(
     pat: PatState,
     paths: *std.ArrayList(PatPath),
 ) Err!void {
-    assert(t.node < self.ctx.store.nodes.items.len);
+    assert(t.node < self.ctx.node_count());
     assert(paths.items.len <= max_pat_paths);
     const save = self.ops.items.len;
     const save_tape = self.tape_start;

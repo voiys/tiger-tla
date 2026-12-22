@@ -5,13 +5,18 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
+const gpu_ir = @import("gpu_ir.zig");
+const intern = @import("intern.zig");
 const lower = @import("gpu_lower.zig");
+const lower_types = @import("gpu_lower_types.zig");
 const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 const Id = value.ValueId;
-const none = ast.invalid_id;
+const none = intern.invalid_id;
 const Err = lower.Err;
 const Term = lower.Term;
 const ExtCtx = lower.ExtCtx;
@@ -21,7 +26,7 @@ const VarLayoutInfo = lower.VarLayoutInfo;
 
 const FieldBound = struct {
     var_idx: u32,
-    field: ast.StrId,
+    field: intern.StrId,
     lo: i32 = std.math.minInt(i32),
     hi: i32 = std.math.maxInt(i32),
     exact: bool = false,
@@ -35,7 +40,7 @@ pub const ExtraBounds = struct {
         self: *ExtraBounds,
         gpa: Allocator,
         vi: u32,
-        field: ast.StrId,
+        field: intern.StrId,
         lo: ?i32,
         hi: ?i32,
         exact: bool,
@@ -59,7 +64,7 @@ pub const ExtraBounds = struct {
         });
     }
 
-    pub fn lookup_field(self: *const ExtraBounds, vi: u32, field: ast.StrId) ?FieldBound {
+    pub fn lookup_field(self: *const ExtraBounds, vi: u32, field: intern.StrId) ?FieldBound {
         assert(vi < 64);
         assert(self.fields.items.len <= 1024);
         for (self.fields.items) |fb| {
@@ -113,12 +118,11 @@ pub fn scan_extra_constraints(
     vars: []VarLayoutInfo,
     extra: *ExtraBounds,
 ) Err!void {
-    assert(vars.len == ctx.env.var_count());
-    for (ctx.env.invariants.items) |inv| {
-        try scan_extra_term(ctx, pool, vars, extra, .{ .node = inv.node, .env = inv.env });
-    }
-    for (ctx.env.constraints.items) |c| {
-        try scan_extra_term(ctx, pool, vars, extra, .{ .node = c.node, .env = c.env });
+    assert(vars.len == ctx.var_count());
+    for (ctx.model.groups) |g| {
+        if (g.kind == .invariant or g.kind == .constraint) {
+            try scan_extra_term(ctx, pool, vars, extra, .{ .node = g.root, .env = 0 });
+        }
     }
     if (has_unresolved(pool, vars)) try scan_extra_type_ok(ctx, pool, vars, extra);
     assert(extra.fields.items.len <= 1024);
@@ -132,7 +136,7 @@ fn scan_extra_type_ok(
 ) Err!void {
     assert(vars.len > 0);
     assert(vars.len <= 64);
-    assert(vars.len == ctx.env.var_count());
+    assert(vars.len == ctx.var_count());
     const root = (try lower.unconfigured_type_ok(ctx)) orelse return;
     var before: [64]DomId = undefined;
     for (vars, 0..) |v, i| before[i] = v.dom;
@@ -145,7 +149,7 @@ fn scan_extra_type_ok(
 const ExtraWork = struct {
     term: Term,
     quant_keys: ?[]const Id = null,
-    quant_name: ast.StrId = none,
+    quant_sym: SymId = none,
 };
 
 fn scan_extra_term(
@@ -155,7 +159,7 @@ fn scan_extra_term(
     extra: *ExtraBounds,
     root: Term,
 ) Err!void {
-    assert(root.node < ctx.store.nodes.items.len);
+    assert(root.node < ctx.node_count());
     var work: std.ArrayList(ExtraWork) = .empty;
     defer work.deinit(ctx.gpa);
     try work.append(ctx.gpa, .{ .term = root });
@@ -164,44 +168,43 @@ fn scan_extra_term(
         steps += 1;
         if (steps > lower.max_work) return error.Bail;
         const t = try ctx.expand(item.term);
-        assert(t.node < ctx.store.nodes.items.len);
+        assert(t.node < ctx.node_count());
         const n = ctx.expr(t);
-        if (n == .op and (n.op.kind == .and_op or n.op.kind == .conj_list)) {
-            for (ctx.args(n.op.args)) |a| {
+        if (n == .op and n.op.kind == .and_) {
+            for (n.op.args) |a| {
                 try work.append(ctx.gpa, .{
                     .term = t.with(a),
                     .quant_keys = item.quant_keys,
-                    .quant_name = item.quant_name,
+                    .quant_sym = item.quant_sym,
                 });
             }
             continue;
         }
         if (n == .quant and n.quant.is_forall) {
-            try step_extra_forall(ctx, &work, t, n.quant);
+            try step_extra_forall(ctx, &work, t, n.quant.bound, n.quant.body);
             continue;
         }
         if (n == .op and n.op.kind == .in_set) {
-            try step_extra_in(ctx, pool, vars, extra, t, ctx.args(n.op.args), item);
+            try step_extra_in(ctx, pool, vars, extra, t, n.op.args, item);
             continue;
         }
         if (n == .op and is_bound_cmp(n.op.kind)) {
-            try step_extra_cmp(ctx, vars, extra, t, n.op.kind, ctx.args(n.op.args));
+            try step_extra_cmp(ctx, vars, extra, t, n.op.kind, n.op.args);
             continue;
         }
         if (n == .op and n.op.kind == .eq) {
-            try step_extra_card_eq(ctx, vars, t, ctx.args(n.op.args));
+            try step_extra_card_eq(ctx, vars, t, n.op.args);
         }
     }
     assert(steps > 0);
 }
 
 fn card_upper_bound(ctx: ExtCtx, raw: Term) Err!?i32 {
-    assert(raw.node < ctx.store.nodes.items.len);
+    assert(raw.node < ctx.node_count());
     const t = try ctx.expand(raw);
     const n = ctx.expr(t);
-    if (n != .apply or n.apply.module_alias != none) return null;
-    if (!std.mem.eql(u8, ctx.env.strings.get(n.apply.op_name), "Cardinality")) return null;
-    const xs = ctx.args(n.apply.args);
+    if (n != .builtin_call or !ctx.is_builtin_named(n.builtin_call.bi, "Cardinality")) return null;
+    const xs = n.builtin_call.args;
     if (xs.len != 1) return null;
     const st = try ctx.expand(t.with(xs[0]));
     if (try ctx.eval_const(st)) |sv| {
@@ -229,9 +232,9 @@ fn step_extra_card_eq(
     ctx: ExtCtx,
     vars: []VarLayoutInfo,
     t: Term,
-    xs: []const ast.NodeId,
+    xs: []const ExprId,
 ) Err!void {
-    assert(vars.len == ctx.env.var_count());
+    assert(vars.len == ctx.var_count());
     if (xs.len != 2) return;
     var vi_opt: ?u32 = null;
     var hi_opt: ?i32 = null;
@@ -264,7 +267,7 @@ pub fn materialize_bounded_ints(
     assert(nvars > 0);
     assert(init_rows.len % nvars == 0);
     const n_init = init_rows.len / nvars;
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     for (vars, 0..) |*v, vi| {
         if (v.dom != none) continue;
         if (v.int_lo == std.math.minInt(i32) or v.int_hi == std.math.maxInt(i32)) continue;
@@ -293,7 +296,7 @@ pub fn materialize_bounded_ints(
     assert(n_init > 0);
 }
 
-fn is_bound_cmp(k: ast.OpKind) bool {
+fn is_bound_cmp(k: core_ir.CoreOp) bool {
     const ok = k == .le or k == .lt or k == .ge or k == .gt;
     assert(@backingInt(k) <= 255);
     return ok;
@@ -303,20 +306,17 @@ fn step_extra_forall(
     ctx: ExtCtx,
     work: *std.ArrayList(ExtraWork),
     t: Term,
-    q: @FieldType(ast.Expr, "quant"),
+    bound: lower_types.CoreBound,
+    body: ExprId,
 ) Err!void {
-    const bounds = ast.AstStore.get_slice(ast.Bound, &ctx.store.bounds, q.bounds);
-    assert(bounds.len > 0);
-    if (bounds.len != 1 or bounds[0].is_tuple) return;
-    const names = ast.AstStore.get_slice(ast.StrId, &ctx.store.str_ids, bounds[0].names);
-    if (names.len != 1) return;
-    const sv = (try ctx.eval_const(t.with(bounds[0].set_node))) orelse return;
+    assert(body < ctx.node_count());
+    const sv = (try ctx.eval_const(t.with(bound.set_node))) orelse return;
     const keys = ctx.enumerate_set(sv, lower.max_items) catch return;
     if (keys.len == 0) return;
     try work.append(ctx.gpa, .{
-        .term = t.with(q.body),
+        .term = t.with(body),
         .quant_keys = keys,
-        .quant_name = names[0],
+        .quant_sym = bound.sym,
     });
     assert(keys.len <= lower.max_items);
 }
@@ -327,10 +327,10 @@ fn step_extra_in(
     vars: []VarLayoutInfo,
     extra: *ExtraBounds,
     t: Term,
-    xs: []const ast.NodeId,
+    xs: []const ExprId,
     item: ExtraWork,
 ) Err!void {
-    assert(vars.len == ctx.env.var_count());
+    assert(vars.len == ctx.var_count());
     if (xs.len != 2) return;
     const lhs = try ctx.expand(t.with(xs[0]));
     const ln = ctx.expr(lhs);
@@ -345,15 +345,15 @@ fn step_extra_in(
     // Check `\A k \in D : v[k] \in CONST_SET`.
     const qk = item.quant_keys orelse return;
     if (ln != .fcn_apply) return;
-    const fargs = ctx.args(ln.fcn_apply.args);
+    const fargs = ln.fcn_apply.args;
     if (fargs.len != 1) return;
     const arg_n = ctx.expr(lhs.with(fargs[0]));
-    if (arg_n != .ident or arg_n.ident.name != item.quant_name) return;
+    if (arg_n != .local_ref or arg_n.local_ref != item.quant_sym) return;
     const base = try ctx.expand(lhs.with(ln.fcn_apply.fcn));
     const vi = ctx.variable_of(base) orelse return;
     if (vars[vi].dom != none) return;
     const rhs_v = (try ctx.eval_const(t.with(xs[1]))) orelse return;
-    if (ctx.env.pool.tag(rhs_v) == .inf_nat) {
+    if (ctx.pool.tag(rhs_v) == .inf_nat) {
         vars[vi].int_lo = @max(vars[vi].int_lo, 0);
         return;
     }
@@ -378,7 +378,7 @@ fn record_type_set_bounds(
     vi: u32,
     rhs_v0: Id,
 ) Err!void {
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     assert(vi < vars.len);
     var rhs_v = rhs_v0;
     for (0..4) |_| {
@@ -420,9 +420,9 @@ fn record_type_set_bounds(
     assert(rhs_v != none);
 }
 
-fn flip_bound_cmp(k: ast.OpKind) ast.OpKind {
+fn flip_bound_cmp(k: core_ir.CoreOp) core_ir.CoreOp {
     assert(is_bound_cmp(k));
-    const flipped: ast.OpKind = switch (k) {
+    const flipped: core_ir.CoreOp = switch (k) {
         .le => .ge,
         .lt => .gt,
         .ge => .le,
@@ -438,12 +438,12 @@ fn step_extra_cmp(
     vars: []VarLayoutInfo,
     extra: *ExtraBounds,
     t: Term,
-    kind0: ast.OpKind,
-    xs: []const ast.NodeId,
+    kind0: core_ir.CoreOp,
+    xs: []const ExprId,
 ) Err!void {
     assert(is_bound_cmp(kind0));
     if (xs.len != 2) return;
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     var expr_node = xs[0];
     var kind = kind0;
     var const_v: ?Id = try ctx.eval_const(t.with(xs[1]));
@@ -481,11 +481,79 @@ fn step_extra_cmp(
         }
         return;
     }
-    if (ln == .field_access) {
-        const base = try ctx.expand(lhs.with(ln.field_access.rec));
+    if (ln == .field_get) {
+        const base = try ctx.expand(lhs.with(ln.field_get.rec));
         if (ctx.variable_of(base)) |vi| {
-            try extra.record_field(ctx.gpa, vi, ln.field_access.field, lo_val, hi_val, false);
+            try extra.record_field(ctx.gpa, vi, ln.field_get.field, lo_val, hi_val, false);
         }
     }
     assert(vars.len <= 64);
+}
+
+test "gpu_dom_infer: static Cardinality bound lowers speculative without prerun" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const card_tla =
+        \\---- MODULE CardBound ----
+        \\EXTENDS Integers, FiniteSets
+        \\VARIABLES pc, rdv
+        \\Init == pc = [p \in 1..4 |-> 0] /\ rdv = 0
+        \\Next == \E p \in 1..4 :
+        \\  \/ (pc[p] = 0 /\ pc' = [pc EXCEPT ![p] = 1] /\ rdv' = rdv + 1)
+        \\  \/ (pc[p] = 1 /\ pc' = [pc EXCEPT ![p] = 0] /\ rdv' = rdv - 1)
+        \\TypeOK == pc \in [1..4 -> 0..1] /\ rdv \in Int
+        \\CardInv == rdv = Cardinality({p \in 1..4 : pc[p] = 1})
+        \\====
+    ;
+    const card_cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK CardInv\n";
+    var env2: gpu_ir.LoadedEnv = undefined;
+    try env2.load_buffers(gpa, io, card_tla, card_cfg);
+    defer env2.deinit(gpa);
+    var d2: gpu_ir.LowerDiag = .{};
+    var prog2 = try lower.try_lower_extended(gpa, &env2.env, .{}, &d2);
+    defer prog2.deinit(gpa);
+    try testing.expect(prog2.init_states.len == 1);
+    try testing.expect(prog2.action_count() > 0);
+    // CardInv bound is speculative (`trusted_domains == false`) so bugs bail cleanly.
+    try testing.expect(!prog2.trusted_domains);
+}
+
+test "gpu_dom_infer: mixed Int union sentinel observation and bounded UNION Seq domain" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // Static union marks speculative, and bounded UNION Seq lowers directly without prerun.
+    const useq_tla =
+        \\---- MODULE BoundedSeqUnion ----
+        \\EXTENDS Naturals, Sequences
+        \\VARIABLE s
+        \\Init == s = <<>>
+        \\Next ==
+        \\  \/ (Len(s) < 3 /\ s' = Append(s, Len(s)))
+        \\  \/ (Len(s) > 0 /\ s' = Tail(s))
+        \\TypeOK == s \in UNION { [1..k -> 0..2] : k \in 0..3 }
+        \\====
+    ;
+    var env1: gpu_ir.LoadedEnv = undefined;
+    try env1.load_buffers(gpa, io, useq_tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
+    defer env1.deinit(gpa);
+    var d1: gpu_ir.LowerDiag = .{};
+    var prog1 = try lower.try_lower_extended(gpa, &env1.env, .{}, &d1);
+    defer prog1.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), prog1.sequences.len);
+    try testing.expectEqual(@as(u16, 3), prog1.sequences[0].capacity);
+    try testing.expect(prog1.trusted_domains);
+    var env_u: gpu_ir.LoadedEnv = undefined;
+    try env_u.load_buffers(gpa, io, "---- MODULE StaticUnionSpeculative ----\nEXTENDS Naturals\n" ++
+        "VARIABLE s\nInit == s = {1}\nNext == s' = s \\cup {2}\n====\n", "INIT Init\nNEXT Next\n");
+    defer env_u.deinit(gpa);
+    var prog_u = try lower.try_lower_extended(gpa, &env_u.env, .{}, &d1);
+    defer prog_u.deinit(gpa);
+    try testing.expect(!prog_u.trusted_domains);
+    const gpu_sim = @import("gpu_sim.zig");
+    const res_u = try gpu_sim.run_sim(gpa, &prog_u, .{});
+    try testing.expectEqual(gpu_sim.GpuViolationKind.none, res_u.violation);
+    try testing.expectEqual(@as(u64, 2), res_u.distinct);
 }

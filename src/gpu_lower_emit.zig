@@ -6,8 +6,9 @@ const Allocator = std.mem.Allocator;
 const AssignWork = std.ArrayList(AssignTask);
 const ExprWork = std.ArrayList(ExprTask);
 const assign_seq_mod = @import("gpu_lower_assign_seq.zig");
-const ast = @import("ast.zig");
-const none = ast.invalid_id;
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
+const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const BitSetLayer = ctx_mod.BitSetLayer;
 const PlaceStep = ctx_mod.PlaceStep;
@@ -38,11 +39,17 @@ const ValKind = lower_types.ValKind;
 const max_work = lower_types.max_work;
 const value = @import("value.zig");
 const Id = value.ValueId;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 
 pub fn host_region_budget_ok(self: *ExtCompiler) bool {
-    assert(self.ctx.env.actions.items.len > 0);
+    var action_count: usize = 0;
+    for (self.ctx.model.groups) |g| if (g.kind == .action) {
+        action_count += 1;
+    };
+    assert(action_count > 0);
     assert(self.host_regions.items.len <= max_host_regions);
-    if (self.ctx.env.actions.items.len >= max_host_root_actions) {
+    if (action_count >= max_host_root_actions) {
         self.decline_reason = "JIT lowering budget exceeded (high-action host-runtime spec)";
         return false;
     }
@@ -145,7 +152,7 @@ pub fn push_eval(
     term: Term,
     hint: ?ValKind,
 ) Allocator.Error!void {
-    assert(term.node < self.ctx.store.nodes.items.len);
+    assert(term.node < self.ctx.node_count());
     try work.append(self.ctx.gpa, .{ .eval = .{ .term = term, .hint = hint } });
 }
 
@@ -248,8 +255,19 @@ pub fn push_assign_at(
     });
 }
 
-pub fn lookup_sym(self: *const ExtCompiler, name: ast.StrId) ?*const SymBinding {
-    assert(name < self.ctx.env.strings.count());
+pub fn lookup_sym_id(self: *const ExtCompiler, sym: SymId) ?*const SymBinding {
+    assert(sym < self.ctx.model.ir.syms.len);
+    var i = self.binds.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (self.binds.items[i].sym == sym) return &self.binds.items[i];
+    }
+    assert(i == 0);
+    return null;
+}
+
+pub fn lookup_sym(self: *const ExtCompiler, name: intern.StrId) ?*const SymBinding {
+    assert(name < self.ctx.strings.count());
     var i = self.binds.items.len;
     while (i > 0) {
         i -= 1;
@@ -293,63 +311,58 @@ pub fn dom_mask(self: *const ExtCompiler, off: u16, bits: u16) WordVal {
 }
 
 /// Resolves a static state place like `v`, `v[k1]`, `v[k1][k2].field`, or `@`.
-pub fn eval_const_fcn_key(self: *const ExtCompiler, cur: Term, fargs: []const ast.NodeId) Err!?Id {
+pub fn eval_const_fcn_key(self: *const ExtCompiler, cur: Term, fargs: []const ExprId) Err!?Id {
     assert(fargs.len > 0);
     assert(fargs.len <= 8);
-    assert(cur.env < self.ctx.env.cells.items.len);
+    assert(cur.env < self.ctx.cell_count());
     if (fargs.len == 1) return self.ctx.eval_const(cur.with(fargs[0]));
     var tvals: [8]Id = undefined;
     for (fargs, 0..) |fa, fi| {
         tvals[fi] = (try self.ctx.eval_const(cur.with(fa))) orelse return null;
     }
-    return self.ctx.env.pool.mk_tuple(tvals[0..fargs.len]) catch |err|
+    return self.ctx.pool.mk_tuple(tvals[0..fargs.len]) catch |err|
         return map_eval_err(err);
 }
 
 pub fn resolve_place(self: *ExtCompiler, root: Term) Err!?Place {
-    assert(root.node < self.ctx.store.nodes.items.len);
-    assert(root.env < self.ctx.env.cells.items.len);
+    assert(root.node < self.ctx.node_count());
+    assert(root.env < self.ctx.cell_count());
     var steps: [16]PlaceStep = undefined;
     var step_len: usize = 0;
     var cur = root;
     var base_place: ?Place = null;
-    var is_primed = self.prime_depth > 0;
+    const is_primed = self.prime_depth > 0;
 
     for (0..32) |_| {
         cur = try self.ctx.expand(cur);
         const n = self.ctx.expr(cur);
-        if (n == .at_val) {
-            base_place = self.at_place orelse return null;
-            break;
-        }
-        if (n == .op and n.op.kind == .prime) {
-            const xs = self.ctx.args(n.op.args);
-            if (xs.len != 1) return null;
-            is_primed = true;
-            cur = cur.with(xs[0]);
-            continue;
-        }
-        if (n == .ident and n.ident.module_alias == none) {
-            if (self.lookup_sym(n.ident.name)) |sb| {
+        if (n == .local_ref) {
+            const si = self.ctx.sym_info(n.local_ref);
+            if (si.kind == .at_val) {
+                base_place = self.at_place orelse return null;
+                break;
+            }
+            if (self.lookup_sym_id(n.local_ref)) |sb| {
                 if (sb.kind == .term_alias) {
                     cur = sb.kind.term_alias;
                     continue;
                 }
                 return null;
             }
-            if (self.ctx.variable_of(cur)) |vi| {
-                base_place = .{
-                    .dom = self.vars[vi].dom,
-                    .off = self.vars[vi].offset,
-                    .source = if (is_primed) .next else .current,
-                    .var_idx = @intCast(vi),
-                };
-                break;
-            }
             return null;
         }
+        if (n == .state_var) {
+            const vi = n.state_var.idx;
+            base_place = .{
+                .dom = self.vars[vi].dom,
+                .off = self.vars[vi].offset,
+                .source = if (is_primed or n.state_var.primed) .next else .current,
+                .var_idx = @intCast(vi),
+            };
+            break;
+        }
         if (n == .fcn_apply) {
-            const fargs = self.ctx.args(n.fcn_apply.args);
+            const fargs = n.fcn_apply.args;
             if (fargs.len == 0 or fargs.len > 8 or step_len >= steps.len) return null;
             const kv = (try self.eval_const_fcn_key(cur, fargs)) orelse return null;
             steps[step_len] = .{ .key = kv };
@@ -357,11 +370,11 @@ pub fn resolve_place(self: *ExtCompiler, root: Term) Err!?Place {
             cur = cur.with(n.fcn_apply.fcn);
             continue;
         }
-        if (n == .field_access) {
+        if (n == .field_get) {
             if (step_len >= steps.len) return null;
-            steps[step_len] = .{ .field = n.field_access.field };
+            steps[step_len] = .{ .field = n.field_get.field };
             step_len += 1;
-            cur = cur.with(n.field_access.rec);
+            cur = cur.with(n.field_get.rec);
             continue;
         }
         return null;
@@ -414,8 +427,8 @@ pub fn apply_place_steps(
 /// Resolves a term to a finite `[]const BitItem` (wide/narrow subset place, nested static
 /// `set_filter`, `set_diff`, or LET-bound `filtered_set` / `term_alias`). Iterative only.
 pub fn resolve_bit_set(self: *ExtCompiler, root: Term) Err!?[]const BitItem {
-    assert(root.node < self.ctx.store.nodes.items.len);
-    assert(root.env < self.ctx.env.cells.items.len);
+    assert(root.node < self.ctx.node_count());
+    assert(root.env < self.ctx.cell_count());
     var layers: [16]BitSetLayer = undefined;
     var depth: usize = 0;
     var cur = root;
@@ -457,12 +470,11 @@ pub fn resolve_bit_set(self: *ExtCompiler, root: Term) Err!?[]const BitItem {
             continue;
         }
         if (n == .op and n.op.kind == .set_diff) {
-            const xs = self.ctx.args(n.op.args);
-            if (xs.len != 2 or depth >= layers.len) return null;
-            const rv = (try self.ctx.eval_const(t.with(xs[1]))) orelse return null;
+            if (n.op.args.len != 2 or depth >= layers.len) return null;
+            const rv = (try self.ctx.eval_const(t.with(n.op.args[1]))) orelse return null;
             layers[depth] = .{ .diff = try self.ctx.enumerate_set(rv, max_items) };
             depth += 1;
-            cur = t.with(xs[0]);
+            cur = t.with(n.op.args[0]);
             continue;
         }
         if (try self.resolve_place(t)) |pl| {
@@ -478,11 +490,11 @@ pub fn resolve_bit_set(self: *ExtCompiler, root: Term) Err!?[]const BitItem {
 }
 
 pub fn lookup_bit_set_sym(self: *const ExtCompiler, t: Term) ?SymBitRes {
-    assert(t.node < self.ctx.store.nodes.items.len);
-    assert(t.env < self.ctx.env.cells.items.len);
+    assert(t.node < self.ctx.node_count());
+    assert(t.env < self.ctx.cell_count());
     const n = self.ctx.expr(t);
-    if (n != .ident or n.ident.module_alias != none) return null;
-    const sb = self.lookup_sym(n.ident.name) orelse return null;
+    if (n != .local_ref) return null;
+    const sb = self.lookup_sym_id(n.local_ref) orelse return null;
     return switch (sb.kind) {
         .filtered_set => |items| .{ .items = items },
         .term_alias => |al| .{ .alias = al },
@@ -546,11 +558,11 @@ pub fn apply_bit_set_layers(
 
 /// Evaluates a predicate that may be constant (returns true/false) or state-dependent (null).
 pub fn eval_static_filter(self: *ExtCompiler, pred: Term) Err!?bool {
-    assert(pred.node < self.ctx.store.nodes.items.len);
+    assert(pred.node < self.ctx.node_count());
     const val = (try self.ctx.eval_const(pred)) orelse return null;
-    if (self.ctx.env.pool.tag(val) != .bool_v) return error.Bail;
-    const b = self.ctx.env.pool.get(val).i != 0;
-    assert(self.ctx.env.pool.tag(val) == .bool_v);
+    if (self.ctx.pool.tag(val) != .bool_v) return error.Bail;
+    const b = self.ctx.pool.get(val).i != 0;
+    assert(self.ctx.pool.tag(val) == .bool_v);
     return b;
 }
 
@@ -568,7 +580,7 @@ pub fn val_kind_of_dom(self: *const ExtCompiler, id: DomId) Err!ValKind {
 }
 
 pub fn encode_const_for_kind(self: *ExtCompiler, val: Id, want: ValKind) Err!u64 {
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     assert(val != none);
     switch (want) {
         .boolean => {
@@ -599,7 +611,7 @@ pub fn encode_const_for_kind(self: *ExtCompiler, val: Id, want: ValKind) Err!u64
 }
 
 pub fn infer_const_val_kind(self: *ExtCompiler, val: Id) Err!ValKind {
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     assert(val != none);
     const tag = p.tag(val);
     assert(tag != .set_enum or p.get(val).n <= max_items);

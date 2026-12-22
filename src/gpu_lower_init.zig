@@ -6,7 +6,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
 const ir = @import("bitpack_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const ctx_mod = @import("gpu_lower_ctx.zig");
@@ -118,9 +119,15 @@ fn mask_sub(wk: WordKind, sub: WordVal, sup: WordVal) bool {
 
 /// Attempts sound bit-space synthesis of all initial states; returns `null` on any bail.
 pub fn try_synthesize_inits(ic: InitCtx) Allocator.Error!?[]const WordVal {
-    assert(ic.vars.len == ic.ctx.env.var_count());
+    assert(ic.vars.len == ic.ctx.var_count());
     assert(ic.total_bits < gpu_ir.kind_bits(ic.word_kind));
-    if (ic.ctx.env.init_preds.items.len == 0 or ic.vars.len > 64) return null;
+    if (ic.vars.len > 64) return null;
+    var has_init = false;
+    for (ic.ctx.model.groups) |g| if (g.kind == .init) {
+        has_init = true;
+        break;
+    };
+    if (!has_init) return null;
     return synthesize_inner(ic) catch |err| switch (err) {
         error.Bail => null,
         error.OutOfMemory => error.OutOfMemory,
@@ -151,30 +158,29 @@ fn synthesize_inner(ic: InitCtx) Err!?[]const WordVal {
 }
 
 fn collect_init_conjuncts(ctx: ctx_mod.ExtCtx, out: *std.ArrayList(Term)) Err!void {
-    assert(ctx.env.init_preds.items.len > 0);
-    assert(ctx.env.frozen);
+    assert(ctx.model.groups.len > 0);
+    assert(ctx.var_count() > 0);
     var work: std.ArrayList(Term) = .empty;
     defer work.deinit(ctx.gpa);
-    var pi = ctx.env.init_preds.items.len;
-    while (pi > 0) : (pi -= 1) try work.append(ctx.gpa, .{
-        .node = ctx.env.init_preds.items[pi - 1].node,
-        .env = ctx.env.init_preds.items[pi - 1].env,
-    });
+    var pi = ctx.model.groups.len;
+    while (pi > 0) : (pi -= 1) {
+        const g = ctx.model.groups[pi - 1];
+        if (g.kind == .init) try work.append(ctx.gpa, .{ .node = g.root, .env = 0 });
+    }
     var steps: u32 = 0;
     while (work.pop()) |raw| {
         steps += 1;
         if (steps > lower_types.max_work or out.items.len >= max_init_conjuncts) return error.Bail;
         const t = try ctx.expand_shallow(raw);
         const n = ctx.expr(t);
-        if (n == .op and (n.op.kind == .and_op or n.op.kind == .conj_list)) {
-            const xs = ctx.args(n.op.args);
-            var xi = xs.len;
-            while (xi > 0) : (xi -= 1) try work.append(ctx.gpa, t.with(xs[xi - 1]));
+        if (n == .op and n.op.kind == .and_) {
+            var xi = n.op.args.len;
+            while (xi > 0) : (xi -= 1) try work.append(ctx.gpa, t.with(n.op.args[xi - 1]));
             continue;
         }
         if (n == .quant and n.quant.is_forall) {
             const room = max_init_conjuncts -| (out.items.len + work.items.len);
-            if (try try_unroll_forall(ctx, t, n.quant, room, &work)) continue;
+            if (try try_unroll_forall(ctx, t, n.quant.bound, n.quant.body, room, &work)) continue;
         }
         try out.append(ctx.gpa, t);
     }
@@ -183,28 +189,28 @@ fn collect_init_conjuncts(ctx: ctx_mod.ExtCtx, out: *std.ArrayList(Term)) Err!vo
 fn try_unroll_forall(
     ctx: ctx_mod.ExtCtx,
     t: Term,
-    q: @FieldType(ast.Expr, "quant"),
+    b0: lower_types.CoreBound,
+    body: core_ir.ExprId,
     room: usize,
     work: *std.ArrayList(Term),
 ) Err!bool {
-    assert(q.is_forall);
-    assert(q.body < ctx.store.nodes.items.len);
-    const bs = ctx.bounds(q.bounds);
-    if (bs.len != 1 or bs[0].set_node == ast.invalid_id) return false;
-    const sv = (try ctx.eval_const(t.with(bs[0].set_node))) orelse return false;
+    assert(body < ctx.node_count());
+    assert(t.env < ctx.cell_count());
+    if (b0.set_node == intern.invalid_id) return false;
+    const sv = (try ctx.eval_const(t.with(b0.set_node))) orelse return false;
     const es = ctx.enumerate_set(sv, max_unroll_elems) catch |err| switch (err) {
         error.Bail => return false,
         error.OutOfMemory => return error.OutOfMemory,
     };
-    if (es.len == 0) return true;
+    if (es.len == 0) return ctx.expr(t.with(body)) != .quant;
     if (es.len > room) return false;
     var bts: [max_unroll_elems]Term = undefined;
     for (es, 0..) |el, i| {
-        const bt = ctx.bind_bound(t, bs[0], el) catch |err| switch (err) {
+        const bt = ctx.bind_bound(t, b0, el) catch |err| switch (err) {
             error.Bail => return false,
             error.OutOfMemory => return error.OutOfMemory,
         };
-        bts[i] = bt.with(q.body);
+        bts[i] = bt.with(body);
     }
     var i = es.len;
     while (i > 0) : (i -= 1) try work.append(ctx.gpa, bts[i - 1]);
@@ -213,10 +219,10 @@ fn try_unroll_forall(
 
 fn try_bind_eq(b: *InitBuilder, tm: Term) Err!bool {
     const ctx = b.ic.ctx;
-    assert(tm.node < ctx.store.nodes.items.len);
+    assert(tm.node < ctx.node_count());
     const n = ctx.expr(tm);
     if (n != .op or n.op.kind != .eq) return false;
-    const xs = ctx.args(n.op.args);
+    const xs = n.op.args;
     if (xs.len != 2) return false;
     const lhs = try ctx.expand_shallow(tm.with(xs[0]));
     const rhs_t = try ctx.expand_shallow(tm.with(xs[1]));
@@ -238,10 +244,10 @@ fn try_bind_eq(b: *InitBuilder, tm: Term) Err!bool {
 
 fn try_bind_mem_or_sub(b: *InitBuilder, tm: Term, used: *bool) Err!bool {
     const ctx = b.ic.ctx;
-    assert(tm.node < ctx.store.nodes.items.len);
+    assert(tm.node < ctx.node_count());
     const n = ctx.expr(tm);
     if (n != .op or (n.op.kind != .in_set and n.op.kind != .subseteq)) return true;
-    const xs = ctx.args(n.op.args);
+    const xs = n.op.args;
     if (xs.len != 2) return true;
     const vi = ctx.variable_of(try ctx.expand_shallow(tm.with(xs[0]))) orelse return true;
     assert(vi < b.ic.vars.len);
@@ -262,7 +268,7 @@ fn try_bind_mem_or_sub(b: *InitBuilder, tm: Term, used: *bool) Err!bool {
 fn pin_subset_bits(b: *InitBuilder, xs: []const Id, off: u16, base_set: Id) Err!bool {
     const ctx = b.ic.ctx;
     assert(xs.len <= lower.max_subset_elems);
-    assert(base_set != ast.invalid_id);
+    assert(base_set != intern.invalid_id);
     const elems = try ctx.enumerate_set(base_set, lower.max_subset_elems);
     var used: [lower.max_subset_elems]bool = @splat(false);
     for (elems) |el| {
@@ -282,7 +288,7 @@ fn decompose_dom_set(
     root_set: Id,
 ) Err!bool {
     assert(root_dom < b.ic.pool.nodes.items.len);
-    assert(root_set != ast.invalid_id);
+    assert(root_set != intern.invalid_id);
     var work: std.ArrayList(DecompTask) = .empty;
     defer work.deinit(b.ic.scratch);
     try work.append(b.ic.scratch, .{ .dom = root_dom, .off = root_off, .set_v = root_set });
@@ -296,9 +302,9 @@ fn decompose_dom_set(
 
 fn decompose_one_dom(b: *InitBuilder, work: *std.ArrayList(DecompTask), tk: DecompTask) Err!bool {
     const ctx = b.ic.ctx;
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     assert(tk.dom < b.ic.pool.nodes.items.len);
-    assert(tk.set_v != ast.invalid_id);
+    assert(tk.set_v != intern.invalid_id);
     const node = b.ic.pool.nodes.items[tk.dom];
     const se = p.get(tk.set_v);
     switch (node.kind) {
@@ -325,16 +331,16 @@ fn decompose_one_dom(b: *InitBuilder, work: *std.ArrayList(DecompTask), tk: Deco
     }
 }
 
-fn rec_field_val(p: *const value.ValuePool, rec: Id, n: u32, name: ast.StrId) ?Id {
+fn rec_field_val(p: *const value.ValuePool, rec: Id, n: u32, name: intern.StrId) ?Id {
     assert(n > 0);
-    assert(rec != ast.invalid_id);
+    assert(rec != intern.invalid_id);
     for (0..n) |k| if (p.kid(rec, @intCast(k)) == name) return p.kid(rec, @intCast(n + k));
     return null;
 }
 
 fn fcn_keys_match(ctx: ctx_mod.ExtCtx, expected: []const Id, dom_set: Id) Err!bool {
     assert(expected.len > 0);
-    assert(dom_set != ast.invalid_id);
+    assert(dom_set != intern.invalid_id);
     const got = try ctx.enumerate_set(dom_set, lower.max_items);
     if (got.len != expected.len) return false;
     for (expected, 0..) |ek, i| {
@@ -346,9 +352,9 @@ fn fcn_keys_match(ctx: ctx_mod.ExtCtx, expected: []const Id, dom_set: Id) Err!bo
 
 fn decompose_scalar(b: *InitBuilder, node: lower_types.DomNode, off: u16, set_v: Id) Err!bool {
     const ctx = b.ic.ctx;
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     assert(node.bits <= 64);
-    assert(set_v != ast.invalid_id);
+    assert(set_v != intern.invalid_id);
     if (node.kind == .integer and p.tag(set_v) == .interval) {
         const r = node.kind.integer;
         const lo, const hi = .{ p.get(set_v).i, p.interval_hi(set_v) };
@@ -379,9 +385,9 @@ fn decompose_scalar(b: *InitBuilder, node: lower_types.DomNode, off: u16, set_v:
 
 fn decompose_subset(b: *InitBuilder, xs: []const Id, off: u16, width: u16, set_v: Id) Err!bool {
     const ctx = b.ic.ctx;
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     assert(xs.len <= lower.max_subset_elems);
-    assert(set_v != ast.invalid_id);
+    assert(set_v != intern.invalid_id);
     if (p.tag(set_v) == .subset) return pin_subset_bits(b, xs, off, p.get(set_v).a);
     const elems = try ctx.enumerate_set(set_v, lower.max_items);
     if (elems.len == 0) return false;
@@ -693,4 +699,41 @@ fn bt_enum(
         depth += 1;
     }
     return if (buf.items.len == 0) null else try b.ic.scratch.dupe(WordVal, buf.items);
+}
+
+pub fn pack_rows_into_words(
+    scratch: Allocator,
+    ctx: ctx_mod.ExtCtx,
+    env_pool: *const value.ValuePool,
+    pool: *const dompool_mod.DomPool,
+    vars: []const lower_types.VarLayoutInfo,
+    word_kind: WordKind,
+    rows: []const Id,
+) Err![]WordVal {
+    const nvars = vars.len;
+    assert(nvars > 0);
+    if (rows.len == 0 or rows.len % nvars != 0) return error.Bail;
+    const n_rows = rows.len / nvars;
+    const out = try scratch.alloc(WordVal, n_rows);
+    var work: std.ArrayList(layout_mod.PackTask) = .empty;
+    defer work.deinit(scratch);
+    for (0..n_rows) |ri| {
+        var w = gpu_ir.word_zero;
+        for (vars, 0..) |v, vi| {
+            const vid = try ctx.import_val(env_pool, rows[ri * nvars + vi]);
+            try layout_mod.pack_val_into_word_buf(
+                ctx,
+                pool,
+                word_kind,
+                v.dom,
+                v.offset,
+                vid,
+                &w,
+                scratch,
+                &work,
+            );
+        }
+        out[ri] = w;
+    }
+    return out;
 }

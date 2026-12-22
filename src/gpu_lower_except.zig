@@ -3,7 +3,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const AssignWork = std.ArrayList(AssignTask);
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const GpuOp = gpu_ir.GpuOp;
 const WordVal = gpu_ir.WordVal;
@@ -30,15 +30,14 @@ pub fn assign_except_one(
     work: *AssignWork,
     pl: Place,
     rhs: Term,
-    ex: @FieldType(ast.Expr, "except"),
+    step: core_ir.ExceptStep,
     bits: u16,
     patch: bool,
 ) Err!void {
     assert(pl.dom < self.pool.nodes.items.len);
     assert(bits <= 511);
-    const upds = self.ctx.ex_upds(ex.updates);
     var need_base_task = false;
-    if (try self.resolve_place(rhs.with(ex.base))) |base_pl| {
+    if (try self.resolve_place(rhs.with(step.base))) |base_pl| {
         if (base_pl.dom == pl.dom and base_pl.off == pl.off and base_pl.source == .current) {
             if (!patch) try self.emit(.{ .unchanged = self.dom_mask(pl.off, bits) });
         } else if (try self.dom_exact_equal(base_pl.dom, pl.dom)) {
@@ -49,23 +48,15 @@ pub fn assign_except_one(
     } else {
         need_base_task = true;
     }
-    var ui = upds.len;
-    while (ui > 0) {
-        ui -= 1;
-        try work.append(self.ctx.gpa, .{ .except_upd = .{
-            .pl = pl,
-            .rhs = rhs,
-            .upd = upds[ui],
-        } });
-    }
+    try work.append(self.ctx.gpa, .{ .except_upd = .{ .pl = pl, .rhs = rhs, .step = step } });
     if (need_base_task) {
-        try self.push_assign(work, pl, rhs.with(ex.base), patch);
+        try self.push_assign(work, pl, rhs.with(step.base), patch);
     }
 }
 
 pub fn has_at_in_term(self: *const ExtCompiler, root: Term) Err!bool {
-    assert(root.node < self.ctx.store.nodes.items.len);
-    assert(root.env < self.ctx.env.cells.items.len);
+    assert(root.node < self.ctx.node_count());
+    assert(root.env < self.ctx.cell_count());
     var scan: AtScan = .{ .c = self };
     return term_any(self.ctx, root, .{ .max_steps = 512, .max_work = 512 }, AtScan, &scan);
 }
@@ -74,13 +65,14 @@ pub fn step_except_static_elem(
     self: *ExtCompiler,
     pl: *Place,
     t: Term,
-    pe: ast.ExceptPathElem,
+    is_field: bool,
+    key_or_field: u32,
 ) Err!bool {
     assert(pl.dom < self.pool.nodes.items.len);
     const node = self.pool.nodes.items[pl.dom];
-    if (pe.is_field) {
+    if (is_field) {
         if (node.kind != .record) return error.Bail;
-        for (node.kind.record) |rf| if (rf.name == pe.field_name) {
+        for (node.kind.record) |rf| if (rf.name == key_or_field) {
             pl.dom = rf.dom;
             pl.off += rf.rel_off;
             return true;
@@ -88,9 +80,9 @@ pub fn step_except_static_elem(
         return error.Bail;
     }
     if (node.kind == .sequence) {
-        const kv = (try self.ctx.eval_const(t.with(pe.key_node))) orelse return error.Bail;
-        if (self.ctx.env.pool.tag(kv) != .int_v) return error.Bail;
-        const k = self.ctx.env.pool.int_of(kv);
+        const kv = (try self.ctx.eval_const(t.with(key_or_field))) orelse return error.Bail;
+        if (self.ctx.pool.tag(kv) != .int_v) return error.Bail;
+        const k = self.ctx.pool.int_of(kv);
         const sq = node.kind.sequence;
         if (k < 1 or k > sq.capacity) return error.Bail;
         const lid = self.tables.find_seq(pl.off) orelse return error.Bail;
@@ -103,7 +95,7 @@ pub fn step_except_static_elem(
     }
     if (node.kind != .function) return error.Bail;
     const f = node.kind.function;
-    const kv = (try self.ctx.eval_const(t.with(pe.key_node))) orelse return false;
+    const kv = (try self.ctx.eval_const(t.with(key_or_field))) orelse return false;
     const ki = (try self.ctx.find_val(f.keys, kv)) orelse return error.Bail;
     pl.dom = f.elem;
     pl.off += @as(u16, @intCast(ki)) * f.elem_bits;
@@ -116,46 +108,40 @@ pub fn run_except_update(
     work: *AssignWork,
     base: Place,
     rhs: Term,
-    upd: ast.ExceptUpdate,
+    step: core_ir.ExceptStep,
 ) Err!void {
-    const elems = self.ctx.ex_paths(upd.path);
-    assert(elems.len > 0);
     assert(base.dom < self.pool.nodes.items.len);
     var pl = base;
-    for (elems, 0..) |pe, pi| {
-        if (try self.step_except_static_elem(&pl, rhs, pe)) continue;
-        const f = self.pool.nodes.items[pl.dom].kind.function;
-        if (pi == elems.len - 1) {
-            if (self.tables.find_fcn_entry(pl.off)) |entry| {
-                return self.emit_leaf_dyn_except(
-                    pl,
-                    entry,
-                    f.elem,
-                    rhs.with(pe.key_node),
-                    rhs.with(upd.value),
-                );
-            }
-        }
-        if (f.keys.len > 32 or self.next_local >= 15) return error.Bail;
-        const kk = try infer_slice_val_kind(self.ctx.gpa, &self.ctx.env.pool, f.keys);
-        const got_k = try self.compile_expr(rhs.with(pe.key_node), kk);
-        try self.emit_coerce_kind(got_k, kk);
-        const ks = self.next_local;
-        self.next_local += 1;
-        try self.emit(.{ .store_local = ks });
-        const de = try self.ctx.gpa.create(DynExceptState);
-        de.* = .{
-            .pl = pl,
-            .rhs = rhs,
-            .suffix = elems[pi + 1 ..],
-            .val_node = upd.value,
-            .key_slot = ks,
-            .key_kind = kk,
-        };
-        try work.append(self.ctx.gpa, .{ .dyn_except_step = de });
+    if (try self.step_except_static_elem(&pl, rhs, step.is_field, step.key_or_field)) {
+        try self.push_assign_at(work, pl, rhs.with(step.val_expr), true, pl);
         return;
     }
-    try self.push_assign_at(work, pl, rhs.with(upd.value), true, pl);
+    const f = self.pool.nodes.items[pl.dom].kind.function;
+    if (self.tables.find_fcn_entry(pl.off)) |entry| {
+        return self.emit_leaf_dyn_except(
+            pl,
+            entry,
+            f.elem,
+            rhs.with(step.key_or_field),
+            rhs.with(step.val_expr),
+        );
+    }
+    if (f.keys.len > 32 or self.next_local >= 15) return error.Bail;
+    const kk = try infer_slice_val_kind(self.ctx.gpa, self.ctx.pool, f.keys);
+    const got_k = try self.compile_expr(rhs.with(step.key_or_field), kk);
+    try self.emit_coerce_kind(got_k, kk);
+    const ks = self.next_local;
+    self.next_local += 1;
+    try self.emit(.{ .store_local = ks });
+    const de = try self.ctx.gpa.create(DynExceptState);
+    de.* = .{
+        .pl = pl,
+        .rhs = rhs,
+        .val_node = step.val_expr,
+        .key_slot = ks,
+        .key_kind = kk,
+    };
+    try work.append(self.ctx.gpa, .{ .dyn_except_step = de });
 }
 
 pub fn emit_leaf_dyn_except(
@@ -210,14 +196,11 @@ pub fn step_dyn_except(
     try self.emit(.{ .push = kc });
     try self.emit(.eq);
     de.skip_jump = try self.emit_jump(.{ .jump_if_false = 0 });
-    var sub: Place = .{
+    const sub: Place = .{
         .dom = f.elem,
         .off = de.pl.off + @as(u16, @intCast(ki)) * f.elem_bits,
         .source = .next,
     };
-    for (de.suffix) |pe| {
-        if (!try self.step_except_static_elem(&sub, de.rhs, pe)) return error.Bail;
-    }
     try work.append(self.ctx.gpa, .{ .dyn_except_after = de });
     try self.push_assign_at(work, sub, de.rhs.with(de.val_node), true, sub);
     assert(de.skip_jump != null);
@@ -370,7 +353,10 @@ pub fn tape_write_bits(self: *const ExtCompiler, ops: []const GpuOp) WordVal {
 
 pub fn compute_action_inv_masks(self: *ExtCompiler, invs: []gpu_ir.GpuInvariant) Err!void {
     const wk = self.word_kind;
-    const n_roots = self.ctx.env.actions.items.len;
+    var n_roots: usize = 0;
+    for (self.ctx.model.groups) |g| if (g.kind == .action) {
+        n_roots += 1;
+    };
     assert(n_roots > 0);
     assert(self.actions.items.len > 0);
     for (invs) |*inv| {

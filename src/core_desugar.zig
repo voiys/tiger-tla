@@ -36,6 +36,8 @@ pub const DesugarError = res_mod.ResError;
 pub const DesugarOpts = struct {
     sym_int_consts: []const StrId = &.{},
     include_assumes: bool = false,
+    include_type_ok: bool = false,
+    origins: ?*std.ArrayList(ana.AstOrigin) = null,
 };
 
 const DefTask = struct {
@@ -69,24 +71,18 @@ const Desugar = struct {
     groups: std.ArrayList(core_ir.PinsGroup) = .empty,
     opts: DesugarOpts = .{},
     sym_consts: std.AutoHashMapUnmanaged(StrId, SymId) = .empty,
+    work_origins: std.ArrayList(ana.AstOrigin) = .empty,
+    cur_origin: ana.AstOrigin = .{},
+    in_nxt_def: bool = false,
 
     fn deinit(self: *Desugar) void {
         assert(self.env.frozen);
         self.ir.deinit(self.gpa);
         self.res.deinit();
         inline for (.{
-            "work",
-            "out",
-            "tmp_syms",
-            "tmp_names",
-            "defs",
-            "def_queue",
-            "def_map",
-            "groups",
-            "sym_consts",
-        }) |nm| {
-            @field(self, nm).deinit(self.gpa);
-        }
+            "work",      "out",     "tmp_syms", "tmp_names",  "defs",
+            "def_queue", "def_map", "groups",   "sym_consts", "work_origins",
+        }) |nm| @field(self, nm).deinit(self.gpa);
     }
 
     fn sym_int_const_id(self: *Desugar, name: StrId) DesugarError!?SymId {
@@ -107,10 +103,7 @@ const Desugar = struct {
     pub fn add_env_const(self: *Desugar, v: value.ValueId) DesugarError!core_ir.ConstIdx {
         const cp = self.ir.const_pool orelse return error.Unsupported;
         const cv = core_ir_const.copy_value_into(self.gpa, cp, &self.env.pool, v) catch |e| {
-            return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.Unsupported, error.EvalFailed => error.Unsupported,
-            };
+            return if (e == error.OutOfMemory) error.OutOfMemory else error.Unsupported;
         };
         return self.ir.add_const(self.gpa, cv);
     }
@@ -140,8 +133,8 @@ const Desugar = struct {
 
     pub fn push_w(self: *Desugar, w: Work) !void {
         assert(self.work.items.len < (1 << 22));
-        assert(self.env.frozen);
         try self.work.append(self.gpa, w);
+        try ana.push_work_origin(self, self.cur_origin);
     }
 
     pub fn push_lowers(self: *Desugar, nodes: []const NodeId, env_ref: u32, phase: Phase) !void {
@@ -170,8 +163,9 @@ const Desugar = struct {
         cv: u32,
         loc: SrcLoc,
     ) !void {
-        assert(self.ir.tags.items.len == self.ir.locs.items.len);
-        try self.out.append(self.gpa, try self.ir.emit(self.gpa, tag, av, bv, cv, loc));
+        const id = try self.ir.emit(self.gpa, tag, av, bv, cv, loc);
+        try ana.record_origin(self, id, self.cur_origin);
+        try self.out.append(self.gpa, id);
     }
 
     fn run_expr(self: *Desugar, n: NodeId, env_ref: u32, phase: Phase) DesugarError!ExprId {
@@ -179,17 +173,22 @@ const Desugar = struct {
         assert(env_ref != invalid);
         assert(self.work.items.len == 0);
         const base = self.out.items.len;
+        self.cur_origin = ana.frozen_origin(n, env_ref);
         try self.push_w(.{ .lower = .{ .node = n, .env = env_ref, .phase = phase } });
         var steps: u32 = 0;
         while (self.work.pop()) |w| : (steps += 1) {
             if (steps > 1 << 22) return error.Cycle;
+            self.cur_origin = if (w == .lower) blk: {
+                _ = ana.pop_work_origin(self);
+                break :blk ana.frozen_origin(w.lower.node, w.lower.env);
+            } else ana.pop_work_origin(self);
             if (w == .lower) try self.lower_node(w.lower) else try ana.dispatch_finish(self, w);
         }
         assert(self.out.items.len == base + 1);
         return self.out.pop().?;
     }
 
-    fn ensure_def(
+    pub fn ensure_def(
         self: *Desugar,
         def_id: DefId,
         scope: u32,
@@ -234,14 +233,15 @@ const Desugar = struct {
         const e = self.env.store.node(req.node);
         switch (e) {
             .bool_lit => |v| try self.emit_push(.bool_lit, @intFromBool(v), 0, 0, loc),
-            .int_lit => |v| try self.out.append(self.gpa, try self.ir.emit_int(self.gpa, v, loc)),
+            .int_lit => |v| try ana.emit_int_push(self, v, loc),
             .str_lit => |s| try self.emit_push(.str_lit, s, 0, 0, loc),
             .at_val => {
                 const c = self.res.lookup_cell(req.env, invalid, true) orelse {
                     return error.Unresolved;
                 };
                 const sym_id = self.res.cell_view(c).a;
-                if (req.phase == .nxt) self.ir.syms.items[sym_id].nxt_phase_lost = true;
+                if (req.phase == .nxt and !self.in_nxt_def)
+                    self.ir.syms.items[sym_id].nxt_phase_lost = true;
                 try self.emit_push(.local_ref, sym_id, 0, 0, loc);
             },
             .ident => |i| try self.lower_name(
@@ -419,7 +419,7 @@ const Desugar = struct {
         switch (r.kind) {
             .sym_val => {
                 const sk = self.ir.syms.items[r.sym_id].kind;
-                if (phase == .nxt and sk != .binder) {
+                if (phase == .nxt and sk != .binder and !self.in_nxt_def) {
                     self.ir.syms.items[r.sym_id].nxt_phase_lost = true;
                 }
                 if (ua.len == 0) {
@@ -437,7 +437,8 @@ const Desugar = struct {
                 try self.emit_push(.const_val, try self.add_env_const(r.val), 0, 0, loc);
             },
             .at_val => {
-                if (phase == .nxt) self.ir.syms.items[r.sym_id].nxt_phase_lost = true;
+                if (phase == .nxt and !self.in_nxt_def)
+                    self.ir.syms.items[r.sym_id].nxt_phase_lost = true;
                 try self.emit_push(.local_ref, r.sym_id, 0, 0, loc);
             },
             .thunk, .expr => try self.push_lowers(&.{r.node}, r.env, phase),
@@ -651,6 +652,7 @@ const Desugar = struct {
                 try ps.append(self.gpa, psym);
                 penv = try self.res.bind(penv, .sym_val, p.name, psym, p.arity);
             }
+            self.in_nxt_def = (dt.phase == .nxt);
             const body_e = try self.run_expr(d.body, penv, dt.phase);
             self.defs.items[dt.def_idx].params = try self.ir.add_syms(self.gpa, ps.items);
             self.defs.items[dt.def_idx].body = body_e;
@@ -686,9 +688,7 @@ fn map_op(k: ast.OpKind) ?CoreOp {
     const info = @typeInfo(ast.OpKind).@"enum";
     inline for (info.field_names, info.field_values) |name, val| {
         const ok: ast.OpKind = @fromBackingInt(val);
-        if (comptime @hasField(CoreOp, name)) {
-            if (k == ok) return @field(CoreOp, name);
-        }
+        if (comptime @hasField(CoreOp, name)) if (k == ok) return @field(CoreOp, name);
     }
     return switch (k) {
         .and_op => .and_,
@@ -740,6 +740,7 @@ pub fn desugar_model_opts(
     @memset(model.action_dirty_inv, 0);
     model.groups = try d.groups.toOwnedSlice(gpa);
     model.defs = try d.defs.toOwnedSlice(gpa);
+    try ana.pad_origins(&d);
     model.ir = try d.ir.finalize(gpa);
     try ana.analyze_model(gpa, &model);
     model.verify_invariants();

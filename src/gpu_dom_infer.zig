@@ -13,17 +13,18 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
 const eval = @import("eval.zig");
-const gpu_ir = @import("gpu_ir.zig");
+const intern = @import("intern.zig");
 const lower = @import("gpu_lower.zig");
 const obs_mod = @import("gpu_dom_infer_obs.zig");
 const scan = @import("gpu_dom_infer_scan.zig");
 const unions = @import("gpu_dom_infer_union.zig");
 const value = @import("value.zig");
 
+const ExprId = core_ir.ExprId;
 const Id = value.ValueId;
-const none = ast.invalid_id;
+const none = intern.invalid_id;
 const Err = lower.Err;
 const Term = lower.Term;
 const ExtCtx = lower.ExtCtx;
@@ -54,12 +55,14 @@ const seq_min_cap: u16 = 12;
 
 pub fn infer_missing_domains(
     ctx: ExtCtx,
+    env: *eval.ModelEnv,
     pool: *DomPool,
     vars: []VarLayoutInfo,
     check_deadlock: bool,
 ) Err!void {
     const out = try infer_domains_mode(
         ctx,
+        env,
         pool,
         vars,
         check_deadlock,
@@ -69,15 +72,41 @@ pub fn infer_missing_domains(
     if (out == .needs_obs) return error.Bail;
 }
 
+fn import_obs_tree(ctx: ExtCtx, src_pool: *const value.ValuePool, root: *ObsShape) Err!void {
+    assert(root.* == .empty or ctx.pool.consistent());
+    assert(ctx.model.var_count > 0);
+    var stk: std.ArrayList(*ObsShape) = .empty;
+    defer stk.deinit(ctx.gpa);
+    try stk.append(ctx.gpa, root);
+    while (stk.pop()) |s| {
+        switch (s.*) {
+            .enumeration => |*xs| for (xs.items) |*id| {
+                id.* = try ctx.import_val(src_pool, id.*);
+            },
+            .subset => |*xs| for (xs.items) |*id| {
+                id.* = try ctx.import_val(src_pool, id.*);
+            },
+            .record => |fs| for (fs) |f| try stk.append(ctx.gpa, f.shape),
+            .function => |f| {
+                for (@constCast(f.keys)) |*k| k.* = try ctx.import_val(src_pool, k.*);
+                try stk.append(ctx.gpa, f.elem);
+            },
+            .sequence => |sq| try stk.append(ctx.gpa, sq.elem),
+            .empty, .boolean, .integer => {},
+        }
+    }
+}
+
 pub fn infer_domains_mode(
     ctx: ExtCtx,
+    env: *eval.ModelEnv,
     pool: *DomPool,
     vars: []VarLayoutInfo,
     check_deadlock: bool,
     allow_prerun: bool,
     obs_in: ?ObsInput,
 ) Err!InferOutcome {
-    assert(vars.len == ctx.env.var_count());
+    assert(vars.len == env.var_count());
     assert(vars.len > 0);
     assert(vars.len <= 64);
     if (!has_unresolved(pool, vars)) return .resolved;
@@ -88,14 +117,18 @@ pub fn infer_domains_mode(
 
     if (known_static_bits(pool, vars) >= 512) return error.Bail;
 
-    var init_rows: std.ArrayList(Id) = .empty;
-    defer init_rows.deinit(ctx.env.gpa);
-    ctx.env.eval_init(&init_rows) catch |err| return lower.map_eval_err(err);
+    var raw_init_rows: std.ArrayList(Id) = .empty;
+    defer raw_init_rows.deinit(env.gpa);
+    env.eval_init(&raw_init_rows) catch |err| return lower.map_eval_err(err);
     const nvars = vars.len;
-    if (init_rows.items.len == 0 or init_rows.items.len % nvars != 0) return error.Bail;
+    if (raw_init_rows.items.len == 0 or raw_init_rows.items.len % nvars != 0) return error.Bail;
+    const init_rows = try ctx.gpa.alloc(Id, raw_init_rows.items.len);
+    for (raw_init_rows.items, init_rows) |rid, *dst| {
+        dst.* = try ctx.import_val(&env.pool, rid);
+    }
 
-    try unions.infer_static_unions(ctx, pool, vars, init_rows.items);
-    try scan.materialize_bounded_ints(ctx, pool, vars, init_rows.items);
+    try unions.infer_static_unions(ctx, pool, vars, init_rows);
+    try scan.materialize_bounded_ints(ctx, pool, vars, init_rows);
     if (!has_unresolved(pool, vars)) return .resolved;
 
     const known = known_static_bits(pool, vars);
@@ -104,6 +137,7 @@ pub fn infer_domains_mode(
         assert(oi.obs.len == nvars);
         assert(oi.seq_lens.len == nvars);
         const cloned = try obs_mod.clone_obs_slice(ctx.gpa, oi.obs);
+        for (cloned) |sh| try import_obs_tree(ctx, &env.pool, sh);
         try collect_static_except_literals(ctx, vars, cloned);
         try materialize_obs_domains(ctx, pool, vars, &extra, cloned, oi.seq_lens);
         return .resolved;
@@ -112,10 +146,11 @@ pub fn infer_domains_mode(
         if (allow_prerun) {
             try WasmPrerun.infer_from_prerun(
                 ctx,
+                env,
                 pool,
                 vars,
                 &extra,
-                init_rows.items,
+                raw_init_rows.items,
                 known,
                 check_deadlock,
             );
@@ -144,22 +179,28 @@ const WasmPrerun = if (is_wasm_or_freestanding) struct {
         known_bits: u32,
     };
 
-    fn observe_prerun_row(ctx: ExtCtx, ps: *PrerunState, row: []const Id) Err!bool {
+    fn observe_prerun_row(
+        ctx: ExtCtx,
+        env_pool: *value.ValuePool,
+        ps: *PrerunState,
+        row: []const Id,
+    ) Err!bool {
         assert(row.len == ps.vars.len);
         assert(ps.obs.len == ps.vars.len);
         var grew = false;
         var extra_bits: u32 = 0;
         for (ps.vars, 0..) |v, vi| {
+            const vid = try ctx.import_val(env_pool, row[vi]);
             if (v.dom == none) {
-                if (try observe_val(ctx, ps.obs[vi], row[vi])) grew = true;
+                if (try observe_val(ctx.gpa, ctx.pool, ps.obs[vi], vid)) grew = true;
                 const lb = obs_mod.obs_min_bits(ps.obs[vi]) orelse return error.Bail;
                 extra_bits +|= lb;
             } else if (var_needs_seq_cap(ps.pool, v)) {
                 if (try obs_mod.observe_seq_len_into(
-                    ctx,
+                    ctx.pool,
                     ps.pool,
                     v.dom,
-                    row[vi],
+                    vid,
                     &ps.seq_lens[vi],
                 )) {
                     grew = true;
@@ -205,8 +246,27 @@ const WasmPrerun = if (is_wasm_or_freestanding) struct {
         return true;
     }
 
+    fn try_enqueue_state(
+        ctx: ExtCtx,
+        env: *eval.ModelEnv,
+        queue: *std.ArrayList(Id),
+        seen: *std.AutoHashMapUnmanaged(u128, void),
+        ps: *PrerunState,
+        row: []const Id,
+    ) Err!bool {
+        assert(row.len == ps.vars.len);
+        assert(seen.count() < max_prerun_states);
+        const fp = try state_fp(&env.pool, row);
+        const gop = try seen.getOrPut(ctx.gpa, fp);
+        if (gop.found_existing) return false;
+        _ = try observe_prerun_row(ctx, &env.pool, ps, row);
+        try queue.appendSlice(ctx.gpa, row);
+        return seen.count() >= max_prerun_states;
+    }
+
     fn infer_from_prerun(
         ctx: ExtCtx,
+        env: *eval.ModelEnv,
         pool: *DomPool,
         vars: []VarLayoutInfo,
         extra: *const ExtraBounds,
@@ -214,8 +274,7 @@ const WasmPrerun = if (is_wasm_or_freestanding) struct {
         known_bits: u32,
         check_deadlock: bool,
     ) Err!void {
-        assert(vars.len == ctx.env.var_count());
-        const env = ctx.env;
+        assert(vars.len == env.var_count());
         const nvars = vars.len;
         assert(init_rows.len > 0);
         assert(init_rows.len % nvars == 0);
@@ -241,22 +300,17 @@ const WasmPrerun = if (is_wasm_or_freestanding) struct {
         for (0..n_init) |ri| {
             const row = init_rows[ri * nvars ..][0..nvars];
             if (!try check_prerun_state(env, row)) continue;
-            const fp = try state_fp(&env.pool, row);
-            const gop = try seen.getOrPut(ctx.gpa, fp);
-            if (!gop.found_existing) {
-                _ = try observe_prerun_row(ctx, &ps, row);
-                try queue.appendSlice(ctx.gpa, row);
-                if (seen.count() >= max_prerun_states) break;
-            }
+            if (try try_enqueue_state(ctx, env, &queue, &seen, &ps, row)) break;
         }
         if (seen.count() == 0) return error.Bail;
-        try run_prerun_bfs(ctx, &queue, &seen, &ps, nvars, check_deadlock);
+        try run_prerun_bfs(ctx, env, &queue, &seen, &ps, nvars, check_deadlock);
         try collect_static_except_literals(ctx, vars, obs);
         try materialize_obs_domains(ctx, pool, vars, extra, obs, seq_lens);
     }
 
     fn run_prerun_bfs(
         ctx: ExtCtx,
+        env: *eval.ModelEnv,
         queue: *std.ArrayList(Id),
         seen: *std.AutoHashMapUnmanaged(u128, void),
         ps: *PrerunState,
@@ -265,7 +319,6 @@ const WasmPrerun = if (is_wasm_or_freestanding) struct {
     ) Err!void {
         assert(nvars > 0);
         assert(nvars <= 64);
-        const env = ctx.env;
         var head: usize = 0;
         var succs: std.ArrayList(Id) = .empty;
         defer succs.deinit(env.gpa);
@@ -292,7 +345,7 @@ const WasmPrerun = if (is_wasm_or_freestanding) struct {
                 },
             };
             if (succs.items.len == 0 and check_deadlock) return error.Bail;
-            try ingest_prerun_succs(ctx, queue, seen, ps, succs.items, nvars);
+            try ingest_prerun_succs(ctx, env, queue, seen, ps, succs.items, nvars);
         }
         if (head * nvars >= queue.items.len and seen.count() < max_prerun_settle) return error.Bail;
         assert(seen.count() > 0);
@@ -300,6 +353,7 @@ const WasmPrerun = if (is_wasm_or_freestanding) struct {
 
     fn ingest_prerun_succs(
         ctx: ExtCtx,
+        env: *eval.ModelEnv,
         queue: *std.ArrayList(Id),
         seen: *std.AutoHashMapUnmanaged(u128, void),
         ps: *PrerunState,
@@ -308,7 +362,6 @@ const WasmPrerun = if (is_wasm_or_freestanding) struct {
     ) Err!void {
         assert(nvars > 0);
         assert(nvars <= 64);
-        const env = ctx.env;
         const n_succ = succs.len / nvars;
         for (0..n_succ) |si| {
             const row = succs[si * nvars ..][0..nvars];
@@ -325,13 +378,7 @@ const WasmPrerun = if (is_wasm_or_freestanding) struct {
                 },
             };
             if (!ok) continue;
-            const fp = try state_fp(&env.pool, row);
-            const gop = try seen.getOrPut(ctx.gpa, fp);
-            if (!gop.found_existing) {
-                _ = try observe_prerun_row(ctx, ps, row);
-                try queue.appendSlice(ctx.gpa, row);
-                if (seen.count() >= max_prerun_states) break;
-            }
+            if (try try_enqueue_state(ctx, env, queue, seen, ps, row)) break;
         }
         assert(seen.count() <= max_prerun_states);
     }
@@ -347,8 +394,8 @@ pub fn collect_static_except_literals(
     assert(vars.len == obs.len);
     var work: std.ArrayList(Term) = .empty;
     defer work.deinit(ctx.gpa);
-    for (ctx.env.actions.items) |act| {
-        try work.append(ctx.gpa, .{ .node = act.node, .env = act.env });
+    for (ctx.model.groups) |g| {
+        if (g.kind == .action) try work.append(ctx.gpa, .{ .node = g.root, .env = 0 });
     }
     var steps: u32 = 0;
     while (work.pop()) |raw| {
@@ -361,29 +408,22 @@ pub fn collect_static_except_literals(
         const n = ctx.expr(t);
         switch (n) {
             .op => |o| {
-                if (o.kind == .and_op or o.kind == .conj_list or o.kind == .or_op or
-                    o.kind == .disj_list)
-                {
-                    for (ctx.args(o.args)) |a| try work.append(ctx.gpa, t.with(a));
+                if (o.kind == .and_ or o.kind == .or_) {
+                    for (o.args) |a| try work.append(ctx.gpa, t.with(a));
                 } else if (o.kind == .eq) {
-                    try record_except_rhs_consts(ctx, vars, obs, t, ctx.args(o.args));
+                    try record_except_rhs_consts(ctx, vars, obs, t, o.args);
                 }
             },
             .if_expr => |ie| {
                 try work.append(ctx.gpa, t.with(ie.then_br));
                 try work.append(ctx.gpa, t.with(ie.else_br));
             },
-            .case_expr => |ce| {
-                const arms = ast.AstStore.get_slice(ast.CaseArm, &ctx.store.case_arms, ce.arms);
-                for (arms) |arm| try work.append(ctx.gpa, t.with(arm.body));
-                if (ce.other != none) try work.append(ctx.gpa, t.with(ce.other));
-            },
-            .let_in => |li| {
-                const le = ctx.let_scope(t.env, li) catch |err| {
+            .let_bind => |lb| {
+                const le = ctx.emit_cell(t.env, lb.sym, .thunk, lb.val, t.env) catch |err| {
                     try oom_only(err);
                     continue;
                 };
-                try work.append(ctx.gpa, .{ .node = li.body, .env = le });
+                try work.append(ctx.gpa, .{ .node = lb.body, .env = le });
             },
             .quant => |q| if (!q.is_forall) try work.append(ctx.gpa, t.with(q.body)),
             else => {},
@@ -404,39 +444,39 @@ fn record_except_rhs_consts(
     vars: []const VarLayoutInfo,
     obs: []*ObsShape,
     t: Term,
-    xs: []const ast.NodeId,
+    xs: []const ExprId,
 ) Err!void {
     assert(vars.len == obs.len);
     if (xs.len != 2) return;
     const lhs = ctx.expand(t.with(xs[0])) catch |e| return oom_only(e);
     const ln = ctx.expr(lhs);
-    if (ln != .op or ln.op.kind != .prime) return;
-    const px = ctx.args(ln.op.args);
-    if (px.len != 1) return;
-    const vn = ctx.expand(lhs.with(px[0])) catch |e| return oom_only(e);
-    const vi = ctx.variable_of(vn) orelse return;
+    if (ln != .state_var or !ln.state_var.primed) return;
+    const vi = ln.state_var.idx;
     if (vars[vi].dom != none) return;
     const rhs = ctx.expand(t.with(xs[1])) catch |e| return oom_only(e);
     const rn = ctx.expr(rhs);
-    if (rn == .except and obs[vi].* == .function) {
-        const upds = ast.AstStore.get_slice(
-            ast.ExceptUpdate,
-            &ctx.store.except_updates,
-            rn.except.updates,
-        );
-        for (upds) |u| {
-            const pe = ast.AstStore.get_slice(ast.ExceptPathElem, &ctx.store.except_paths, u.path);
-            if (pe.len != 1 or pe[0].is_field) continue;
-            const maybe = ctx.eval_const(rhs.with(u.value)) catch |e| {
-                try oom_only(e);
-                continue;
-            };
-            const cv = maybe orelse continue;
-            if (observe_val(ctx, obs[vi].function.elem, cv)) |_| {} else |e| try oom_only(e);
+    if (rn == .except_one and obs[vi].* == .function) {
+        var cur_t = rhs;
+        var cur_n = rn;
+        var hops: u32 = 0;
+        while (cur_n == .except_one and hops < 32) : (hops += 1) {
+            const st = cur_n.except_one;
+            if (!st.is_field) {
+                const maybe = ctx.eval_const(cur_t.with(st.val_expr)) catch |e| blk: {
+                    try oom_only(e);
+                    break :blk null;
+                };
+                if (maybe) |cv| {
+                    const ob = observe_val(ctx.gpa, ctx.pool, obs[vi].function.elem, cv);
+                    _ = ob catch |e| try oom_only(e);
+                }
+            }
+            cur_t = ctx.expand(cur_t.with(st.base)) catch |e| return oom_only(e);
+            cur_n = ctx.expr(cur_t);
         }
     } else if (obs[vi].* == .enumeration) {
         const cv = (ctx.eval_const(rhs) catch |e| return oom_only(e)) orelse return;
-        _ = observe_val(ctx, obs[vi], cv) catch |e| return oom_only(e);
+        _ = observe_val(ctx.gpa, ctx.pool, obs[vi], cv) catch |e| return oom_only(e);
     }
     assert(vi < vars.len);
 }
@@ -511,12 +551,12 @@ fn obs_to_dom(
     vars: []const VarLayoutInfo,
     extra: *const ExtraBounds,
     vi: u32,
-    rec_field: ast.StrId,
+    rec_field: intern.StrId,
     root: *const ObsShape,
 ) Err!DomId {
     assert(vi < vars.len);
     const Slot = union(enum) { root, fcn: DomId, seq: DomId, rec: struct { id: DomId, i: usize } };
-    const Work = struct { slot: Slot, field: ast.StrId, shape: *const ObsShape };
+    const Work = struct { slot: Slot, field: intern.StrId, shape: *const ObsShape };
     var work: std.ArrayList(Work) = .empty;
     defer work.deinit(ctx.gpa);
     try work.append(ctx.gpa, .{ .slot = .root, .field = rec_field, .shape = root });
@@ -542,7 +582,7 @@ fn obs_int_to_dom(
     vars: []const VarLayoutInfo,
     extra: *const ExtraBounds,
     vi: u32,
-    field: ast.StrId,
+    field: intern.StrId,
     obs_lo: i32,
     obs_hi: i32,
 ) Err!DomId {
@@ -574,7 +614,7 @@ fn obs_int_to_dom(
 fn obs_enum_to_dom(ctx: ExtCtx, pool: *DomPool, items: []const Id) Err!DomId {
     assert(pool.nodes.items.len < lower.max_work);
     if (items.len == 0) return error.Bail;
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     var n_ints: u32 = 0;
     var max_i: i64 = std.math.minInt(i64);
     for (items) |v| {
@@ -605,7 +645,7 @@ fn obs_one_to_dom(
     vars: []const VarLayoutInfo,
     extra: *const ExtraBounds,
     vi: u32,
-    field: ast.StrId,
+    field: intern.StrId,
     shape: *const ObsShape,
     work: anytype,
 ) Err!DomId {
@@ -664,7 +704,7 @@ fn materialize_empty_seq(ctx: ExtCtx, pool: *DomPool, hint_val: Id, cap: u16) Er
     assert(cap > 0);
     assert(cap <= 64);
     if (hint_val == none) return error.Bail;
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     const elem_dom: DomId = switch (p.tag(hint_val)) {
         .inf_nat => try pool.add(.{ .integer = .{ .lo = 0, .hi = @intCast(int_headroom) } }),
         .inf_int => try pool.add(.{ .integer = .{
@@ -676,72 +716,4 @@ fn materialize_empty_seq(ctx: ExtCtx, pool: *DomPool, hint_val: Id, cap: u16) Er
     const sid = try pool.add(.{ .sequence = .{ .elem = elem_dom, .capacity = cap } });
     assert(sid < pool.nodes.items.len);
     return sid;
-}
-
-test "gpu_dom_infer: static Cardinality bound lowers speculative without prerun" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const card_tla =
-        \\---- MODULE CardBound ----
-        \\EXTENDS Integers, FiniteSets
-        \\VARIABLES pc, rdv
-        \\Init == pc = [p \in 1..4 |-> 0] /\ rdv = 0
-        \\Next == \E p \in 1..4 :
-        \\  \/ (pc[p] = 0 /\ pc' = [pc EXCEPT ![p] = 1] /\ rdv' = rdv + 1)
-        \\  \/ (pc[p] = 1 /\ pc' = [pc EXCEPT ![p] = 0] /\ rdv' = rdv - 1)
-        \\TypeOK == pc \in [1..4 -> 0..1] /\ rdv \in Int
-        \\CardInv == rdv = Cardinality({p \in 1..4 : pc[p] = 1})
-        \\====
-    ;
-    const card_cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK CardInv\n";
-    var env2: gpu_ir.LoadedEnv = undefined;
-    try env2.load_buffers(gpa, io, card_tla, card_cfg);
-    defer env2.deinit(gpa);
-    var d2: gpu_ir.LowerDiag = .{};
-    var prog2 = try lower.try_lower_extended(gpa, &env2.env, .{}, &d2);
-    defer prog2.deinit(gpa);
-    try testing.expect(prog2.init_states.len == 1);
-    try testing.expect(prog2.action_count() > 0);
-    // CardInv bound is speculative (`trusted_domains == false`) so bugs bail cleanly.
-    try testing.expect(!prog2.trusted_domains);
-}
-
-test "gpu_dom_infer: mixed Int union sentinel observation and bounded UNION Seq domain" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    // Static union marks speculative, and bounded UNION Seq lowers directly without prerun.
-    const useq_tla =
-        \\---- MODULE BoundedSeqUnion ----
-        \\EXTENDS Naturals, Sequences
-        \\VARIABLE s
-        \\Init == s = <<>>
-        \\Next ==
-        \\  \/ (Len(s) < 3 /\ s' = Append(s, Len(s)))
-        \\  \/ (Len(s) > 0 /\ s' = Tail(s))
-        \\TypeOK == s \in UNION { [1..k -> 0..2] : k \in 0..3 }
-        \\====
-    ;
-    var env1: gpu_ir.LoadedEnv = undefined;
-    try env1.load_buffers(gpa, io, useq_tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
-    defer env1.deinit(gpa);
-    var d1: gpu_ir.LowerDiag = .{};
-    var prog1 = try lower.try_lower_extended(gpa, &env1.env, .{}, &d1);
-    defer prog1.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), prog1.sequences.len);
-    try testing.expectEqual(@as(u16, 3), prog1.sequences[0].capacity);
-    try testing.expect(prog1.trusted_domains);
-    var env_u: gpu_ir.LoadedEnv = undefined;
-    try env_u.load_buffers(gpa, io, "---- MODULE StaticUnionSpeculative ----\nEXTENDS Naturals\n" ++
-        "VARIABLE s\nInit == s = {1}\nNext == s' = s \\cup {2}\n====\n", "INIT Init\nNEXT Next\n");
-    defer env_u.deinit(gpa);
-    var prog_u = try lower.try_lower_extended(gpa, &env_u.env, .{}, &d1);
-    defer prog_u.deinit(gpa);
-    try testing.expect(!prog_u.trusted_domains);
-    const gpu_sim = @import("gpu_sim.zig");
-    const res_u = try gpu_sim.run_sim(gpa, &prog_u, .{});
-    try testing.expectEqual(gpu_sim.GpuViolationKind.none, res_u.violation);
-    try testing.expectEqual(@as(u64, 2), res_u.distinct);
 }

@@ -1,8 +1,8 @@
 //! Flat `SYMMETRY` permutation extraction and `VIEW` mask lowering.
 
-const ast = @import("ast.zig");
-const eval = @import("eval.zig");
+const core_ir = @import("core_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const intern = @import("intern.zig");
 const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
 const std = @import("std");
@@ -10,7 +10,7 @@ const value = @import("value.zig");
 
 const assert = std.debug.assert;
 const Id = value.ValueId;
-const none = ast.invalid_id;
+const none = intern.invalid_id;
 const WordKind = gpu_ir.WordKind;
 const WordVal = gpu_ir.WordVal;
 const LowerDiag = gpu_ir.LowerDiag;
@@ -39,7 +39,7 @@ fn sym_perm_lookup(ctx: ExtCtx, perm: SymPerm, id: Id) Err!?Id {
 
 fn extract_sym_perm(ctx: ExtCtx, fid: Id) Err!SymPerm {
     assert(fid != none);
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     if (!p.is_fcn_like(fid)) return error.Bail;
     const n = p.fcn_len(fid);
     if (n > max_items) return error.Bail;
@@ -105,15 +105,15 @@ fn has_sym_perm(ctx: ExtCtx, list: []const SymPerm, cand: SymPerm) Err!bool {
 
 pub fn load_sym_perms(
     ctx: ExtCtx,
-    sp: eval.Pred,
+    sp: core_ir.PinsGroup,
     diag: *LowerDiag,
     limit: u32,
     reason: []const u8,
 ) Err![]const SymPerm {
-    assert(sp.node < ctx.store.nodes.items.len);
+    assert(sp.root < ctx.node_count());
     assert(limit > 0);
     assert(limit * 2 <= max_items);
-    const set = ctx.env.eval_value(sp, null, null) catch |err| return map_eval_err(err);
+    const set = (try ctx.eval_const(.{ .node = sp.root, .env = 0 })) orelse return error.Bail;
     const gens = ctx.enumerate_set(set, limit * 2) catch |err| {
         if (err == error.Bail) diag.reason = reason;
         return err;
@@ -161,7 +161,7 @@ fn rebuild_sym_val(p: *value.ValuePool, id: Id, kids: []const Id) Err!Id {
         },
         .record => blk: {
             assert(kids.len == e.n);
-            var names: [max_items]ast.StrId = undefined;
+            var names: [max_items]intern.StrId = undefined;
             if (e.n > max_items) return error.Bail;
             for (0..e.n) |k| names[k] = p.kid(id, @intCast(k));
             break :blk p.mk_record(names[0..e.n], kids) catch |err| return map_eval_err(err);
@@ -177,7 +177,7 @@ fn rebuild_sym_val(p: *value.ValuePool, id: Id, kids: []const Id) Err!Id {
 
 pub fn permute_sym_value(ctx: ExtCtx, perm: SymPerm, root: Id) Err!Id {
     assert(root != none);
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     if (try sym_perm_lookup(ctx, perm, root)) |mapped| return mapped;
     switch (p.get(root).tag) {
         .bool_v, .int_v, .str_v, .model_v, .interval => return root,
@@ -389,7 +389,6 @@ pub fn compile_flat_sym(
 ) Err!?gpu_ir.GpuSymmetrySpec {
     assert(perms.len > 0);
     assert(perms.len <= lower.max_flat_sym_perms);
-    assert(ctx.env.view == null);
     var fs: FlatSym = .{
         .ctx = ctx,
         .pool = pool,
@@ -424,12 +423,17 @@ pub fn compile_view(
     wk: WordKind,
     diag: *LowerDiag,
 ) Err!?gpu_ir.GpuViewSpec {
-    const vp = ctx.env.view orelse return null;
-    assert(vars.len == ctx.env.var_count());
-    const t = try ctx.expand(.{ .node = vp.node, .env = vp.env });
+    var vp: ?core_ir.PinsGroup = null;
+    for (ctx.model.groups) |g| if (g.kind == .view) {
+        vp = g;
+        break;
+    };
+    const g = vp orelse return null;
+    assert(vars.len == ctx.var_count());
+    const t = try ctx.expand(.{ .node = g.root, .env = 0 });
     const n = ctx.expr(t);
-    const items: []const ast.NodeId = if (n == .op and n.op.kind == .tuple)
-        ctx.args(n.op.args)
+    const items: []const core_ir.ExprId = if (n == .op and n.op.kind == .tuple)
+        n.op.args
     else
         &.{t.node};
     var mask = gpu_ir.word_zero;

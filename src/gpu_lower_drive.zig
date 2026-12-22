@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ExprWork = std.ArrayList(ExprTask);
+const ExprWork = std.ArrayList(lower_types.ExprTask);
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const max_expr_steps = ctx_mod.max_expr_steps;
 const max_fold_univ = ctx_mod.max_fold_univ;
@@ -16,35 +16,30 @@ const union_int_range = layout_mod.union_int_range;
 const lower = @import("gpu_lower.zig");
 const ExtCompiler = lower.ExtCompiler;
 const lower_types = @import("gpu_lower_types.zig");
-const DomId = lower_types.DomId;
-const Err = lower_types.Err;
-const ExprFrame = lower_types.ExprFrame;
-const ExprLabels = lower_types.ExprLabels;
-const ExprProg = lower_types.ExprProg;
-const ExprTask = lower_types.ExprTask;
-const Place = lower_types.Place;
-const Term = lower_types.Term;
-const ValKind = lower_types.ValKind;
 const max_work = lower_types.max_work;
 
-pub fn compile_expr(self: *ExtCompiler, root: Term, hint: ?ValKind) Err!ValKind {
-    assert(root.node < self.ctx.store.nodes.items.len);
-    assert(root.env < self.ctx.env.cells.items.len);
+pub fn compile_expr(
+    self: *ExtCompiler,
+    root: lower_types.Term,
+    hint: ?lower_types.ValKind,
+) lower_types.Err!lower_types.ValKind {
+    assert(root.node < self.ctx.node_count());
+    assert(root.env < self.ctx.cell_count());
     assert(self.cur_eval == null);
     const got = try self.compile_expr_inner(root, hint);
     assert(self.ops.items.len >= self.tape_start);
     return got;
 }
 
-pub fn compile_bool_expr(self: *ExtCompiler, root: Term) Err!void {
-    assert(root.node < self.ctx.store.nodes.items.len);
+pub fn compile_bool_expr(self: *ExtCompiler, root: lower_types.Term) lower_types.Err!void {
+    assert(root.node < self.ctx.node_count());
     const got = try self.compile_expr(root, .boolean);
     try self.emit_coerce_kind(got, .boolean);
     assert(self.ops.items.len >= self.tape_start);
 }
 
-pub fn compile_int_expr(self: *ExtCompiler, root: Term) Err!void {
-    assert(root.node < self.ctx.store.nodes.items.len);
+pub fn compile_int_expr(self: *ExtCompiler, root: lower_types.Term) lower_types.Err!void {
+    assert(root.node < self.ctx.node_count());
     const got = try self.compile_expr(root, any_int_kind);
     try self.emit_coerce_kind(got, any_int_kind);
     assert(self.ops.items.len >= self.tape_start);
@@ -52,9 +47,13 @@ pub fn compile_int_expr(self: *ExtCompiler, root: Term) Err!void {
 
 /// Runs `root` on a fresh work stack under a root `ExprFrame`, so a `Bail` anywhere below
 /// falls back to a host region for `root` exactly as the old synchronous catch did.
-pub fn compile_expr_inner(self: *ExtCompiler, root: Term, hint: ?ValKind) Err!ValKind {
-    assert(root.node < self.ctx.store.nodes.items.len);
-    assert(root.env < self.ctx.env.cells.items.len);
+pub fn compile_expr_inner(
+    self: *ExtCompiler,
+    root: lower_types.Term,
+    hint: ?lower_types.ValKind,
+) lower_types.Err!lower_types.ValKind {
+    assert(root.node < self.ctx.node_count());
+    assert(root.env < self.ctx.cell_count());
     const saved_ops = self.ops.items.len;
     const saved_binds = self.binds.items.len;
     const saved_local = self.next_local;
@@ -70,7 +69,7 @@ pub fn compile_expr_inner(self: *ExtCompiler, root: Term, hint: ?ValKind) Err!Va
     var work: ExprWork = .empty;
     defer work.deinit(self.ctx.gpa);
     try self.push_sub_expr(&work, root, hint);
-    var last_kind: ValKind = hint orelse .boolean;
+    var last_kind: lower_types.ValKind = hint orelse .boolean;
     try self.drive_expr_work(&work, &last_kind);
     return last_kind;
 }
@@ -78,7 +77,11 @@ pub fn compile_expr_inner(self: *ExtCompiler, root: Term, hint: ?ValKind) Err!Va
 /// The single expression driver. Bounds: `max_expr_steps` steps and `max_work` pending tasks,
 /// past which it bails outright (no frame recovery); a task's `Bail` unwinds to the nearest
 /// `ExprFrame`.
-pub fn drive_expr_work(self: *ExtCompiler, work: *ExprWork, last_kind: *ValKind) Err!void {
+pub fn drive_expr_work(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(work.items.len > 0);
     assert(self.cur_eval == null);
     var steps: u32 = 0;
@@ -93,7 +96,11 @@ pub fn drive_expr_work(self: *ExtCompiler, work: *ExprWork, last_kind: *ValKind)
     assert(steps > 0);
 }
 
-pub fn unwind_expr_bail(self: *ExtCompiler, work: *ExprWork, last_kind: *ValKind) Err!void {
+pub fn unwind_expr_bail(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(self.cur_eval == null);
     assert(self.tape_start <= self.ops.items.len);
     while (work.pop()) |task| {
@@ -106,9 +113,9 @@ pub fn unwind_expr_bail(self: *ExtCompiler, work: *ExprWork, last_kind: *ValKind
 pub fn recover_expr_frame(
     self: *ExtCompiler,
     work: *ExprWork,
-    fr: *const ExprFrame,
-    last_kind: *ValKind,
-) Err!bool {
+    fr: *const lower_types.ExprFrame,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!bool {
     assert(fr.work_len <= work.items.len);
     assert(fr.ops_len <= self.ops.items.len);
     work.shrinkRetainingCapacity(fr.work_len);
@@ -120,7 +127,7 @@ pub fn recover_expr_frame(
     const hint = fr.hint orelse return false;
     if (fr.prime_depth != 0) return false;
     if (self.has_local_bind()) return false;
-    var lk: ValKind = hint;
+    var lk: lower_types.ValKind = hint;
     if (!try self.try_emit_host_scalar(fr.term, hint, &lk)) return false;
     last_kind.* = lk;
     return true;
@@ -129,10 +136,10 @@ pub fn recover_expr_frame(
 pub fn snap_frame(
     self: *const ExtCompiler,
     work: *const ExprWork,
-    term: Term,
-    hint: ?ValKind,
-) ExprFrame {
-    assert(term.node < self.ctx.store.nodes.items.len);
+    term: lower_types.Term,
+    hint: ?lower_types.ValKind,
+) lower_types.ExprFrame {
+    assert(term.node < self.ctx.node_count());
     assert(self.binds.items.len <= max_work);
     return .{
         .term = term,
@@ -147,33 +154,42 @@ pub fn snap_frame(
 }
 
 /// Pushes `compile_expr(term, hint)` as tasks: an `ExprFrame` catch scope, then the eval.
-pub fn push_sub_expr(self: *ExtCompiler, work: *ExprWork, term: Term, hint: ?ValKind) Err!void {
-    assert(term.node < self.ctx.store.nodes.items.len);
-    assert(term.env < self.ctx.env.cells.items.len);
-    const fr = try self.ctx.gpa.create(ExprFrame);
+pub fn push_sub_expr(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    term: lower_types.Term,
+    hint: ?lower_types.ValKind,
+) lower_types.Err!void {
+    assert(term.node < self.ctx.node_count());
+    assert(term.env < self.ctx.cell_count());
+    const fr = try self.ctx.gpa.create(lower_types.ExprFrame);
     fr.* = self.snap_frame(work, term, hint);
     try work.append(self.ctx.gpa, .{ .frame = fr });
     try self.push_eval(work, term, hint);
 }
 
-pub fn new_prog(self: *ExtCompiler) Err!ExprProg {
+pub fn new_prog(self: *ExtCompiler) lower_types.Err!lower_types.ExprProg {
     assert(self.tape_start <= self.ops.items.len);
     assert(self.prime_depth <= 8);
-    const lbls = try self.ctx.gpa.create(ExprLabels);
+    const lbls = try self.ctx.gpa.create(lower_types.ExprLabels);
     lbls.* = .{};
     return .{ .gpa = self.ctx.gpa, .lbls = lbls };
 }
 
 /// Pushes `prog` so it runs in order. From inside `compile_node` this suspends the node: the
 /// first push also lays down the node's own `ExprFrame` (its `eval_node_or_host` catch).
-pub fn push_prog(self: *ExtCompiler, work: *ExprWork, prog: *const ExprProg) Err!void {
+pub fn push_prog(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    prog: *const lower_types.ExprProg,
+) lower_types.Err!void {
     assert(prog.tasks.items.len > 0);
     assert(self.tape_start <= self.ops.items.len);
     const frame_slot: usize = if (self.cur_eval) |ce| @intFromBool(!ce.pushed) else 0;
     if (work.items.len + prog.tasks.items.len + frame_slot >= max_work) return error.Bail;
     if (self.cur_eval) |*ce| {
         if (!ce.pushed) {
-            const fr = try self.ctx.gpa.create(ExprFrame);
+            const fr = try self.ctx.gpa.create(lower_types.ExprFrame);
             fr.* = ce.*;
             try work.append(self.ctx.gpa, .{ .frame = fr });
             ce.pushed = true;
@@ -186,9 +202,12 @@ pub fn push_prog(self: *ExtCompiler, work: *ExprWork, prog: *const ExprProg) Err
     }
 }
 
-pub fn val_kind_to_dom(self: *ExtCompiler, vk: ValKind) Err!DomId {
+pub fn val_kind_to_dom(
+    self: *ExtCompiler,
+    vk: lower_types.ValKind,
+) lower_types.Err!lower_types.DomId {
     assert(self.pool.nodes.items.len < max_work);
-    const did: DomId = switch (vk) {
+    const did: lower_types.DomId = switch (vk) {
         .boolean => try self.pool.add(.boolean),
         .int => |r| try self.pool.add(.{ .integer = r }),
         .enum_vals => |xs| try self.pool.add(.{ .enumeration = xs }),
@@ -200,11 +219,11 @@ pub fn val_kind_to_dom(self: *ExtCompiler, vk: ValKind) Err!DomId {
 
 pub fn try_emit_host_scalar(
     self: *ExtCompiler,
-    term: Term,
-    hint: ValKind,
-    last_kind: *ValKind,
-) Err!bool {
-    assert(term.node < self.ctx.store.nodes.items.len);
+    term: lower_types.Term,
+    hint: lower_types.ValKind,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!bool {
+    assert(term.node < self.ctx.node_count());
     if (self.has_local_bind() or self.prime_depth != 0) return false;
     if (try self.has_at_in_term(term)) return false;
     if (!self.host_region_budget_ok()) return false;
@@ -232,9 +251,14 @@ pub fn try_emit_host_scalar(
     return true;
 }
 
-pub fn emit_host_write_place(self: *ExtCompiler, pl: Place, rhs: Term, patch: bool) Err!void {
+pub fn emit_host_write_place(
+    self: *ExtCompiler,
+    pl: lower_types.Place,
+    rhs: lower_types.Term,
+    patch: bool,
+) lower_types.Err!void {
     assert(pl.dom < self.pool.nodes.items.len);
-    assert(rhs.node < self.ctx.store.nodes.items.len);
+    assert(rhs.node < self.ctx.node_count());
     if (self.has_local_bind() or self.prime_depth != 0) return error.Bail;
     if (try self.has_at_in_term(rhs)) return error.Bail;
     if (!self.host_region_budget_ok()) return error.Bail;
@@ -259,11 +283,11 @@ pub fn emit_host_write_place(self: *ExtCompiler, pl: Place, rhs: Term, patch: bo
 pub fn eval_node_or_host(
     self: *ExtCompiler,
     work: *ExprWork,
-    term: Term,
-    hint: ?ValKind,
-    last_kind: *ValKind,
-) Err!void {
-    assert(term.node < self.ctx.store.nodes.items.len);
+    term: lower_types.Term,
+    hint: ?lower_types.ValKind,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
+    assert(term.node < self.ctx.node_count());
     assert(self.cur_eval == null);
     const saved_ops = self.ops.items.len;
     const saved_work = work.items.len;
@@ -291,9 +315,9 @@ pub fn eval_node_or_host(
 pub fn run_expr_task(
     self: *ExtCompiler,
     work: *ExprWork,
-    task: ExprTask,
-    last_kind: *ValKind,
-) Err!void {
+    task: lower_types.ExprTask,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(self.tape_start <= self.ops.items.len);
     assert(self.prime_depth <= 8);
     switch (task) {
@@ -317,10 +341,6 @@ pub fn run_expr_task(
             last_kind.*,
         ),
         .after_if_no => |a| try self.step_after_if_no(a.yes_kind, a.j_end, last_kind),
-        .case_step => |cs| try self.step_expr_case(work, cs, last_kind),
-        .case_after_guard => |cs| try self.step_case_after_guard(work, cs, last_kind.*),
-        .case_after_body => |cs| try self.step_case_after_body(work, cs, last_kind.*),
-        .case_after_tail => |cs| try self.step_case_after_tail(cs, last_kind),
         .imp_after_lhs => |rhs| {
             try self.emit_coerce_kind(last_kind.*, .boolean);
             const jf = try self.emit_jump(.{ .jump_if_false = 0 });
@@ -349,13 +369,13 @@ pub fn run_expr_task(
 pub fn step_after_if(
     self: *ExtCompiler,
     work: *ExprWork,
-    yes: Term,
-    no: Term,
-    hint: ?ValKind,
-    cond_kind: ValKind,
-) Err!void {
-    assert(yes.node < self.ctx.store.nodes.items.len);
-    assert(no.node < self.ctx.store.nodes.items.len);
+    yes: lower_types.Term,
+    no: lower_types.Term,
+    hint: ?lower_types.ValKind,
+    cond_kind: lower_types.ValKind,
+) lower_types.Err!void {
+    assert(yes.node < self.ctx.node_count());
+    assert(no.node < self.ctx.node_count());
     try self.emit_coerce_kind(cond_kind, .boolean);
     const jf = try self.emit_jump(.{ .jump_if_false = 0 });
     try work.append(self.ctx.gpa, .{ .after_if_yes = .{
@@ -369,12 +389,12 @@ pub fn step_after_if(
 pub fn step_after_if_yes(
     self: *ExtCompiler,
     work: *ExprWork,
-    no: Term,
-    hint: ?ValKind,
+    no: lower_types.Term,
+    hint: ?lower_types.ValKind,
     j_false: u32,
-    yes_got: ValKind,
-) Err!void {
-    assert(no.node < self.ctx.store.nodes.items.len);
+    yes_got: lower_types.ValKind,
+) lower_types.Err!void {
+    assert(no.node < self.ctx.node_count());
     assert(j_false < self.ops.items.len);
     var yes_kind = yes_got;
     if (hint) |h| {
@@ -391,10 +411,10 @@ pub fn step_after_if_yes(
 
 pub fn step_after_if_no(
     self: *ExtCompiler,
-    yes_kind: ValKind,
+    yes_kind: lower_types.ValKind,
     j_end: u32,
-    last_kind: *ValKind,
-) Err!void {
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(j_end < self.ops.items.len);
     const no_kind = last_kind.*;
     try self.emit_coerce_lossless(no_kind, yes_kind);
@@ -409,9 +429,9 @@ pub fn step_after_if_no(
 pub fn run_expr_task_ext(
     self: *ExtCompiler,
     work: *ExprWork,
-    task: ExprTask,
-    last_kind: *ValKind,
-) Err!void {
+    task: lower_types.ExprTask,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(self.tape_start <= self.ops.items.len);
     assert(self.prime_depth <= 8);
     switch (task) {
@@ -424,7 +444,7 @@ pub fn run_expr_task_ext(
             try self.emit_coerce_kind(last_kind.*, any_int_kind);
             try work.append(self.ctx.gpa, .{ .emit_op = b.op });
             try work.append(self.ctx.gpa, .{ .coerce = any_int_kind });
-            const ev: ExprTask = .{ .eval = .{ .term = b.rhs, .hint = any_int_kind } };
+            const ev: lower_types.ExprTask = .{ .eval = .{ .term = b.rhs, .hint = any_int_kind } };
             try work.append(self.ctx.gpa, ev);
         },
         .set_bin => |sb| try self.step_set_bin(work, sb.rhs, sb.op, last_kind),
@@ -467,9 +487,9 @@ pub fn run_expr_task_ext(
 pub fn run_expr_task_quant(
     self: *ExtCompiler,
     work: *ExprWork,
-    task: ExprTask,
-    last_kind: *ValKind,
-) Err!void {
+    task: lower_types.ExprTask,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(self.tape_start <= self.ops.items.len);
     assert(self.prime_depth <= 8);
     switch (task) {
@@ -492,7 +512,7 @@ pub fn run_expr_task_quant(
             if (last_kind.* != .narrow_set or last_kind.narrow_set.len > max_fold_univ) {
                 return error.Bail;
             }
-            try self.emit_fold_lut(last_kind.narrow_set, fl.def_id, fl.def_scope, last_kind);
+            try self.emit_fold_lut(last_kind.narrow_set, fl.def_idx, fl.def_env, last_kind);
         },
         .dyn_rec_idx => |dr| try self.step_dyn_rec(work, dr, last_kind),
         .dyn_rec_after => |dr| try self.step_dyn_rec_after(work, dr, last_kind.*),
@@ -503,6 +523,7 @@ pub fn run_expr_task_quant(
         .store_let => |sl| {
             try self.emit(.{ .store_local = sl.slot });
             try self.binds.append(self.ctx.gpa, .{
+                .sym = sl.sym,
                 .name = sl.name,
                 .kind = .{ .local_val = .{ .slot = sl.slot, .vk = last_kind.* } },
             });
@@ -519,9 +540,9 @@ pub fn run_expr_task_quant(
 pub fn run_expr_task_prog(
     self: *ExtCompiler,
     work: *ExprWork,
-    task: ExprTask,
-    last_kind: *ValKind,
-) Err!void {
+    task: lower_types.ExprTask,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     assert(self.tape_start <= self.ops.items.len);
     assert(self.cur_eval == null);
     switch (task) {

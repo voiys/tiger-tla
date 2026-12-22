@@ -1,6 +1,6 @@
 //! Transactional compile scope and retained BTOR2 static layout inference.
 
-const ast = @import("ast.zig");
+const core_desugar = @import("core_desugar.zig");
 const dom_infer = @import("gpu_dom_infer.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
@@ -12,7 +12,7 @@ const value = @import("value.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Id = value.ValueId;
-const none = ast.invalid_id;
+const none = intern.invalid_id;
 const Err = lower.Err;
 const ExtCtx = lower.ExtCtx;
 const DomPool = lower.DomPool;
@@ -35,7 +35,7 @@ pub const CompileScope = struct {
     reads_nxt: u64,
     step_budget: ?u64,
     enum_cap: u32,
-    err_node: ast.NodeId,
+    err_node: u32,
     err_text: []const u8,
     assert_failed: bool,
     scratch_ids: usize,
@@ -128,7 +128,7 @@ pub const BtorScalar = union(enum) {
 };
 
 pub const BtorRecField = struct {
-    name: ast.StrId,
+    name: intern.StrId,
     scalar: BtorScalar,
 };
 
@@ -160,8 +160,8 @@ pub const RetainedBtorLayout = struct {
 fn btor_translate_name(
     src: *const value.ValuePool,
     dst: *value.ValuePool,
-    name: ast.StrId,
-) Err!ast.StrId {
+    name: intern.StrId,
+) Err!intern.StrId {
     assert(name < src.strings.count());
     assert(src != dst);
     const text = src.strings.get(name);
@@ -207,7 +207,7 @@ fn btor_build_value(
             return map_eval_err(err),
         .record => {
             if (e.n > max_items) return error.Bail;
-            var names: [max_items]ast.StrId = undefined;
+            var names: [max_items]intern.StrId = undefined;
             for (names[0..e.n], 0..) |*name, i| {
                 name.* = try btor_translate_name(src, dst, src.kid(id, @intCast(i)));
             }
@@ -352,11 +352,10 @@ const BtorCopy = struct {
 
 fn retain_btor_layout(
     gpa: Allocator,
-    original: *const eval.ModelEnv,
+    src_pool: *const value.ValuePool,
     pool: *const DomPool,
     vars: []const VarLayoutInfo,
 ) Err!RetainedBtorLayout {
-    assert(vars.len == original.var_count());
     assert(vars.len > 0);
     assert(vars.len <= 64);
     const arena = try gpa.create(std.heap.ArenaAllocator);
@@ -371,7 +370,7 @@ fn retain_btor_layout(
         error.OutOfMemory => return error.OutOfMemory,
         error.EvalFailed => return error.Bail,
     };
-    const copier: BtorCopy = .{ .a = a, .src = &original.pool, .dst = decode, .pool = pool };
+    const copier: BtorCopy = .{ .a = a, .src = src_pool, .dst = decode, .pool = pool };
     const out = try a.alloc(BtorVarDom, vars.len);
     for (vars, out) |v, *o| o.* = try copier.var_dom(v.dom);
     strings.freeze();
@@ -379,14 +378,18 @@ fn retain_btor_layout(
 }
 
 /// Static-only domain discovery: invariants, constraints, unconfigured `TypeOK`, extras.
-fn discover_static_domains(ctx: ExtCtx, pool: *DomPool, vars: []VarLayoutInfo) Err!void {
-    const env = ctx.env;
-    assert(vars.len == env.var_count());
-    for (env.invariants.items) |inv| {
-        try scan_domains(ctx, pool, vars, .{ .node = inv.node, .env = inv.env }, true);
-    }
-    for (env.constraints.items) |c| {
-        try scan_domains(ctx, pool, vars, .{ .node = c.node, .env = c.env }, false);
+fn discover_static_domains(
+    ctx: ExtCtx,
+    pool: *DomPool,
+    vars: []VarLayoutInfo,
+) Err!void {
+    assert(vars.len == ctx.var_count());
+    for (ctx.model.groups) |g| {
+        if (g.kind == .invariant) {
+            try scan_domains(ctx, pool, vars, .{ .node = g.root, .env = 0 }, true);
+        } else if (g.kind == .constraint) {
+            try scan_domains(ctx, pool, vars, .{ .node = g.root, .env = 0 }, false);
+        }
     }
     if (lower.has_missing_dom(vars)) try lower.scan_unconfigured_type_ok(ctx, pool, vars);
     var extra: dom_infer.ExtraBounds = .{};
@@ -399,23 +402,28 @@ fn discover_static_domains(ctx: ExtCtx, pool: *DomPool, vars: []VarLayoutInfo) E
     assert(vars[0].dom < pool.nodes.items.len);
 }
 
-/// Transactionally infers a static finite-domain layout for BTOR2 export without mutating
-/// `original`. Returns `error.Bail` when any variable stays unbounded or is not representable.
-pub fn infer_btor_layout(gpa: Allocator, original: *eval.ModelEnv) Err!RetainedBtorLayout {
+/// Infers a static finite-domain layout for BTOR2 export via CoreIR without mutating `original`.
+pub fn infer_btor_layout(gpa: Allocator, original: *const eval.ModelEnv) Err!RetainedBtorLayout {
     assert(original.frozen);
-    assert(original.root_module < original.store.modules.items.len);
     const nvars = original.var_count();
     if (nvars == 0 or nvars > 64) return error.Bail;
     var scratch_arena = std.heap.ArenaAllocator.init(gpa);
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
-    const scope = try CompileScope.begin(scratch, original);
-    defer scope.restore(original);
-    const ctx: ExtCtx = .{ .gpa = scratch, .env = original, .store = original.store };
+    var model = core_desugar.desugar_model_opts(
+        scratch,
+        original,
+        .{ .include_type_ok = true },
+    ) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Bail,
+    };
+    defer model.deinit(scratch);
+    const ctx = try ExtCtx.init(scratch, &model, original.strings, &.{});
     var pool: DomPool = .{ .gpa = scratch };
     const vars = try scratch.alloc(VarLayoutInfo, nvars);
     @memset(vars, .{});
     try discover_static_domains(ctx, &pool, vars);
     assert(pool.nodes.items.len > 0);
-    return retain_btor_layout(gpa, original, &pool, vars);
+    return retain_btor_layout(gpa, ctx.pool, &pool, vars);
 }

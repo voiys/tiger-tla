@@ -3,8 +3,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ExprWork = std.ArrayList(ExprTask);
-const ast = @import("ast.zig");
-const none = ast.invalid_id;
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
+const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const CompProj = ctx_mod.CompProj;
 const PointEqCollect = ctx_mod.PointEqCollect;
@@ -48,7 +49,7 @@ pub fn emit_coerce_lut(
     const want_tag: std.meta.Tag(ValKind) = if (is_bool) .boolean else .int;
     if (from == want_tag) return;
     if (from != .enum_vals) return error.Bail;
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     const start: u32 = @intCast(self.tables.values.items.len);
     var any_ok = false;
     var any_bad = false;
@@ -79,7 +80,7 @@ pub fn emit_coerce_lut(
 pub fn emit_unbounded_int_to_enum(self: *ExtCompiler, ws: []const Id) Err!void {
     assert(ws.len > 0);
     assert(ws.len <= max_items);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     var min_iv: i32 = std.math.maxInt(i32);
     var max_iv: i32 = std.math.minInt(i32);
     var any_int = false;
@@ -127,7 +128,7 @@ pub fn emit_coerce_to_enum(self: *ExtCompiler, from: ValKind, ws: []const Id) Er
         try self.emit(.{ .push = ir.int_value(from.int.lo) });
         try self.emit(.int_sub);
     }
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     const start: u32 = @intCast(self.tables.values.items.len);
     for (0..card) |i| {
         const v: Id = switch (from) {
@@ -159,7 +160,7 @@ pub fn emit_coerce_kind(self: *ExtCompiler, from: ValKind, want: ValKind) Err!vo
 pub fn can_coerce_lossless(self: *ExtCompiler, from: ValKind, want: ValKind) Err!bool {
     assert(@sizeOf(ValKind) <= 32);
     assert(self.tape_start <= self.ops.items.len);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     switch (want) {
         .boolean => {
             if (from == .boolean) return true;
@@ -218,7 +219,7 @@ pub fn step_eq_after_lhs(
     neg: bool,
     last_kind: *ValKind,
 ) Err!void {
-    assert(rhs.node < self.ctx.store.nodes.items.len);
+    assert(rhs.node < self.ctx.node_count());
     assert(self.tape_start <= self.ops.items.len);
     const lhs_kind = last_kind.*;
     if (try self.ctx.eval_const(rhs)) |cv| {
@@ -238,7 +239,7 @@ pub fn emit_eq_const(
 ) Err!void {
     assert(cv != none);
     assert(self.tape_start <= self.ops.items.len);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     const ctag = p.tag(cv);
     const is_untyped_mv = ctag == .model_v and p.get(cv).b == 0;
     switch (lhs_kind) {
@@ -290,7 +291,7 @@ pub fn emit_eq_const_narrow(
         try self.emit(.{ .push = @intFromBool(neg) });
         return;
     }
-    if (!value.ValuePool.is_set_tag(self.ctx.env.pool.tag(cv))) return error.Bail;
+    if (!value.ValuePool.is_set_tag(self.ctx.pool.tag(cv))) return error.Bail;
     const elems = try self.ctx.enumerate_set(cv, max_items);
     var mask: u64 = 0;
     var all_in = true;
@@ -318,7 +319,7 @@ pub fn emit_enum_to_scalar_eq_lut(
 ) Err!void {
     assert(xs.len > 0);
     assert(xs.len <= max_items);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     const start: u32 = @intCast(self.tables.values.items.len);
     for (xs) |ev| {
         const code: u64 = if (p.tag(ev) == .model_v and p.get(ev).b == 0)
@@ -453,8 +454,8 @@ pub fn try_compile_composite_eq(
     neg: bool,
     last_kind: *ValKind,
 ) Err!bool {
-    assert(lhs_t.node < self.ctx.store.nodes.items.len);
-    assert(rhs_t.node < self.ctx.store.nodes.items.len);
+    assert(lhs_t.node < self.ctx.node_count());
+    assert(rhs_t.node < self.ctx.node_count());
     const lpl = try self.resolve_place_at(lhs_t, lhs_p);
     const rpl = try self.resolve_place_at(rhs_t, rhs_p);
     if (lpl != null and rpl != null) {
@@ -497,8 +498,8 @@ pub fn collect_point_eq_pairs(
     rhs_p: bool,
     out: *std.ArrayList(PointEqPair),
 ) Err!PointEqCollect {
-    assert(lhs_root.node < self.ctx.store.nodes.items.len);
-    assert(rhs_root.node < self.ctx.store.nodes.items.len);
+    assert(lhs_root.node < self.ctx.node_count());
+    assert(rhs_root.node < self.ctx.node_count());
     const lkeys = try self.resolve_static_domain(lhs_root, false);
     const rkeys = try self.resolve_static_domain(rhs_root, false);
     if (lkeys == null or rkeys == null) return .not_composite;
@@ -543,7 +544,7 @@ pub fn collect_point_eq_pairs(
 }
 
 pub fn is_record_term(self: *ExtCompiler, raw: Term, primed: bool) Err!bool {
-    assert(raw.node < self.ctx.store.nodes.items.len);
+    assert(raw.node < self.ctx.node_count());
     var cur = raw;
     for (0..16) |_| {
         cur = try self.ctx.expand(cur);
@@ -551,11 +552,11 @@ pub fn is_record_term(self: *ExtCompiler, raw: Term, primed: bool) Err!bool {
             return self.pool.nodes.items[pl.dom].kind == .record;
         }
         const n = self.ctx.expr(cur);
-        if (n == .except) {
-            cur = cur.with(n.except.base);
+        if (n == .except_one) {
+            cur = cur.with(n.except_one.base);
             continue;
         }
-        assert(cur.env < self.ctx.env.cells.items.len);
+        assert(cur.env < self.ctx.cell_count());
         return n == .record;
     }
     return false;
@@ -568,7 +569,7 @@ pub fn project_comp_at(
     key: Id,
     is_rec: bool,
 ) Err!?CompProj {
-    assert(raw.node < self.ctx.store.nodes.items.len);
+    assert(raw.node < self.ctx.node_count());
     assert(key != none);
     var cur = raw;
     for (0..16) |_| {
@@ -578,25 +579,27 @@ pub fn project_comp_at(
             return .{ .term = cur, .primed = primed, .place = sub };
         }
         const n = self.ctx.expr(cur);
-        if (n == .fcn_def and !is_rec and n.fcn_def.rec_name == none) {
-            const bs = self.ctx.bounds(n.fcn_def.bounds);
-            if (bs.len != 1) return null;
-            const bt = try self.ctx.bind_bound(cur, bs[0], key);
-            return .{ .term = bt.with(n.fcn_def.body), .primed = primed };
+        if (n == .fcn_def and !is_rec and n.fcn_def.rec_sym == none) {
+            const fd = n.fcn_def;
+            const b: lower_types.CoreBound = .{ .sym = fd.sym, .set_node = fd.set_expr };
+            const bt = try self.ctx.bind_bound(cur, b, key);
+            return .{ .term = bt.with(fd.body), .primed = primed };
         }
         if (n == .record and is_rec) {
-            if (self.ctx.env.pool.tag(key) != .str_v) return null;
-            const kstr = self.ctx.env.pool.str_of(key);
-            for (self.ctx.field_nodes(n.record)) |fn_n| {
+            if (self.ctx.pool.tag(key) != .str_v) return null;
+            const kstr = self.ctx.pool.str_of(key);
+            for (n.record) |fn_n| {
                 if (fn_n.name == kstr) {
-                    return .{ .term = cur.with(fn_n.node), .primed = primed };
+                    return .{ .term = cur.with(fn_n.expr), .primed = primed };
                 }
             }
             return null;
         }
-        if (n == .except) {
-            if (try self.match_except_key(cur, n.except, primed, key, is_rec)) |hit| return hit;
-            cur = cur.with(n.except.base);
+        if (n == .except_one) {
+            if (try self.match_except_key(cur, n.except_one, primed, key, is_rec)) |hit| {
+                return hit;
+            }
+            cur = cur.with(n.except_one.base);
             continue;
         }
         return null;
@@ -607,36 +610,29 @@ pub fn project_comp_at(
 pub fn match_except_key(
     self: *ExtCompiler,
     cur: Term,
-    ex: @FieldType(ast.Expr, "except"),
+    ex: core_ir.ExceptStep,
     primed: bool,
     key: Id,
     is_rec: bool,
 ) Err!?CompProj {
-    assert(cur.node < self.ctx.store.nodes.items.len);
+    assert(cur.node < self.ctx.node_count());
     assert(key != none);
-    const upds = self.ctx.ex_upds(ex.updates);
-    var ui = upds.len;
-    while (ui > 0) {
-        ui -= 1;
-        const ps = self.ctx.ex_paths(upds[ui].path);
-        if (ps.len != 1) return error.Bail;
-        const hit = if (is_rec)
-            ps[0].is_field and self.ctx.env.pool.tag(key) == .str_v and
-                ps[0].field_name == self.ctx.env.pool.str_of(key)
-        else blk: {
-            if (ps[0].is_field) break :blk false;
-            const kv = (try self.ctx.eval_const(cur.with(ps[0].key_node))) orelse
-                return error.Bail;
-            break :blk try self.ctx.same(kv, key);
-        };
-        if (hit) {
-            const base_pl = try self.resolve_place_at(cur.with(ex.base), primed);
-            const at_pl: ?Place = if (base_pl) |bp|
-                try self.sub_place_for_key(bp, key, is_rec)
-            else
-                null;
-            return .{ .term = cur.with(upds[ui].value), .primed = primed, .at_pl = at_pl };
-        }
+    const hit = if (is_rec)
+        ex.is_field and self.ctx.pool.tag(key) == .str_v and
+            ex.key_or_field == self.ctx.pool.str_of(key)
+    else blk: {
+        if (ex.is_field) break :blk false;
+        const kv = (try self.ctx.eval_const(cur.with(ex.key_or_field))) orelse
+            return error.Bail;
+        break :blk try self.ctx.same(kv, key);
+    };
+    if (hit) {
+        const base_pl = try self.resolve_place_at(cur.with(ex.base), primed);
+        const at_pl: ?Place = if (base_pl) |bp|
+            try self.sub_place_for_key(bp, key, is_rec)
+        else
+            null;
+        return .{ .term = cur.with(ex.val_expr), .primed = primed, .at_pl = at_pl };
     }
     return null;
 }
@@ -658,8 +654,8 @@ pub fn sub_place_for_key(self: *const ExtCompiler, base: Place, key: Id, is_rec:
             .source = base.source,
         };
     }
-    if (is_rec and node.kind == .record and self.ctx.env.pool.tag(key) == .str_v) {
-        const kstr = self.ctx.env.pool.str_of(key);
+    if (is_rec and node.kind == .record and self.ctx.pool.tag(key) == .str_v) {
+        const kstr = self.ctx.pool.str_of(key);
         for (node.kind.record) |rf| {
             if (rf.name == kstr) {
                 return .{ .dom = rf.dom, .off = base.off + rf.rel_off, .source = base.source };

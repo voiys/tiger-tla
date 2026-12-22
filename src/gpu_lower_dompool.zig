@@ -3,11 +3,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const ast = @import("ast.zig");
-const none = ast.invalid_id;
+const intern = @import("intern.zig");
+const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const ExtCtx = ctx_mod.ExtCtx;
-const eval = @import("eval.zig");
 const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
 const max_items = lower.max_items;
@@ -22,23 +21,7 @@ const max_work = lower_types.max_work;
 const value = @import("value.zig");
 const Id = value.ValueId;
 
-pub fn has_rec_fcn_let(store: *const ast.AstStore, body: ast.NodeId) bool {
-    assert(store.nodes.items.len <= max_work);
-    if (body == none or body >= store.nodes.items.len) return false;
-    const n = store.node(body);
-    if (n != .let_in) return false;
-    const defs = ast.AstStore.get_slice(ast.DefId, &store.def_ids, n.let_in.defs);
-    for (defs) |did| {
-        const d = store.defs.items[did];
-        if (d.is_recursive) return true;
-        if (d.body != none and store.node(d.body) == .fcn_def and
-            store.node(d.body).fcn_def.rec_name != none) return true;
-    }
-    assert(defs.len == n.let_in.defs.len);
-    return false;
-}
-
-pub fn map_eval_err(err: eval.Error) Err {
+pub fn map_eval_err(err: value.Error) Err {
     return switch (err) {
         error.EvalFailed => error.Bail,
         error.OutOfMemory => error.OutOfMemory,
@@ -113,7 +96,7 @@ pub const DomPool = struct {
 
     pub fn fcn_set_seq_len(ctx: ExtCtx, dom_v: Id) Err!?u16 {
         assert(dom_v != none);
-        const p = &ctx.env.pool;
+        const p = ctx.pool;
         const de = p.get(dom_v);
         if (de.tag == .interval) {
             const hi = p.interval_hi(dom_v);
@@ -133,7 +116,7 @@ pub const DomPool = struct {
     }
 
     fn match_bounded_seq_union(ctx: ExtCtx, val: Id) Err!?BoundedSeqSpec {
-        const p = &ctx.env.pool;
+        const p = ctx.pool;
         const e = p.get(val);
         assert(e.tag == .union_set);
         if (e.n == 0 or e.n > 65) return null;
@@ -171,7 +154,7 @@ pub const DomPool = struct {
     ) Err!DomId {
         assert(val0 != none);
         assert(self.nodes.items.len < max_work);
-        const p = &ctx.env.pool;
+        const p = ctx.pool;
         var val = val0;
         for (0..4) |_| {
             const ue = p.get(val);
@@ -223,7 +206,7 @@ pub const DomPool = struct {
     fn build_enum_dom(self: *DomPool, ctx: ExtCtx, val: Id) Err!DomId {
         assert(val != none);
         assert(self.nodes.items.len < max_work);
-        const p = &ctx.env.pool;
+        const p = ctx.pool;
         const elems = try ctx.enumerate_set(val, max_items);
         if (elems.len == 0) return error.Bail;
         if (range_of_ints(p, elems)) |r| return self.add(.{ .integer = r });
@@ -239,7 +222,7 @@ pub const DomPool = struct {
         work: *std.ArrayList(BuildWork),
         val: Id,
     ) Err!DomId {
-        const p = &ctx.env.pool;
+        const p = ctx.pool;
         const e = p.get(val);
         assert(e.tag == .union_set);
         assert(self.nodes.items.len < max_work);
@@ -257,7 +240,7 @@ pub const DomPool = struct {
         work: *std.ArrayList(BuildWork),
         val: Id,
     ) Err!DomId {
-        const p = &ctx.env.pool;
+        const p = ctx.pool;
         const e = p.get(val);
         assert(e.tag == .cross);
         assert(self.nodes.items.len < max_work);
