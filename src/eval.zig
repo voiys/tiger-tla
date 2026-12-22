@@ -640,6 +640,7 @@ pub const ModelEnv = struct {
     pub const freeze = m_setup_props.freeze;
     pub const bind_frozen_val = m_setup_props.bind_frozen_val;
     pub const sync_node_cache = m_setup_props.sync_node_cache;
+    pub const install_auto_symmetry = m_setup_props.install_auto_symmetry;
     pub const reset_scratch = m_setup_props.reset_scratch;
     pub const ReuseSnapshot = m_setup_props.ReuseSnapshot;
     pub const capture_reuse_snapshot = m_setup_props.capture_reuse_snapshot;

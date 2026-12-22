@@ -300,6 +300,59 @@ pub fn sync_node_cache(self: *ModelEnv) error{OutOfMemory}!void {
     @memset(self.node_cache.items[old..], .{});
 }
 
+/// Installs a synthetic `Permutations(S_0) \cup ...` predicate on `self.symmetry` for
+/// `--auto-symmetry`, keeping the exact AST shape expected by downstream direct-sym loaders.
+pub fn install_auto_symmetry(
+    self: *ModelEnv,
+    strings: *intern.StringPool,
+    store: *AstStore,
+    sets: []const ValueId,
+) error{OutOfMemory}!Pred {
+    assert(self.frozen);
+    assert(self.store == store);
+    assert(sets.len > 0);
+    assert(sets.len <= 8);
+    assert(!strings.read_only);
+    self.reset_scratch();
+    const alias_sid = try strings.intern(self.gpa, "__tiger_auto_sym__");
+    const perm_sid = try strings.intern(self.gpa, "Permutations");
+    const pred_sid = try strings.intern(self.gpa, "__AutoSymmetry");
+    self.auto_sym_alias = alias_sid;
+    var cur_env = self.scopes.items[self.root_scope].root;
+    var apply_nodes: [8]NodeId = undefined;
+    for (sets, 0..) |set_val, i| {
+        var name_buf: [32]u8 = undefined;
+        const set_name = std.fmt.bufPrint(&name_buf, "__auto_sym_set_{d}", .{i}) catch unreachable;
+        const set_sid = try strings.intern(self.gpa, set_name);
+        const promoted = self.pool.promote(set_val) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => unreachable,
+        };
+        cur_env = try self.bind_frozen_val(cur_env, set_sid, promoted);
+        const id_node = try store.add_node(self.gpa, .{ .ident = .{
+            .name = set_sid,
+            .module_alias = invalid,
+        } }, .{});
+        const arg_slice = try AstStore.add_slice(NodeId, &store.node_ids, self.gpa, &.{id_node});
+        apply_nodes[i] = try store.add_node(self.gpa, .{ .apply = .{
+            .op_name = perm_sid,
+            .module_alias = alias_sid,
+            .args = arg_slice,
+        } }, .{});
+    }
+    var root_node = apply_nodes[0];
+    for (apply_nodes[1..sets.len]) |an| {
+        const pair = [2]NodeId{ root_node, an };
+        const args = try AstStore.add_slice(NodeId, &store.node_ids, self.gpa, &pair);
+        root_node = try store.add_node(self.gpa, .{ .op = .{ .kind = .cup, .args = args } }, .{});
+    }
+    try self.sync_node_cache();
+    const pred: Pred = .{ .name = pred_sid, .node = root_node, .env = cur_env };
+    self.symmetry = pred;
+    assert(self.node_cache.items.len == store.nodes.items.len);
+    return pred;
+}
+
 /// Forgets every value and binding made since setup (call between state expansions).
 pub fn reset_scratch(self: *ModelEnv) void {
     assert(self.frozen);

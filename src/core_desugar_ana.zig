@@ -241,7 +241,12 @@ pub fn collect_groups(d: anytype, env: anytype) !void {
     assert(env.frozen);
     assert(d.groups.items.len == 0);
     for (env.init_preds.items) |p| try d.add_group(.init, p.name, p.node, p.env);
-    for (env.actions.items) |a| try d.add_group(.action, a.name, a.node, a.env);
+    if (d.opts.use_next_root and env.next_root != null) {
+        const nr = env.next_root.?;
+        try d.add_group(.action, nr.name, nr.node, nr.env);
+    } else {
+        for (env.actions.items) |a| try d.add_group(.action, a.name, a.node, a.env);
+    }
     for (env.invariants.items) |p| try d.add_group(.invariant, p.name, p.node, p.env);
     for (env.constraints.items) |p| try d.add_group(.constraint, p.name, p.node, p.env);
     for (env.action_constraints.items) |p| {

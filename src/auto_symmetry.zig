@@ -3,29 +3,27 @@
 //! Statically certifies disjoint `MODEL VALUE` constant sets that the specification treats
 //! purely symmetrically (no ordering, arithmetic, sequence indexing, `CHOOSE`, explicit pinned
 //! model values, or non-equivariant operators/VIEW), wires them into the existing `SYMMETRY`
-//! canonicalizer via synthetic `Permutations(...)` AST nodes, and independently replays every
+//! canonicalizer via `ModelEnv.install_auto_symmetry`, and independently replays every
 //! reported counterexample trace against unreduced semantics before reporting.
 //!
-//! Zero runtime recursion: all value walks, AST walks, and trace parsing use explicit bounded
-//! worklists and stacks.
+//! Analyzes `core_ir.CoreModel` produced by read-only `core_desugar.desugar_model_opts`.
+//! Zero imports of `ast.zig`. Zero runtime recursion.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const cand_mod = @import("auto_symmetry_cand.zig");
-const checker_mod = @import("auto_symmetry_checker.zig");
+const core_desugar = @import("core_desugar.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
-const parse_mod = @import("auto_symmetry_parse.zig");
-const replay_mod = @import("auto_symmetry_replay.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
+const cand_mod = @import("auto_symmetry_cand.zig");
+const checker_mod = @import("auto_symmetry_checker.zig");
+const parse_mod = @import("auto_symmetry_parse.zig");
+const replay_mod = @import("auto_symmetry_replay.zig");
 
 const Allocator = std.mem.Allocator;
-const NodeId = ast.NodeId;
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
-const AstStore = ast.AstStore;
 const invalid = intern.invalid_id;
 
 pub const OomError = cand_mod.OomError;
@@ -38,7 +36,7 @@ pub const verify_counterexample_trace = replay_mod.verify_counterexample_trace;
 pub const refine_invariant_eval_nested = replay_mod.refine_invariant_eval_nested;
 
 const CandidateSet = cand_mod.CandidateSet;
-const AstChecker = checker_mod.AstChecker;
+const CoreChecker = checker_mod.CoreChecker;
 const max_val_work = cand_mod.max_val_work;
 const rows_equal = replay_mod.rows_equal;
 
@@ -57,7 +55,7 @@ pub const SymmetrySetup = struct {
 pub fn analyze_and_install(
     gpa: Allocator,
     strings: *intern.StringPool,
-    store: *AstStore,
+    store: anytype,
     env: *ModelEnv,
     opts: types.CheckOptions,
 ) OomError!SymmetrySetup {
@@ -65,12 +63,12 @@ pub fn analyze_and_install(
     assert(opts.auto_symmetry);
     var setup = try analyze(gpa, env, opts);
     if (!setup.active) return setup;
-    try install_synthetic_symmetry(gpa, strings, store, env, &setup);
+    try install_synthetic_symmetry(strings, store, env, &setup);
     assert(env.symmetry != null);
     return setup;
 }
 
-/// Pure static analysis phase (does not mutate `env` or `store`).
+/// Pure static analysis phase (does not mutate `env` or `env.store`).
 pub fn analyze(
     gpa: Allocator,
     env: *ModelEnv,
@@ -89,7 +87,24 @@ pub fn analyze(
     if (cand.count == 0) {
         return .{ .fallback_reason = "no symmetric model-value constant set" };
     }
-    var checker: AstChecker = .{ .gpa = gpa, .env = env, .cand = &cand };
+    var model = core_desugar.desugar_model_opts(
+        gpa,
+        env,
+        .{ .use_next_root = true },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .fallback_reason = "CoreIR desugar unsupported" },
+    };
+    defer model.deinit(gpa);
+    const const_pool = model.ir.const_pool orelse {
+        return .{ .fallback_reason = "CoreIR constant pool missing" };
+    };
+    var checker: CoreChecker = .{
+        .gpa = gpa,
+        .model = &model,
+        .const_pool = const_pool,
+        .cand = &cand,
+    };
     defer checker.deinit();
     if (try checker.check_model()) |reason| {
         return .{ .fallback_reason = reason };
@@ -151,100 +166,44 @@ fn build_setup(cand: *const CandidateSet) SymmetrySetup {
 }
 
 fn install_synthetic_symmetry(
-    gpa: Allocator,
     strings: *intern.StringPool,
-    store: *AstStore,
+    store: anytype,
     env: *ModelEnv,
     setup: *SymmetrySetup,
 ) OomError!void {
     assert(setup.active);
     assert(setup.block_count > 0);
-    assert(!strings.read_only);
-    env.reset_scratch();
-    const alias_sid = try strings.intern(gpa, "__tiger_auto_sym__");
-    const perm_sid = try strings.intern(gpa, "Permutations");
-    const pred_sid = try strings.intern(gpa, "__AutoSymmetry");
-    env.auto_sym_alias = alias_sid;
-    var cur_env = env.scopes.items[env.root_scope].root;
-    var apply_nodes: [max_blocks]NodeId = undefined;
+    var sets: [max_blocks]ValueId = undefined;
     var i: u8 = 0;
-    while (i < setup.block_count) : (i += 1) {
-        var name_buf: [32]u8 = undefined;
-        const set_name = std.fmt.bufPrint(&name_buf, "__auto_sym_set_{d}", .{i}) catch unreachable;
-        const set_sid = try strings.intern(gpa, set_name);
-        const promoted = env.pool.promote(setup.blocks[i].set_val) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.EvalFailed => unreachable,
-        };
-        cur_env = try env.bind_frozen_val(cur_env, set_sid, promoted);
-        const id_node = try store.add_node(gpa, .{ .ident = .{
-            .name = set_sid,
-            .module_alias = invalid,
-        } }, .{});
-        const arg_slice = try AstStore.add_slice(NodeId, &store.node_ids, gpa, &.{id_node});
-        apply_nodes[i] = try store.add_node(gpa, .{ .apply = .{
-            .op_name = perm_sid,
-            .module_alias = alias_sid,
-            .args = arg_slice,
-        } }, .{});
-    }
-    var root_node = apply_nodes[0];
-    var j: u8 = 1;
-    while (j < setup.block_count) : (j += 1) {
-        const pair = [2]NodeId{ root_node, apply_nodes[j] };
-        const args = try AstStore.add_slice(NodeId, &store.node_ids, gpa, &pair);
-        root_node = try store.add_node(gpa, .{ .op = .{ .kind = .cup, .args = args } }, .{});
-    }
-    try env.sync_node_cache();
-    const pred: eval.Pred = .{ .name = pred_sid, .node = root_node, .env = cur_env };
-    setup.pred = pred;
-    env.symmetry = pred;
-    assert(env.node_cache.items.len == store.nodes.items.len);
+    while (i < setup.block_count) : (i += 1) sets[i] = setup.blocks[i].set_val;
+    setup.pred = try env.install_auto_symmetry(strings, store, sets[0..setup.block_count]);
+    assert(env.symmetry != null);
 }
 
 const testing = std.testing;
-const cfg_parser = @import("cfg_parser.zig");
-const parser = @import("parser.zig");
+const test_support = @import("test_support.zig");
+const TestModel = test_support.TestModel;
 
-const TestHarness = struct {
-    strings: intern.StringPool,
-    store: AstStore,
-    cfg: ast.CfgSpec,
-    env: ModelEnv,
-    env_ready: bool = false,
-
-    fn init_in_place(h: *TestHarness, tla_src: []const u8, cfg_src: []const u8) !void {
-        assert(tla_src.len > 0);
-        assert(cfg_src.len > 0);
-        try intern.StringPool.init_in_place(&h.strings, testing.allocator);
-        errdefer h.strings.deinit(testing.allocator);
-        AstStore.init_in_place(&h.store);
-        errdefer h.store.deinit(testing.allocator);
-        ast.CfgSpec.init_in_place(&h.cfg);
-        errdefer h.cfg.deinit(testing.allocator);
-        h.env_ready = false;
-        const root = try parser.parse_module(
-            testing.allocator,
-            &h.strings,
-            &h.store,
-            tla_src,
-        );
-        try cfg_parser.parse(testing.allocator, &h.strings, cfg_src, &h.cfg);
-        try ModelEnv.init_in_place(&h.env, testing.allocator, &h.strings, &h.store, root, &h.cfg);
-        h.env_ready = true;
-        assert(h.env.frozen);
+fn expect_analyze(
+    tla: []const u8,
+    cfg: []const u8,
+    loaded: bool,
+    want_active: bool,
+    want_reason: ?[]const u8,
+) !void {
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
+    var h: TestModel = undefined;
+    if (loaded) {
+        try h.init_loaded_in_place(testing.allocator, tla, cfg);
+    } else {
+        try h.init_in_place(testing.allocator, tla, cfg);
     }
-
-    fn deinit(self: *TestHarness) void {
-        assert(!self.env_ready or self.env.frozen);
-        if (self.env_ready) self.env.deinit();
-        self.cfg.deinit(testing.allocator);
-        self.store.deinit(testing.allocator);
-        self.strings.deinit(testing.allocator);
-        self.env_ready = false;
-        assert(!self.env_ready);
-    }
-};
+    defer h.deinit(testing.allocator);
+    const s = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
+    try testing.expectEqual(want_active, s.active);
+    if (want_reason) |r| try testing.expectEqualStrings(r, s.fallback_reason.?);
+}
 
 test "auto_symmetry detects clean model-value constant set without EXTENDS TLC" {
     const tla =
@@ -257,13 +216,13 @@ test "auto_symmetry detects clean model-value constant set without EXTENDS TLC" 
         \\====
     ;
     const cfg = "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
-    var h: TestHarness = undefined;
-    try h.init_in_place(tla, cfg);
-    defer h.deinit();
+    var h: TestModel = undefined;
+    try h.init_in_place(testing.allocator, tla, cfg);
+    defer h.deinit(testing.allocator);
     const setup = try analyze_and_install(
         testing.allocator,
-        &h.strings,
-        &h.store,
+        &h.spec.strings,
+        &h.spec.store,
         &h.env,
         .{ .auto_symmetry = true },
     );
@@ -283,14 +242,13 @@ test "auto_symmetry rejects pinned model value, CHOOSE, ToString, TLCGet" {
         \\Next == x' \in P
         \\====
     ;
-    const pinned_cfg = "CONSTANTS P = {p1, p2, p3}\nLeader = p1\nINIT Init\nNEXT Next\n";
-    {
-        var h: TestHarness = undefined;
-        try h.init_in_place(pinned_tla, pinned_cfg);
-        defer h.deinit();
-        const s = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
-        try testing.expect(!s.active);
-    }
+    try expect_analyze(
+        pinned_tla,
+        "CONSTANTS P = {p1, p2, p3}\nLeader = p1\nINIT Init\nNEXT Next\n",
+        false,
+        false,
+        null,
+    );
     const choose_tla =
         \\---- MODULE ChooseSym ----
         \\CONSTANT P
@@ -299,14 +257,13 @@ test "auto_symmetry rejects pinned model value, CHOOSE, ToString, TLCGet" {
         \\Next == x' \in P
         \\====
     ;
-    {
-        var h: TestHarness = undefined;
-        try h.init_in_place(choose_tla, "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\n");
-        defer h.deinit();
-        const s = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
-        try testing.expect(!s.active);
-        try testing.expectEqualStrings("CHOOSE expression present", s.fallback_reason.?);
-    }
+    try expect_analyze(
+        choose_tla,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\n",
+        false,
+        false,
+        "CHOOSE expression present",
+    );
     const tostr_tla =
         \\---- MODULE ToStrSym ----
         \\EXTENDS TLC
@@ -317,16 +274,13 @@ test "auto_symmetry rejects pinned model value, CHOOSE, ToString, TLCGet" {
         \\Inv == ToString(x) # "p1"
         \\====
     ;
-    {
-        var h: TestHarness = undefined;
-        try h.init_in_place(
-            tostr_tla,
-            "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
-        );
-        defer h.deinit();
-        const s = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
-        try testing.expect(!s.active);
-    }
+    try expect_analyze(
+        tostr_tla,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+        true,
+        false,
+        null,
+    );
     const tlcget_tla =
         \\---- MODULE TlcGetSym ----
         \\EXTENDS TLC, Naturals
@@ -336,13 +290,13 @@ test "auto_symmetry rejects pinned model value, CHOOSE, ToString, TLCGet" {
         \\Next == TLCGet("level") < 2 /\ x' \in P
         \\====
     ;
-    {
-        var h: TestHarness = undefined;
-        try h.init_in_place(tlcget_tla, "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\n");
-        defer h.deinit();
-        const s = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
-        try testing.expect(!s.active);
-    }
+    try expect_analyze(
+        tlcget_tla,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\n",
+        true,
+        false,
+        null,
+    );
 }
 
 test "auto_symmetry rejects asymmetric VIEW and liveness" {
@@ -356,16 +310,13 @@ test "auto_symmetry rejects asymmetric VIEW and liveness" {
         \\V == ToString(x)
         \\====
     ;
-    {
-        var h: TestHarness = undefined;
-        try h.init_in_place(
-            view_tla,
-            "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nVIEW V\n",
-        );
-        defer h.deinit();
-        const s = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
-        try testing.expect(!s.active);
-    }
+    try expect_analyze(
+        view_tla,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nVIEW V\n",
+        true,
+        false,
+        null,
+    );
     const live_tla =
         \\---- MODULE LiveSym ----
         \\CONSTANT P
@@ -376,17 +327,13 @@ test "auto_symmetry rejects asymmetric VIEW and liveness" {
         \\Prop == <>(x \in P)
         \\====
     ;
-    {
-        var h: TestHarness = undefined;
-        try h.init_in_place(
-            live_tla,
-            "CONSTANT P = {p1, p2}\nSPECIFICATION Spec\nPROPERTY Prop\n",
-        );
-        defer h.deinit();
-        const s = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
-        try testing.expect(!s.active);
-        try testing.expectEqualStrings("liveness/fairness active", s.fallback_reason.?);
-    }
+    try expect_analyze(
+        live_tla,
+        "CONSTANT P = {p1, p2}\nSPECIFICATION Spec\nPROPERTY Prop\n",
+        false,
+        false,
+        "liveness/fairness active",
+    );
 }
 
 test "parse_trace_states roundtrips multi-var, diff-trace, functions, records, sets, tuples" {
@@ -398,9 +345,9 @@ test "parse_trace_states roundtrips multi-var, diff-trace, functions, records, s
         \\Next == UNCHANGED <<f, s, r>>
         \\====
     ;
-    var h: TestHarness = undefined;
-    try h.init_in_place(tla, "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\n");
-    defer h.deinit();
+    var h: TestModel = undefined;
+    try h.init_in_place(testing.allocator, tla, "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\n");
+    defer h.deinit(testing.allocator);
     const trace_txt =
         \\State 1: <Initial predicate>
         \\/\ f = (p1 :> 0 @@ p2 :> 0)
@@ -434,12 +381,12 @@ test "auto_symmetry fails closed when pinned-value traversal exceeds budget" {
         \\====
     ;
     const cfg = "CONSTANT P = {p1, p2}\nCONSTANT Big = 0\nINIT Init\nNEXT Next\n";
-    var h: TestHarness = undefined;
-    try h.init_in_place(tla, cfg);
-    defer h.deinit();
+    var h: TestModel = undefined;
+    try h.init_in_place(testing.allocator, tla, cfg);
+    defer h.deinit(testing.allocator);
 
     const zero_v = try h.env.pool.promote(try h.env.pool.mk_int(0));
-    const p1_id = h.strings.lookup("p1").?;
+    const p1_id = h.spec.strings.lookup("p1").?;
     const p1_v = try h.env.pool.mk_model(p1_id);
     const pin_set = try h.env.pool.promote(try h.env.pool.mk_set(&.{p1_v}));
     const pin_holder = try h.env.pool.mk_tuple(&.{ zero_v, pin_set });
@@ -454,7 +401,7 @@ test "auto_symmetry fails closed when pinned-value traversal exceeds budget" {
         pin_holder, fill_tuple, fill_tuple, fill_tuple, fill_tuple,
         fill_tuple, fill_tuple, fill_tuple, fill_tuple, fill_tuple,
     });
-    const big_id = h.strings.lookup("Big").?;
+    const big_id = h.spec.strings.lookup("Big").?;
     h.env.const_vals.getPtr(big_id).?.val = try h.env.pool.promote(big_nested);
 
     const s1 = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
@@ -484,10 +431,81 @@ test "auto_symmetry pins model values inside const_op_entries" {
         \\====
     ;
     const cfg = "CONSTANT P = {p1, p2}\nCONSTANT F(0) = p1\nINIT Init\nNEXT Next\n";
-    var h: TestHarness = undefined;
-    try h.init_in_place(tla, cfg);
-    defer h.deinit();
+    var h: TestModel = undefined;
+    try h.init_in_place(testing.allocator, tla, cfg);
+    defer h.deinit(testing.allocator);
 
     const s = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
     try testing.expect(!s.active);
+}
+
+test "auto_symmetry rejects order/arith via LET and helper op calls and primed params" {
+    const let_tla =
+        \\---- MODULE LetOrderSym ----
+        \\EXTENDS Naturals
+        \\CONSTANT P
+        \\VARIABLE x
+        \\Init == x \in P
+        \\Next == \E p \in P : LET q == p IN q < 1 /\ x' = q
+        \\====
+    ;
+    try expect_analyze(
+        let_tla,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\n",
+        true,
+        false,
+        null,
+    );
+    const op_tla =
+        \\---- MODULE HelperOrderSym ----
+        \\EXTENDS Naturals
+        \\CONSTANT P
+        \\VARIABLE x
+        \\LessOne(a) == a < 1
+        \\Init == x \in P
+        \\Next == LessOne(0) /\ \E p \in P : LessOne(p) /\ x' = p
+        \\====
+    ;
+    try expect_analyze(
+        op_tla,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\n",
+        true,
+        false,
+        null,
+    );
+    const primed_tla =
+        \\---- MODULE PrimedParamSym ----
+        \\CONSTANT P
+        \\VARIABLE x
+        \\SetTo(v, target) == v' = target
+        \\Init == x \in P
+        \\Next == \E p \in P : SetTo(x, p)
+        \\====
+    ;
+    try expect_analyze(
+        primed_tla,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\n",
+        false,
+        false,
+        "primed local/param reference unsupported",
+    );
+}
+
+test "auto_symmetry accepts unsplit existential Next over model-value set" {
+    const tla =
+        \\---- MODULE UnsplitNextSym ----
+        \\CONSTANT P
+        \\VARIABLE x
+        \\Init == x \in P
+        \\Next == \E p \in P : x' = p
+        \\====
+    ;
+    const cfg = "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\n";
+    var h: TestModel = undefined;
+    try h.init_in_place(testing.allocator, tla, cfg);
+    defer h.deinit(testing.allocator);
+    const s = try analyze(testing.allocator, &h.env, .{ .auto_symmetry = true });
+    try testing.expect(s.active);
+    try testing.expectEqual(@as(u8, 1), s.block_count);
+    try testing.expectEqual(@as(u16, 3), s.total_elems);
 }

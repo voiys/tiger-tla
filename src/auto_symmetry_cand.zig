@@ -164,7 +164,12 @@ fn collect_raw_and_pinned(
 pub fn extract_model_block(env: *ModelEnv, val: ValueId) OomError!?Block {
     assert(val != none);
     assert(env.frozen);
-    const pool = &env.pool;
+    return extract_model_block_pool(&env.pool, val);
+}
+
+pub fn extract_model_block_pool(pool: *value.ValuePool, val: ValueId) OomError!?Block {
+    assert(val != none);
+    assert(pool.consistent());
     if (!pool.is_set(val) or !pool.get(val).fin) return null;
     const c = pool.elems(val) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

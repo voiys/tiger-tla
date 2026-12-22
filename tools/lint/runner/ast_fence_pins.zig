@@ -5,8 +5,6 @@
 
 pub const ast_import_pins = [_][]const u8{
     "src/ast_kids.zig",
-    "src/auto_symmetry.zig",
-    "src/auto_symmetry_checker.zig",
     "src/bitpack_ir.zig",
     "src/btor2_loaded.zig",
     "src/bundled.zig",

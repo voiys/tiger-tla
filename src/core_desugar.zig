@@ -36,6 +36,7 @@ pub const DesugarError = res_mod.ResError;
 pub const DesugarOpts = struct {
     sym_int_consts: []const StrId = &.{},
     include_assumes: bool = false,
+    use_next_root: bool = false,
 };
 
 const DefTask = struct {
@@ -736,7 +737,8 @@ pub fn desugar_model_opts(
     model.var_names = try gpa.dupe(StrId, env.vars.items);
     model.var_doms = try gpa.alloc(core_ir.DomId, vc);
     @memset(model.var_doms, core_ir.DomStore.top_id);
-    model.action_dirty_inv = try gpa.alloc(u64, env.actions.items.len);
+    const n_acts = if (opts.use_next_root and env.next_root != null) 1 else env.actions.items.len;
+    model.action_dirty_inv = try gpa.alloc(u64, n_acts);
     @memset(model.action_dirty_inv, 0);
     model.groups = try d.groups.toOwnedSlice(gpa);
     model.defs = try d.defs.toOwnedSlice(gpa);
