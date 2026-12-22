@@ -6,6 +6,7 @@ const ast = @import("ast.zig");
 const ast_kids = @import("ast_kids.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
+const op_registry = @import("op_registry.zig");
 const stdlib = @import("stdlib.zig");
 
 const AstStore = ast.AstStore;
@@ -19,12 +20,7 @@ pub fn is_vm_pure_builtin(info: stdlib.Info) bool {
     assert(info.arity <= 5);
     assert(@backingInt(info.id) < std.enums.values(stdlib.Fn).len);
     if (info.kind != .pure or info.ops != 0) return false;
-    return switch (info.id) {
-        .tlc_get_and_set, .tlc_cache, .tlc_eval_definition, .pick_successor => false,
-        .counter_example, .to_trace, .tlc_trace, .assert_error, .io_env => false,
-        .tlc_defer, .tlc_model_value => false,
-        else => true,
-    };
+    return op_registry.is_vm_pure(info.id);
 }
 
 pub fn fold_ast_bin_op(Op: type, kind: ast.OpKind) ?Op {
@@ -113,13 +109,7 @@ pub fn is_vm_fold_builtin(
 pub fn is_parallel_unsafe_builtin(info: stdlib.Info) bool {
     assert(info.arity <= 5);
     assert(@backingInt(info.id) < std.enums.values(stdlib.Fn).len);
-    if (info.id == .assert_op) return false;
-    if (info.kind == .impure) return true;
-    return switch (info.id) {
-        .tlc_get_and_set, .tlc_cache, .tlc_eval_definition, .pick_successor => true,
-        .counter_example, .to_trace, .tlc_trace, .io_env => true,
-        else => false,
-    };
+    return op_registry.is_parallel_unsafe(info.id);
 }
 
 pub fn RecSetExtrema(Op: type) type {

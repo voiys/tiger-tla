@@ -17,6 +17,7 @@ const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const module_loader = @import("module_loader.zig");
 const parser = @import("parser.zig");
+const pcal = @import("pcal/mod.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
@@ -391,4 +392,317 @@ test "TestPools initializes, formats a value and leaks nothing" {
     defer t.deinit();
     const v = try t.pool.mk_int(42);
     try t.expect(v, "42");
+}
+
+/// Reusable `pcal.elaborate.ParseHooks` adapter backed by `parser.parse_module`.
+pub const PcalElabHooks = struct {
+    gpa: Allocator,
+    strings: *intern.StringPool,
+    store: *ast.AstStore,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn init(gpa: Allocator, strings: *intern.StringPool, store: *ast.AstStore) PcalElabHooks {
+        assert(store.nodes.items.len == store.locs.items.len);
+        assert(strings.bytes.items.len <= std.math.maxInt(u32));
+        return .{
+            .gpa = gpa,
+            .strings = strings,
+            .store = store,
+            .arena = std.heap.ArenaAllocator.init(gpa),
+        };
+    }
+
+    pub fn deinit(self: *PcalElabHooks) void {
+        assert(self.store.nodes.items.len == self.store.locs.items.len);
+        assert(self.strings.bytes.items.len <= std.math.maxInt(u32));
+        self.arena.deinit();
+    }
+
+    pub fn hooks(self: *PcalElabHooks) pcal.elaborate.ParseHooks {
+        assert(self.store.nodes.items.len == self.store.locs.items.len);
+        assert(self.strings.bytes.items.len <= std.math.maxInt(u32));
+        return .{
+            .ctx = self,
+            .parse_expr = parse_expr_cb,
+            .parse_defs = parse_defs_cb,
+        };
+    }
+
+    fn shift_locs(self: *PcalElabHooks, from: usize, base: pcal.SrcLoc) void {
+        assert(from <= self.store.locs.items.len);
+        assert(base.line_start >= 1);
+        for (self.store.locs.items[from..]) |*sl| {
+            sl.line_start = base.line_start;
+            sl.col_start = base.col_start;
+            sl.line_end = base.line_end;
+            sl.col_end = base.col_end;
+        }
+    }
+
+    fn parse_frag_defs(
+        self: *PcalElabHooks,
+        frag: []const u8,
+        loc: pcal.SrcLoc,
+    ) anyerror![]const ast.DefId {
+        assert(frag.len > 0);
+        assert(loc.line_start >= 1);
+        const n0 = self.store.locs.items.len;
+        const mid = try parser.parse_module(self.gpa, self.strings, self.store, frag);
+        self.shift_locs(n0, loc);
+        return ast.AstStore.get_slice(
+            ast.DefId,
+            &self.store.def_ids,
+            self.store.modules.items[mid].defs,
+        );
+    }
+
+    fn parse_expr_cb(ctx: *anyopaque, text: []const u8, loc: pcal.SrcLoc) anyerror!u32 {
+        const self: *PcalElabHooks = @ptrCast(@alignCast(ctx));
+        const frag = try std.fmt.allocPrint(
+            self.arena.allocator(),
+            "---- MODULE _E ----\n_expr == {s}\n====\n",
+            .{text},
+        );
+        const defs = try self.parse_frag_defs(frag, loc);
+        assert(defs.len == 1);
+        return self.store.defs.items[defs[0]].body;
+    }
+
+    fn parse_defs_cb(ctx: *anyopaque, text: []const u8, loc: pcal.SrcLoc) anyerror![]u32 {
+        const self: *PcalElabHooks = @ptrCast(@alignCast(ctx));
+        const frag = try std.fmt.allocPrint(
+            self.arena.allocator(),
+            "---- MODULE _D ----\n{s}\n====\n",
+            .{text},
+        );
+        const defs = try self.parse_frag_defs(frag, loc);
+        for (defs) |did| {
+            self.store.defs.items[did].loc.line_start = loc.line_start;
+            self.store.defs.items[did].loc.col_start = loc.col_start;
+            self.store.defs.items[did].loc.line_end = loc.line_end;
+            self.store.defs.items[did].loc.col_end = loc.col_end;
+        }
+        return self.arena.allocator().dupe(u32, defs);
+    }
+};
+
+/// Translates `src` and parses the generated module into fresh `(strings, store)`.
+pub fn parse_translated_pcal(
+    gpa: Allocator,
+    src: []const u8,
+    strings: *intern.StringPool,
+    store: *ast.AstStore,
+) !ast.ModuleId {
+    assert(src.len > 0);
+    var tr = try pcal.translate_with_map(gpa, src, .{});
+    defer tr.deinit(gpa);
+    try strings.init_in_place(gpa);
+    errdefer strings.deinit(gpa);
+    ast.AstStore.init_in_place(store);
+    errdefer store.deinit(gpa);
+    return parser.parse_module(gpa, strings, store, tr.output);
+}
+
+/// Elaborates `src` directly into fresh `(strings, store)` and attaches `ext` module names.
+pub fn elaborate_pcal_into_store(
+    gpa: Allocator,
+    src: []const u8,
+    name: []const u8,
+    ext: []const []const u8,
+    strings: *intern.StringPool,
+    store: *ast.AstStore,
+) !?pcal.elaborate.ElabResult {
+    assert(src.len > 0);
+    assert(name.len > 0);
+    try strings.init_in_place(gpa);
+    errdefer strings.deinit(gpa);
+    ast.AstStore.init_in_place(store);
+    errdefer store.deinit(gpa);
+    var eh = PcalElabHooks.init(gpa, strings, store);
+    defer eh.deinit();
+    var el = (try pcal.elaborate.elaborate_source(
+        gpa,
+        src,
+        name,
+        .{},
+        strings,
+        store,
+        eh.hooks(),
+    )) orelse return null;
+    errdefer el.deinit(gpa);
+    if (ext.len > 0) {
+        var ext_ids: std.ArrayList(intern.StrId) = .empty;
+        defer ext_ids.deinit(gpa);
+        for (ext) |en| try ext_ids.append(gpa, try strings.intern(gpa, en));
+        store.modules.items[el.module_id].extends = try ast.AstStore.add_slice(
+            intern.StrId,
+            &store.str_ids,
+            gpa,
+            ext_ids.items,
+        );
+    }
+    return el;
+}
+
+fn expect_same_mod_shape(
+    pa: *const intern.StringPool,
+    sa: *const ast.AstStore,
+    ma: ast.ModuleId,
+    pb: *const intern.StringPool,
+    sb: *const ast.AstStore,
+    mb: ast.ModuleId,
+) !void {
+    const moda = sa.modules.items[ma];
+    const modb = sb.modules.items[mb];
+    const va = ast.AstStore.get_slice(ast.StrId, &sa.str_ids, moda.variables);
+    const vb = ast.AstStore.get_slice(ast.StrId, &sb.str_ids, modb.variables);
+    try testing.expectEqual(va.len, vb.len);
+    for (va, vb) |a, b| try testing.expectEqualStrings(pa.get(a), pb.get(b));
+    const ca = ast.AstStore.get_slice(ast.Param, &sa.params, moda.constants);
+    const cb = ast.AstStore.get_slice(ast.Param, &sb.params, modb.constants);
+    try testing.expectEqual(ca.len, cb.len);
+    for (ca, cb) |a, b| {
+        try testing.expectEqualStrings(pa.get(a.name), pb.get(b.name));
+        try testing.expectEqual(a.arity, b.arity);
+    }
+    const da = ast.AstStore.get_slice(ast.DefId, &sa.def_ids, moda.defs);
+    const db = ast.AstStore.get_slice(ast.DefId, &sb.def_ids, modb.defs);
+    try testing.expectEqual(da.len, db.len);
+    for (da, db) |ida, idb| {
+        const dfa = sa.defs.items[ida];
+        const dfb = sb.defs.items[idb];
+        try testing.expectEqualStrings(pa.get(dfa.name), pb.get(dfb.name));
+        try testing.expectEqual(dfa.params.len, dfb.params.len);
+    }
+}
+
+test "pcal elaborate matches parse(translate) AST structure and SrcLoc provenance" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { name: []const u8, src: []const u8, min_line: u32, max_line: u32 }{
+        .{
+            .name = "Single",
+            .src = "---- MODULE Single ----\nEXTENDS Naturals\n" ++
+                "(* --algorithm Single {\n" ++
+                "  variables x = 0;\n" ++
+                "  {\n" ++
+                "    A: x := x + 1;\n" ++
+                "    B: skip;\n" ++
+                "  }\n" ++
+                "} *)\n====\n",
+            .min_line = 3,
+            .max_line = 9,
+        },
+        .{
+            .name = "Multi",
+            .src = "---- MODULE Multi ----\nEXTENDS Naturals, Sequences\n" ++
+                "(* --fair algorithm Multi {\n" ++
+                "  variables g = 0;\n" ++
+                "  define { Procs == {1, 2} }\n" ++
+                "  procedure P(n = 0) variables v = 0; { save: v := n; return; }\n" ++
+                "  fair process (w \\in Procs) {\n" ++
+                "    a: either { g := self; } or { await g = 0; }\n" ++
+                "    b: call P(g);\n" ++
+                "    c: goto Done;\n" ++
+                "  }\n" ++
+                "} *)\n====\n",
+            .min_line = 3,
+            .max_line = 12,
+        },
+    };
+    for (cases) |c| {
+        var p1: intern.StringPool = undefined;
+        var s1: ast.AstStore = undefined;
+        const m1 = try parse_translated_pcal(gpa, c.src, &p1, &s1);
+        defer s1.deinit(gpa);
+        defer p1.deinit(gpa);
+
+        var p2: intern.StringPool = undefined;
+        var s2: ast.AstStore = undefined;
+        var el = (try elaborate_pcal_into_store(
+            gpa,
+            c.src,
+            c.name,
+            &.{},
+            &p2,
+            &s2,
+        )) orelse return error.TestUnexpectedResult;
+        defer el.deinit(gpa);
+        defer s2.deinit(gpa);
+        defer p2.deinit(gpa);
+        try expect_same_mod_shape(&p1, &s1, m1, &p2, &s2, el.module_id);
+        const el_defs = ast.AstStore.get_slice(
+            ast.DefId,
+            &s2.def_ids,
+            s2.modules.items[el.module_id].defs,
+        );
+        for (el_defs) |did| {
+            const loc = s2.defs.items[did].loc;
+            try testing.expect(loc.line_start >= c.min_line and loc.line_start <= c.max_line);
+        }
+    }
+
+    // Check real PlusCal example specs from examples/tlaplus-examples/ (when present).
+    const ex_paths = [_]struct { path: []const u8, name: []const u8 }{
+        .{
+            .path = "examples/tlaplus-examples/LoopInvariance/SumSequence.tla",
+            .name = "SumSequence",
+        },
+        .{
+            .path = "examples/tlaplus-examples/LoopInvariance/BinarySearch.tla",
+            .name = "BinarySearch",
+        },
+    };
+    for (ex_paths) |ep| {
+        const ex_src = std.Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            ep.path,
+            gpa,
+            .limited(1 << 20),
+        ) catch continue;
+        defer gpa.free(ex_src);
+        var pe: intern.StringPool = undefined;
+        var se: ast.AstStore = undefined;
+        var ele = (try elaborate_pcal_into_store(
+            gpa,
+            ex_src,
+            ep.name,
+            &.{},
+            &pe,
+            &se,
+        )) orelse return error.TestUnexpectedResult;
+        defer ele.deinit(gpa);
+        defer se.deinit(gpa);
+        defer pe.deinit(gpa);
+        try testing.expect(ele.src_map.len >= 5);
+        for (ele.src_map) |sm| try testing.expect(sm.pcal_loc.line_start >= ele.base_line);
+    }
+
+    // Holdout BranchingPlusCal.tla is hand-written TLA+ (no PlusCal block): elaborate returns null.
+    const holdout = std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "bench/holdout/BranchingPlusCal.tla",
+        gpa,
+        .limited(1 << 20),
+    ) catch return;
+    defer gpa.free(holdout);
+    var ph: intern.StringPool = undefined;
+    try ph.init_in_place(gpa);
+    defer ph.deinit(gpa);
+    var sh: ast.AstStore = undefined;
+    ast.AstStore.init_in_place(&sh);
+    defer sh.deinit(gpa);
+    var ehh = PcalElabHooks.init(gpa, &ph, &sh);
+    defer ehh.deinit();
+    try testing.expectEqual(
+        @as(?pcal.elaborate.ElabResult, null),
+        try pcal.elaborate.elaborate_source(
+            gpa,
+            holdout,
+            "BranchingPlusCal",
+            .{},
+            &ph,
+            &sh,
+            ehh.hooks(),
+        ),
+    );
 }

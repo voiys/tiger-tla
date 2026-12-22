@@ -54,6 +54,7 @@ pub const community_math = @import("community_math.zig");
 pub const community_util = @import("community_util.zig");
 pub const community_vos = @import("community_vos.zig");
 pub const apalache_ops = @import("apalache_ops.zig");
+pub const op_registry = @import("op_registry.zig");
 pub const stdlib = @import("stdlib.zig");
 pub const stdlib_args = @import("stdlib_args.zig");
 pub const stdlib_bags = @import("stdlib_bags.zig");

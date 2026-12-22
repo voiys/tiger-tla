@@ -87,10 +87,22 @@ const Parser = struct {
     fn binding(p: *Parser, stops: []const []const u8) Error!ast.Binding {
         assert(stops.len != 0);
         assert(p.pos <= p.tokens.len);
+        const tok = p.peek(0);
         const n = try p.name();
-        if (p.take("=")) return .{ .name = n, .expr = try p.expression(stops) };
-        if (p.take("\\in")) return .{ .name = n, .expr = try p.expression(stops), .member = true };
-        return .{ .name = n };
+        if (p.take("=")) return .{
+            .name = n,
+            .expr = try p.expression(stops),
+            .line = tok.line,
+            .col = tok.col,
+        };
+        if (p.take("\\in")) return .{
+            .name = n,
+            .expr = try p.expression(stops),
+            .member = true,
+            .line = tok.line,
+            .col = tok.col,
+        };
+        return .{ .name = n, .line = tok.line, .col = tok.col };
     }
 
     fn bindings(p: *Parser, stops: []const []const u8) Error![]const ast.Binding {
@@ -178,6 +190,7 @@ const Parser = struct {
 
     fn process(p: *Parser, fairness: ast.Fair) Error!ast.Owner {
         assert(p.pos <= p.tokens.len);
+        const start_tok = p.peek(0);
         const paren = p.take("(");
         const stops: []const []const u8 = if (paren) &.{")"} else &.{
             "variables", "variable", "begin", "{",
@@ -195,11 +208,14 @@ const Parser = struct {
             .vars = vars,
             .body = body_id,
             .fair = fairness,
+            .line = if (domain.line != 0) domain.line else start_tok.line,
+            .col = if (domain.line != 0) domain.col else start_tok.col,
         };
     }
 
     fn routine(p: *Parser, procedure: bool) Error!ast.Owner {
         assert(p.pos <= p.tokens.len);
+        const name_tok = p.peek(0);
         const n = try p.name();
         const parameters = try p.params(procedure);
         const vars = if (procedure) try p.variables() else &.{};
@@ -211,6 +227,8 @@ const Parser = struct {
             .params = parameters.names,
             .param_values = parameters.values,
             .body = body_id,
+            .line = name_tok.line,
+            .col = name_tok.col,
         };
     }
 
@@ -333,12 +351,13 @@ const Parser = struct {
     fn label(p: *Parser) Error!ast.Label {
         assert(p.pos <= p.tokens.len);
         if (!p.peek(0).identifier() or !p.peek(1).is(":")) return .{};
+        const tok = p.peek(0);
         const n = try p.name();
         try p.need(":");
         assert(n.len != 0);
         const modifier: @FieldType(ast.Label, "modifier") =
             if (p.take("+")) .plus else if (p.take("-")) .minus else .none;
-        return .{ .name = n, .modifier = modifier };
+        return .{ .name = n, .modifier = modifier, .line = tok.line, .col = tok.col };
     }
 
     fn statement(p: *Parser, parent: ast.Id) Error!void {
@@ -351,7 +370,12 @@ const Parser = struct {
         }
         const op = try p.simple(t);
         _ = p.take(";");
-        _ = try p.m.append(parent, .{ .label = l, .op = op });
+        _ = try p.m.append(parent, .{
+            .label = l,
+            .op = op,
+            .line = if (l.line != 0) l.line else t.line,
+            .col = if (l.line != 0) l.col else t.col,
+        });
     }
 
     fn compound(p: *Parser, parent: ast.Id, l: ast.Label, t: lx.Token) Error!void {
@@ -379,7 +403,12 @@ const Parser = struct {
             kind = if (is_if) .conditional else .choice;
             op = .{ .branch = branches };
         }
-        const stmt = try p.m.append(parent, .{ .label = l, .op = op });
+        const stmt = try p.m.append(parent, .{
+            .label = l,
+            .op = op,
+            .line = if (l.line != 0) l.line else t.line,
+            .col = if (l.line != 0) l.col else t.col,
+        });
         try p.push(.{ .body = b, .mode = p.sub_mode(), .kind = kind, .stmt = stmt });
     }
 
@@ -509,6 +538,9 @@ fn is_stop(t: lx.Token, stops: []const []const u8) bool {
 pub fn parse(a: lx.Allocator, tokens: []const lx.Token) Error!ast.Algorithm {
     assert(tokens.len <= lx.source_max);
     var p: Parser = .{ .tokens = tokens, .m = .{ .a = a } };
+    const head_tok = p.peek(0);
+    p.m.line = head_tok.line;
+    p.m.col = head_tok.col;
     p.m.fair = p.take("--fair");
     try p.need(if (p.m.fair) "algorithm" else "--algorithm");
     p.m.name = try p.name();

@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const community = @import("community.zig");
 const core_ir = @import("core_ir.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
@@ -29,10 +28,12 @@ pub const NodeMask = struct {
 };
 
 pub fn is_impure_builtin(id: stdlib.Fn) bool {
+    const op_registry = @import("op_registry.zig");
     const raw = @backingInt(id);
     assert(raw < std.enums.values(stdlib.Fn).len);
-    const impure = id == .tlc_get or id == .tlc_set or community.is_impure(id);
-    assert(!impure or stdlib.table[stdlib.index_of(id)].info.kind == .impure);
+    const impure = op_registry.is_const_impure(id);
+    const spec = op_registry.spec_of(id);
+    assert(!impure or spec.kind == .impure or spec.flags.unsupported);
     return impure;
 }
 

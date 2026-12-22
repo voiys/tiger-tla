@@ -60,6 +60,7 @@ const eval_mods = [_][]const u8{
     "community_util",
     "community_vos",
     "apalache_ops",
+    "op_registry",
     "stdlib",
     "stdlib_args",
     "stdlib_bags",

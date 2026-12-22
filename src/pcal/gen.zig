@@ -5,7 +5,8 @@ const expr = @import("expr.zig");
 const lx = @import("lexer.zig");
 const model = @import("model.zig");
 const std = @import("std");
-const Text = @import("emit.zig").Text;
+const emit = @import("emit.zig");
+const Text = emit.Text;
 const trans = @import("trans.zig");
 const assert = std.debug.assert;
 const Error = lx.Error;
@@ -23,17 +24,83 @@ pub const Output = struct { tla: []const u8, cfg: ?[]const u8 };
 const Generator = struct {
     out: Text,
     m: model.Model,
+    base: emit.BasePos = .{},
+    src_map: ?*std.ArrayList(emit.SrcMapEntry) = null,
+    cur_line: u32 = 1,
+    counted_len: usize = 0,
+
+    fn line_now(g: *Generator) u32 {
+        assert(g.counted_len <= g.out.bytes.items.len);
+        const added = std.mem.count(u8, g.out.bytes.items[g.counted_len..], "\n");
+        g.cur_line += @intCast(added);
+        g.counted_len = g.out.bytes.items.len;
+        return g.cur_line;
+    }
+
+    fn record(
+        g: *Generator,
+        start_line: u32,
+        start_off: usize,
+        label_id: usize,
+        rel_line: usize,
+        rel_col: usize,
+    ) Error!void {
+        const list = g.src_map orelse return;
+        assert(start_off <= g.out.bytes.items.len);
+        const bytes = g.out.bytes.items;
+        var last = bytes.len;
+        while (last > start_off and bytes[last - 1] == '\n') : (last -= 1) {}
+        const end_line: u32 = start_line + @as(u32, @intCast(
+            std.mem.count(u8, bytes[start_off..last], "\n"),
+        ));
+        _ = g.line_now();
+        try list.append(g.m.a, .{
+            .gen_line_start = start_line,
+            .gen_line_end = @max(start_line, end_line),
+            .label_id = label_id,
+            .pcal_loc = emit.map_pcal_loc(g.base, rel_line, rel_col),
+        });
+    }
 
     fn write(g: *Generator, opts: Options) Error!void {
         assert(g.m.g.owners.len > 0);
         assert(g.m.g.ordered.items.len > 0);
+        const alg = g.m.g.m;
+        var s_line = g.line_now();
+        var s_off = g.out.bytes.items.len;
         try g.variables();
-        if (g.m.multiple()) try g.proc_set();
+        try g.record(s_line, s_off, ast.none, alg.line, alg.col);
+        if (g.m.multiple()) {
+            s_line = g.line_now();
+            s_off = g.out.bytes.items.len;
+            try g.proc_set();
+            try g.record(s_line, s_off, ast.none, alg.line, alg.col);
+        }
+        s_line = g.line_now();
+        s_off = g.out.bytes.items.len;
         try g.init();
-        for (g.m.g.ordered.items) |id| try action.generate(&g.m, &g.out, id);
+        try g.record(s_line, s_off, ast.none, alg.line, alg.col);
+        for (g.m.g.ordered.items) |id| {
+            const stmt = alg.statements.items[id];
+            const sl = if (stmt.label.line != 0) stmt.label.line else stmt.line;
+            const sc = if (stmt.label.line != 0) stmt.label.col else stmt.col;
+            s_line = g.line_now();
+            s_off = g.out.bytes.items.len;
+            try action.generate(&g.m, &g.out, id);
+            try g.record(s_line, s_off, id, sl, sc);
+        }
+        s_line = g.line_now();
+        s_off = g.out.bytes.items.len;
         try g.next();
+        try g.record(s_line, s_off, ast.none, alg.line, alg.col);
+        s_line = g.line_now();
+        s_off = g.out.bytes.items.len;
         try g.spec(opts);
+        try g.record(s_line, s_off, ast.none, alg.line, alg.col);
+        s_line = g.line_now();
+        s_off = g.out.bytes.items.len;
         try g.out.print("Termination == <>({s})\n", .{g.done()});
+        try g.record(s_line, s_off, ast.none, alg.line, alg.col);
     }
 
     fn variables(g: *Generator) Error!void {
@@ -291,9 +358,24 @@ const Generator = struct {
 };
 
 pub fn generate(graph: *const trans.Graph, prefix: []const u8, opts: Options) Error!Output {
+    return generate_with_map(graph, prefix, opts, .{}, null);
+}
+
+pub fn generate_with_map(
+    graph: *const trans.Graph,
+    prefix: []const u8,
+    opts: Options,
+    base: emit.BasePos,
+    src_map: ?*std.ArrayList(emit.SrcMapEntry),
+) Error!Output {
     assert(graph.owners.len > 0);
     assert(graph.ordered.items.len > 0);
-    var g: Generator = .{ .out = .{ .a = graph.m.a }, .m = try model.create(graph, prefix) };
+    var g: Generator = .{
+        .out = .{ .a = graph.m.a },
+        .m = try model.create(graph, prefix),
+        .base = base,
+        .src_map = src_map,
+    };
     try g.write(opts);
     const cfg = if (opts.nocfg) null else if (g.m.default)
         "SPECIFICATION Spec\nCONSTANT defaultInitValue = defaultInitValue\n"

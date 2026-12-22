@@ -94,7 +94,7 @@ const Expander = struct {
             .skip, .jump, .ret => s.op,
             .group, .invoke => unreachable,
         };
-        _ = try e.m.append(f.dest, .{ .label = s.label, .op = op });
+        _ = try e.m.append(f.dest, .{ .label = s.label, .op = op, .line = s.line, .col = s.col });
     }
 
     fn child(e: *Expander, id: ast.Id, context: []const Formal) Error!ast.Id {
