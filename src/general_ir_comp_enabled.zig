@@ -149,35 +149,35 @@ pub fn compile_action_op(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     }
 }
 
+const EnabledPart = struct { expr: ExprId, is_guard: bool };
+
 fn collect_enabled_parts(
     self: *const Compiler,
     expr: ExprId,
     bl: u16,
-    guards: *[32]ExprId,
-    rhs_checks: *[32]ExprId,
-) ?struct { gn: usize, rn: usize } {
+    parts: *[32]EnabledPart,
+) ?usize {
     var conjs: [32]ExprId = undefined;
     const cn = self.flatten_pred_conjs(expr, &conjs) orelse return null;
-    var gn: usize = 0;
-    var rn: usize = 0;
+    var pn: usize = 0;
     for (conjs[0..cn]) |a| {
         if (self.is_simple_primed_assign(a)) {
             const rhs = self.ir().ids_slice(self.ir().b[a], self.ir().c[a])[1];
             if (self.ir().meta[rhs].flags.may_error or rhs_refs_impure_thunk(self, rhs, bl)) {
-                if (rn >= rhs_checks.len) return null;
-                rhs_checks[rn] = rhs;
-                rn += 1;
+                if (pn >= parts.len) return null;
+                parts[pn] = .{ .expr = rhs, .is_guard = false };
+                pn += 1;
             }
             continue;
         }
         const ami = self.analyze_mask(a, true);
         if (ami.read_nxt == 0 and ami.write == 0) {
-            if (gn >= guards.len) return null;
-            guards[gn] = a;
-            gn += 1;
+            if (pn >= parts.len) return null;
+            parts[pn] = .{ .expr = a, .is_guard = true };
+            pn += 1;
         } else if (!is_unchanged_eq_expr(self, a)) return null;
     }
-    return .{ .gn = gn, .rn = rn };
+    return pn;
 }
 
 fn finish_enabled_patches(self: *Compiler, aux1: u32) void {
@@ -193,42 +193,32 @@ fn step_enabled_and(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
     assert(t.kind == .enabled_guard);
     assert(t.expr < self.ir().tags.len);
-    var guards: [32]ExprId = undefined;
-    var rhs_checks: [32]ExprId = undefined;
-    const p = collect_enabled_parts(self, t.expr, t.bind_limit, &guards, &rhs_checks) orelse {
+    var parts: [32]EnabledPart = undefined;
+    const pn = collect_enabled_parts(self, t.expr, t.bind_limit, &parts) orelse {
         self.aborted = true;
         return;
     };
-    if (p.gn == 0 and p.rn == 0) {
-        return self.emit_const_and_pop(self.pool.mk_bool(true), t.expr);
-    }
+    if (pn == 0) return self.emit_const_and_pop(self.pool.mk_bool(true), t.expr);
     if (t.step == 0) {
         self.tasks.items[ti].aux1 = @intCast(self.patches.items.len);
         self.tasks.items[ti].step = 1;
-        const first = if (p.gn > 0) guards[0] else rhs_checks[0];
-        return self.push_child(t, .{ .kind = .expr, .expr = first, .primed = false });
+        return self.push_child(t, .{ .kind = .expr, .expr = parts[0].expr, .primed = false });
     }
-    if (t.step < p.gn) {
-        try self.patches.append(self.gpa, try self.emit(.{ .op = .jmp_false_keep }, t.expr));
-        self.tasks.items[ti].step = t.step + 1;
-        return self.push_child(t, .{ .kind = .expr, .expr = guards[t.step], .primed = false });
-    }
-    if (t.step == p.gn) {
-        if (p.rn == 0) return finish_enabled_patches(self, t.aux1);
-        if (p.gn > 0) {
+    if (t.step < pn) {
+        if (parts[t.step - 1].is_guard) {
             try self.patches.append(self.gpa, try self.emit(.{ .op = .jmp_false_keep }, t.expr));
-        }
-        self.tasks.items[ti].step = @intCast(p.gn + 1);
-        return self.push_child(t, .{ .kind = .expr, .expr = rhs_checks[0], .primed = false });
-    }
-    _ = try self.emit(.{ .op = .pop }, t.expr);
-    const k = t.step - p.gn;
-    if (k < p.rn) {
+        } else _ = try self.emit(.{ .op = .pop }, t.expr);
         self.tasks.items[ti].step = t.step + 1;
-        return self.push_child(t, .{ .kind = .expr, .expr = rhs_checks[k], .primed = false });
+        return self.push_child(
+            t,
+            .{ .kind = .expr, .expr = parts[t.step].expr, .primed = false },
+        );
     }
-    const c_true = (try self.intern_const(self.pool.mk_bool(true))) orelse return;
-    _ = try self.emit(.{ .op = .load_const, .a = c_true }, t.expr);
+    if (!parts[pn - 1].is_guard) {
+        _ = try self.emit(.{ .op = .pop }, t.expr);
+        const c_true = (try self.intern_const(self.pool.mk_bool(true))) orelse return;
+        _ = try self.emit(.{ .op = .load_const, .a = c_true }, t.expr);
+    }
     finish_enabled_patches(self, t.aux1);
 }
 

@@ -497,6 +497,8 @@ test "general_ir: A-T438-4b regressions (all 13 P0/P1 blockers)" {
         \\BadAct == x = 0 /\ x' = (1 \div 0)
         \\InvEnEmpty == ~ENABLED EmptyAct
         \\InvEnBad == ENABLED BadAct
+        \\EnOrderAct == x' = (1 \div 0) /\ x = 1
+        \\InvEnOrder == ~ENABLED EnOrderAct
         \\ACUnch == FALSE = (UNCHANGED vars)
         \\====
     ;
@@ -513,6 +515,7 @@ test "general_ir: A-T438-4b regressions (all 13 P0/P1 blockers)" {
         \\INVARIANT InvCbn1Arg
         \\INVARIANT InvEnEmpty
         \\INVARIANT InvEnBad
+        \\INVARIANT InvEnOrder
         \\ACTION_CONSTRAINT ACUnch
         \\CONSTANT MyPred <- RealPred
     ;
@@ -540,7 +543,7 @@ test "general_ir: A-T438-4b regressions (all 13 P0/P1 blockers)" {
         try testing.expectEqual(general_ir.EvalBoolResult{ .ok = true }, rac);
     }
 
-    const want_ok = [_]bool{ true, true, true, true, false, false, true, true, true, false };
+    const want_ok = [_]bool{ true, true, true, true, false, false, true, true, true, false, false };
     for (want_ok, 0..) |ok, i| {
         const entry = env.compiled.invariants[i].entry;
         if (entry == invalid_pc) continue;
