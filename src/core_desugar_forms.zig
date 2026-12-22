@@ -845,6 +845,38 @@ pub fn collect_extra(d: anytype, extra: []const ExtraExpr) DesugarError!void {
     }
 }
 
+fn emit_ho_sym_body(
+    self: anytype,
+    r: res_mod.Res,
+    qualified: bool,
+    refs: []const core_ir.ExprId,
+    arity: u8,
+    env_ref: u32,
+    phase: Phase,
+    loc: SrcLoc,
+) DesugarError!core_ir.ExprId {
+    var def_id = r.sym.id;
+    var osc = r.scope;
+    if (r.scope != invalid) {
+        if (self.res.res_override_in(r, self.res.scope_of(env_ref), qualified)) |ov| {
+            if (ov.builtin != invalid) {
+                const ids = try self.ir.add_ids(self.gpa, refs[0..arity]);
+                return self.ir.emit(self.gpa, .builtin_call, ov.builtin, ids.start, ids.len, loc);
+            }
+            if (ov.def == invalid) return error.Unsupported;
+            def_id = ov.def;
+            osc = if (ov.scope != invalid) ov.scope else self.env.root_scope;
+        } else if (r.sym.kind != .def) return error.Unsupported;
+    } else return error.Unsupported;
+    if (self.env.store.defs.items[def_id].params.len != arity) return error.Unsupported;
+    if ((osc & res_mod.local_bit) != 0 and self.scope_captures_local(osc)) {
+        return error.Unsupported;
+    }
+    const sym = try self.ensure_def(def_id, osc, self.res.scope_view(osc).root, phase);
+    const ids = try self.ir.add_ids(self.gpa, refs[0..arity]);
+    return self.ir.emit(self.gpa, .op_call, sym, ids.start, ids.len, loc);
+}
+
 fn emit_ho_lambda_wrap(
     self: anytype,
     arg_node: NodeId,
@@ -859,33 +891,23 @@ fn emit_ho_lambda_wrap(
     const e = self.env.store.node(arg_node);
     if (e != .ident) return error.Unsupported;
     const id = e.ident;
+    const orig = ana.frozen_origin(arg_node, env_ref, phase);
     const r = try self.res.resolve_ref(id.name, id.module_alias, env_ref, &.{});
     var ps: [4]SymId = undefined;
     var refs: [4]core_ir.ExprId = undefined;
     for (0..arity) |j| {
         ps[j] = try self.ir.add_sym(self.gpa, .{ .name = invalid, .kind = .param_val });
         refs[j] = try self.ir.emit(self.gpa, .local_ref, ps[j], 0, 0, loc);
+        try ana.record_origin(self, refs[j], orig);
     }
+    const q = id.module_alias != invalid;
     const body = switch (r.kind) {
         .builtin => blk: {
             const ids = try self.ir.add_ids(self.gpa, refs[0..arity]);
-            break :blk try self.ir.emit(
-                self.gpa,
-                .builtin_call,
-                r.builtin,
-                ids.start,
-                ids.len,
-                loc,
-            );
+            const bi = r.builtin;
+            break :blk try self.ir.emit(self.gpa, .builtin_call, bi, ids.start, ids.len, loc);
         },
-        .sym => blk: {
-            if (r.sym.kind != .def) return error.Unsupported;
-            const osc = if (r.scope != invalid) r.scope else self.env.root_scope;
-            const root = self.res.scope_view(osc).root;
-            const dsym = try self.ensure_def(r.sym.id, osc, root, phase);
-            const ids = try self.ir.add_ids(self.gpa, refs[0..arity]);
-            break :blk try self.ir.emit(self.gpa, .op_call, dsym, ids.start, ids.len, loc);
-        },
+        .sym => try emit_ho_sym_body(self, r, q, &refs, arity, env_ref, phase, loc),
         .sym_val => blk: {
             if (r.arity != arity) return error.Unsupported;
             const ids = try self.ir.add_ids(self.gpa, refs[0..arity]);
@@ -899,8 +921,11 @@ fn emit_ho_lambda_wrap(
         },
         else => return error.Unsupported,
     };
+    try ana.record_origin(self, body, orig);
     const pr = try self.ir.add_syms(self.gpa, ps[0..arity]);
-    return self.ir.emit(self.gpa, .lambda, pr.start, pr.len, body, loc);
+    const lam = try self.ir.emit(self.gpa, .lambda, pr.start, pr.len, body, loc);
+    try ana.record_origin(self, lam, orig);
+    return lam;
 }
 
 pub fn lower_builtin_call(

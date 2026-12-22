@@ -85,7 +85,10 @@ pub fn try_compile_def_special(
         _ = try self.emit(.{ .op = .call_def, .flags = 1, .a = rd_idx, .b = 0 }, t.expr);
         return true;
     }
-    if (params.len == 1 and !t.primed and has_quant_or_let(self, def.body)) {
+    if (params.len == 1 and !t.primed and has_quant_or_let(self, def.body) and
+        (arg_safe_cbv(self, args[0], t.bind_limit) or
+            param_is_strict(self, def.body, params[0])))
+    {
         const rd_idx = (try self.get_or_register_rec_def(def_idx, 1, false)) orelse return false;
         _ = self.tasks.pop();
         try self.push_task(.{
@@ -96,6 +99,97 @@ pub fn try_compile_def_special(
         });
         try self.push_child(t, .{ .kind = .expr, .expr = args[0] });
         return true;
+    }
+    return false;
+}
+
+fn arg_safe_cbv(self: *const Compiler, arg: ExprId, bl0: u16) bool {
+    const ci = self.ir();
+    assert(arg < ci.tags.len);
+    if (ci.meta[arg].flags.may_error) return false;
+    var cur_b = bl0;
+    var hops: u16 = 0;
+    while (cur_b != 0 and hops < 128) : (hops += 1) {
+        const b = self.binds.items[cur_b - 1];
+        cur_b = b.prev;
+        if (b.kind == .thunk and self.expr_refs_sym(arg, b.sym)) return false;
+    }
+    return true;
+}
+
+fn is_eager_strict_op(op: core_ir.CoreOp) bool {
+    return switch (op) {
+        .eq, .ne, .lt, .le, .gt, .ge, .add, .sub, .mul, .div_floor, .mod_op, .pow_op => true,
+        .in_set, .not_in_set, .subseteq, .cup, .cap, .set_diff, .dot_dot, .neg => true,
+        .not_op, .powerset, .big_union, .domain, .tuple, .set_enum => true,
+        else => false,
+    };
+}
+
+fn push_strict_args(
+    ci: *const core_ir.CoreIr,
+    args: []const ExprId,
+    stk: *[64]ExprId,
+    sp: *usize,
+) void {
+    for (args) |a| {
+        if (sp.* < stk.len) {
+            stk[sp.*] = a;
+            sp.* += 1;
+        }
+        if (ci.meta[a].flags.may_error) break;
+    }
+}
+
+fn param_is_strict(self: *const Compiler, root: ExprId, sym: SymId) bool {
+    const ci = self.ir();
+    assert(root < ci.tags.len);
+    var stk: [64]ExprId = undefined;
+    var sp: usize = 1;
+    stk[0] = root;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 64) : (steps += 1) {
+        sp -= 1;
+        const e = stk[sp];
+        switch (ci.tags[e]) {
+            .local_ref => if (ci.a[e] == sym) return true,
+            .field_get, .tuple_proj => if (sp < stk.len) {
+                stk[sp] = ci.a[e];
+                sp += 1;
+            },
+            .fcn_apply => {
+                if (sp < stk.len) {
+                    stk[sp] = ci.a[e];
+                    sp += 1;
+                }
+                if (!ci.meta[ci.a[e]].flags.may_error) {
+                    push_strict_args(ci, ci.ids_slice(ci.b[e], ci.c[e]), &stk, &sp);
+                }
+            },
+            .quant_all, .quant_ex, .set_filter, .set_map, .choose => if (sp < stk.len) {
+                stk[sp] = ci.b[e];
+                sp += 1;
+            },
+            .if_expr => if (sp < stk.len) {
+                stk[sp] = ci.a[e];
+                sp += 1;
+            },
+            .let_bind => if (ci.a[e] != sym and sp < stk.len) {
+                stk[sp] = ci.c[e];
+                sp += 1;
+            },
+            .op => {
+                const op = ci.op_of(e);
+                const oa = ci.ids_slice(ci.b[e], ci.c[e]);
+                if (op == .and_ or op == .or_ or op == .imp) {
+                    if (oa.len > 0 and sp < stk.len) {
+                        stk[sp] = oa[0];
+                        sp += 1;
+                    }
+                } else if (is_eager_strict_op(op)) push_strict_args(ci, oa, &stk, &sp);
+            },
+            else => {},
+        }
     }
     return false;
 }

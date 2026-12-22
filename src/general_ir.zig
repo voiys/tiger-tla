@@ -13,6 +13,7 @@ const ast = @import("ast.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const core_desugar = @import("core_desugar.zig");
+const core_desugar_ana = @import("core_desugar_ana.zig");
 const core_eval = @import("core_eval.zig");
 const core_ir_const = @import("core_ir_const.zig");
 const NodeId = ast.NodeId;
@@ -139,9 +140,13 @@ pub const CompiledModel = struct {
     pub fn build(gpa: std.mem.Allocator, env: *ModelEnv) error{OutOfMemory}!CompiledModel {
         assert(env.frozen);
         assert(env.pool.consistent());
-        var cm = core_desugar.desugar_model(gpa, env) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => try empty_model_for_env(gpa, env),
+        var origins: std.ArrayList(core_desugar_ana.AstOrigin) = .empty;
+        defer origins.deinit(gpa);
+        var cm = core_desugar.desugar_model_opts(gpa, env, .{ .origins = &origins }) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => try empty_model_for_env(gpa, env),
+            };
         };
         defer cm.deinit(gpa);
         const iso_pool = core_ir_const.init_const_pool(gpa, env.strings) catch |err| {
@@ -152,10 +157,17 @@ pub const CompiledModel = struct {
         };
         defer core_ir_const.destroy_const_pool(gpa, iso_pool);
         var c = Compiler.init(gpa, &cm, iso_pool, env.strings);
+        c.origins = origins.items;
         defer c.deinit();
         var out = try c.compile_model();
         errdefer out.deinit(gpa);
-        try copy_compiled_values(gpa, &env.pool, iso_pool, &out);
+        copy_compiled_values(gpa, &env.pool, iso_pool, &out) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.CopyFailed => blk: {
+                out.deinit(gpa);
+                break :blk try empty_model_for_env(gpa, env);
+            },
+        };
         attach_source_nodes(env, &out);
         return out;
     }
@@ -174,7 +186,13 @@ pub const CompiledModel = struct {
         for (preds, extras) |p, *dst| {
             dst.* = .{ .node = p.node, .env = p.env, .kind = .invariant, .name = p.name };
         }
-        var cm = core_desugar.desugar_exprs(gpa, env, extras) catch |err| return switch (err) {
+        var origins: std.ArrayList(core_desugar_ana.AstOrigin) = .empty;
+        defer origins.deinit(gpa);
+        var cm = core_desugar.desugar_model_opts(
+            gpa,
+            env,
+            .{ .extra = extras, .origins = &origins },
+        ) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => .empty,
         };
@@ -184,10 +202,17 @@ pub const CompiledModel = struct {
         };
         defer core_ir_const.destroy_const_pool(gpa, iso_pool);
         var c = Compiler.init(gpa, &cm, iso_pool, env.strings);
+        c.origins = origins.items;
         defer c.deinit();
         var out = try c.compile_host_exprs(allow_nxt);
         errdefer out.deinit(gpa);
-        try copy_compiled_values(gpa, &env.pool, iso_pool, &out);
+        copy_compiled_values(gpa, &env.pool, iso_pool, &out) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.CopyFailed => blk: {
+                out.deinit(gpa);
+                break :blk .empty;
+            },
+        };
         if (out.invariants.len == preds.len) {
             const invs: []CompiledPred = @constCast(out.invariants);
             for (invs, preds) |*cp, p| cp.source_node = p.node;
@@ -303,7 +328,13 @@ pub const LiveCompiled = struct {
         errdefer gpa.free(plans);
         @memset(plans, .{});
         if (valid_n == 0) return .{ .model = .empty, .atoms = plans };
-        var cm = core_desugar.desugar_exprs(gpa, env, extras[0..valid_n]) catch |err| {
+        var origins: std.ArrayList(core_desugar_ana.AstOrigin) = .empty;
+        defer origins.deinit(gpa);
+        var cm = core_desugar.desugar_model_opts(
+            gpa,
+            env,
+            .{ .extra = extras[0..valid_n], .origins = &origins },
+        ) catch |err| {
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => .{ .model = .empty, .atoms = plans },
@@ -318,11 +349,18 @@ pub const LiveCompiled = struct {
         };
         defer core_ir_const.destroy_const_pool(gpa, iso_pool);
         var c = Compiler.init(gpa, &cm, iso_pool, env.strings);
+        c.origins = origins.items;
         defer c.deinit();
         var res = try c.compile_live_atoms(kinds[0..valid_n]);
         errdefer res.model.deinit(gpa);
         defer gpa.free(res.atoms);
-        try copy_compiled_values(gpa, &env.pool, iso_pool, &res.model);
+        copy_compiled_values(gpa, &env.pool, iso_pool, &res.model) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.CopyFailed => blk: {
+                res.model.deinit(gpa);
+                break :blk .{ .model = .empty, .atoms = plans };
+            },
+        };
         for (res.atoms, 0..) |p, k| plans[orig_idx[k]] = p;
         return .{ .model = res.model, .atoms = plans };
     }
@@ -392,17 +430,17 @@ fn copy_one_val(
     src: *const ValuePool,
     map: *std.AutoHashMapUnmanaged(ValueId, ValueId),
     v: ValueId,
-) error{OutOfMemory}!ValueId {
+) error{ OutOfMemory, CopyFailed }!ValueId {
     if (v == none) return none;
     if (map.get(v)) |cached| return cached;
     const saved_err = dst.err_msg.items.len;
     const copied = core_ir_const.copy_value_into(gpa, dst, src, v) catch |err| {
         dst.restore_err_len(saved_err);
-        return if (err == error.OutOfMemory) error.OutOfMemory else none;
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.CopyFailed;
     };
     const prom = dst.promote(copied) catch |err| {
         dst.restore_err_len(saved_err);
-        return if (err == error.OutOfMemory) error.OutOfMemory else none;
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.CopyFailed;
     };
     try map.put(gpa, v, prom);
     return prom;
@@ -413,7 +451,7 @@ fn copy_compiled_values(
     dst: *ValuePool,
     src: *const ValuePool,
     m: *CompiledModel,
-) error{OutOfMemory}!void {
+) error{ OutOfMemory, CopyFailed }!void {
     assert(dst.consistent());
     assert(src.consistent());
     var map: std.AutoHashMapUnmanaged(ValueId, ValueId) = .empty;

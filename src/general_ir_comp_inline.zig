@@ -93,7 +93,7 @@ pub fn compile_let_bind(self: *Compiler, ti: usize, is_action: bool) error{OutOf
         return;
     }
     if (t.step == 0 and ci.tags[val_expr] == .fcn_def) {
-        if (try self.try_compile_rec_set_fold(ti)) return;
+        if (!is_action and try self.try_compile_rec_set_fold(ti)) return;
         const fd = ci.fcn_defs[ci.a[val_expr]];
         if (fd.rec_sym != invalid and self.expr_refs_sym(fd.body, fd.rec_sym) and
             try self.try_compile_rec_fcn_let(ti, val_expr, body_expr, is_action))

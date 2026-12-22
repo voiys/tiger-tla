@@ -26,7 +26,6 @@ pub fn try_compile_rec_fcn_let(
     assert(ci.tags[fcn_expr] == .fcn_def);
     const fd = ci.fcn_defs[ci.a[fcn_expr]];
     if (fd.rec_sym == invalid) return false;
-    _ = is_action;
     if (self.rec_defs.items.len >= ir_common.max_rec_defs) return false;
     const t = self.tasks.items[ti];
     var cap: @import("general_ir_comp_ctx.zig").RecCap = .{};
@@ -67,7 +66,11 @@ pub fn try_compile_rec_fcn_let(
     })) orelse return false;
     _ = self.tasks.pop();
     try self.push_task(.{ .kind = .pop_binds, .aux1 = bbase });
-    try self.push_expr_lazy(body_expr, t.primed, false, head);
+    if (is_action) {
+        try self.push_at(.action, body_expr, false, head);
+    } else {
+        try self.push_expr_lazy(body_expr, t.primed, false, head);
+    }
     return true;
 }
 
@@ -190,7 +193,11 @@ pub fn try_compile_rec_set_fold(self: *Compiler, ti: usize) error{OutOfMemory}!b
     if (ci.tags[fcn_expr] != .fcn_def) return false;
     const fd = ci.fcn_defs[ci.a[fcn_expr]];
     if (fd.rec_sym == invalid) return false;
-    if (ci.tags[fd.set_expr] != .op or ci.op_of(fd.set_expr) != .powerset) return false;
+    if (ci.tags[fd.set_expr] != .op or ci.op_of(fd.set_expr) != .powerset or
+        ci.c[fd.set_expr] != 1)
+    {
+        return false;
+    }
     if (ci.tags[body_expr] != .fcn_apply or ci.c[body_expr] != 1) return false;
     if (ci.tags[ci.a[body_expr]] != .local_ref or ci.a[ci.a[body_expr]] != iter_sym) return false;
     const set_arg = ci.ids_slice(ci.b[body_expr], ci.c[body_expr])[0];
@@ -214,6 +221,7 @@ pub fn try_compile_rec_set_fold(self: *Compiler, ti: usize) error{OutOfMemory}!b
         .comb_op = mc.op,
         .set_expr = set_arg,
         .base_expr = base_expr,
+        .item_expr = fd.set_expr,
         .call_bl = t.bind_limit,
         .primed = t.primed,
     });
@@ -251,6 +259,15 @@ pub fn step_rec_set_fold(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const acc_slot = ctx.slot0 + 1;
     const elem_slot = ctx.slot0 + 2;
     if (t.step == 1) {
+        _ = try self.emit_loc(.store_local, acc_slot, t.expr);
+        _ = try self.emit_loc(.load_local, acc_slot, t.expr);
+        self.tasks.items[ti].step = 2;
+        try self.push_expr_lazy(ctx.item_expr, ctx.primed, false, ctx.call_bl);
+        return;
+    }
+    if (t.step == 2) {
+        _ = try self.emit(.{ .op = .check_in_set }, t.expr);
+        _ = try self.emit_loc(.load_local, acc_slot, t.expr);
         _ = try self.emit(.{ .op = .check_set }, t.expr);
         const ipc = try self.emit(.{ .op = .seq_iter_push, .flags = 5, .a = elem_slot }, t.expr);
         const c_true = (try self.intern_const(@import("value.zig").true_id)) orelse return;
@@ -261,7 +278,7 @@ pub fn step_rec_set_fold(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         _ = try self.emit(.{ .op = .load_const, .a = c_false }, t.expr);
         self.code.items[j_base].a = self.rel_pc();
         _ = try self.emit(.{ .op = .store_local, .a = flag_slot }, t.expr);
-        self.tasks.items[ti].step = 2;
+        self.tasks.items[ti].step = 3;
         try self.push_expr_lazy(ctx.base_expr, ctx.primed, false, ctx.call_bl);
         return;
     }

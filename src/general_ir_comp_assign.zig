@@ -99,7 +99,7 @@ pub fn try_start_assign_set_rhs(
             .bind_limit = t.bind_limit,
             .step = 2,
             .aux1 = vi,
-            .aux2 = 4,
+            .aux2 = 5,
             .aux3 = da.add_e,
         };
         try self.push_child(t, .{ .kind = .expr, .expr = da.del_e, .primed = false });
@@ -147,6 +147,7 @@ pub fn step_compile_assign_rhs(self: *Compiler, ti: usize) error{OutOfMemory}!vo
             1 => 0, // cup elem
             3 => 2, // diff elem
             4 => 10, // diff set (bulk)
+            5 => 4, // (s \ {del}) \cup {add}
             else => mode,
         };
         _ = self.tasks.pop();
@@ -454,11 +455,15 @@ pub fn compile_action_angle(
     }
     if (t.step == 0) {
         self.tasks.items[ti].step = 1;
+        try self.push_at(.action, args[0], false, t.bind_limit);
+        return;
+    }
+    if (t.step == 1) {
+        self.tasks.items[ti].step = 2;
         try self.push_child(t, .{ .kind = .expr, .expr = args[1], .primed = false });
         return;
     }
     _ = try self.emit(.{ .op = .not_op }, t.expr);
     _ = try self.emit(.{ .op = .guard_check }, t.expr);
     _ = self.tasks.pop();
-    try self.push_at(.action, args[0], false, t.bind_limit);
 }

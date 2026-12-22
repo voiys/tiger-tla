@@ -30,11 +30,27 @@ pub fn is_simple_primed_assign(self: *const Compiler, expr: ExprId) bool {
     const ci = self.ir();
     assert(expr < ci.tags.len);
     if (ci.tags[expr] != .op) return false;
-    const op = ci.op_of(expr);
-    if (op != .eq and op != .in_set and op != .subseteq) return false;
+    if (ci.op_of(expr) != .eq) return false;
     const args = ci.ids_slice(ci.b[expr], ci.c[expr]);
     if (args.len != 2) return false;
-    return self.as_primed_var_id(args[0]) != null;
+    if (self.as_primed_var_id(args[0]) == null) return false;
+    const rmi = self.analyze_mask(args[1], true);
+    return rmi.read_nxt == 0 and rmi.write == 0;
+}
+
+fn rhs_refs_impure_thunk(self: *const Compiler, rhs: ExprId, bl0: u16) bool {
+    const ci = self.ir();
+    var cur_b = bl0;
+    var hops: u16 = 0;
+    while (cur_b != 0 and hops < 128) : (hops += 1) {
+        const b = self.binds.items[cur_b - 1];
+        cur_b = b.prev;
+        if (b.kind != .thunk or !self.expr_refs_sym(rhs, b.sym)) continue;
+        if (b.expr >= ci.tags.len or ci.meta[b.expr].flags.may_error) return true;
+        const tmi = self.analyze_mask(b.expr, true);
+        if (tmi.read_nxt != 0 or tmi.write != 0 or !tmi.pure_total) return true;
+    }
+    return false;
 }
 
 pub fn order_action_conj_args(
@@ -133,53 +149,87 @@ pub fn compile_action_op(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     }
 }
 
+fn collect_enabled_parts(
+    self: *const Compiler,
+    expr: ExprId,
+    bl: u16,
+    guards: *[32]ExprId,
+    rhs_checks: *[32]ExprId,
+) ?struct { gn: usize, rn: usize } {
+    var conjs: [32]ExprId = undefined;
+    const cn = self.flatten_pred_conjs(expr, &conjs) orelse return null;
+    var gn: usize = 0;
+    var rn: usize = 0;
+    for (conjs[0..cn]) |a| {
+        if (self.is_simple_primed_assign(a)) {
+            const rhs = self.ir().ids_slice(self.ir().b[a], self.ir().c[a])[1];
+            if (self.ir().meta[rhs].flags.may_error or rhs_refs_impure_thunk(self, rhs, bl)) {
+                if (rn >= rhs_checks.len) return null;
+                rhs_checks[rn] = rhs;
+                rn += 1;
+            }
+            continue;
+        }
+        const ami = self.analyze_mask(a, true);
+        if (ami.read_nxt == 0 and ami.write == 0) {
+            if (gn >= guards.len) return null;
+            guards[gn] = a;
+            gn += 1;
+        } else if (!is_unchanged_eq_expr(self, a)) return null;
+    }
+    return .{ .gn = gn, .rn = rn };
+}
+
+fn finish_enabled_patches(self: *Compiler, aux1: u32) void {
+    if (!self.aborted) {
+        const end_rel = self.rel_pc();
+        for (self.patches.items[aux1..]) |jpc| self.code.items[jpc].a = end_rel;
+    }
+    self.patches.shrinkRetainingCapacity(aux1);
+    _ = self.tasks.pop();
+}
+
 fn step_enabled_and(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
     assert(t.kind == .enabled_guard);
     assert(t.expr < self.ir().tags.len);
-    var conjs: [32]ExprId = undefined;
-    const cn = self.flatten_pred_conjs(t.expr, &conjs) orelse {
+    var guards: [32]ExprId = undefined;
+    var rhs_checks: [32]ExprId = undefined;
+    const p = collect_enabled_parts(self, t.expr, t.bind_limit, &guards, &rhs_checks) orelse {
         self.aborted = true;
         return;
     };
-    var guards: [32]ExprId = undefined;
-    var gn: usize = 0;
-    for (conjs[0..cn]) |a| {
-        if (self.is_simple_primed_assign(a)) continue;
-        const ami = self.analyze_mask(a, true);
-        if (ami.read_nxt == 0 and ami.write == 0) {
-            if (gn >= guards.len) {
-                self.aborted = true;
-                return;
-            }
-            guards[gn] = a;
-            gn += 1;
-        } else if (!is_unchanged_eq_expr(self, a)) {
-            self.aborted = true;
-            return;
-        }
-    }
-    if (gn == 0) {
-        try self.emit_const_and_pop(self.pool.mk_bool(true), t.expr);
-        return;
+    if (p.gn == 0 and p.rn == 0) {
+        return self.emit_const_and_pop(self.pool.mk_bool(true), t.expr);
     }
     if (t.step == 0) {
         self.tasks.items[ti].aux1 = @intCast(self.patches.items.len);
         self.tasks.items[ti].step = 1;
-        try self.push_child(t, .{ .kind = .expr, .expr = guards[0], .primed = false });
-        return;
+        const first = if (p.gn > 0) guards[0] else rhs_checks[0];
+        return self.push_child(t, .{ .kind = .expr, .expr = first, .primed = false });
     }
-    if (t.step < gn) {
-        const jpc = try self.emit(.{ .op = .jmp_false_keep }, t.expr);
-        try self.patches.append(self.gpa, jpc);
+    if (t.step < p.gn) {
+        try self.patches.append(self.gpa, try self.emit(.{ .op = .jmp_false_keep }, t.expr));
         self.tasks.items[ti].step = t.step + 1;
-        try self.push_child(t, .{ .kind = .expr, .expr = guards[t.step], .primed = false });
-        return;
+        return self.push_child(t, .{ .kind = .expr, .expr = guards[t.step], .primed = false });
     }
-    const end_rel = self.rel_pc();
-    for (self.patches.items[t.aux1..]) |jpc| self.code.items[jpc].a = end_rel;
-    self.patches.shrinkRetainingCapacity(t.aux1);
-    _ = self.tasks.pop();
+    if (t.step == p.gn) {
+        if (p.rn == 0) return finish_enabled_patches(self, t.aux1);
+        if (p.gn > 0) {
+            try self.patches.append(self.gpa, try self.emit(.{ .op = .jmp_false_keep }, t.expr));
+        }
+        self.tasks.items[ti].step = @intCast(p.gn + 1);
+        return self.push_child(t, .{ .kind = .expr, .expr = rhs_checks[0], .primed = false });
+    }
+    _ = try self.emit(.{ .op = .pop }, t.expr);
+    const k = t.step - p.gn;
+    if (k < p.rn) {
+        self.tasks.items[ti].step = t.step + 1;
+        return self.push_child(t, .{ .kind = .expr, .expr = rhs_checks[k], .primed = false });
+    }
+    const c_true = (try self.intern_const(self.pool.mk_bool(true))) orelse return;
+    _ = try self.emit(.{ .op = .load_const, .a = c_true }, t.expr);
+    finish_enabled_patches(self, t.aux1);
 }
 
 pub fn step_compile_enabled_guard(self: *Compiler, ti: usize) error{OutOfMemory}!void {

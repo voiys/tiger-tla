@@ -184,6 +184,15 @@ pub fn release_locals(self: *Compiler, saved: u16) void {
     self.next_local = saved;
 }
 
+pub fn ast_span_of(self: *const Compiler, expr: u32) u32 {
+    if (self.origins.len == 0) return expr;
+    if (expr < self.origins.len) {
+        const n = self.origins[expr].node;
+        if (n != invalid) return n;
+    }
+    return 0;
+}
+
 pub fn emit(self: *Compiler, inst: Inst, span: u32) error{OutOfMemory}!u32 {
     assert(self.code.items.len == self.spans.items.len);
     assert(span != invalid);
@@ -196,7 +205,7 @@ pub fn emit(self: *Compiler, inst: Inst, span: u32) error{OutOfMemory}!u32 {
     }
     const pc: u32 = @intCast(self.code.items.len);
     try self.code.append(self.gpa, inst);
-    try self.spans.append(self.gpa, span);
+    try self.spans.append(self.gpa, ast_span_of(self, span));
     return pc;
 }
 

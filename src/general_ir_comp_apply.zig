@@ -248,9 +248,9 @@ pub fn step_beta_fcn(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         _ = try self.emit(.{ .op = .check_in_set }, t.expr);
         const bbase: u32 = @intCast(self.binds.items.len);
         const head = (try self.bind_slot(fd.sym, ctx.call_bl, ctx.arg_slot)) orelse return;
-        self.release_locals(ctx.saved_local);
         _ = self.beta_ctxs.pop();
         _ = self.tasks.pop();
+        try self.push_task(.{ .kind = .pop_local, .slot = ctx.saved_local });
         try self.push_task(.{ .kind = .pop_binds, .aux1 = bbase });
         try self.push_expr_lazy(fd.body, t.primed, false, head);
         return;

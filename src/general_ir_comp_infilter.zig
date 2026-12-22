@@ -56,13 +56,13 @@ pub fn step_compile_in_filter(self: *Compiler, ti: usize) error{OutOfMemory}!voi
     }
     if (t.step == 1) {
         _ = try self.emit_loc(.store_local, t.slot, t.expr);
+        _ = try self.emit_loc(.load_local, t.slot, t.expr);
         self.tasks.items[ti].step = 2;
         try self.push_expr_lazy(sf_set, t.primed, false, t.bind_limit);
         return;
     }
     if (t.step == 2) {
         _ = try self.emit(.{ .op = .check_set }, sf_set);
-        _ = try self.emit_loc(.load_local, t.slot, t.expr);
         _ = try self.emit(.{ .op = .in_set, .a = 2 }, t.expr);
         const jfalse = try self.emit(.{ .op = .jmp_false_keep }, t.expr);
         const bbase: u32 = @intCast(self.binds.items.len);

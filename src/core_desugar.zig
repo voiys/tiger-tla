@@ -39,6 +39,7 @@ pub const DesugarOpts = struct {
     sym_int_consts: []const StrId = &.{},
     include_assumes: bool = false,
     extra: []const ExtraExpr = &.{},
+    origins: ?*std.ArrayList(ana.AstOrigin) = null,
 };
 
 const DefTask = struct {
@@ -62,6 +63,8 @@ const Desugar = struct {
     res: res_mod.ResCtx,
     ir: core_ir.CoreIrBuilder,
     work: std.ArrayList(Work) = .empty,
+    work_origins: std.ArrayList(ana.AstOrigin) = .empty,
+    cur_origin: ana.AstOrigin = .{},
     out: std.ArrayList(ExprId) = .empty,
     tmp_syms: std.ArrayList(SymId) = .empty,
     tmp_names: std.ArrayList(StrId) = .empty,
@@ -78,18 +81,9 @@ const Desugar = struct {
         self.ir.deinit(self.gpa);
         self.res.deinit();
         inline for (.{
-            "work",
-            "out",
-            "tmp_syms",
-            "tmp_names",
-            "defs",
-            "def_queue",
-            "def_map",
-            "groups",
-            "sym_consts",
-        }) |nm| {
-            @field(self, nm).deinit(self.gpa);
-        }
+            "work", "work_origins", "out",     "tmp_syms", "tmp_names",
+            "defs", "def_queue",    "def_map", "groups",   "sym_consts",
+        }) |nm| @field(self, nm).deinit(self.gpa);
     }
 
     fn sym_int_const_id(self: *Desugar, name: StrId) DesugarError!?SymId {
@@ -119,16 +113,7 @@ const Desugar = struct {
     }
 
     fn loc_of(self: *const Desugar, n: NodeId) SrcLoc {
-        assert(n < self.env.store.locs.items.len);
-        assert(self.env.store.nodes.items.len == self.env.store.locs.items.len);
-        const l = self.env.store.loc_of(n);
-        return .{
-            .line_start = l.line_start,
-            .col_start = l.col_start,
-            .line_end = l.line_end,
-            .col_end = l.col_end,
-            .module_name = l.module_name,
-        };
+        return ana.loc_of(self.env, n);
     }
 
     fn ids_of(self: *const Desugar, r: ast.RangeSlice) []const NodeId {
@@ -145,6 +130,8 @@ const Desugar = struct {
         assert(self.work.items.len < (1 << 22));
         assert(self.env.frozen);
         try self.work.append(self.gpa, w);
+        errdefer _ = self.work.pop();
+        try ana.push_work_origin(self, self.cur_origin);
     }
 
     pub fn push_lowers(self: *Desugar, nodes: []const NodeId, env_ref: u32, phase: Phase) !void {
@@ -173,8 +160,9 @@ const Desugar = struct {
         cv: u32,
         loc: SrcLoc,
     ) !void {
-        assert(self.ir.tags.items.len == self.ir.locs.items.len);
-        try self.out.append(self.gpa, try self.ir.emit(self.gpa, tag, av, bv, cv, loc));
+        const id = try self.ir.emit(self.gpa, tag, av, bv, cv, loc);
+        try ana.record_origin(self, id, self.cur_origin);
+        try self.out.append(self.gpa, id);
     }
 
     fn run_expr(self: *Desugar, n: NodeId, env_ref: u32, phase: Phase) DesugarError!ExprId {
@@ -182,10 +170,16 @@ const Desugar = struct {
         assert(env_ref != invalid);
         assert(self.work.items.len == 0);
         const base = self.out.items.len;
+        self.cur_origin = ana.frozen_origin(n, env_ref, phase);
         try self.push_w(.{ .lower = .{ .node = n, .env = env_ref, .phase = phase } });
         var steps: u32 = 0;
         while (self.work.pop()) |w| : (steps += 1) {
             if (steps > 1 << 22) return error.Cycle;
+            const prev = ana.pop_work_origin(self);
+            self.cur_origin = if (w == .lower)
+                ana.frozen_origin(w.lower.node, w.lower.env, w.lower.phase)
+            else
+                prev;
             if (w == .lower) try self.lower_node(w.lower) else try ana.dispatch_finish(self, w);
         }
         assert(self.out.items.len == base + 1);
@@ -237,7 +231,7 @@ const Desugar = struct {
         const e = self.env.store.node(req.node);
         switch (e) {
             .bool_lit => |v| try self.emit_push(.bool_lit, @intFromBool(v), 0, 0, loc),
-            .int_lit => |v| try self.out.append(self.gpa, try self.ir.emit_int(self.gpa, v, loc)),
+            .int_lit => |v| try ana.emit_int_push(self, v, loc),
             .str_lit => |s| try self.emit_push(.str_lit, s, 0, 0, loc),
             .at_val => {
                 const c = self.res.lookup_cell(req.env, invalid, true) orelse {
@@ -391,6 +385,7 @@ const Desugar = struct {
             &.{arg};
         if (kids.len == 0) {
             const lit = try self.ir.emit(self.gpa, .bool_lit, 1, 0, 0, loc);
+            try ana.record_origin(self, lit, self.cur_origin);
             return self.push_w(.{ .push_expr = lit });
         }
         if (kids.len > 1) {
@@ -522,7 +517,7 @@ const Desugar = struct {
         }
     }
 
-    fn scope_captures_local(self: *const Desugar, sc: u32) bool {
+    pub fn scope_captures_local(self: *const Desugar, sc: u32) bool {
         assert(sc != invalid);
         assert((sc & res_mod.local_bit) != 0);
         var sc_stk: [64]u32 = undefined;
@@ -726,6 +721,7 @@ pub fn desugar_model_opts(
         if (opts.include_assumes) try d.collect_assumes();
     }
     try d.drain_defs();
+    try ana.pad_origins(&d);
     const vc: u16 = @intCast(env.vars.items.len);
     var model: core_ir.CoreModel = .{
         .any_shadowed_ops = env.any_shadowed_ops,

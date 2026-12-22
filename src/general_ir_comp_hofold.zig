@@ -294,7 +294,8 @@ pub fn try_compile_ho_fold(
     const ci = self.ir();
     assert(ti < self.tasks.items.len);
     const is_fold = id == .fold_function or id == .fold_function_on_set or id == .fold_set;
-    if (!is_fold or args.len < 3) return false;
+    const min_args: usize = if (id == .fold_function_on_set) 4 else 3;
+    if (!is_fold or args.len < min_args) return false;
     const t = self.tasks.items[ti];
     if (ci.tags[args[0]] != .lambda or self.inline_depth >= max_inline_depth) return false;
     const m = match_lambda_bin(self, args[0]) orelse return false;

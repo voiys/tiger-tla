@@ -2,6 +2,7 @@
 //! Zero imports of `ast.zig` or `eval.zig`.
 const std = @import("std");
 const core_ir = @import("core_ir.zig");
+const core_desugar_ana = @import("core_desugar_ana.zig");
 const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
 const ir_common = @import("general_ir_common.zig");
@@ -47,6 +48,7 @@ const max_mask_vars = general_ir.max_mask_vars;
 pub const Compiler = struct {
     gpa: std.mem.Allocator,
     model: *const core_ir.CoreModel,
+    origins: []const core_desugar_ana.AstOrigin = &.{},
     pool: *value.ValuePool,
     strings: *const intern.StringPool,
     ctx: stdlib.Ctx,

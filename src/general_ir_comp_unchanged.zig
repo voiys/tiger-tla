@@ -210,17 +210,18 @@ pub fn try_compile_unch_eq(
         for (vars[0..n]) |vi| _ = try self.emit(.{ .op = .unchanged_var, .a = vi }, t.expr);
         return true;
     }
+    var jpcs: [max_mask_vars]u32 = undefined;
+    var jn: usize = 0;
     for (vars[0..n], 0..) |vi, i| {
         _ = try self.emit(.{ .op = .eq_cur_nxt_var, .a = vi }, t.expr);
-        if (i > 0) _ = try self.emit(.{ .op = .jmp_false_keep, .a = 0 }, t.expr);
-    }
-    if (n > 1) {
-        const end_rel = self.rel_pc();
-        var k: usize = 1;
-        while (k < n) : (k += 1) {
-            const jpc = self.code.items.len - 2 * (n - k) + 1;
-            self.code.items[jpc].a = end_rel;
+        if (i + 1 < n) {
+            jpcs[jn] = try self.emit(.{ .op = .jmp_false_keep, .a = 0 }, t.expr);
+            jn += 1;
         }
+    }
+    if (!self.aborted and jn > 0) {
+        const end_rel = self.rel_pc();
+        for (jpcs[0..jn]) |jpc| self.code.items[jpc].a = end_rel;
     }
     return true;
 }

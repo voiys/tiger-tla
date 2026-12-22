@@ -308,6 +308,10 @@ pub fn step_compile_set_empty_cup(self: *Compiler, ti: usize) error{OutOfMemory}
     assert(t.kind == .set_empty_cup);
     const want_eq = t.aux1 != 0;
     if (t.step == 0) {
+        const saved = self.next_local;
+        const slot = self.alloc_locals(1) orelse return;
+        self.tasks.items[ti].slot = slot;
+        self.tasks.items[ti].aux4 = saved;
         self.tasks.items[ti].step = 1;
         if (ci.tags[t.aux2] == .set_filter) {
             try self.push_task(.{
@@ -316,6 +320,7 @@ pub fn step_compile_set_empty_cup(self: *Compiler, ti: usize) error{OutOfMemory}
                 .primed = t.primed,
                 .bind_limit = t.bind_limit,
                 .aux1 = @intFromBool(want_eq),
+                .aux4 = invalid,
             });
             return;
         }
@@ -329,8 +334,7 @@ pub fn step_compile_set_empty_cup(self: *Compiler, ti: usize) error{OutOfMemory}
             _ = try self.emit(.{ .op = .load_const, .a = eci }, t.expr);
             _ = try self.emit(.{ .op = if (want_eq) .eq else .ne, .a = 2 }, t.expr);
         }
-        const jop: Op = if (want_eq) .jmp_false_keep else .jmp_true_keep;
-        self.tasks.items[ti].aux2 = try self.emit(.{ .op = jop }, t.expr);
+        _ = try self.emit_loc(.store_local, t.slot, t.expr);
         self.tasks.items[ti].step = 2;
         if (ci.tags[t.aux3] == .set_filter) {
             try self.push_task(.{
@@ -339,6 +343,7 @@ pub fn step_compile_set_empty_cup(self: *Compiler, ti: usize) error{OutOfMemory}
                 .primed = t.primed,
                 .bind_limit = t.bind_limit,
                 .aux1 = @intFromBool(want_eq),
+                .aux4 = invalid,
             });
             return;
         }
@@ -351,7 +356,11 @@ pub fn step_compile_set_empty_cup(self: *Compiler, ti: usize) error{OutOfMemory}
         _ = try self.emit(.{ .op = .load_const, .a = eci }, t.expr);
         _ = try self.emit(.{ .op = if (want_eq) .eq else .ne, .a = 2 }, t.expr);
     }
-    self.code.items[t.aux2].a = self.rel_pc();
+    const jop: Op = if (want_eq) .jmp_false_keep else .jmp_true_keep;
+    const jpc = try self.emit(.{ .op = jop }, t.expr);
+    _ = try self.emit_loc(.load_local, t.slot, t.expr);
+    if (!self.aborted) self.code.items[jpc].a = self.rel_pc();
+    self.release_locals(@intCast(t.aux4));
     _ = self.tasks.pop();
 }
 
@@ -405,19 +414,22 @@ pub fn step_compile_set_empty_cmp(self: *Compiler, ti: usize) error{OutOfMemory}
         const ipc = try self.emit(.{ .op = .quant_init, .flags = 0, .a = t.slot }, t.expr);
         const body_rel = self.rel_pc();
         const head = (try self.bind_slot(sf_sym, pred_bl, t.slot)) orelse return;
-        self.tasks.items[ti].aux3 = ipc | (@as(u32, body_rel) << 16);
+        const ipc_rel: u32 = if (self.aborted) 0 else @intCast(ipc - self.unit_code_start);
+        self.tasks.items[ti].aux3 = ipc_rel | (@as(u32, body_rel) << 16);
         self.tasks.items[ti].aux4 = fcn_bbase;
         self.tasks.items[ti].step = 2;
         try self.push_expr_lazy(sf_pred, t.primed, false, head);
         return;
     }
     self.binds.shrinkRetainingCapacity(t.aux4);
-    const ipc = t.aux3 & 0xFFFF;
+    const ipc: usize = self.unit_code_start + (t.aux3 & 0xFFFF);
     const body_rel: u16 = @intCast(t.aux3 >> 16);
     const npc = try self.emit(.{ .op = .quant_next, .flags = 0, .b = body_rel }, t.expr);
-    const end_rel = self.rel_pc();
-    self.code.items[ipc].b = end_rel;
-    self.code.items[npc].a = end_rel;
+    if (!self.aborted) {
+        const end_rel = self.rel_pc();
+        self.code.items[ipc].b = end_rel;
+        self.code.items[npc].a = end_rel;
+    }
     if (want_eq) _ = try self.emit(.{ .op = .not_op }, t.expr);
     self.release_locals(@intCast(t.aux2));
     _ = self.tasks.pop();
