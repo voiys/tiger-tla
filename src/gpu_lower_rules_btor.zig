@@ -419,7 +419,8 @@ pub fn infer_btor_layout(gpa: Allocator, original: *const eval.ModelEnv) Err!Ret
         else => return error.Bail,
     };
     defer model.deinit(scratch);
-    const ctx = try ExtCtx.init(scratch, &model, original.strings, &.{});
+    var ctx = try ExtCtx.init(scratch, scratch, &model, original.strings, &.{});
+    defer ctx.deinit(scratch);
     var pool: DomPool = .{ .gpa = scratch };
     const vars = try scratch.alloc(VarLayoutInfo, nvars);
     @memset(vars, .{});

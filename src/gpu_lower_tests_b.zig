@@ -519,7 +519,8 @@ fn check_synth_matches_eval(
     defer arena.deinit();
     const sc = arena.allocator();
     var model = try core_desugar.desugar_model(sc, &loaded.env);
-    const ctx = try lower.ExtCtx.init(sc, &model, loaded.env.strings, &.{});
+    var ctx = try lower.ExtCtx.init(sc, sc, &model, loaded.env.strings, &.{});
+    defer ctx.deinit(sc);
     var pool: DomPool = .{ .gpa = sc };
     const vars = try sc.alloc(VarLayoutInfo, loaded.env.var_count());
     @memset(vars, .{});

@@ -562,6 +562,7 @@ pub const ValuePool = struct {
     pub const fp_compute = v_fp.fp_compute;
     pub const promote = v_promote.promote;
     pub const promote_keep_lazy = v_promote.promote_keep_lazy;
+    pub const promote_preserve_derived = v_promote.promote_preserve_derived;
     pub const has_lazy_above = v_promote.has_lazy_above;
     pub const promote_from = v_promote.promote_from;
     pub const clone_to_scratch_from = v_promote.clone_to_scratch_from;

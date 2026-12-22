@@ -601,7 +601,14 @@ test "gpu_lower_static: exceeding 8192-node AST check limit fails closed" {
     defer model.deinit(gpa);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const ctx = try ExtCtx.init(arena.allocator(), &model, loaded.env.strings, &.{});
+    var ctx = try ExtCtx.init(
+        arena.allocator(),
+        arena.allocator(),
+        &model,
+        loaded.env.strings,
+        &.{},
+    );
+    defer ctx.deinit(arena.allocator());
     var diag: LowerDiag = .{};
     try testing.expect(!try static_ast_eligible(ctx, &diag));
     try testing.expect(std.mem.indexOf(u8, diag.reason, "8192") != null);

@@ -27,7 +27,7 @@ const value_kid_range = ValuePool.value_kid_range;
 /// Lazy functions and filtered sets cannot be stored.
 pub fn promote(self: *ValuePool, v: ValueId) Error!ValueId {
     assert(v != none);
-    return promote_impl(self, v, false);
+    return promote_impl(self, v, false, true);
 }
 
 /// Promotes `v` to the permanent arena while retaining `.lazy_fcn` and `.filter_set` nodes
@@ -35,7 +35,14 @@ pub fn promote(self: *ValuePool, v: ValueId) Error!ValueId {
 /// state rows or fingerprints).
 pub fn promote_keep_lazy(self: *ValuePool, v: ValueId) Error!ValueId {
     assert(v != none);
-    return promote_impl(self, v, true);
+    return promote_impl(self, v, true, true);
+}
+
+/// Promotes `v` to the permanent arena while keeping lazy nodes and derived set expressions
+/// (e.g., `UNION`, `SUBSET`, `fcn_set`) structural rather than enumerating them.
+pub fn promote_preserve_derived(self: *ValuePool, v: ValueId) Error!ValueId {
+    assert(v != none);
+    return promote_impl(self, v, true, false);
 }
 
 const LazyCursor = struct {
@@ -194,6 +201,7 @@ inline fn pro_worklist(
     src_pool: anytype,
     v: ValueId,
     allow_lazy: bool,
+    enum_derived: bool,
 ) Error!void {
     assert(v != none);
     assert(is_scratch(v));
@@ -210,7 +218,7 @@ inline fn pro_worklist(
         const src = if (mode == .clone)
             clone_src(src_pool, x)
         else
-            try promote_source(src_pool, x, allow_lazy);
+            try promote_source(src_pool, x, allow_lazy, enum_derived);
         if (mode == .clone and !is_scratch(src)) {
             try self.pro_map.put(self.gpa, x, src);
             _ = self.pro_stack.pop();
@@ -228,11 +236,16 @@ inline fn pro_worklist(
     }
 }
 
-fn promote_impl(self: *ValuePool, v: ValueId, allow_lazy: bool) Error!ValueId {
+fn promote_impl(
+    self: *ValuePool,
+    v: ValueId,
+    allow_lazy: bool,
+    enum_derived: bool,
+) Error!ValueId {
     assert(v != none);
     if (!is_scratch(v)) return v;
     self.pro_map.clear();
-    try pro_worklist(self, .promote_self, self, v, allow_lazy);
+    try pro_worklist(self, .promote_self, self, v, allow_lazy, enum_derived);
     return promoted(self, v);
 }
 
@@ -244,7 +257,12 @@ fn promoted(self: *const ValuePool, x: ValueId) ValueId {
     return p;
 }
 
-fn promote_source(self: *ValuePool, x: ValueId, allow_lazy: bool) Error!ValueId {
+fn promote_source(
+    self: *ValuePool,
+    x: ValueId,
+    allow_lazy: bool,
+    enum_derived: bool,
+) Error!ValueId {
     assert(x != none);
     assert(self.consistent());
     const e = self.get(x);
@@ -256,7 +274,7 @@ fn promote_source(self: *ValuePool, x: ValueId, allow_lazy: bool) Error!ValueId 
         );
     }
     if (e.tag == .set_enum and e.b != 0) return if (allow_lazy) x else self.elems(x);
-    if (is_derived(e.tag) and e.fin) return self.elems(x);
+    if (enum_derived and is_derived(e.tag) and e.fin) return self.elems(x);
     return x;
 }
 
@@ -388,7 +406,7 @@ pub fn promote_from(self: *ValuePool, src_pool: *ValuePool, v: ValueId) Error!Va
     assert(src_pool.shared_perm == &self.arenas[0]);
     if (!is_scratch(v)) return v;
     if (self.pro_map.get(v)) |p| return p;
-    try pro_worklist(self, .promote_from, src_pool, v, false);
+    try pro_worklist(self, .promote_from, src_pool, v, false, true);
     return promoted(self, v);
 }
 
@@ -439,7 +457,7 @@ pub fn clone_to_scratch_from(
     if (!is_scratch(v)) return v;
     if (try try_clone_flat(self, src_pool, v)) |flat| return flat;
     self.pro_map.clear();
-    try pro_worklist(self, .clone, src_pool, v, false);
+    try pro_worklist(self, .clone, src_pool, v, false, true);
     return cloned_id(self, v);
 }
 

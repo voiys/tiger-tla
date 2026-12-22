@@ -45,6 +45,8 @@ pub const CoreCell = struct {
 
 pub const ExtCtx = struct {
     gpa: Allocator,
+    pool_gpa: Allocator,
+    eval_arena: *std.heap.ArenaAllocator,
     model: *const core_ir.CoreModel,
     pool: *value.ValuePool,
     strings: *const intern.StringPool,
@@ -55,6 +57,7 @@ pub const ExtCtx = struct {
     origins: []const ana.AstOrigin = &.{},
 
     pub fn init(
+        pool_gpa: Allocator,
         scratch: Allocator,
         model: *const core_ir.CoreModel,
         strings: *intern.StringPool,
@@ -62,11 +65,16 @@ pub const ExtCtx = struct {
     ) lower_types.Err!ExtCtx {
         assert(model.var_names.len == model.var_count);
         assert(strings.buckets.items.len > 0);
-        const vp = core_ir_const.init_const_pool(scratch, strings) catch |e| {
+        const eval_arena = try pool_gpa.create(std.heap.ArenaAllocator);
+        errdefer pool_gpa.destroy(eval_arena);
+        eval_arena.* = .init(pool_gpa);
+        errdefer eval_arena.deinit();
+        const vp = core_ir_const.init_const_pool(pool_gpa, strings) catch |e| {
             return if (e == error.OutOfMemory) error.OutOfMemory else error.Bail;
         };
+        errdefer core_ir_const.destroy_const_pool(pool_gpa, vp);
         const sc = try scratch.create(stdlib.Ctx);
-        sc.* = .{ .gpa = scratch, .pool = vp };
+        sc.* = .{ .gpa = pool_gpa, .pool = vp };
         const cells = try scratch.create(std.ArrayList(CoreCell));
         cells.* = .empty;
         try cells.append(scratch, .{ .kind = .root });
@@ -77,6 +85,8 @@ pub const ExtCtx = struct {
         for (model.var_names, 0..) |nm, i| try vi.put(scratch, nm, @intCast(i));
         return .{
             .gpa = scratch,
+            .pool_gpa = pool_gpa,
+            .eval_arena = eval_arena,
             .model = model,
             .pool = vp,
             .strings = strings,
@@ -86,6 +96,15 @@ pub const ExtCtx = struct {
             .var_index = vi,
             .origins = origins,
         };
+    }
+
+    pub fn deinit(self: *ExtCtx, pool_gpa: Allocator) void {
+        assert(self.pool_gpa.ptr == pool_gpa.ptr);
+        core_ir_const.destroy_const_pool(pool_gpa, self.pool);
+        self.eval_arena.deinit();
+        pool_gpa.destroy(self.eval_arena);
+        self.pool = undefined;
+        self.eval_arena = undefined;
     }
 
     pub fn node_count(self: ExtCtx) usize {
@@ -250,6 +269,7 @@ pub const ExtCtx = struct {
 
     fn collect_visible_cells(
         self: ExtCtx,
+        ea: Allocator,
         env: u32,
         out: *std.ArrayList(u32),
     ) lower_types.Err!void {
@@ -257,7 +277,6 @@ pub const ExtCtx = struct {
         assert(self.cells.items[0].kind == .root);
         out.clearRetainingCapacity();
         var seen: std.AutoHashMapUnmanaged(SymId, void) = .empty;
-        defer seen.deinit(self.gpa);
         var cur = env;
         var hops: u32 = 0;
         while (cur != none and self.cells.items[cur].kind != .root) : (hops += 1) {
@@ -267,13 +286,14 @@ pub const ExtCtx = struct {
             const ci = cur;
             cur = c.next;
             if (c.sym == none) continue;
-            const gop = try seen.getOrPut(self.gpa, c.sym);
-            if (!gop.found_existing) try out.append(self.gpa, ci);
+            const gop = try seen.getOrPut(ea, c.sym);
+            if (!gop.found_existing) try out.append(ea, ci);
         }
     }
 
     fn gather_visible_binds(
         self: ExtCtx,
+        ea: Allocator,
         env: u32,
         cache: *const std.AutoHashMapUnmanaged(u32, ?Id),
         out: *std.ArrayList(core_eval.InitBind),
@@ -281,8 +301,7 @@ pub const ExtCtx = struct {
         assert(env < self.cells.items.len);
         out.clearRetainingCapacity();
         var vis: std.ArrayList(u32) = .empty;
-        defer vis.deinit(self.gpa);
-        try self.collect_visible_cells(env, &vis);
+        try self.collect_visible_cells(ea, env, &vis);
         for (vis.items) |ci| {
             const c = self.cells.items[ci];
             const mv: ?Id = switch (c.kind) {
@@ -290,7 +309,7 @@ pub const ExtCtx = struct {
                 .thunk => cache.get(ci) orelse null,
                 else => null,
             };
-            if (mv) |v| try out.append(self.gpa, .{ .sym = c.sym, .val = v });
+            if (mv) |v| try out.append(ea, .{ .sym = c.sym, .val = v });
         }
     }
 
@@ -298,60 +317,64 @@ pub const ExtCtx = struct {
 
     fn collect_eval_binds(
         self: ExtCtx,
+        ea: Allocator,
         env: u32,
         out: *std.ArrayList(core_eval.InitBind),
     ) lower_types.Err!void {
         assert(env < self.cells.items.len);
         var cache: std.AutoHashMapUnmanaged(u32, ?Id) = .empty;
-        defer cache.deinit(self.gpa);
         var stk: std.ArrayList(ThunkFrame) = .empty;
-        defer stk.deinit(self.gpa);
-        try self.push_env_thunks(env, &cache, &stk);
+        try self.push_env_thunks(ea, env, &cache, &stk);
         var tmp: std.ArrayList(core_eval.InitBind) = .empty;
-        defer tmp.deinit(self.gpa);
         var steps: u32 = 0;
         while (stk.pop()) |fr| : (steps += 1) {
             if (steps >= 512) return error.Bail;
             if (cache.contains(fr.ci)) continue;
             const c = self.cells.items[fr.ci];
             if (!fr.done) {
-                try stk.append(self.gpa, .{ .ci = fr.ci, .done = true });
-                try self.push_env_thunks(c.b, &cache, &stk);
+                try stk.append(ea, .{ .ci = fr.ci, .done = true });
+                try self.push_env_thunks(ea, c.b, &cache, &stk);
                 continue;
             }
-            try self.gather_visible_binds(c.b, &cache, &tmp);
-            try cache.put(self.gpa, fr.ci, try self.run_core_eval(c.a, tmp.items));
+            try self.gather_visible_binds(ea, c.b, &cache, &tmp);
+            try cache.put(ea, fr.ci, try self.run_core_eval(ea, c.a, tmp.items));
         }
-        try self.gather_visible_binds(env, &cache, out);
+        try self.gather_visible_binds(ea, env, &cache, out);
     }
 
     fn push_env_thunks(
         self: ExtCtx,
+        ea: Allocator,
         env: u32,
         cache: *const std.AutoHashMapUnmanaged(u32, ?Id),
         stk: *std.ArrayList(ThunkFrame),
     ) lower_types.Err!void {
         assert(env < self.cells.items.len);
         var vis: std.ArrayList(u32) = .empty;
-        defer vis.deinit(self.gpa);
-        try self.collect_visible_cells(env, &vis);
+        try self.collect_visible_cells(ea, env, &vis);
         for (vis.items) |ci| {
             if (self.cells.items[ci].kind == .thunk and !cache.contains(ci)) {
-                try stk.append(self.gpa, .{ .ci = ci, .done = false });
+                try stk.append(ea, .{ .ci = ci, .done = false });
             }
         }
     }
 
     fn run_core_eval(
         self: ExtCtx,
+        ea: Allocator,
         root: ExprId,
         binds: []const core_eval.InitBind,
     ) lower_types.Err!?Id {
         assert(root < self.model.ir.tags.len);
         assert(self.pool.consistent());
+        const mark = self.pool.push_scratch_mark();
+        defer {
+            self.pool.rewind_scratch(mark);
+            self.pool.pop_scratch_mark(mark);
+        }
         self.std_ctx.assert_failed = false;
         const out = core_eval.eval_expr_with_binds(
-            self.gpa,
+            ea,
             self.model,
             self.pool,
             self.std_ctx,
@@ -365,7 +388,14 @@ pub const ExtCtx = struct {
             error.MayErrorSoundnessViolation => return error.Bail,
         };
         return switch (out) {
-            .ok => |v| v,
+            .ok => |v| blk: {
+                if (value.ValuePool.is_scratch(v)) {
+                    const prom = self.pool.promote_preserve_derived(v) catch |err|
+                        return map_eval_err(err);
+                    break :blk prom;
+                }
+                break :blk v;
+            },
             .err => null,
         };
     }
@@ -373,10 +403,12 @@ pub const ExtCtx = struct {
     pub fn eval_const(self: ExtCtx, t: lower_types.Term) lower_types.Err!?Id {
         assert(t.node < self.model.ir.tags.len);
         assert(t.env < self.cells.items.len);
+        defer _ = self.eval_arena.reset(.retain_capacity);
+        const ea = self.eval_arena.allocator();
+        if (self.cells.items[t.env].kind == .root) return self.run_core_eval(ea, t.node, &.{});
         var binds: std.ArrayList(core_eval.InitBind) = .empty;
-        defer binds.deinit(self.gpa);
-        try self.collect_eval_binds(t.env, &binds);
-        return self.run_core_eval(t.node, binds.items);
+        try self.collect_eval_binds(ea, t.env, &binds);
+        return self.run_core_eval(ea, t.node, binds.items);
     }
 
     pub fn emit_cell(

@@ -156,9 +156,9 @@ pub fn try_lower_extended_mode(
     };
     const scratch = arena.allocator();
     var origins: std.ArrayList(ana.AstOrigin) = .empty;
-    const model = try scratch.create(core_ir.CoreModel);
-    model.* = core_desugar.desugar_model_opts(
-        scratch,
+    defer origins.deinit(gpa);
+    var model = core_desugar.desugar_model_opts(
+        gpa,
         env,
         .{ .origins = &origins, .include_type_ok = true },
     ) catch |e|
@@ -169,13 +169,14 @@ pub fn try_lower_extended_mode(
                 return error.GpuUnsupported;
             },
         };
+    defer model.deinit(gpa);
     const scope = try rules.CompileScope.begin(scratch, env);
     defer scope.restore(env);
 
     const out = compile_extended_body(
         gpa,
         arena,
-        model,
+        &model,
         origins.items,
         env,
         opts,
@@ -374,7 +375,8 @@ fn compile_extended_body(
     ext_opts: ExtendedLowerOpts,
 ) lower_types.Err!LowerOutcome {
     const scratch = arena.allocator();
-    const ctx = try ExtCtx.init(scratch, model, env.strings, origins);
+    var ctx = try ExtCtx.init(gpa, scratch, model, env.strings, origins);
+    defer ctx.deinit(gpa);
     const nvars = env.var_count();
     assert(env.frozen);
     assert(nvars > 0);

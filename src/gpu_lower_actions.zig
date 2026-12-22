@@ -85,7 +85,9 @@ pub fn compile_action_root(self: *ExtCompiler, root: Term, action_id: u32) Err!v
             self.decline_reason = "JIT lowering budget exceeded (IR op count)";
             return error.Bail;
         }
+        if (self.host_regions.items.len > 0 and !self.host_region_budget_ok()) return error.Bail;
         try self.compile_flat_branch(br);
+        if (self.host_regions.items.len > 0 and !self.host_region_budget_ok()) return error.Bail;
         if (self.ops.items.len > max_total_ops) {
             self.decline_reason = "JIT lowering budget exceeded (IR op count)";
             return error.Bail;
