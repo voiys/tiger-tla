@@ -95,6 +95,38 @@
       "expect": "ok",
       "min_distinct": 4,
       "max_distinct": 4
+    },
+    {
+      "name": "RecLetLift",
+      "spec": "RecLetLift.tla",
+      "config": "RecLetLift.cfg",
+      "expect": "ok",
+      "min_distinct": 81,
+      "max_distinct": 81
+    },
+    {
+      "name": "PrimedCurPeerMemo",
+      "spec": "PrimedCurPeerMemo.tla",
+      "config": "PrimedCurPeerMemo.cfg",
+      "expect": "ok",
+      "min_distinct": 168,
+      "max_distinct": 168
+    },
+    {
+      "name": "FoldDomRecSet",
+      "spec": "FoldDomRecSet.tla",
+      "config": "FoldDomRecSet.cfg",
+      "expect": "ok",
+      "min_distinct": 56,
+      "max_distinct": 56
+    },
+    {
+      "name": "ParInitNestedExcept",
+      "spec": "ParInitNestedExcept.tla",
+      "config": "ParInitNestedExcept.cfg",
+      "expect": "ok",
+      "min_distinct": 135,
+      "max_distinct": 135
     }
   ]
 }
