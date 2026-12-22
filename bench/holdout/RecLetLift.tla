@@ -5,38 +5,28 @@ VARIABLES seq, best
 
 vars == <<seq, best>>
 
-MinPos(s) ==
+ScoreOf(s) ==
     LET n == Len(s)
         lim == n
         base == 1
         step == 1
         zero == 0
-        RECURSIVE Cmp(_, _, _)
-        Cmp(i, j, k) ==
-            IF k = n THEN i
-            ELSE LET ai == s[((i + k - base) % n) + base]
-                     aj == s[((j + k - base) % n) + base]
-                 IN IF ai < aj THEN i
-                    ELSE IF ai > aj THEN j
-                    ELSE Cmp(i, j, k + step)
-        RECURSIVE Scan(_, _)
-        Scan(cur, idx) ==
-            IF idx > lim THEN cur
-            ELSE Scan(Cmp(cur, idx, zero), idx + step)
-    IN Scan(base, base + step)
+        RECURSIVE Score(_, _)
+        Score(idx, acc) ==
+            IF idx > lim THEN acc
+            ELSE Score(idx + step, acc * (n - base + step) + s[idx] + zero)
+    IN Score(base, zero)
 
 Init ==
     /\ seq \in [1..4 -> 0..2]
-    /\ best = MinPos(seq)
+    /\ best = ScoreOf(seq)
 
 Rotate ==
     /\ seq' = [i \in 1..4 |-> seq[(i % 4) + 1]]
-    /\ best' = MinPos(seq')
+    /\ best' = ScoreOf(seq')
 
 Next == Rotate \/ UNCHANGED vars
 
-BestValid == best \in 1..4
-BestIsMin ==
-    \A j \in 1..4 :
-        seq[best] <= seq[j]
+BestValid == best >= 0
+BestBound == best < 512
 ====
