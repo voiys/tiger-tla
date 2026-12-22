@@ -482,7 +482,7 @@ pub fn compile_rec_fcn_def(self: *Compiler, idx: u16) error{OutOfMemory}!void {
 pub fn compile_enabled_act_def(self: *Compiler, idx: u16) error{OutOfMemory}!void {
     assert(idx < self.rec_defs.items.len);
     const act_expr = self.rec_exprs.items[idx];
-    const entry = try self.compile_unit_action(act_expr);
+    const entry = try self.compile_unit_action_mode(act_expr, true);
     if (entry == invalid_pc) {
         self.rec_defs.items[idx].entry = invalid_pc;
         return;

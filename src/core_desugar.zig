@@ -506,6 +506,7 @@ const Desugar = struct {
     ) DesugarError!void {
         assert(li < self.lifted_recs.items.len);
         const lr = self.lifted_recs.items[li];
+        if (phase != lr.phase) return error.Unsupported;
         if (ua.len != lr.explicit_arity) return error.Unresolved;
         try self.push_w(.{ .finish_op_call = .{
             .sym = lr.sym,

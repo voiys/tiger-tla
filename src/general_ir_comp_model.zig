@@ -213,7 +213,7 @@ fn compile_one_live_atom(
             break :blk inner;
         };
         if (!self.analyze_mask(act_expr, true).parallel_safe) return plan;
-        const entry = try self.compile_unit_action(act_expr);
+        const entry = try self.compile_unit_action_mode(act_expr, true);
         if (entry != invalid_pc) {
             plan.entry = entry;
             plan.code_len = @as(u32, @intCast(self.code.items.len)) - entry;

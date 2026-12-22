@@ -26,6 +26,7 @@ pub const LiftedRecDef = struct {
     sym: SymId,
     def_id: DefId,
     scope: u32,
+    phase: Phase,
     explicit_arity: u16,
     cap_count: u8,
     cap_names: [max_captures]StrId = @splat(invalid),
@@ -309,6 +310,7 @@ pub fn lift_let_rec_def(
         .sym = invalid,
         .def_id = did,
         .scope = scope,
+        .phase = phase,
         .explicit_arity = @intCast(params.len),
         .cap_count = 0,
     };

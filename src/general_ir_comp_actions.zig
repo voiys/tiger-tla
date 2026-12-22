@@ -101,8 +101,12 @@ fn refine_ne_head_fields(
     skip: ExprId,
 ) error{OutOfMemory}!void {
     if (ca.index_op != .ne) return;
+    const ci = self.ir();
     for (args) |b| {
-        if (b != skip) try self.try_refine_head_field(ca, b);
+        if (b == skip) continue;
+        try self.try_refine_head_field(ca, b);
+        if (ca.index_op == .head_field_eq) return;
+        if (ci.meta[b].flags.may_error or ci.meta[b].dom != core_ir.DomStore.bool_id) return;
     }
 }
 
@@ -128,6 +132,7 @@ pub fn extract_dispatch_index(
                 try refine_ne_head_fields(self, ca, args, a);
                 return;
             }
+            if (ci.meta[a].flags.may_error or ci.meta[a].dom != core_ir.DomStore.bool_id) return;
         }
         cur = args[0];
     }

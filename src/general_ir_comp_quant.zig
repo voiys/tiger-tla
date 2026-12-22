@@ -246,9 +246,21 @@ fn find_one_point_eq(
                 }
             }
         }
-        if (ci.meta[e].flags.may_error) break;
+        if (!is_total_bool_conj(ci, e)) break;
     }
     return null;
+}
+
+fn is_total_bool_conj(ci: *const core_ir.CoreIr, e: ExprId) bool {
+    if (ci.meta[e].flags.may_error) return false;
+    return switch (ci.tags[e]) {
+        .bool_lit => true,
+        .op => switch (ci.op_of(e)) {
+            .eq, .ne => true,
+            else => false,
+        },
+        else => false,
+    };
 }
 
 fn push_one_point(

@@ -101,6 +101,7 @@ pub const Compiler = struct {
     assigned_mask: u64 = 0,
     all_assigned: bool = true,
     allow_nxt_reads: bool = false,
+    in_enabled: bool = false,
     is_action_unit: bool = false,
     unit_code_start: usize = 0,
     max_rec_defs_cap: usize = ir_common.max_rec_defs,
@@ -176,6 +177,7 @@ pub const Compiler = struct {
 
     pub const compile_unit_expr = ir_comp_tasks.compile_unit_expr;
     pub const compile_unit_action = ir_comp_tasks.compile_unit_action;
+    pub const compile_unit_action_mode = ir_comp_tasks.compile_unit_action_mode;
     pub const compile_unit_expr_with_locals = ir_comp_tasks.compile_unit_expr_with_locals;
     pub const compile_subexpr = ir_comp_tasks.compile_subexpr;
     pub const push_task = ir_comp_tasks.push_task;

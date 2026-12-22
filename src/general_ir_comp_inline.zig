@@ -340,6 +340,8 @@ pub fn alloc_let_caches(
     for (slice[0..n_chk], 0..) |b, idx| {
         if (b.kind != .thunk or !self.is_let_cache_worthy(b.expr, is_let)) continue;
         if (!self.expr_is_pure_guard(b.expr, self.allow_nxt_reads)) continue;
+        const mi = self.analyze_mask(b.expr, self.allow_nxt_reads);
+        if (mi.nxt_loss or (self.is_action_unit and mi.read_nxt != 0)) continue;
         self.binds.items[bbase + idx].cache_slot = 0;
         count += 1;
     }

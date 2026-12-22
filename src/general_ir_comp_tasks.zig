@@ -108,8 +108,18 @@ pub fn compile_unit_expr(
 }
 
 pub fn compile_unit_action(self: *Compiler, root: ExprId) error{OutOfMemory}!u32 {
+    return compile_unit_action_mode(self, root, false);
+}
+
+pub fn compile_unit_action_mode(
+    self: *Compiler,
+    root: ExprId,
+    is_enabled: bool,
+) error{OutOfMemory}!u32 {
     assert(root < self.ir().tags.len);
     self.reset_unit(true, true);
+    self.in_enabled = is_enabled;
+    defer self.in_enabled = false;
     const entry: u32 = @intCast(self.code.items.len);
     const has_hdr = try self.begin_unit_top_cache(root);
     try self.push_at(.action, root, false, 0);

@@ -59,6 +59,30 @@ fn is_pure_indep_guard(
     return mi.write == 0 and mi.read_nxt == 0 and mi.parallel_safe and !mi.nxt_loss;
 }
 
+fn try_collect_not_in_set(
+    self: *const Compiler,
+    c: ExprId,
+    sym: SymId,
+    items: *[4]HoistItem,
+    ni: *usize,
+) bool {
+    const ci = self.ir();
+    if (ci.tags[c] != .op or ci.op_of(c) != .not_in_set) return false;
+    const na = ci.ids_slice(ci.b[c], ci.c[c]);
+    if (na.len != 2 or !is_pure_indep_guard(self, na[0], sym)) return false;
+    if (ci.tags[na[1]] != .op or ci.op_of(na[1]) != .set_enum) return false;
+    const elems = ci.ids_slice(ci.b[na[1]], ci.c[na[1]]);
+    for (elems) |ek| {
+        if (!is_pure_indep_guard(self, ek, sym)) return false;
+    }
+    for (elems) |ek| {
+        if (ni.* >= items.len) break;
+        items[ni.*] = .{ .is_ne = true, .lhs = na[0], .rhs = ek };
+        ni.* += 1;
+    }
+    return true;
+}
+
 pub fn try_hoist_action_quant_guards(self: *Compiler, ti: usize) error{OutOfMemory}!bool {
     const t = self.task_at(ti);
     const ci = self.ir();
@@ -75,25 +99,13 @@ pub fn try_hoist_action_quant_guards(self: *Compiler, ti: usize) error{OutOfMemo
     var ni: usize = 0;
     for (conjs[0..cn]) |c| {
         if (ni >= items.len) break;
-        if (is_pure_indep_guard(self, c, sym)) {
+        if (ci.meta[c].dom == core_ir.DomStore.bool_id and is_pure_indep_guard(self, c, sym)) {
             items[ni] = .{ .is_ne = false, .lhs = c };
             ni += 1;
             continue;
         }
-        if (ci.tags[c] == .op and ci.op_of(c) == .not_in_set) {
-            const na = ci.ids_slice(ci.b[c], ci.c[c]);
-            if (na.len == 2 and is_pure_indep_guard(self, na[0], sym) and
-                ci.tags[na[1]] == .op and ci.op_of(na[1]) == .set_enum)
-            {
-                for (ci.ids_slice(ci.b[na[1]], ci.c[na[1]])) |ek| {
-                    if (ni >= items.len) break;
-                    if (is_pure_indep_guard(self, ek, sym)) {
-                        items[ni] = .{ .is_ne = true, .lhs = na[0], .rhs = ek };
-                        ni += 1;
-                    }
-                }
-            }
-        }
+        if (try_collect_not_in_set(self, c, sym, &items, &ni)) continue;
+        break;
     }
     if (ni == 0) return false;
     self.tasks.items[ti].lazy = true;
@@ -164,6 +176,7 @@ pub fn try_compile_action_quant_filter(self: *Compiler, ti: usize) error{OutOfMe
     const ci = self.ir();
     assert(ti < self.tasks.items.len);
     const t = self.tasks.items[ti];
+    if (self.in_enabled) return false;
     const set_expr = self.unwrap_pure_expr(ci.b[t.expr]);
     if (ci.tags[set_expr] != .set_filter) return false;
     const sf_set = ci.b[set_expr];
