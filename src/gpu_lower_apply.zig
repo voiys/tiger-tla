@@ -304,6 +304,9 @@ pub fn compile_len_apply(
     }
     const n = self.ctx.expr(arg);
     if (n == .op and n.op.kind == .tuple) {
+        for (n.op.args) |el| {
+            if (!try self.ctx.term_is_total(arg.with(el), 8)) return error.Bail;
+        }
         const k: i32 = @intCast(n.op.args.len);
         try self.emit(.{ .push = ir.int_value(k) });
         last_kind.* = .{ .int = .{ .lo = k, .hi = k } };
@@ -312,6 +315,7 @@ pub fn compile_len_apply(
     if (n == .builtin_call) {
         const ax = n.builtin_call.args;
         if (ax.len == 2 and self.ctx.is_builtin_named(n.builtin_call.bi, "Append")) {
+            if (!try self.ctx.term_is_total(arg.with(ax[1]), 8)) return error.Bail;
             const pl = (try self.resolve_place(arg.with(ax[0]))) orelse return error.Bail;
             const lid = self.tables.find_seq(pl.off) orelse return error.Bail;
             try self.emit(.{ .seq_len = .{ .layout = lid, .source = pl.source } });

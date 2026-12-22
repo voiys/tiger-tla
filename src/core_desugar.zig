@@ -173,14 +173,14 @@ const Desugar = struct {
         assert(env_ref != invalid);
         assert(self.work.items.len == 0);
         const base = self.out.items.len;
-        self.cur_origin = ana.frozen_origin(n, env_ref);
+        self.cur_origin = ana.frozen_origin(n, env_ref, phase);
         try self.push_w(.{ .lower = .{ .node = n, .env = env_ref, .phase = phase } });
         var steps: u32 = 0;
         while (self.work.pop()) |w| : (steps += 1) {
             if (steps > 1 << 22) return error.Cycle;
             self.cur_origin = if (w == .lower) blk: {
                 _ = ana.pop_work_origin(self);
-                break :blk ana.frozen_origin(w.lower.node, w.lower.env);
+                break :blk ana.frozen_origin(w.lower.node, w.lower.env, w.lower.phase);
             } else ana.pop_work_origin(self);
             if (w == .lower) try self.lower_node(w.lower) else try ana.dispatch_finish(self, w);
         }

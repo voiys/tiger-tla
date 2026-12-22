@@ -46,9 +46,10 @@ pub fn pad_origins(d: anytype) !void {
     while (out.items.len < total) try out.append(d.gpa, .{});
 }
 
-pub fn frozen_origin(node: u32, env_ref: u32) AstOrigin {
+pub fn frozen_origin(node: u32, env_ref: u32, phase: core_ir.Phase) AstOrigin {
     const local_bit: u32 = 1 << 31;
     assert(node != invalid);
+    if (phase == .nxt) return .{};
     const base_env = if ((env_ref & local_bit) == 0) env_ref else invalid;
     return .{ .node = node, .env = base_env };
 }

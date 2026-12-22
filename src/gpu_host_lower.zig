@@ -211,7 +211,7 @@ fn collect_free_syms(
                 try out.put(ctx.gpa, oc.sym, {});
                 for (oc.args) |a| try stk.append(ctx.gpa, a);
             },
-            .apply_expr, .lambda, .temporal_quant => {},
+            .apply_expr, .lambda, .temporal_quant => return error.Bail,
             else => try static_mod.push_expr_kids(ctx, n, &stk),
         }
     }
@@ -278,7 +278,7 @@ fn step_analyze(
             };
             try stk.append(ctx.gpa, .{ .node = lb.body, .env = le });
         },
-        .apply_expr, .lambda, .temporal_quant => {},
+        .apply_expr, .lambda, .temporal_quant => return error.Bail,
         else => try lower.push_term_kids(ctx, t.node, t.env, stk),
     }
     assert(stk.items.len <= max_walk_steps);
