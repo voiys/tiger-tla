@@ -72,6 +72,7 @@ pub fn run_once(self: *Checker) BfsError!Failure {
             if (par_f) |f| return f;
             if (self.need_restart_unpacked) return self.finish_ok();
             if (self.head == level_end) {
+                if (try self.maybe_level_commit_hook(lvl, level_end)) |f| return f;
                 if (try self.maybe_save_checkpoint(lvl)) |f| return f;
             }
             if (try self.maybe_periodic_live()) |f| return f;
@@ -79,6 +80,9 @@ pub fn run_once(self: *Checker) BfsError!Failure {
         }
         if (try run_serial_step(self, lvl, level_end, deadlock)) |f| return f;
         if (self.need_restart_unpacked) return self.finish_ok();
+        if (self.head == level_end) {
+            if (try self.maybe_level_commit_hook(lvl, level_end)) |f| return f;
+        }
         if (self.live_obs) |obs| {
             if (obs.disabled and obs.promoted_declined == null) {
                 self.live_obs = null;

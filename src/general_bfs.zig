@@ -38,6 +38,17 @@ pub const TemporalHit = union(enum) {
         actions: []i32,
     },
     eval_error: []const u8,
+
+    pub fn deinit(self: TemporalHit, gpa: std.mem.Allocator) void {
+        switch (self) {
+            .violated => |v| {
+                gpa.free(v.prop_name);
+                gpa.free(v.states);
+                gpa.free(v.actions);
+            },
+            .eval_error => |m| gpa.free(m),
+        }
+    }
 };
 
 /// Packed state-row storage returned from `run_general_bfs_packed` when record mode runs packed.
@@ -83,6 +94,27 @@ pub const PackedGraph = struct {
     }
 };
 
+pub const LevelView = struct {
+    lvl: u32,
+    lvl_start: u32,
+    lvl_end: u32,
+    state_count: u32,
+    edge_count: usize,
+    edge_deg: []const u32,
+    edge_to: []const u32,
+    edge_act: []const i32,
+    lvl_edge_start: usize,
+    all_rows: []const ValueId,
+    packed_graph: ?*const PackedGraph,
+    n: u32,
+};
+
+pub const LevelCommitOutcome = union(enum) {
+    ok,
+    fallback,
+    hit: TemporalHit,
+};
+
 pub const TemporalHooks = struct {
     ctx: *anyopaque,
     on_init_fn: ?*const fn (
@@ -101,6 +133,10 @@ pub const TemporalHooks = struct {
         all_rows: []const ValueId,
         n: u32,
     ) BfsError!?TemporalHit = null,
+    on_level_commit_fn: ?*const fn (
+        ctx: *anyopaque,
+        view: LevelView,
+    ) BfsError!LevelCommitOutcome = null,
     periodic_live_fn: ?*const fn (
         ctx: *anyopaque,
         graph: *const types.CsrGraph,

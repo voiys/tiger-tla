@@ -62,6 +62,14 @@ pub const exit_eval_nested: u8 = 75;
 /// TLC's exit code for an evaluation error while checking an invariant.
 pub const exit_eval_invariant: u8 = 76;
 
+pub fn keep_eval_255(text: []const u8) bool {
+    assert(text.len < std.math.maxInt(u32));
+    const overflow = std.mem.startsWith(u8, text, "Stack overflow");
+    return overflow or
+        std.mem.startsWith(u8, text, "current state is not a legal state") or
+        std.mem.startsWith(u8, text, "TLC can't handle a number this big.");
+}
+
 pub const TierMode = enum(u8) {
     auto,
     force_general,
@@ -235,6 +243,10 @@ pub const CheckResult = struct {
     queue: u64 = 0,
     /// Number of distinct states whose `Next` expansion and successor checks completed cleanly.
     completed_expands: u64 = 0,
+    /// True when the mid-BFS failing state passed at least one successor's checks cleanly.
+    fail_sid_passed_step: bool = false,
+    /// Number of committed outgoing edges on the mid-BFS failing state before failure.
+    fail_sid_passed_edges: u32 = 0,
     depth: u32 = 0,
     init_generated: u64 = 0,
     init_distinct: u64 = 0,

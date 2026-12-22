@@ -418,6 +418,7 @@ const core_mods = parser_mods ++ eval_mods ++ bfs_mods ++ gpu_mods ++ jit_mods +
         "pipeline",
         "pipeline_core_tests",
         "pipeline_liveness_tests",
+        "pipeline_liveness_tests_par",
         "pipeline_storage_tests",
         "pipeline_symbolic_tests",
         "pipeline_features_tests",
@@ -431,7 +432,7 @@ const core_mods = parser_mods ++ eval_mods ++ bfs_mods ++ gpu_mods ++ jit_mods +
         "pipeline_por_tests",
         "pipeline_jit_tests",
         "pipeline_check_tests",
-    } ++ split_mods("pipeline_live_", "morsels");
+    } ++ split_mods("pipeline_live_", "morsels safety_par");
 
 const tools_mods = [_][]const u8{
     "smt",

@@ -268,6 +268,52 @@ pub fn maybe_periodic_live(self: *Checker) BfsError!?Failure {
     return null;
 }
 
+pub fn maybe_level_commit_hook(self: *Checker, lvl: u32, level_end: u32) BfsError!?Failure {
+    assert(self.metadata_valid());
+    assert(self.head == level_end);
+    const h = &(self.hooks orelse return null);
+    const cb = h.on_level_commit_fn orelse return null;
+    assert(self.record);
+    assert(self.frontier == null);
+    assert(self.hook_lvl_start <= level_end);
+    assert(self.hook_lvl_edge_start <= self.edge_to.items.len);
+    const pg: PackedGraph = if (self.packed_active) .{
+        .schema = self.packed_schema,
+        .leaves = self.packed_leaves,
+        .store = self.packed_all,
+    } else .empty;
+    const view: general_bfs.LevelView = .{
+        .lvl = lvl,
+        .lvl_start = self.hook_lvl_start,
+        .lvl_end = level_end,
+        .state_count = self.count(),
+        .edge_count = self.edge_to.items.len,
+        .edge_deg = self.edge_deg.items,
+        .edge_to = self.edge_to.items,
+        .edge_act = self.edge_act.items,
+        .lvl_edge_start = self.hook_lvl_edge_start,
+        .all_rows = if (self.packed_active) &.{} else self.states.items,
+        .packed_graph = if (self.packed_active) &pg else null,
+        .n = self.n,
+    };
+    self.hook_lvl_start = level_end;
+    self.hook_lvl_edge_start = self.edge_to.items.len;
+    switch (try cb(h.ctx, view)) {
+        .ok => return null,
+        .fallback => {
+            h.on_level_commit_fn = null;
+            return null;
+        },
+        .hit => |hit| {
+            if (!self.opts.continue_on_error) {
+                return try self.temporal_hit_failure(hit, &.{}, -1, false);
+            }
+            hit.deinit(self.gpa);
+            return null;
+        },
+    }
+}
+
 pub fn finish_ok(self: *Checker) BfsError!Failure {
     assert(self.metadata_valid());
     assert(self.env.possible.items.len == self.possible_hits.items.len);

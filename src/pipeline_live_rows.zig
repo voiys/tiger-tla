@@ -44,10 +44,22 @@ pub fn check_temporal_graph(
     packed_graph: ?*const general_bfs.PackedGraph,
     r: *types.CheckResult,
 ) OomError!void {
+    return check_temporal_graph_ext(run, low, graph, rows, packed_graph, false, r);
+}
+
+pub fn check_temporal_graph_ext(
+    run: Run,
+    low: *Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
+    safety_done: bool,
+    r: *types.CheckResult,
+) OomError!void {
     assert(r.status == .ok);
     assert(packed_graph != null or rows.len == @as(usize, run.env.var_count()) * graph.state_count);
     if (graph.state_count == 0) return;
-    if (graph.state_count >= 512) {
+    if (graph.state_count >= 512 or low.live_ir.packed_schema_hash != 0) {
         try low.live_ir.ensure_jit(
             run.gpa,
             &run.env.pool,
@@ -65,7 +77,9 @@ pub fn check_temporal_graph(
         &pool,
     );
     defer if (!run.opts.skip_teardown) atom_bits.deinit(run.gpa);
-    if (low.safety_mon != null and !use_online_safety_mon(run, low)) {
+    if (!safety_done and !run.opts.continue_on_error and
+        low.safety_mon != null and !use_online_safety_mon(run, low))
+    {
         try check_safety_graph_ext(run, low, graph, rows, packed_graph, atom_bits.slices, r);
         if (r.status != .ok) return;
     }
@@ -104,7 +118,9 @@ pub fn check_rows(
 ) OomError!void {
     assert(r.status == .ok);
     assert(rows.len == @as(usize, run.env.var_count()) * graph.state_count);
-    if (graph.state_count >= 512) try low.live_ir.ensure_jit(run.gpa, &run.env.pool, null);
+    if (graph.state_count >= 512 or low.live_ir.packed_schema_hash != 0) {
+        try low.live_ir.ensure_jit(run.gpa, &run.env.pool, null);
+    }
     var pool: ?WorkerPool = null;
     defer if (pool) |*p| p.deinit();
     var atom_bits = try pipe_live_morsels.build_live_atom_bits(run, low, graph, rows, null, &pool);

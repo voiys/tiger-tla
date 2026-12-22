@@ -179,17 +179,7 @@ pub fn run_parallel_level(
         !self.exact_keys_active() and !self.por_plan.active();
     try pool.level_set.prepare(self.gpa, batch_len, use_lset);
     pool.atomic_fps = if (use_atomic_fp) &self.fps else null;
-    try self.setup_pool_batch(
-        pool,
-        wcount,
-        batch_len,
-        batch_end,
-        level_end,
-        deadlock,
-        8,
-        64,
-        false,
-    );
+    try self.setup_unpacked_pool(pool, wcount, batch_len, batch_end, level_end, deadlock);
     try pool.ensure_threads();
     pool.dispatch(.expand);
     self.fold_worker_interp_steps(pool);
@@ -719,6 +709,23 @@ pub fn finish_parallel_level_fail_packed(
     if (self.fast_fps_active) self.replay_uncommitted_fps = &uncommitted_fps;
     defer self.replay_uncommitted_fps = null;
     self.direct_sym.orbit_parent_sid = no_parent;
+    if (self.record or self.hooks != null) {
+        while (self.head <= level_fail_sid) {
+            const sid = self.head;
+            self.head += 1;
+            self.sync_stats(lvl);
+            switch (try self.expand_packed(sid, lvl, deadlock)) {
+                .ok => {},
+                .failure => |f| return f,
+                .fallback_unpacked => {
+                    self.need_restart_unpacked = true;
+                    return null;
+                },
+            }
+        }
+        self.need_restart_unpacked = true;
+        return null;
+    }
     self.head = level_fail_sid + 1;
     self.sync_stats(lvl);
     return switch (try self.expand_packed(level_fail_sid, lvl, deadlock)) {

@@ -315,7 +315,7 @@ pub const SafetyMonitor = struct {
         return null;
     }
 
-    fn check_tracker_graph(
+    pub fn check_tracker_graph(
         self: *SafetyMonitor,
         tr: *SafetyTracker,
         graph: *const types.CsrGraph,
@@ -323,6 +323,7 @@ pub const SafetyMonitor = struct {
     ) Error!?SafetyHit {
         assert(tr.work.items.len == 0);
         assert(graph.offsets.len == graph.state_count + 1);
+        errdefer tr.work.clearRetainingCapacity();
         for (graph.init_indices) |s| {
             for (tr.tab.init.items) |p| {
                 if (!try self.particle_holds(&tr.tab, p, s, ev)) continue;

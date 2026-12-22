@@ -9,6 +9,7 @@ const aot = @import("aot.zig");
 const aot_handoff = @import("aot_handoff.zig");
 const auto_symmetry = @import("auto_symmetry.zig");
 const general_bfs = @import("general_bfs.zig");
+const intern = @import("intern.zig");
 const pipe_base = @import("pipeline_base.zig");
 const pipe_lowered = @import("pipeline_lowered.zig");
 const por = @import("por.zig");
@@ -28,9 +29,9 @@ const Run = pipe_lowered.Run;
 const Lowered = pipe_lowered.Lowered;
 const prepare_lowered = pipe_lowered.prepare_lowered;
 const use_online_safety_mon = pipe_live_report.use_online_safety_mon;
-const check_safety_graph_ext = pipe_live_report.check_safety_graph_ext;
+const probe_safety_graph = pipe_live_report.probe_safety_graph;
 const report_safety_hit = pipe_live_report.report_safety_hit;
-const check_temporal_graph = pipe_live_rows.check_temporal_graph;
+const check_temporal_graph_ext = pipe_live_rows.check_temporal_graph_ext;
 const check_live = pipe_live_rows.check_live;
 const LiveHooksCtx = pipe_live_hooks.LiveHooksCtx;
 const finish_general_post = pipe_finish.finish_general_post;
@@ -316,6 +317,7 @@ fn general(run: Run) OomError!types.CheckResult {
     defer if (!run.opts.skip_teardown) packed_graph.deinit(run.gpa);
     var hooks_ctx: LiveHooksCtx = .{ .run = run, .low = low_ptr orelse &owned_low };
     defer if (!run.opts.skip_teardown) hooks_ctx.deinit();
+    if (low_ptr != null) try hooks_ctx.init_par_safety();
     const hooks: ?general_bfs.TemporalHooks = if (low_ptr != null) hooks_ctx.hooks() else null;
     const want_packed = run.opts.record_graph and !run.opts.wants_exact_graph();
     var r = try general_search_packed(
@@ -333,32 +335,92 @@ fn general(run: Run) OomError!types.CheckResult {
         null;
     if (run.opts.dump_path) |path| try write_dump(run, path, &graph, rows.items, &r);
     if (r.hit_state_limit or r.cancelled) return r;
-    const completed_states: u64 = r.completed_expands;
-    const pending_ok = r.status == .ok or
-        (r.status == .runtime_error and hooks_ctx.pending_state < completed_states);
-    if (pending_ok and hooks_ctx.pending_hit != null) {
-        const hit = hooks_ctx.pending_hit.?;
-        hooks_ctx.pending_hit = null;
-        if (r.status == .runtime_error) reset_err_for_safety_hit(run.gpa, &r);
-        try report_safety_hit(run, rows.items, pg_opt, run.env.var_count(), hit, &r);
-    }
-    if (r.status == .runtime_error) {
-        if (low_ptr) |lp| {
-            if (lp.safety_mon != null and !use_online_safety_mon(run, lp)) {
-                try check_deferred_safety_on_err(run, lp, &graph, rows.items, pg_opt, &r);
-            }
-        }
-    }
-    if (r.status == .ok) {
-        if (low_ptr) |lp| {
-            if ((lp.safety_mon != null and !use_online_safety_mon(run, lp)) or
-                lp.norm.branch_count() > 0)
-            {
-                try check_temporal_graph(run, lp, &graph, rows.items, pg_opt, &r);
-            }
-        }
-    }
+    try finish_general_temporal(run, low_ptr, &hooks_ctx, &graph, rows.items, pg_opt, &r);
     return finish_general_post(run, &graph, rows.items, r);
+}
+
+fn is_mid_bfs_error(status: types.CheckStatus) bool {
+    return switch (status) {
+        .runtime_error, .deadlock, .invariant, .action_property, .assertion => true,
+        else => false,
+    };
+}
+
+fn safety_dst_flushed(r: *const types.CheckResult, dst: u32) bool {
+    if (r.status == .ok) return true;
+    if (dst == intern.invalid_id) return false;
+    const completed: u64 = r.completed_expands;
+    const dst_u: u64 = dst;
+    return switch (r.status) {
+        .runtime_error => dst_u < completed,
+        .deadlock, .invariant, .action_property, .assertion => dst_u + 1 < completed or
+            (dst_u + 1 == completed and r.fail_sid_passed_step),
+        else => false,
+    };
+}
+
+fn finish_general_temporal(
+    run: Run,
+    low_ptr: ?*Lowered,
+    hooks_ctx: *LiveHooksCtx,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    pg_opt: ?*const general_bfs.PackedGraph,
+    r: *types.CheckResult,
+) OomError!void {
+    const pending_st = hooks_ctx.pending_hit_state();
+    if (!run.opts.continue_on_error and safety_dst_flushed(r, pending_st)) {
+        if (hooks_ctx.take_raw_pending_hit()) |hit| {
+            if (r.status != .ok) reset_err_for_safety_hit(run.gpa, r);
+            try report_safety_hit(run, rows, pg_opt, run.env.var_count(), hit, r, true);
+        }
+    }
+    const safety_done = hooks_ctx.safety_mon_done();
+    const lp = low_ptr orelse return;
+    if (is_mid_bfs_error(r.status) and !r.safety_temporal and !r.initial_violation) {
+        if (!run.opts.continue_on_error and lp.safety_mon != null and
+            !use_online_safety_mon(run, lp) and !safety_done and
+            hooks_ctx.pending_hit_state() == intern.invalid_id)
+        {
+            try check_deferred_safety_on_err(run, lp, graph, rows, pg_opt, r);
+        }
+        return;
+    }
+    if (r.status != .ok) return;
+    const need_safety = !run.opts.continue_on_error and
+        lp.safety_mon != null and !use_online_safety_mon(run, lp) and !safety_done;
+    if (need_safety or lp.norm.branch_count() > 0) {
+        try check_temporal_graph_ext(run, lp, graph, rows, pg_opt, safety_done, r);
+    }
+}
+
+fn clamp_graph_prefix(
+    gpa: Allocator,
+    graph: *const types.CsrGraph,
+    completed_states: u64,
+    fail_passed_edges: u32,
+    n_vars: u32,
+    out_graph: *types.CsrGraph,
+    out_offsets: *[]u32,
+) OomError!bool {
+    if (completed_states >= graph.state_count) return false;
+    const cs: usize = @intCast(completed_states);
+    const offsets = try gpa.dupe(u32, graph.offsets);
+    assert(cs + 1 < offsets.len);
+    assert(offsets[cs + 1] >= offsets[cs]);
+    const avail = offsets[cs + 1] - offsets[cs];
+    const keep: u32 = @min(fail_passed_edges, avail);
+    const cut = offsets[cs] + keep;
+    @memset(offsets[cs + 1 ..], cut);
+    out_offsets.* = offsets;
+    out_graph.* = graph.*;
+    out_graph.offsets = offsets;
+    out_graph.edges = graph.edges[0..cut];
+    out_graph.edge_acts = graph.edge_acts[0..cut];
+    if (graph.sym_succ_rows.len > 0) {
+        out_graph.sym_succ_rows = graph.sym_succ_rows[0 .. @as(usize, cut) * n_vars];
+    }
+    return true;
 }
 
 fn check_deferred_safety_on_err(
@@ -369,45 +431,60 @@ fn check_deferred_safety_on_err(
     pg_opt: ?*const general_bfs.PackedGraph,
     r: *types.CheckResult,
 ) OomError!void {
-    assert(r.status == .runtime_error);
+    assert(is_mid_bfs_error(r.status));
     assert(low.safety_mon != null);
     if (graph.state_count == 0) return;
     const completed_states: u64 = r.completed_expands;
     if (completed_states == 0) return;
     if (r.depth <= 1 and r.eval_code == types.eval_code_invariant) return;
-    var probe: types.CheckResult = .{};
-    try check_safety_graph_ext(run, low, graph, rows, pg_opt, &.{}, &probe);
-    if (probe.status == .ok) {
-        probe.deinit(run.gpa);
-        return;
+    var prefix_graph: types.CsrGraph = undefined;
+    var clamped_offsets: []u32 = &.{};
+    defer if (clamped_offsets.len > 0) run.gpa.free(clamped_offsets);
+    const probe_graph = if (try clamp_graph_prefix(
+        run.gpa,
+        graph,
+        completed_states,
+        r.fail_sid_passed_edges,
+        run.env.var_count(),
+        &prefix_graph,
+        &clamped_offsets,
+    )) &prefix_graph else graph;
+    switch (try probe_safety_graph(run, low, probe_graph, rows, pg_opt, &.{})) {
+        .none => return,
+        .hit => |h| {
+            const dst = h.states[h.states.len - 1];
+            if (!safety_dst_flushed(r, dst)) {
+                var hm = h;
+                hm.deinit(run.gpa);
+                return;
+            }
+            reset_err_for_safety_hit(run.gpa, r);
+            try report_safety_hit(run, rows, pg_opt, run.env.var_count(), h, r, true);
+        },
+        .err => |probe| {
+            reset_err_for_safety_hit(run.gpa, r);
+            pipe_live_report.copy_failure_fields(r, probe);
+        },
     }
-    reset_err_for_safety_hit(run.gpa, r);
-    r.status = probe.status;
-    r.violated_name = probe.violated_name;
-    r.message = probe.message;
-    r.trace_text = probe.trace_text;
-    r.loop_to = probe.loop_to;
-    r.initial_violation = probe.initial_violation;
-    r.safety_temporal = probe.safety_temporal;
-    r.eval_code = probe.eval_code;
-    r.eval_nested = probe.eval_nested;
 }
 
 fn reset_err_for_safety_hit(gpa: Allocator, r: *types.CheckResult) void {
-    assert(r.status == .runtime_error);
-    const saved = r.*;
-    r.deinit(gpa);
-    r.* = .{
-        .status = .ok,
-        .generated = saved.generated,
-        .distinct = saved.distinct,
-        .queue = saved.queue,
-        .completed_expands = saved.completed_expands,
-        .depth = saved.depth,
-        .init_generated = saved.init_generated,
-        .init_distinct = saved.init_distinct,
-        .outdegree = saved.outdegree,
-    };
+    assert(is_mid_bfs_error(r.status));
+    assert(r.graph_export == null);
+    if (r.violated_name) |s| gpa.free(s);
+    if (r.message) |s| gpa.free(s);
+    if (r.trace_text) |s| gpa.free(s);
+    r.violated_name = null;
+    r.message = null;
+    r.trace_text = null;
+    r.loop_to = null;
+    r.initial_violation = false;
+    r.safety_temporal = false;
+    r.eval_code = 0;
+    r.eval_nested = false;
+    r.fail_sid_passed_step = false;
+    r.fail_sid_passed_edges = 0;
+    r.status = .ok;
     assert(r.status == .ok);
 }
 

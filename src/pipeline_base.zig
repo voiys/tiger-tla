@@ -314,11 +314,7 @@ pub const Model = struct {
 };
 
 pub fn keep_eval_255(text: []const u8) bool {
-    assert(text.len < std.math.maxInt(u32));
-    const overflow = std.mem.startsWith(u8, text, "Stack overflow");
-    return overflow or
-        std.mem.startsWith(u8, text, "current state is not a legal state") or
-        std.mem.startsWith(u8, text, "TLC can't handle a number this big.");
+    return types.keep_eval_255(text);
 }
 
 /// What `TLCGet("config")` reports: deadlock checking (off by `CHECK_DEADLOCK FALSE` or the

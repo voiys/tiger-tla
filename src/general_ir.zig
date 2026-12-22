@@ -233,7 +233,7 @@ pub const LiveCompiled = struct {
     model: CompiledModel = .empty,
     atoms: []LiveAtomPlan = &.{},
     packed_jit: jit_backend.NativeJit = .empty,
-    packed_schema_ptr: usize = 0,
+    packed_schema_hash: u64 = 0,
     jit_tried: bool = false,
 
     pub const empty: LiveCompiled = .{};
@@ -251,6 +251,13 @@ pub const LiveCompiled = struct {
         return c.compile_live_atoms(specs);
     }
 
+    pub fn invalidate_packed(self: *LiveCompiled, gpa: std.mem.Allocator) void {
+        assert(self.model.code.len == self.model.spans.len);
+        self.packed_jit.deinit(gpa);
+        self.packed_schema_hash = 0;
+        self.jit_tried = false;
+    }
+
     pub fn ensure_jit(
         self: *LiveCompiled,
         gpa: std.mem.Allocator,
@@ -261,8 +268,12 @@ pub const LiveCompiled = struct {
         assert(pool.empty_set != none);
         if (comptime !build_options.enable_jit) return;
         if (self.model.code.len == 0 or self.atoms.len == 0) return;
-        if (!self.jit_tried) {
-            self.jit_tried = true;
+        const want_hash: u64 = if (schema) |sc| sc.layout_hash() else 0;
+        if (self.packed_schema_hash != 0 and want_hash != self.packed_schema_hash) {
+            self.invalidate_packed(gpa);
+        }
+        if (self.jit_tried and (want_hash == 0 or want_hash == self.packed_schema_hash)) return;
+        if (!self.model.jit_tried) {
             self.model.jit_tried = true;
             self.model.jit = try jit_backend.NativeJit.build_live(
                 gpa,
@@ -272,20 +283,18 @@ pub const LiveCompiled = struct {
                 null,
             );
         }
-        if (schema) |sc| {
-            const sp = @intFromPtr(sc);
-            if (sc.active and self.packed_schema_ptr != sp) {
-                self.packed_jit.deinit(gpa);
-                self.packed_schema_ptr = sp;
-                self.packed_jit = try jit_backend.NativeJit.build_live(
-                    gpa,
-                    &self.model,
-                    self.atoms,
-                    pool,
-                    sc,
-                );
-            }
+        if (want_hash != 0 and self.packed_schema_hash != want_hash) {
+            self.packed_jit.deinit(gpa);
+            self.packed_schema_hash = want_hash;
+            self.packed_jit = try jit_backend.NativeJit.build_live(
+                gpa,
+                &self.model,
+                self.atoms,
+                pool,
+                schema.?,
+            );
         }
+        self.jit_tried = true;
     }
 
     pub fn deinit(self: *LiveCompiled, gpa: std.mem.Allocator) void {

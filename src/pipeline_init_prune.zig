@@ -229,6 +229,7 @@ fn verify_init_safety_task(
     defer sub_rows.deinit(run.gpa);
     var sub_pg: general_bfs.PackedGraph = .empty;
     defer sub_pg.deinit(run.gpa);
+    defer low.live_ir.invalidate_packed(run.gpa);
     var hit_cap = false;
     var sub_r = try general_bfs.run_general_bfs_seeds(
         run.gpa,
@@ -257,7 +258,7 @@ fn scan_sub_graph_bad_state(
 ) OomError!bool {
     assert(run.env.frozen);
     assert(bad_state < low.pool.nodes.items.len);
-    if (sub_graph.state_count >= 512) {
+    if (sub_graph.state_count >= 512 or low.live_ir.packed_schema_hash != 0) {
         try low.live_ir.ensure_jit(
             run.gpa,
             &run.env.pool,

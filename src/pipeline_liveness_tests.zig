@@ -528,3 +528,279 @@ test "pipeline: Wave 11A K14 raw sets, lazy kSubset, VIEW lazy values and IODese
     const cfg = "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     try expect_text(tla, cfg, .{}, .{ .generated = 3, .distinct = 3, .depth = 3 });
 }
+
+fn expect_safety_par_parity(tla: []const u8, cfg: []const u8, want: types.CheckStatus) !void {
+    var r1 = check_text(tla, cfg, .{ .workers = 1, .tier_mode = .force_general });
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(want, r1.status);
+    for ([_]u32{ 4, 8 }) |w| {
+        var rw = check_text(tla, cfg, .{ .workers = w, .tier_mode = .force_general });
+        defer rw.deinit(testing.allocator);
+        try testing.expectEqual(r1.status, rw.status);
+        try testing.expectEqual(r1.exit_code(), rw.exit_code());
+        try testing.expectEqual(r1.safety_temporal, rw.safety_temporal);
+        try testing.expectEqual(r1.initial_violation, rw.initial_violation);
+        if (r1.violated_name) |vn| {
+            try testing.expectEqualStrings(vn, rw.violated_name.?);
+        } else {
+            try testing.expect(rw.violated_name == null);
+        }
+        if (want == .ok) {
+            try testing.expectEqual(r1.distinct, rw.distinct);
+            try testing.expectEqual(r1.depth, rw.depth);
+        } else if (want == .invariant) {
+            try testing.expectEqual(r1.trace_text != null, rw.trace_text != null);
+            const c1 = std.mem.count(u8, r1.trace_text.?, "\nState ");
+            const cw = std.mem.count(u8, rw.trace_text.?, "\nState ");
+            try testing.expectEqual(c1, cw);
+        } else if (r1.message) |m1| {
+            try testing.expectEqualStrings(m1, rw.message.?);
+        }
+    }
+}
+
+test "T437: parallel online safety monitor 1w == 4w == 8w (pass, mid-BFS fail, eval fail, impure)" {
+    const base_tla =
+        \\---- MODULE ParSafety ----
+        \\EXTENDS Naturals, TLC
+        \\VARIABLES x, s
+        \\Init == x \in 0..255 /\ s = 0
+        \\Next == s < 3 /\ s' = s + 1 /\ x' = x
+        \\OkSafe == [](s = 0 => [](x < 300))
+        \\BadSafe == [](s = 0 => [](~(x = 123 /\ s = 2)))
+        \\EvalFailSafe == [](s = 0 => [](IF x = 77 /\ s = 2 THEN 1 \div 0 = 0 ELSE TRUE))
+        \\ImpureSafe == [](s = 0 => [](TLCGet("distinct") >= 0))
+        \\====
+    ;
+    const base_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    try expect_safety_par_parity(base_tla, base_cfg ++ "PROPERTY OkSafe\n", .ok);
+    try expect_safety_par_parity(base_tla, base_cfg ++ "PROPERTY BadSafe\n", .invariant);
+    try expect_safety_par_parity(base_tla, base_cfg ++ "PROPERTY EvalFailSafe\n", .runtime_error);
+    try expect_safety_par_parity(base_tla, base_cfg ++ "PROPERTY ImpureSafe\n", .ok);
+
+    // Verify BadSafe reports safety_temporal = true and exact 3-state shortest trace across 1/4/8w.
+    for ([_]u32{ 1, 4, 8 }) |w| {
+        var r = check_text(
+            base_tla,
+            base_cfg ++ "PROPERTY BadSafe\n",
+            .{ .workers = w, .tier_mode = .force_general },
+        );
+        defer r.deinit(testing.allocator);
+        try testing.expect(r.safety_temporal);
+        try testing.expect(!r.initial_violation);
+        try testing.expectEqualStrings("BadSafe", r.violated_name.?);
+        try testing.expect(std.mem.indexOf(u8, r.trace_text.?, "State 3:") != null);
+        try testing.expect(std.mem.indexOf(u8, r.trace_text.?, "State 4:") == null);
+    }
+}
+
+test "T437: parallel online safety monitor skips post-BFS SafetyMonitor on pure pass" {
+    const tla =
+        \\---- MODULE ParSafetySkip ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, s
+        \\Init == x \in 0..127 /\ s = 0
+        \\Next == s < 3 /\ s' = s + 1 /\ x' = x
+        \\OkSafe == [](s = 0 => [](x < 200))
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY OkSafe\n";
+    const pipe_base = @import("pipeline_base.zig");
+    const pipe_load = @import("pipeline_load.zig");
+    const pipe_lowered = @import("pipeline_lowered.zig");
+    const pipe_live_hooks = @import("pipeline_live_hooks.zig");
+    const general_bfs = @import("general_bfs.zig");
+    var tio = test_support.TmpIo.init(testing.allocator);
+    defer tio.deinit();
+    try tio.write_file("ParSafetySkip.tla", tla);
+    try tio.write_file("ParSafetySkip.cfg", cfg);
+    const path = try tio.join(testing.allocator, "ParSafetySkip.tla");
+    defer testing.allocator.free(path);
+    var m = try pipe_base.Model.create(testing.allocator);
+    defer m.destroy(testing.allocator);
+    const opts: types.CheckOptions = .{
+        .workers = 4,
+        .record_graph = true,
+        .check_deadlock = false,
+        .tier_mode = .force_general,
+    };
+    const prep = try pipe_load.prepare_file_env(
+        testing.allocator,
+        testing.io,
+        m,
+        path,
+        null,
+        opts,
+        false,
+    );
+    try testing.expect(prep == null);
+    const run: pipe_lowered.Run = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .env = &m.env,
+        .enabled = &m.enabled,
+        .opts = opts,
+    };
+    var low: pipe_lowered.Lowered = undefined;
+    var has_low = false;
+    defer if (has_low) low.deinit(testing.allocator);
+    const pre = try pipe_lowered.prepare_lowered(run, &low, &has_low);
+    try testing.expect(pre == null and has_low and low.norm.branch_count() == 0);
+    var hctx: pipe_live_hooks.LiveHooksCtx = .{ .run = run, .low = &low };
+    defer hctx.deinit();
+    try hctx.init_par_safety();
+    try testing.expect(hctx.par_safety != null);
+    const hooks = hctx.hooks();
+    try testing.expect(hooks.on_step_fn == null);
+    try testing.expect(hooks.on_level_commit_fn != null);
+    try testing.expect(hooks.periodic_live_fn == null);
+    var graph = types.CsrGraph.init_empty();
+    defer graph.deinit(testing.allocator);
+    var rows: std.ArrayList(u32) = .empty;
+    defer rows.deinit(testing.allocator);
+    var pg: general_bfs.PackedGraph = .empty;
+    defer pg.deinit(testing.allocator);
+    var r = try general_bfs.run_general_bfs_packed(
+        testing.allocator,
+        &m.env,
+        opts,
+        &graph,
+        &rows,
+        &pg,
+        hooks,
+    );
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, r.status);
+    try testing.expect(pg.active());
+    try testing.expect(hctx.safety_mon_done());
+}
+
+test "T437-2: StaleLiveJit schema demotion preserves 1w == 4w on SafeBad and SafeP" {
+    const tla =
+        \\---- MODULE StaleLiveJit ----
+        \\EXTENDS Naturals
+        \\VARIABLES m, y, x, s
+        \\Init == m = [a |-> 0, b |-> 0] /\ y = [p |-> 0, q |-> 0] /\ x \in 3..514 /\ s = 0
+        \\Next ==
+        \\  \/ (s = 0 /\ s' = 1 /\ m' = m /\ y' = y /\ x' = x)
+        \\  \/ (s = 1 /\ s' = 2 /\ m' = [a |-> 0, b |-> 0, c |-> 1] /\ y' = y /\ x' = x)
+        \\SafeBad == [](s = 0 => [](~(x = 123 /\ s = 2)))
+        \\SafeP == [](s = 0 => [](s = 2 => x /= 2))
+        \\====
+    ;
+    const base_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    try expect_safety_par_parity(tla, base_cfg ++ "PROPERTY SafeBad\n", .invariant);
+    try expect_safety_par_parity(tla, base_cfg ++ "PROPERTY SafeP\n", .ok);
+}
+
+test "T437-2: deferred ParSafetyMonitor hits match 1w priority over lvl+1 failures" {
+    const tla =
+        \\---- MODULE DeferPrio ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, s
+        \\Init == x \in 0..63 /\ s = 0
+        \\InitSingle == x = 0 /\ s = 0
+        \\Next1 == s < 1 /\ s' = s + 1 /\ x' = x
+        \\Next2 == s < 2 /\ s' = s + 1 /\ x' = x
+        \\NextFan == s = 0 /\ x' \in 0..63 /\ s' = 1
+        \\NextErr ==
+        \\  \/ (s = 0 /\ s' = 1 /\ x' = x)
+        \\  \/ (s = 1 /\ (1 \div 0 = 0) /\ s' = 2 /\ x' = x)
+        \\Inv == s < 2
+        \\SafeL1 == [](s = 0 => [](s < 1))
+        \\SafeInit == [](s = 0 => [](s > 0))
+        \\====
+    ;
+    const base = "INIT Init\n";
+    try expect_safety_par_parity(
+        tla,
+        base ++ "NEXT Next1\nCHECK_DEADLOCK TRUE\nPROPERTY SafeL1\n",
+        .deadlock,
+    );
+    try expect_safety_par_parity(
+        tla,
+        base ++ "NEXT Next2\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nPROPERTY SafeL1\n",
+        .invariant,
+    );
+    var r_inv = check_text(
+        tla,
+        base ++ "NEXT Next2\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nPROPERTY SafeL1\n",
+        .{ .workers = 4, .tier_mode = .force_general },
+    );
+    defer r_inv.deinit(testing.allocator);
+    try testing.expectEqualStrings("Inv", r_inv.violated_name.?);
+    try testing.expectEqual(@as(u32, 3), r_inv.depth);
+    try expect_safety_par_parity(
+        tla,
+        base ++ "NEXT NextErr\nCHECK_DEADLOCK FALSE\nPROPERTY SafeL1\n",
+        .runtime_error,
+    );
+    try expect_safety_par_parity(
+        tla,
+        "INIT InitSingle\nNEXT NextFan\nCHECK_DEADLOCK TRUE\nPROPERTY SafeInit\n",
+        .deadlock,
+    );
+}
+
+test "T437-2: prefix EvalFailed beats lvl+1 Inv; unreachable EvalFailed passes" {
+    const tla =
+        \\---- MODULE EvalFailPrio ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, s
+        \\Init == x \in 0..63 /\ s = 0
+        \\Next == s < 2 /\ s' = s + 1 /\ x' = x
+        \\Inv == s < 2
+        \\ReachFail == [](s = 0 => [](IF s = 1 /\ x = 10 THEN 1 \div 0 = 0 ELSE TRUE))
+        \\UnreachFail == [](s = 99 => [](IF s = 1 /\ x = 10 THEN 1 \div 0 = 0 ELSE TRUE))
+        \\====
+    ;
+    const base = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    try expect_safety_par_parity(
+        tla,
+        base ++ "INVARIANT Inv\nPROPERTY ReachFail\n",
+        .runtime_error,
+    );
+    try expect_safety_par_parity(tla, base ++ "PROPERTY UnreachFail\n", .ok);
+}
+
+test "T437-2: same-wave multi-property tie-break matches 1w order (PropA before PropB)" {
+    const tla =
+        \\---- MODULE MultiPropTie ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, s
+        \\Init == x \in 0..63 /\ s = 0
+        \\Next == s < 2 /\ s' = s + 1 /\ x' = x
+        \\PropA == [](s = 0 => [](~(x = 50 /\ s = 1)))
+        \\PropB == [](s = 0 => [](~(x = 50 /\ s = 1)))
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY PropA\nPROPERTY PropB\n";
+    try expect_safety_par_parity(tla, cfg, .invariant);
+    for ([_]u32{ 1, 4, 8 }) |w| {
+        var r = check_text(tla, cfg, .{ .workers = w, .tier_mode = .force_general });
+        defer r.deinit(testing.allocator);
+        try testing.expectEqualStrings("PropA", r.violated_name.?);
+    }
+}
+
+test "T437-2: safety temporal stack overflow keeps eval_code 0 (exit 255)" {
+    const tla =
+        \\---- MODULE SafeStackOvf ----
+        \\EXTENDS Naturals
+        \\RECURSIVE Loop(_)
+        \\Loop(n) == 1 + Loop(n)
+        \\VARIABLES x, s
+        \\Init == x \in 0..63 /\ s = 0
+        \\Next == s < 2 /\ s' = s + 1 /\ x' = x
+        \\StackProp == [](s = 0 => [](IF s = 1 /\ x = 5 THEN Loop(0) = 0 ELSE TRUE))
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY StackProp\n";
+    for ([_]u32{ 1, 4, 8 }) |w| {
+        var r = check_text(tla, cfg, .{ .workers = w, .tier_mode = .force_general });
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(types.CheckStatus.runtime_error, r.status);
+        try testing.expectEqual(@as(u16, 0), r.eval_code);
+        try testing.expectEqual(@as(u8, 255), r.exit_code());
+    }
+}

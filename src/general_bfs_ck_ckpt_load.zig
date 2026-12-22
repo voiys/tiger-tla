@@ -15,6 +15,7 @@ const Frontier = frontier_mod.Frontier;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
+const gb_pool = @import("general_bfs_pool.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
@@ -517,12 +518,41 @@ pub fn can_parallel_base(self: *const Checker) bool {
     return true;
 }
 
+pub fn setup_unpacked_pool(
+    self: *Checker,
+    pool: *gb_pool.GeneralWorkerPool,
+    wcount: u32,
+    batch_len: u32,
+    batch_end: u32,
+    level_end: u32,
+    deadlock: bool,
+) BfsError!void {
+    const fine: u32 = @max(@as(u32, 1), @min(@as(u32, 8), batch_len / (wcount * 4)));
+    const narrow = batch_len < parallel_frontier_min_default;
+    const min_c: u32 = if (narrow) fine else 8;
+    const max_c: u32 = if (narrow) fine else 64;
+    try self.setup_pool_batch(
+        pool,
+        wcount,
+        batch_len,
+        batch_end,
+        level_end,
+        deadlock,
+        min_c,
+        max_c,
+        false,
+    );
+}
+
 pub fn parallel_work_ready(self: *const Checker, frontier_len: u32) bool {
     assert(self.metadata_valid());
     assert(self.opts.workers >= 1);
     const spilled_disk = self.disk_frontier_active() and self.has_spilled_fps();
     if (self.parallel_min_frontier != parallel_frontier_min_default or spilled_disk) {
         return frontier_len >= self.parallel_min_frontier;
+    }
+    if (self.env.implied_actions.items.len > 0 and frontier_len >= 64) {
+        return true;
     }
     if (!self.packed_active or self.has_symmetry()) {
         return frontier_len >= parallel_frontier_min_default;

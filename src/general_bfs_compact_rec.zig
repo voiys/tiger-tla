@@ -138,6 +138,7 @@ fn run_compact_bfs(ck: *Checker, tbl: *CompactIdTable) BfsError!CompactRunOutcom
         }
         ck.fps.table_grows = tbl.table_grows;
         ck.fps.compact_bytes = tbl.allocated_bytes();
+        if (try ck.maybe_level_commit_hook(lvl, level_end)) |f| return .{ .finished = f };
         if (try ck.maybe_periodic_live()) |f| return .{ .finished = f };
     }
     return .delegated;
@@ -255,6 +256,8 @@ fn process_serial_parent(
 ) BfsError!SerialLevelOutcome {
     assert(ck.packed_active);
     assert(sid < level_end);
+    ck.fail_sid_passed_step = false;
+    ck.fail_sid_passed_edges = 0;
     maybe_reset_packed_scratch_env(ck.env);
     const raw_cur = ck.packed_all.read_row(sid, &ck.packed_cur_buf);
     if (raw_cur.ptr != &ck.packed_cur_buf) @memcpy(ck.packed_cur_buf[0..raw_cur.len], raw_cur);
@@ -294,6 +297,7 @@ fn process_serial_parent(
         exp_res,
     )) |out| return out;
     if (ck.acts.items.len == 0 and deadlock) {
+        ck.head = sid + 1;
         ck.env.reset_scratch();
         return .{ .finished = .{
             .status = .deadlock,
@@ -350,6 +354,8 @@ fn finish_serial_eval_err(
     assert(ck.packed_active);
     assert(sid < level_end);
     if (ck.acts.items.len > 0) {
+        ck.skip_step_hooks = true;
+        defer ck.skip_step_hooks = false;
         const res = commit_serial_parent_succs(
             ck,
             tbl,
@@ -407,11 +413,27 @@ fn check_serial_cand_preds(
 ) BfsError!?Failure {
     assert(ck.packed_active);
     assert(cur_slots.len == t_slots.len);
-    if ((!unseen or !has_invs) and !has_imp) return null;
+    if ((!unseen or !has_invs) and !has_imp) {
+        if (!ck.skip_step_hooks) {
+            ck.fail_sid_passed_step = true;
+            if (ck.record and sid < ck.edge_deg.items.len) {
+                ck.fail_sid_passed_edges = ck.edge_deg.items[sid];
+            }
+        }
+        return null;
+    }
     var dmask = packed_row.slot_mask_empty;
     const cm = gb_compact_par_commit.diff_masks(ck, cur_slots, t_slots, &dmask);
     const need_inv = unseen and has_invs and (cm & ck.packed_inv_read_mask) != 0;
-    if (!need_inv and !has_imp) return null;
+    if (!need_inv and !has_imp) {
+        if (!ck.skip_step_hooks) {
+            ck.fail_sid_passed_step = true;
+            if (ck.record and sid < ck.edge_deg.items.len) {
+                ck.fail_sid_passed_edges = ck.edge_deg.items[sid];
+            }
+        }
+        return null;
+    }
     return ck.check_serial_packed_preds(sid, lvl, cur_slots, t_slots, cm, ai, unseen, true);
 }
 
@@ -478,6 +500,7 @@ fn commit_one_serial_succ(
         has_imp,
     )) |f| {
         ck.generated += k + 1;
+        ck.head = sid + 1;
         ck.env.reset_scratch();
         return .{ .finished = f };
     }
@@ -524,7 +547,7 @@ fn commit_serial_parent_succs(
     ck.last_edge_from = sid;
     ck.last_edge_start = edge_start;
     ck.head = sid + 1;
-    try ck.record_outdegree(fresh);
+    if (!ck.skip_step_hooks) try ck.record_outdegree(fresh);
     return .ok;
 }
 
@@ -583,6 +606,7 @@ fn finish_serial_overflow(
             @intCast(k),
             fresh,
         )) |f| {
+            ck.head = sid + 1;
             ck.env.reset_scratch();
             return .{ .finished = f };
         }
@@ -594,8 +618,13 @@ fn finish_serial_overflow(
     ck.generated += ck.env.cdot_extra_generated;
     ck.env.cdot_extra_generated = 0;
     ck.head = sid + 1;
-    try ck.record_outdegree(fresh.*);
-    if (ck.head == level_end) ck.advance_record_accs(level_end);
+    if (!ck.skip_step_hooks) {
+        try ck.record_outdegree(fresh.*);
+        if (ck.head == level_end) {
+            ck.advance_record_accs(level_end);
+            if (try ck.maybe_level_commit_hook(lvl, level_end)) |f| return .{ .finished = f };
+        }
+    }
     ck.env.reset_scratch();
     return .delegated;
 }

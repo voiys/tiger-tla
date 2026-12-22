@@ -10,6 +10,7 @@ const eval = @import("eval.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const general_bfs = @import("general_bfs.zig");
 const general_ir = @import("general_ir.zig");
+const ir_mask = @import("general_ir_mask.zig");
 const intern = @import("intern.zig");
 const liveness = @import("liveness.zig");
 const packed_row = @import("packed_row.zig");
@@ -79,11 +80,14 @@ const LiveAtomJob = struct {
     gpa: Allocator,
     master_env: *const eval.ModelEnv,
     live_ir: *const general_ir.LiveCompiled,
+    low: ?*const Lowered = null,
     live: ?*const liveness.LiveGraph = null,
     rows: []const ValueId,
     packed_graph: ?*const general_bfs.PackedGraph = null,
     n_vars: u32,
     item_count: u32,
+    first_word: u32 = 0,
+    first_bit: u32 = 0,
     words: u32,
     n_threads: u32,
     morsel_words: u32,
@@ -94,6 +98,7 @@ const LiveAtomJob = struct {
     atom_failed: []std.atomic.Value(bool),
     next_word: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     aborted: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
+    eval_failed: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
     oom: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
 
     fn record_oom(self: *LiveAtomJob) void {
@@ -104,6 +109,42 @@ const LiveAtomJob = struct {
         assert(self.aborted.load(.acquire));
     }
 };
+
+fn eval_safety_atom_one(
+    job: *LiveAtomJob,
+    w_env: *eval.ModelEnv,
+    vm: *general_ir.VmExec,
+    wbuf: *packed_row.WorkerLeafBuf,
+    id: u32,
+    src: u32,
+) error{ OutOfMemory, EvalFailed }!bool {
+    if (id < job.live_ir.atoms.len) {
+        const plan = job.live_ir.atoms[id];
+        if (plan.entry != general_ir.invalid_pc) {
+            if (try eval_live_plan_one(
+                job.gpa,
+                job.live_ir,
+                vm,
+                job.packed_graph,
+                job.rows,
+                w_env,
+                wbuf,
+                plan,
+                job.n_vars,
+                src,
+                null,
+            )) |ok| return ok;
+        }
+    }
+    const a = job.low.?.lw.atoms.items[id];
+    const p: eval.Pred = .{ .name = a.name, .node = a.node, .env = a.env };
+    var rbuf: [packed_row.max_vars]ValueId = undefined;
+    const sr = if (job.packed_graph) |pg|
+        try pg.materialize_state(&w_env.pool, src, &rbuf)
+    else
+        job.rows[@as(usize, src) * job.n_vars ..][0..job.n_vars];
+    return w_env.eval_pred(p, sr, null);
+}
 
 fn eval_word_atoms(
     job: *LiveAtomJob,
@@ -118,33 +159,47 @@ fn eval_word_atoms(
     assert(w < job.words);
     assert(rem <= 64);
     assert(!job.is_action or srcs.len == rem);
+    const start_bit: u32 = if (job.low != null and w == job.first_word) job.first_bit else 0;
+    const keep: u64 = if (start_bit == 0) 0 else (@as(u64, 1) << @intCast(start_bit)) - 1;
     for (job.eligible) |id| {
-        if (job.atom_failed[id].load(.acquire)) continue;
-        const plan = job.live_ir.atoms[id];
-        var mask: u64 = 0;
-        var bit: u32 = 0;
+        if (job.aborted.load(.acquire)) return;
+        if (job.low == null and job.atom_failed[id].load(.acquire)) continue;
+        var mask: u64 = if (job.low != null) job.slices[id][w] & keep else 0;
+        var bit: u32 = start_bit;
         var ok_all = true;
         while (bit < rem) : (bit += 1) {
             const src = if (job.is_action) srcs[bit] else base + bit;
-            const dst: ?u32 = if (job.is_action) job.live.?.edge_to[base + bit] else null;
-            const ok = try eval_live_plan_one(
-                job.gpa,
-                job.live_ir,
-                vm,
-                job.packed_graph,
-                job.rows,
-                w_env,
-                wbuf,
-                plan,
-                job.n_vars,
-                src,
-                dst,
-            ) orelse {
-                job.atom_failed[id].store(true, .release);
-                ok_all = false;
-                break;
+            const ok = if (job.low != null)
+                eval_safety_atom_one(job, w_env, vm, wbuf, id, src) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => {
+                        job.eval_failed.store(true, .release);
+                        job.aborted.store(true, .release);
+                        return;
+                    },
+                }
+            else blk: {
+                const dst: ?u32 = if (job.is_action) job.live.?.edge_to[base + bit] else null;
+                break :blk try eval_live_plan_one(
+                    job.gpa,
+                    job.live_ir,
+                    vm,
+                    job.packed_graph,
+                    job.rows,
+                    w_env,
+                    wbuf,
+                    job.live_ir.atoms[id],
+                    job.n_vars,
+                    src,
+                    dst,
+                ) orelse {
+                    job.atom_failed[id].store(true, .release);
+                    ok_all = false;
+                    break;
+                };
             };
             if (ok) mask |= (@as(u64, 1) << @intCast(bit));
+            if (job.low != null and w_env.pool.scratch_count() >= 4096) w_env.reset_scratch();
         }
         if (ok_all) job.slices[id][w] = mask;
     }
@@ -230,11 +285,99 @@ fn run_live_bit_job(job: *LiveAtomJob, pool_opt: *?WorkerPool) OomError!bool {
         }
         const pool = &(pool_opt.*.?);
         job.n_threads = @min(job.n_threads, pool.worker_count);
-        job.morsel_words = morsel_words_for(job.words, job.n_threads);
+        job.morsel_words = morsel_words_for(job.words - job.first_word, job.n_threads);
         pool.dispatch(@ptrCast(job), live_atom_worker_cb);
     }
     if (job.oom.load(.acquire)) return error.OutOfMemory;
     return !job.aborted.load(.acquire);
+}
+
+pub fn collect_safety_atoms(
+    gpa: Allocator,
+    pool: *const liveness.TempExprPool,
+    tab: *const liveness.Tableau,
+    slot: []u32,
+    ids: *std.ArrayList(u32),
+) OomError!void {
+    var stk: std.ArrayList(liveness.TempId) = .empty;
+    defer stk.deinit(gpa);
+    for (0..tab.particles.items.len) |pi| {
+        for (tab.preds_of(@intCast(pi))) |root| {
+            stk.clearRetainingCapacity();
+            try stk.append(gpa, root);
+            while (stk.pop()) |id| {
+                const nd = pool.node(id);
+                switch (nd.kind) {
+                    .bool_const => {},
+                    .atom => {
+                        const eid = pool.atoms.items[nd.a].ext_id;
+                        if (slot[eid] == invalid) {
+                            slot[eid] = @intCast(ids.items.len);
+                            try ids.append(gpa, eid);
+                        }
+                    },
+                    .not_op, .eventually, .always => try stk.append(gpa, nd.a),
+                    .and_op, .or_op => try stk.appendSlice(gpa, pool.kids_of(id)),
+                }
+            }
+        }
+    }
+}
+
+pub fn safety_atoms_parallel_safe(run: Run, low: *const Lowered, ids: []const u32) bool {
+    for (ids) |id| {
+        if (id >= low.lw.atoms.items.len) return false;
+        const a = low.lw.atoms.items[id];
+        if (a.what == .unchanged or a.kind == .action_pred) return false;
+        const mi = ir_mask.MaskAnalyzer.analyze(run.env, a.node, a.env, false);
+        if (!mi.parallel_safe or !mi.closed) return false;
+    }
+    return true;
+}
+
+pub const FillSafetyOutcome = enum { ok, eval_failed, pool_failed };
+
+pub fn fill_safety_atom_bits(
+    run: Run,
+    low: *const Lowered,
+    rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
+    pool_opt: *?WorkerPool,
+    eligible: []const u32,
+    slices: [][]u64,
+    prev_states: u32,
+    state_count: u32,
+) OomError!FillSafetyOutcome {
+    assert(state_count > prev_states);
+    assert(eligible.len > 0);
+    const words: u32 = @intCast((@as(u64, state_count) + 63) / 64);
+    const fw: u32 = prev_states >> 6;
+    const span: u32 = words - fw;
+    const nt: u32 = @intCast(@min(run.opts.workers, @min(span, max_general_workers)));
+    run.env.reset_scratch();
+    var job: LiveAtomJob = .{
+        .gpa = run.gpa,
+        .master_env = run.env,
+        .live_ir = &low.live_ir,
+        .low = low,
+        .rows = rows,
+        .packed_graph = packed_graph,
+        .n_vars = run.env.var_count(),
+        .item_count = state_count,
+        .first_word = fw,
+        .first_bit = prev_states & 63,
+        .words = words,
+        .n_threads = nt,
+        .morsel_words = morsel_words_for(span, nt),
+        .memo_shift = general_ir.VmExec.memo_shift_for_workers(nt, run.opts.fp_mem_mib > 0),
+        .eligible = eligible,
+        .slices = slices,
+        .atom_failed = &.{},
+        .next_word = .init(fw),
+    };
+    const ok = try run_live_bit_job(&job, pool_opt);
+    if (job.eval_failed.load(.acquire)) return .eval_failed;
+    return if (ok) .ok else .pool_failed;
 }
 
 fn build_bits_common(

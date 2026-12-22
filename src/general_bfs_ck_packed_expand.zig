@@ -278,6 +278,8 @@ pub fn expand_packed(
 ) BfsError!PackedExpandResult {
     assert(self.packed_active);
     assert(sid < self.total_distinct);
+    self.fail_sid_passed_step = false;
+    self.fail_sid_passed_edges = 0;
     self.maybe_reset_packed_scratch();
     const raw_cur = self.read_packed_row(sid, &self.packed_cur_buf);
     if (raw_cur.ptr != &self.packed_cur_buf) {
@@ -386,6 +388,8 @@ pub fn finish_packed_eval_err(
     assert(self.packed_active);
     assert(sid < self.total_distinct);
     if (self.acts.items.len > range.first and !self.opts.continue_on_error) {
+        self.skip_step_hooks = true;
+        defer self.skip_step_hooks = false;
         const partial = try self.commit_serial_packed_succs(sid, lvl, cur_slots, range);
         switch (partial) {
             .ok => {},

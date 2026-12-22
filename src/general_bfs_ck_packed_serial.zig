@@ -55,7 +55,7 @@ pub fn commit_serial_packed_succs(
             return .{ .failure = f };
         }
         if (self.need_restart_unpacked) return .fallback_unpacked;
-        try self.record_outdegree(fresh);
+        if (!self.skip_step_hooks) try self.record_outdegree(fresh);
         return .ok;
     }
     if (!self.record and self.replay_uncommitted_fps == null and
@@ -66,7 +66,7 @@ pub fn commit_serial_packed_succs(
             return .{ .failure = f };
         }
         if (self.need_restart_unpacked) return .fallback_unpacked;
-        try self.record_outdegree(fresh);
+        if (!self.skip_step_hooks) try self.record_outdegree(fresh);
         return .ok;
     }
     var k: usize = range.first;
@@ -86,7 +86,7 @@ pub fn commit_serial_packed_succs(
         )) |f| return .{ .failure = f };
         if (self.need_restart_unpacked) return .fallback_unpacked;
     }
-    try self.record_outdegree(fresh);
+    if (!self.skip_step_hooks) try self.record_outdegree(fresh);
     return .ok;
 }
 
@@ -355,6 +355,14 @@ pub fn check_serial_packed_implied(
     return null;
 }
 
+fn mark_fail_sid_passed(self: *Checker, sid: u32) void {
+    if (self.skip_step_hooks) return;
+    self.fail_sid_passed_step = true;
+    if (self.record and sid < self.edge_deg.items.len) {
+        self.fail_sid_passed_edges = self.edge_deg.items[sid];
+    }
+}
+
 pub fn check_serial_packed_preds(
     self: *Checker,
     sid: u32,
@@ -382,35 +390,23 @@ pub fn check_serial_packed_preds(
             changed_mask,
             &which,
         ) catch |err| {
-            return try self.packed_inv_err(
-                err,
-                sid,
-                lvl,
-                s_slots,
-                t_slots,
-                ai,
-                unseen,
-                in_model,
-            );
+            return try self.packed_inv_err(err, sid, lvl, s_slots, t_slots, ai, unseen, in_model);
         };
         if (bad) |p| {
             if (in_model) self.depth = @max(self.depth, lvl + 1);
-            var f = try self.packed_violation(
-                .invariant,
-                p,
-                sid,
-                t_slots,
-                ai,
-                unseen,
-                in_model,
-            );
+            var f = try self.packed_violation(.invariant, p, sid, t_slots, ai, unseen, in_model);
             f.violated_inv_idx = @intCast(which);
             return f;
         }
     }
-    if (env.implied_actions.items.len == 0) return null;
-    self.sync_stats(lvl);
-    return self.check_serial_packed_implied(sid, s_slots, t_slots, ai, unseen, in_model);
+    if (env.implied_actions.items.len > 0) {
+        self.sync_stats(lvl);
+        if (try self.check_serial_packed_implied(sid, s_slots, t_slots, ai, unseen, in_model)) |f| {
+            return f;
+        }
+    }
+    mark_fail_sid_passed(self, sid);
+    return null;
 }
 
 pub fn eval_pred_packed_master(

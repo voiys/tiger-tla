@@ -7,6 +7,7 @@ const eval_types = @import("eval_types.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
+const packed_row = @import("packed_row.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
 const ValueId = value.ValueId;
@@ -27,6 +28,21 @@ const Failure = gb_sym_util.Failure;
 const PorC3Result = Checker.PorC3Result;
 const Succ = Checker.Succ;
 
+fn temporal_eval_err_failure(msg: []const u8) Failure {
+    const is_undef = std.mem.indexOf(
+        u8,
+        msg,
+        "is either undefined or not an operator.",
+    ) != null;
+    const detail = if (std.mem.indexOfScalar(u8, msg, '\n')) |nl| msg[nl + 1 ..] else msg;
+    const keep_255 = is_undef or types.keep_eval_255(detail);
+    return .{
+        .status = if (is_undef) .config_error else .runtime_error,
+        .message = msg,
+        .eval_code = if (keep_255) 0 else types.eval_code_spec,
+    };
+}
+
 pub fn temporal_hit_failure(
     self: *Checker,
     hit: TemporalHit,
@@ -34,37 +50,39 @@ pub fn temporal_hit_failure(
     extra_act: i32,
     is_init: bool,
 ) BfsError!Failure {
-    assert(extra_row.len == self.n);
+    assert(extra_row.len == 0 or extra_row.len == self.n);
     switch (hit) {
-        .eval_error => |msg| {
-            const is_undef = std.mem.indexOf(
-                u8,
-                msg,
-                "is either undefined or not an operator.",
-            ) != null;
-            return .{
-                .status = if (is_undef) .config_error else .runtime_error,
-                .message = msg,
-                .eval_code = if (is_undef) 0 else types.eval_code_spec,
-            };
-        },
+        .eval_error => |msg| return temporal_eval_err_failure(msg),
         .violated => |v| {
+            var name_transferred = false;
+            defer if (!name_transferred) self.gpa.free(v.prop_name);
             defer self.gpa.free(v.states);
             defer self.gpa.free(v.actions);
+            defer if (self.packed_active) self.env.reset_scratch();
             var out: std.ArrayList(u8) = .empty;
-            errdefer out.deinit(self.gpa);
+            defer out.deinit(self.gpa);
+            var cur_buf: [packed_row.max_vars]ValueId = undefined;
+            var nxt_buf: [packed_row.max_vars]ValueId = undefined;
+            var prev_buf: [packed_row.max_vars]ValueId = undefined;
             for (v.states, v.actions, 0..) |st, act, i| {
-                const cur = if (st == no_parent) extra_row else self.row(st);
-                const nxt: ?[]const ValueId = if (i + 1 < v.states.len) blk: {
-                    const ns = v.states[i + 1];
-                    break :blk if (ns == no_parent) extra_row else self.row(ns);
-                } else null;
+                const cur = temporal_hit_row(self, st, extra_row, &cur_buf) catch |err| {
+                    return try self.spec_eval_failure(err, "", no_parent, null, -1);
+                };
+                const nxt: ?[]const ValueId = if (i + 1 < v.states.len)
+                    temporal_hit_row(self, v.states[i + 1], extra_row, &nxt_buf) catch |err| {
+                        return try self.spec_eval_failure(err, "", no_parent, null, -1);
+                    }
+                else
+                    null;
                 const step_act = if (st == no_parent) extra_act else act;
-                const prev: ?[]const ValueId = if (self.opts.diff_trace and i > 0) blk: {
-                    const ps = v.states[i - 1];
-                    break :blk if (ps == no_parent) extra_row else self.row(ps);
-                } else null;
+                const prev: ?[]const ValueId = if (self.opts.diff_trace and i > 0)
+                    temporal_hit_row(self, v.states[i - 1], extra_row, &prev_buf) catch |err| {
+                        return try self.spec_eval_failure(err, "", no_parent, null, -1);
+                    }
+                else
+                    null;
                 try self.trace_state(&out, i + 1, step_act, cur, nxt, prev);
+                if (self.packed_active) self.env.reset_scratch();
             }
             const msg = try std.fmt.allocPrint(
                 self.gpa,
@@ -73,6 +91,7 @@ pub fn temporal_hit_failure(
             );
             errdefer self.gpa.free(msg);
             const trace = try out.toOwnedSlice(self.gpa);
+            name_transferred = true;
             return .{
                 .status = .invariant,
                 .name = v.prop_name,
@@ -83,6 +102,26 @@ pub fn temporal_hit_failure(
             };
         },
     }
+}
+
+fn temporal_hit_row(
+    self: *Checker,
+    st: u32,
+    extra_row: []const ValueId,
+    buf: *[packed_row.max_vars]ValueId,
+) value.Error![]const ValueId {
+    if (st == no_parent) return extra_row;
+    if (!self.packed_active) return self.row(st);
+    var slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+    const slots = self.packed_all.read_row(st, &slots_buf);
+    return dispatch_mod.materialize_row_buf(
+        &self.packed_schema,
+        &self.packed_leaves,
+        null,
+        &self.env.pool,
+        slots,
+        buf,
+    );
 }
 
 pub fn violation(
@@ -158,6 +197,8 @@ pub fn expand(self: *Checker, sid: u32, lvl: u32, level_end: u32) BfsError!?Fail
     assert(sid < level_end);
     assert(level_end <= self.count());
     self.stream_emitted = 0;
+    self.fail_sid_passed_step = false;
+    self.fail_sid_passed_edges = 0;
     if (self.por_plan.active()) return self.expand_por(sid, lvl, level_end);
     value.truncate_list(&self.rows, 0);
     value.truncate_list(&self.acts, 0);
@@ -196,6 +237,11 @@ pub fn expand(self: *Checker, sid: u32, lvl: u32, level_end: u32) BfsError!?Fail
         return f;
     }
     if (deferred_err) |df| return df;
+    if (self.acts.items.len == 0 and self.stream_emitted == 0 and
+        self.effective_deadlock_check())
+    {
+        return null;
+    }
     try self.record_outdegree(fresh);
     assert(self.outdeg_count == self.head);
     return null;
@@ -544,20 +590,17 @@ pub fn check_step_hooks(self: *Checker, x: Succ, id: u32) BfsError!?Failure {
     assert(x.sid < self.count());
     assert(id == no_parent or id < self.count());
     if (self.skip_step_hooks) return null;
+    self.fail_sid_passed_step = true;
+    if (self.record and x.sid < self.edge_deg.items.len) {
+        self.fail_sid_passed_edges = self.edge_deg.items[x.sid];
+    }
     const h = self.hooks orelse return null;
     const cb = h.on_step_fn orelse return null;
     if (try cb(h.ctx, x.sid, id, x.t, x.ai, self.states.items, self.n)) |hit| {
         if (!self.opts.continue_on_error) {
             return try self.temporal_hit_failure(hit, x.t, x.ai, false);
         }
-        switch (hit) {
-            .violated => |v| {
-                self.gpa.free(v.prop_name);
-                self.gpa.free(v.states);
-                self.gpa.free(v.actions);
-            },
-            .eval_error => |m| self.gpa.free(m),
-        }
+        hit.deinit(self.gpa);
     }
     return null;
 }
@@ -643,6 +686,11 @@ pub fn result(self: *Checker, f: Failure) BfsError!types.CheckResult {
         .distinct = self.count(),
         .queue = queue -| f.queue_adjust,
         .completed_expands = self.outdeg_count,
+        .fail_sid_passed_step = self.fail_sid_passed_step and self.outdeg_count < self.head,
+        .fail_sid_passed_edges = if (self.outdeg_count < self.head)
+            self.fail_sid_passed_edges
+        else
+            0,
         .depth = self.depth,
         .init_generated = self.init_generated,
         .init_distinct = self.init_distinct,

@@ -41,6 +41,59 @@ pub const PackedSchema = struct {
 
     pub const empty: PackedSchema = .{};
 
+    pub fn layout_hash(self: *const PackedSchema) u64 {
+        assert(self.n_vars <= max_vars);
+        assert(self.total_slots <= max_flat_slots);
+        if (!self.active) return 0;
+        var h = std.hash.Wyhash.init(0x5061_636b_5363_686d);
+        h.update(std.mem.asBytes(&self.active));
+        h.update(std.mem.asBytes(&self.total_slots));
+        h.update(std.mem.asBytes(&self.n_vars));
+        h.update(std.mem.sliceAsBytes(self.var_slot_start[0..self.n_vars]));
+        h.update(std.mem.sliceAsBytes(self.var_slot_count[0..self.n_vars]));
+        h.update(std.mem.sliceAsBytes(self.var_roots[0..self.n_vars]));
+        h.update(std.mem.sliceAsBytes(self.slot_is_raw[0..self.total_slots]));
+        const nodes_len: u64 = self.nodes.len;
+        const dom_keys_len: u64 = self.dom_keys.len;
+        const dom_keys_ptr: u64 = @intFromPtr(self.dom_keys.ptr);
+        const field_names_len: u64 = self.field_names.len;
+        const bitset_univs_len: u64 = self.bitset_univs.len;
+        h.update(std.mem.asBytes(&nodes_len));
+        for (self.nodes) |nd| {
+            h.update(std.mem.asBytes(&nd.kind));
+            h.update(std.mem.asBytes(&nd.dom_kind));
+            h.update(std.mem.asBytes(&nd.uniform));
+            h.update(std.mem.asBytes(&nd.from_fcn));
+            h.update(std.mem.asBytes(&nd.len));
+            h.update(std.mem.asBytes(&nd.slot_offset));
+            h.update(std.mem.asBytes(&nd.slot_count));
+            h.update(std.mem.asBytes(&nd.child_node));
+            h.update(std.mem.asBytes(&nd.key_start));
+            h.update(std.mem.asBytes(&nd.int_lo));
+        }
+        h.update(std.mem.asBytes(&dom_keys_len));
+        h.update(std.mem.asBytes(&dom_keys_ptr));
+        h.update(std.mem.sliceAsBytes(self.dom_keys));
+        h.update(std.mem.asBytes(&field_names_len));
+        h.update(std.mem.sliceAsBytes(self.field_names));
+        h.update(std.mem.asBytes(&bitset_univs_len));
+        for (self.bitset_univs) |bu| {
+            const elems_len: u64 = bu.elems.len;
+            const elems_ptr: u64 = @intFromPtr(bu.elems.ptr);
+            const p2b_ptr: u64 = @intFromPtr(bu.perm_to_bit.ptr);
+            const rslots_ptr: u64 = @intFromPtr(bu.rec_slots.ptr);
+            const rvals_ptr: u64 = @intFromPtr(bu.rec_vals.ptr);
+            h.update(std.mem.asBytes(&bu.univ_set));
+            h.update(std.mem.asBytes(&elems_len));
+            h.update(std.mem.asBytes(&elems_ptr));
+            h.update(std.mem.asBytes(&p2b_ptr));
+            h.update(std.mem.asBytes(&rslots_ptr));
+            h.update(std.mem.asBytes(&rvals_ptr));
+            h.update(std.mem.sliceAsBytes(bu.elems));
+        }
+        return h.final() | 1;
+    }
+
     pub fn deinit(self: *PackedSchema, gpa: std.mem.Allocator) void {
         assert(self.n_vars <= max_vars);
         assert(self.total_slots <= max_flat_slots);
