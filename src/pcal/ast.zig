@@ -7,8 +7,19 @@ pub const Expr = []const lex.Token;
 pub const Id = usize;
 pub const none = std.math.maxInt(Id);
 pub const Fair = enum { none, weak, strong };
-pub const Label = struct { name: []const u8 = "", modifier: enum { none, plus, minus } = .none };
-pub const Binding = struct { name: []const u8, expr: Expr = &.{}, member: bool = false };
+pub const Label = struct {
+    name: []const u8 = "",
+    modifier: enum { none, plus, minus } = .none,
+    line: usize = 0,
+    col: usize = 0,
+};
+pub const Binding = struct {
+    name: []const u8,
+    expr: Expr = &.{},
+    member: bool = false,
+    line: usize = 0,
+    col: usize = 0,
+};
 pub const Assignment = struct { lhs: Expr, rhs: Expr };
 pub const Invoke = struct {
     name: []const u8,
@@ -32,7 +43,7 @@ pub const Operation = union(enum) {
     call: Invoke,
     ret,
 };
-pub const Statement = struct { label: Label = .{}, op: Operation };
+pub const Statement = struct { label: Label = .{}, op: Operation, line: usize = 0, col: usize = 0 };
 pub const Owner = struct {
     name: []const u8 = "",
     vars: []const Binding = &.{},
@@ -42,11 +53,15 @@ pub const Owner = struct {
     member: bool = false,
     fair: Fair = .none,
     body: Id = none,
+    line: usize = 0,
+    col: usize = 0,
 };
 pub const Algorithm = struct {
     a: lex.Allocator,
     name: []const u8 = "",
     fair: bool = false,
+    line: usize = 0,
+    col: usize = 0,
     variables: []const Binding = &.{},
     definitions: Expr = &.{},
     main: Id = none,

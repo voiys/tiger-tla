@@ -12,6 +12,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const intern = @import("intern.zig");
+const op_registry = @import("op_registry.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
@@ -40,27 +41,7 @@ comptime {
 pub fn is_pure(id: Fn) bool {
     const raw = @backingInt(id);
     assert(raw <= @backingInt(Fn.option_map));
-    const ok = switch (id) {
-        .apa_set_as_fun,
-        .apa_fun_as_seq,
-        .apa_skolem,
-        .apa_expand,
-        .apa_const_cardinality,
-        .apa_guess,
-        .apa_gen,
-        .variant_mk,
-        .variant_tag,
-        .variant_get_unsafe,
-        .variant_get_or_else,
-        .variant_filter,
-        .option_some,
-        .option_none,
-        .option_is_some,
-        .option_is_none,
-        .option_get_or_else,
-        => true,
-        else => false,
-    };
+    const ok = op_registry.is_apalache_pure(id);
     assert(!ok or raw >= @backingInt(Fn.apa_mk_seq));
     return ok;
 }
@@ -69,13 +50,7 @@ pub fn is_pure(id: Fn) bool {
 pub fn is_ho(id: Fn) bool {
     const raw = @backingInt(id);
     assert(raw <= @backingInt(Fn.option_map));
-    const ok = switch (id) {
-        .apa_mk_seq,
-        .apa_repeat,
-        .option_map,
-        => true,
-        else => false,
-    };
+    const ok = op_registry.is_apalache_ho(id);
     assert(!ok or raw >= @backingInt(Fn.apa_mk_seq));
     return ok;
 }

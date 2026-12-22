@@ -700,7 +700,7 @@ fn analyze_pluscal_if_present(a: std.mem.Allocator, source: []const u8, out: *Do
     assert(source.len <= lsp_text.max_doc_bytes);
     assert(out.tokens.items.len >= 1);
     if (!out.has_pluscal) return;
-    const tr = pcal.translate(a, source, .{ .nocfg = true }) catch |err| {
+    const tr = pcal.translate_with_map(a, source, .{ .nocfg = true }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const pspan = find_first_pcal_span(out.tokens.items);
         const msg = try std.fmt.allocPrint(a, "PlusCal translation error: {s}", .{@errorName(err)});
@@ -712,7 +712,7 @@ fn analyze_pluscal_if_present(a: std.mem.Allocator, source: []const u8, out: *Do
         });
         return;
     };
-    try extract_pcal_generated_names(a, tr.output, out);
+    try extract_pcal_generated_names(a, source, tr.output, tr.src_map, out);
 }
 
 fn find_first_pcal_span(toks: []const lsp_lex.Tok) ByteSpan {
@@ -726,7 +726,9 @@ fn find_first_pcal_span(toks: []const lsp_lex.Tok) ByteSpan {
 
 fn extract_pcal_generated_names(
     a: std.mem.Allocator,
+    source: []const u8,
     translated: []const u8,
+    src_map: []const pcal.SrcMapEntry,
     out: *DocAnalysis,
 ) !void {
     assert(translated.len <= lsp_text.max_doc_bytes);
@@ -736,7 +738,21 @@ fn extract_pcal_generated_names(
     var store: ast.AstStore = undefined;
     ast.AstStore.init_in_place(&store);
     var diag: parser.Diagnostic = .{};
-    const mid = parser.parse_module_diagnostic(a, &pool, &store, translated, &diag) catch return;
+    const mid = parser.parse_module_diagnostic(a, &pool, &store, translated, &diag) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const pcal_loc = if (diag.line > 0) pcal.map_gen_line(src_map, diag.line) else null;
+        const line_1 = if (pcal_loc) |pl| pl.line_start else if (diag.line > 0) diag.line else 1;
+        const col_1 = if (pcal_loc) |pl| pl.col_start else if (diag.column > 0) diag.column else 1;
+        const off = out.line_index.tlc_to_byte(source, line_1, col_1);
+        const msg = try std.fmt.allocPrint(a, "PlusCal output error: {s}", .{@errorName(err)});
+        try out.diags.append(a, .{
+            .span = token_span_at(source, out.tokens.items, off),
+            .severity = 1,
+            .code = "pluscal-error",
+            .message = msg,
+        });
+        return;
+    };
     const mod = store.modules.items[mid];
     const vars = ast.AstStore.get_slice(ast.StrId, &store.str_ids, mod.variables);
     for (vars) |vid| try out.pcal_generated.append(a, try a.dupe(u8, pool.get(vid)));

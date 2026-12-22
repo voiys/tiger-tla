@@ -1,4 +1,5 @@
 //! In-memory PlusCal translation. The caller owns the returned buffers.
+const emit = @import("emit.zig");
 const expand = @import("expand.zig");
 const gen = @import("gen.zig");
 const lx = @import("lexer.zig");
@@ -8,6 +9,11 @@ const trans = @import("trans.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
+pub const BasePos = emit.BasePos;
+pub const SrcLoc = emit.SrcLoc;
+pub const SrcMapEntry = emit.SrcMapEntry;
+pub const map_pcal_loc = emit.map_pcal_loc;
+pub const elaborate = @import("elaborate.zig");
 pub const TranslateOptions = gen.Options;
 pub const TranslateError = lx.Error;
 pub const TranslateResult = struct {
@@ -27,6 +33,41 @@ pub const TranslateResult = struct {
     }
 };
 
+pub const TranslateMapResult = struct {
+    output: []u8,
+    changed: bool,
+    cfg: ?[]u8 = null,
+    src_map: []SrcMapEntry = &.{},
+    base_line: u32 = 1,
+    base_col: u32 = 1,
+
+    pub fn deinit(r: *TranslateMapResult, gpa: Allocator) void {
+        assert(r.output.len <= lx.source_max);
+        if (r.cfg) |cfg| {
+            assert(cfg.len > 0);
+            gpa.free(cfg);
+        }
+        if (r.src_map.len > 0) gpa.free(r.src_map);
+        gpa.free(r.output);
+        r.* = undefined;
+    }
+};
+
+/// 1-indexed `(line, col)` of `comment.content` inside `source`.
+pub const comment_base_pos = emit.comment_base_pos;
+
+/// Maps a 1-indexed line in the translated output back to its originating PlusCal `SrcLoc`.
+pub fn map_gen_line(src_map: []const SrcMapEntry, gen_line: u32) ?SrcLoc {
+    assert(gen_line <= lx.source_max);
+    assert(src_map.len <= lx.source_max);
+    for (src_map) |entry| {
+        if (gen_line >= entry.gen_line_start and gen_line <= entry.gen_line_end) {
+            return entry.pcal_loc;
+        }
+    }
+    return null;
+}
+
 const Markers = struct {
     replace_from: usize,
     replace_to: usize,
@@ -40,38 +81,80 @@ const end = "\\* END TRANSLATION";
 
 /// The source is unchanged if it has no PlusCal algorithm comment.
 pub fn translate(gpa: Allocator, source: []const u8, opts: TranslateOptions) !TranslateResult {
+    const mapped = try translate_with_map_impl(gpa, source, opts, false);
+    if (mapped.src_map.len > 0) gpa.free(mapped.src_map);
+    return .{ .output = mapped.output, .changed = mapped.changed, .cfg = mapped.cfg };
+}
+
+/// Translates a PlusCal algorithm and returns a line-level provenance map back to PlusCal.
+pub fn translate_with_map(
+    gpa: Allocator,
+    source: []const u8,
+    opts: TranslateOptions,
+) !TranslateMapResult {
+    return translate_with_map_impl(gpa, source, opts, true);
+}
+
+fn translate_with_map_impl(
+    gpa: Allocator,
+    source: []const u8,
+    opts: TranslateOptions,
+    want_map: bool,
+) !TranslateMapResult {
     const comment = try lx.find(source) orelse return .{
         .output = try gpa.dupe(u8, source),
         .changed = false,
     };
     assert(comment.end <= source.len);
     assert(comment.start < comment.end);
+    const base = comment_base_pos(source, comment);
     const span = try markers(source, comment.end);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const prefix = try unique_prefix(a, source[0..span.replace_from], source[span.replace_to..]);
+    const prefix = try emit.unique_prefix(
+        a,
+        source[0..span.replace_from],
+        source[span.replace_to..],
+    );
     var algorithm = try parser.parse(a, try lx.tokenize(a, comment.content));
     try expand.expand(&algorithm);
     const graph = try trans.lower(&algorithm);
-    const generated = try gen.generate(&graph, prefix, opts);
+    var local_map: std.ArrayList(SrcMapEntry) = .empty;
+    const map_ptr: ?*std.ArrayList(SrcMapEntry) = if (want_map) &local_map else null;
+    const generated = try gen.generate_with_map(&graph, prefix, opts, base, map_ptr);
     const pcal_crc = line_crc32(comment.content);
     const tla_crc = line_crc32(generated.tla);
     const output = try rewrite(gpa, source, span, generated.tla, pcal_crc, tla_crc);
     errdefer gpa.free(output);
     const cfg = if (generated.cfg) |c| try gpa.dupe(u8, c) else null;
-    return .{ .output = output, .changed = !std.mem.eql(u8, source, output), .cfg = cfg };
+    errdefer if (cfg) |c| gpa.free(c);
+    var src_map: []SrcMapEntry = &.{};
+    if (want_map and local_map.items.len > 0) {
+        const line_off = gen_start_line(source, span) - 1;
+        src_map = try gpa.alloc(SrcMapEntry, local_map.items.len);
+        for (local_map.items, 0..) |entry, i| {
+            var shifted = entry;
+            shifted.gen_line_start += line_off;
+            shifted.gen_line_end += line_off;
+            src_map[i] = shifted;
+        }
+    }
+    return .{
+        .output = output,
+        .changed = !std.mem.eql(u8, source, output),
+        .cfg = cfg,
+        .src_map = src_map,
+        .base_line = base.line,
+        .base_col = base.col,
+    };
 }
 
-fn unique_prefix(a: Allocator, pre: []const u8, post: []const u8) TranslateError![]const u8 {
-    assert(pre.len > 0);
-    assert(pre.len + post.len <= lx.source_max);
-    for (0..lx.source_max) |i| {
-        const candidate = try std.fmt.allocPrint(a, "pcalInternal{d}_", .{i});
-        if (std.mem.indexOf(u8, pre, candidate) == null and
-            std.mem.indexOf(u8, post, candidate) == null) return candidate;
-    }
-    return error.TranslationLimit;
+fn gen_start_line(src: []const u8, span: Markers) u32 {
+    assert(span.replace_from <= src.len);
+    assert(src.len <= lx.source_max);
+    const base_line: u32 = @intCast(1 + std.mem.count(u8, src[0..span.replace_from], "\n"));
+    return if (span.insert) base_line + 2 else base_line;
 }
 
 fn marker(line: []const u8, keyword: []const u8) bool {
@@ -347,4 +430,44 @@ test "wave25: define INSTANCE multiple substitutions and CRC32 chksum markers" {
     var r3 = try translate(testing.allocator, p_src, .{});
     defer r3.deinit(testing.allocator);
     try contains(r3.output, "I == INSTANCE Foo WITH A <- {}, B <- {}");
+}
+
+test "translate_with_map preserves exact output and maps action lines to PlusCal" {
+    const source =
+        "---- MODULE PcalMap ----\n" ++
+        "EXTENDS Naturals\n" ++
+        "(* --algorithm M {\n" ++
+        "  variable x = 0;\n" ++
+        "  {\n" ++
+        "    Step: x := x + 1;\n" ++
+        "    Finish: skip;\n" ++
+        "  }\n" ++
+        "} *)\n" ++
+        "====\n";
+    var plain = try translate(testing.allocator, source, .{});
+    defer plain.deinit(testing.allocator);
+    var mapped = try translate_with_map(testing.allocator, source, .{});
+    defer mapped.deinit(testing.allocator);
+    try testing.expectEqualStrings(plain.output, mapped.output);
+    try testing.expectEqual(plain.changed, mapped.changed);
+    try testing.expectEqual(@as(u32, 3), mapped.base_line);
+    try testing.expectEqual(@as(u32, 4), mapped.base_col);
+    try testing.expect(mapped.src_map.len >= 6);
+
+    var lines = std.mem.splitScalar(u8, mapped.output, '\n');
+    var line_no: u32 = 1;
+    var step_line: u32 = 0;
+    var finish_line: u32 = 0;
+    while (lines.next()) |line| : (line_no += 1) {
+        if (std.mem.startsWith(u8, line, "Step == ")) step_line = line_no;
+        if (std.mem.startsWith(u8, line, "Finish == ")) finish_line = line_no;
+    }
+    try testing.expect(step_line > 0 and finish_line > 0);
+    const step_loc = map_gen_line(mapped.src_map, step_line) orelse
+        return error.TestUnexpectedResult;
+    const finish_loc = map_gen_line(mapped.src_map, finish_line) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 6), step_loc.line_start);
+    try testing.expectEqual(@as(u32, 7), finish_loc.line_start);
+    try testing.expect(map_gen_line(mapped.src_map, 1) == null);
 }

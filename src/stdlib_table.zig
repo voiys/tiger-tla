@@ -440,7 +440,7 @@ pub const table = [_]Entry{
     e("FromCBOR", .from_cbor, 1, 0, .pure),
     e("CBORSerialize", .cbor_serialize, 2, 0, .impure),
     e("CBORDeserialize", .cbor_deserialize, 1, 0, .impure),
-    e("IOEnv", .io_env, 0, 0, .pure),
+    e("IOEnv", .io_env, 0, 0, .impure),
     e("IOExec", .io_exec, 1, 0, .impure),
     e("IOEnvExec", .io_env_exec, 2, 0, .impure),
     e("IOExecTemplate", .io_exec_template, 2, 0, .impure),

@@ -13,6 +13,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const apalache_ops = @import("apalache_ops.zig");
 const intern = @import("intern.zig");
+const op_registry = @import("op_registry.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 const ValuePool = value.ValuePool;
@@ -77,166 +78,51 @@ pub const dot_di_graph_format = community_fp64.dot_di_graph_format;
 
 pub const Override = struct { module: []const u8, name: []const u8, id: Fn };
 
-fn ov(module: []const u8, name: []const u8, id: Fn) Override {
-    assert(module.len > 0);
-    assert(name.len > 0);
-    return .{ .module = module, .name = name, .id = id };
-}
-
-/// The definitions the evaluator replaces with builtins, by module. Besides TLC's Java overrides
-/// this includes plain TLA+ definitions with a faster native equivalent (`Max`, `Reverse`, ...).
-pub const overrides = [_]Override{
-    ov("FiniteSetsExt", "FoldSet", .fold_set),
-    ov("FiniteSetsExt", "SumSet", .sum_set),
-    ov("FiniteSetsExt", "ProductSet", .product_set),
-    ov("FiniteSetsExt", "Quantify", .quantify),
-    ov("FiniteSetsExt", "kSubset", .k_subset),
-    ov("FiniteSetsExt", "Max", .max),
-    ov("FiniteSetsExt", "Min", .min),
-    ov("Folds", "MapThenFoldSet", .map_then_fold_set),
-    ov("Functions", "Restrict", .restrict),
-    ov("Functions", "RestrictDomain", .restrict_domain),
-    ov("Functions", "RestrictValues", .restrict_values),
-    ov("Functions", "Range", .range),
-    ov("Functions", "AntiFunction", .anti_function),
-    ov("Functions", "IsInjective", .is_injective),
-    ov("Functions", "FoldFunctionOnSet", .fold_function_on_set),
-    ov("Functions", "FoldFunction", .fold_function),
-    ov("SequencesExt", "ToSet", .to_set),
-    ov("SequencesExt", "SetToSeq", .set_to_seq),
-    ov("SequencesExt", "SetToSortSeq", .set_to_sort_seq),
-    ov("SequencesExt", "SeqOf", .seq_of),
-    ov("SequencesExt", "BoundedSeq", .bounded_seq),
-    ov("SequencesExt", "Contains", .contains),
-    ov("SequencesExt", "Reverse", .reverse),
-    ov("SequencesExt", "SelectInSeq", .select_in_seq),
-    ov("SequencesExt", "SelectLastInSeq", .select_last_in_seq),
-    ov("SequencesExt", "InsertAt", .insert_at),
-    ov("SequencesExt", "ReplaceAt", .replace_at),
-    ov("SequencesExt", "RemoveAt", .remove_at),
-    ov("SequencesExt", "RemoveFirst", .remove_first),
-    ov("SequencesExt", "Cons", .cons),
-    ov("SequencesExt", "Front", .front),
-    ov("SequencesExt", "Last", .last),
-    ov("SequencesExt", "IsPrefix", .is_prefix),
-    ov("SequencesExt", "IsSuffix", .is_suffix),
-    ov("SequencesExt", "LongestCommonPrefix", .longest_common_prefix),
-    ov("SequencesExt", "FoldSeq", .fold_seq),
-    ov("SequencesExt", "FoldLeft", .fold_left),
-    ov("SequencesExt", "FoldRight", .fold_right),
-    ov("SequencesExt", "ReplaceAllSubSeqs", .replace_all_subseqs),
-    ov("BagsExt", "FoldBag", .fold_bag),
-    ov("VectorClocks", "CausalOrder", .causal_order),
-    ov("VectorClocks", "IsCausalOrder", .is_causal_order),
-    ov("GraphViz", "DotDiGraph", .dot_di_graph),
-    ov("Combinatorics", "choose", .choose_binom),
-    ov("_Possible", "_Counts", .possible_counts),
-    ov("Bitwise", "&", .bit_and),
-    ov("Bitwise", "|", .bit_or),
-    ov("Bitwise", "^^", .bit_xor),
-    ov("Bitwise", "Not", .bit_not),
-    ov("Bitwise", "shiftR", .shift_r),
-    ov("IOUtils", "IOEnv", .io_env),
-    ov("IOUtils", "IOExec", .io_exec),
-    ov("IOUtils", "IOEnvExec", .io_env_exec),
-    ov("IOUtils", "IOExecTemplate", .io_exec_template),
-    ov("IOUtils", "IOEnvExecTemplate", .io_env_exec_template),
-    ov("IOUtils", "atoi", .atoi),
-    ov("IOUtils", "Serialize", .serialize_txt),
-    ov("IOUtils", "Deserialize", .deserialize_txt),
-    ov("IOUtils", "IOSerialize", .io_serialize),
-    ov("IOUtils", "IODeserialize", .io_deserialize),
-    ov("CSV", "CSVWrite", .csv_write),
-    ov("CSV", "CSVWriteRecord", .csv_write_record),
-    ov("CSV", "CSVRead", .csv_read),
-    ov("CSV", "CSVRecords", .csv_records),
-    ov("SVG", "SVGElemToString", .svg_elem_to_string),
-    ov("SVG", "NodeOfRingNetwork", .node_of_ring_network),
-    ov("SVG", "NodesOfDirectedMultiGraph", .nodes_of_directed_multi_graph),
-    ov("SVG", "PointOnLine", .point_on_line),
-    ov("Graphs", "SimplePath", .graph_simple_path),
-    ov("Graphs", "AreConnectedIn", .graph_are_connected_in),
-    ov("Graphs", "IsStronglyConnected", .graph_is_strongly_connected),
-    ov("UndirectedGraphs", "SimplePath", .ugraph_simple_path),
-    ov("UndirectedGraphs", "AreConnectedIn", .ugraph_are_connected_in),
-    ov("UndirectedGraphs", "ConnectedComponents", .ugraph_connected_components),
-    ov("Statistics", "ChiSquare", .chi_square),
-    ov("DyadicRationals", "Reduce", .dyadic_reduce),
-    ov("DyadicRationals", "Add", .dyadic_add),
-    ov("DyadicRationals", "Half", .dyadic_half),
-    ov("DyadicRationals", "IsDyadicRational", .dyadic_is_dyadic),
-    ov("Json", "ToJson", .to_json),
-    ov("Json", "ToJsonArray", .to_json_array),
-    ov("Json", "ToJsonObject", .to_json_object),
-    ov("Json", "JsonSerialize", .json_serialize),
-    ov("Json", "JsonDeserialize", .json_deserialize),
-    ov("Json", "ndJsonSerialize", .nd_json_serialize),
-    ov("Json", "ndJsonDeserialize", .nd_json_deserialize),
-    ov("CBOR", "ToCBOR", .to_cbor),
-    ov("CBOR", "FromCBOR", .from_cbor),
-    ov("CBOR", "CBORSerialize", .cbor_serialize),
-    ov("CBOR", "CBORDeserialize", .cbor_deserialize),
-    ov("Apalache", "MkSeq", .apa_mk_seq),
-    ov("Apalache", "SetAsFun", .apa_set_as_fun),
-    // Apalache!FunAsSeq, Repeat, Gen, Variants!Variant/VariantTag/VariantGetUnsafe/
-    // VariantGetOrElse/VariantFilter, and Option!OptionGetOrElse keep their TLA+ definitions:
-    // TLC passes arguments lazily by name and defers `[t \in {tag} |-> v]` payloads in tuples.
-    ov("Apalache", "Skolem", .apa_skolem),
-    ov("Apalache", "Expand", .apa_expand),
-    ov("Apalache", "ConstCardinality", .apa_const_cardinality),
-    ov("Apalache", "Guess", .apa_guess),
-    ov("Option", "Some", .option_some),
-    ov("Option", "None", .option_none),
-    ov("Option", "IsSome", .option_is_some),
-    ov("Option", "IsNone", .option_is_none),
-    ov("Option", "OptionMap", .option_map),
+const override_count = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var n: usize = 0;
+    for (op_registry.specs) |s| {
+        if (op_registry.is_community_override(s)) n += 1;
+    }
+    break :blk n;
 };
 
-comptime {
-    @setEvalBranchQuota(overrides.len * overrides.len * 64);
-    for (overrides, 0..) |a, i| {
-        for (overrides[i + 1 ..]) |b| {
-            const same = std.mem.eql(u8, a.module, b.module) and std.mem.eql(u8, a.name, b.name);
-            assert(!same);
-        }
+/// The definitions the evaluator replaces with builtins, derived from `op_registry.specs`.
+pub const overrides: [override_count]Override = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var out: [override_count]Override = undefined;
+    var k: usize = 0;
+    for (op_registry.specs) |s| {
+        if (!op_registry.is_community_override(s)) continue;
+        out[k] = .{ .module = s.module, .name = s.name, .id = s.impl.builtin };
+        k += 1;
     }
-}
+    assert(k == override_count);
+    break :blk out;
+};
 
 /// Whether some definition of module `name` is replaced by a builtin.
 pub fn is_module(name: []const u8) bool {
     comptime assert(overrides.len > 0);
     assert(name.len <= std.math.maxInt(u32));
-    for (overrides) |x| {
-        if (std.mem.eql(u8, x.module, name)) return true;
-    }
-    return false;
+    return op_registry.is_community_module(name);
 }
 
 /// The builtin that replaces definition `name` of module `module`, or null.
 pub fn native(module: []const u8, name: []const u8) ?Fn {
     comptime assert(overrides.len > 0);
     assert(name.len > 0);
-    for (overrides) |x| {
-        if (std.mem.eql(u8, x.module, module) and std.mem.eql(u8, x.name, name)) return x.id;
-    }
-    return null;
+    return op_registry.native_override(module, name);
 }
 
 /// Builtins that read or write mutable checker state or external I/O (files, processes, TLC
-/// registers): never cached as constants across states. Randomization ops ARE constant-cached
-/// per TLC semantics (like RandomElement).
+/// registers, or unsupported ops): never cached as constants across states. Randomization ops
+/// ARE constant-cached per TLC semantics (like RandomElement).
 pub fn is_impure(id: Fn) bool {
     assert(stdlib.index_of(id) < stdlib.table.len);
-    const impure = switch (id) {
-        .tlc_get_or_default, .possible_counts => true,
-        .json_serialize, .json_deserialize, .nd_json_serialize, .nd_json_deserialize => true,
-        .cbor_serialize, .cbor_deserialize => true,
-        .io_exec, .io_env_exec, .io_exec_template, .io_env_exec_template => true,
-        .serialize_txt, .deserialize_txt, .io_serialize, .io_deserialize => true,
-        .csv_write, .csv_write_record, .csv_read, .csv_records => true,
-        else => false,
-    };
-    assert(!impure or stdlib.table[stdlib.index_of(id)].info.kind == .impure);
+    const impure = op_registry.is_const_impure(id);
+    const spec = op_registry.spec_of(id);
+    assert(!impure or spec.kind == .impure or spec.flags.unsupported);
     return impure;
 }
 
@@ -569,13 +455,14 @@ const testing = std.testing;
 /// A string pool, value pool and builtin context for one test.
 const TestPools = @import("test_support.zig").TestPools;
 
-test "community: every override is a definition of its bundled module with the same arity" {
+test "community: every override and Apalache macro matches its bundled module arity" {
     const ast = @import("ast.zig");
     const bundled = @import("bundled.zig");
     const parser = @import("parser.zig");
     const gpa = testing.allocator;
-    for (overrides) |o| {
-        const source = bundled.get(o.module) orelse return error.TestUnexpectedResult;
+    for (op_registry.specs) |s| {
+        if (!op_registry.is_community_override(s) and s.impl != .tla_macro) continue;
+        const source = bundled.get(s.module) orelse return error.TestUnexpectedResult;
         var strings: intern.StringPool = undefined;
         try strings.init_in_place(gpa);
         defer strings.deinit(gpa);
@@ -587,10 +474,10 @@ test "community: every override is a definition of its bundled module with the s
         const defs = store.modules.items[id].defs;
         for (ast.AstStore.get_slice(ast.DefId, &store.def_ids, defs)) |d| {
             const def = store.defs.items[d];
-            if (std.mem.eql(u8, strings.get(def.name), o.name)) arity = def.params.len;
+            if (std.mem.eql(u8, strings.get(def.name), s.name)) arity = def.params.len;
         }
-        const want: u32 = stdlib.table[stdlib.index_of(o.id)].info.arity;
-        if (arity != want) std.debug.print("{s}!{s}\n", .{ o.module, o.name });
+        const want: u32 = s.arity;
+        if (arity != want) std.debug.print("{s}!{s}\n", .{ s.module, s.name });
         try testing.expectEqual(@as(?u32, want), arity);
     }
 }

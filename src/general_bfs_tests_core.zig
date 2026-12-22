@@ -3,9 +3,13 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 const ast = @import("ast.zig");
+const cfg_parser = @import("cfg_parser.zig");
+const eval = @import("eval.zig");
+const general_bfs = @import("general_bfs.zig");
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
-const general_bfs = @import("general_bfs.zig");
+const intern = @import("intern.zig");
+const test_support = @import("test_support.zig");
 const th = @import("general_bfs_test_helpers.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
@@ -537,4 +541,123 @@ test "zero-arity constant def caching: TLCGet is not cached, RandomElement is ca
     defer r2.deinit(testing.allocator);
     try testing.expectEqual(types.CheckStatus.ok, r2.status);
     try testing.expectEqual(@as(u64, 1), r2.distinct);
+}
+
+fn bfs_from_store(
+    gpa: std.mem.Allocator,
+    strings: *intern.StringPool,
+    store: *ast.AstStore,
+    root: ast.ModuleId,
+    cfg_text: []const u8,
+) !struct { status: types.CheckStatus, generated: u64, distinct: u64, depth: u32 } {
+    var cfg: ast.CfgSpec = undefined;
+    ast.CfgSpec.init_in_place(&cfg);
+    defer cfg.deinit(gpa);
+    try cfg_parser.parse(gpa, strings, cfg_text, &cfg);
+    var env: eval.ModelEnv = undefined;
+    try env.init_in_place(gpa, strings, store, root, &cfg);
+    defer env.deinit();
+    var res = try run_general_bfs(gpa, &env, .{}, null);
+    defer res.deinit(gpa);
+    return .{
+        .status = res.status,
+        .generated = res.generated,
+        .distinct = res.distinct,
+        .depth = res.depth,
+    };
+}
+
+test "pcal elaborate matches parse(translate) BFS state counts and verdicts" {
+    const gpa = testing.allocator;
+    const Case = struct {
+        name: []const u8,
+        src: []const u8,
+        cfg: []const u8,
+        ext: []const []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .name = "PcalCount",
+            .src = "---- MODULE PcalCount ----\nEXTENDS Naturals\n" ++
+                "(* --algorithm PcalCount {\n" ++
+                "  variables x = 0;\n" ++
+                "  {\n" ++
+                "    Loop: while (x < 4) { x := x + 1; }\n" ++
+                "  }\n" ++
+                "} *)\n====\n",
+            .cfg = "INIT Init\nNEXT Next\n",
+            .ext = &.{"Naturals"},
+        },
+        .{
+            .name = "PcalBranch",
+            .src = "---- MODULE PcalBranch ----\nEXTENDS Naturals, Sequences\n" ++
+                "(* --fair algorithm PcalBranch {\n" ++
+                "  variables lock = \"free\", ver = 0, commits = 0;\n" ++
+                "  define { Procs == {1, 2} MaxCommits == 2 }\n" ++
+                "  process (p \\in Procs)\n" ++
+                "    variables localVer = 0;\n" ++
+                "  {\n" ++
+                "    idle: while (commits < MaxCommits) {\n" ++
+                "      claim: localVer := ver;\n" ++
+                "      acquire: await lock = \"free\"; lock := self;\n" ++
+                "      work: if (localVer = ver) {\n" ++
+                "        commit: ver := ver + 1 || commits := commits + 1 || lock := \"free\";\n" ++
+                "      } else {\n" ++
+                "        abort: lock := \"free\";\n" ++
+                "      }\n" ++
+                "    }\n" ++
+                "  }\n" ++
+                "} *)\n====\n",
+            .cfg = "INIT Init\nNEXT Next\n",
+            .ext = &.{ "Naturals", "Sequences" },
+        },
+        .{
+            .name = "Collide",
+            .src = "---- MODULE Collide ----\n" ++
+                "(* --algorithm Collide {\n" ++
+                "  variable pcalInternal0_x = 0;\n" ++
+                "  { L: pcalInternal0_x := 1; }\n" ++
+                "} *)\n====\n",
+            .cfg = "INIT Init\nNEXT Next\n",
+            .ext = &.{},
+        },
+        .{
+            .name = "Capture",
+            .src = "---- MODULE Capture ----\nEXTENDS Naturals\n" ++
+                "(* --algorithm Capture {\n" ++
+                "  variable x = 0;\n" ++
+                "  define { pcalInternal0_1 == 99 Ok == x \\in {0, 100, 101} }\n" ++
+                "  { L: with (v \\in {1, 2}) { x := v + pcalInternal0_1; } }\n" ++
+                "} *)\n====\n",
+            .cfg = "INIT Init\nNEXT Next\nINVARIANT Ok\n",
+            .ext = &.{"Naturals"},
+        },
+    };
+    for (cases) |c| {
+        var p1: intern.StringPool = undefined;
+        var s1: ast.AstStore = undefined;
+        const m1 = try test_support.parse_translated_pcal(gpa, c.src, &p1, &s1);
+        defer s1.deinit(gpa);
+        defer p1.deinit(gpa);
+        const r1 = try bfs_from_store(gpa, &p1, &s1, m1, c.cfg);
+
+        var p2: intern.StringPool = undefined;
+        var s2: ast.AstStore = undefined;
+        var el = (try test_support.elaborate_pcal_into_store(
+            gpa,
+            c.src,
+            c.name,
+            c.ext,
+            &p2,
+            &s2,
+        )) orelse return error.TestUnexpectedResult;
+        defer el.deinit(gpa);
+        defer s2.deinit(gpa);
+        defer p2.deinit(gpa);
+        const r2 = try bfs_from_store(gpa, &p2, &s2, el.module_id, c.cfg);
+        try testing.expectEqual(r1.status, r2.status);
+        try testing.expectEqual(r1.generated, r2.generated);
+        try testing.expectEqual(r1.distinct, r2.distinct);
+        try testing.expectEqual(r1.depth, r2.depth);
+    }
 }

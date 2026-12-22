@@ -4,11 +4,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
-const community = @import("community.zig");
 const eval_cold = @import("eval_cold.zig");
 const et = @import("eval_types.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
+const op_registry = @import("op_registry.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
@@ -674,11 +674,9 @@ fn lvl_local_bind(
 /// I/O, so 0-arity level-0 definitions calling them cannot be cached across states.
 /// TLC caches 0-arity constant definitions calling RandomElement/JavaTime/Print/PrintT.
 pub fn is_impure(id: stdlib.Fn) bool {
-    const impure = switch (id) {
-        .tlc_get, .tlc_set => true,
-        else => community.is_impure(id),
-    };
-    assert(!impure or stdlib.table[stdlib.index_of(id)].info.kind == .impure);
+    const impure = op_registry.is_const_impure(id);
+    const spec = op_registry.spec_of(id);
+    assert(!impure or spec.kind == .impure or spec.flags.unsupported);
     assert(@backingInt(id) < std.enums.values(stdlib.Fn).len);
     return impure;
 }
