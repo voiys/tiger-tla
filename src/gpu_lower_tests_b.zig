@@ -461,6 +461,7 @@ fn pack_eval_inits_sorted(
     gpa: std.mem.Allocator,
     sc: std.mem.Allocator,
     ctx: lower.ExtCtx,
+    env: *@import("eval.zig").ModelEnv,
     pool: *const DomPool,
     vars: []const VarLayoutInfo,
     wk: gpu_ir.WordKind,
@@ -468,10 +469,10 @@ fn pack_eval_inits_sorted(
     const layout_mod = @import("gpu_lower_layout.zig");
     const id_t = @import("value.zig").ValueId;
     std.debug.assert(vars.len > 0);
-    std.debug.assert(vars.len == ctx.env.var_count());
+    std.debug.assert(vars.len == env.var_count());
     var rows: std.ArrayList(id_t) = .empty;
     defer rows.deinit(gpa);
-    try ctx.env.eval_init(&rows);
+    try env.eval_init(&rows);
     const n_init = rows.items.len / vars.len;
     const out = try sc.alloc(gpu_ir.WordVal, n_init);
     var pwork: std.ArrayList(layout_mod.PackTask) = .empty;
@@ -479,7 +480,7 @@ fn pack_eval_inits_sorted(
     for (0..n_init) |ri| {
         var w = gpu_ir.word_zero;
         for (vars, 0..) |v, vi| {
-            const vid = rows.items[ri * vars.len + vi];
+            const vid = try ctx.import_val(&env.pool, rows.items[ri * vars.len + vi]);
             try layout_mod.pack_val_into_word_buf(
                 ctx,
                 pool,
@@ -506,6 +507,7 @@ fn check_synth_matches_eval(
     expect_synth: bool,
 ) !void {
     const testing = std.testing;
+    const core_desugar = @import("core_desugar.zig");
     const init_mod = @import("gpu_lower_init.zig");
     const ir = @import("bitpack_ir.zig");
     std.debug.assert(tla.len > 0);
@@ -516,14 +518,15 @@ fn check_synth_matches_eval(
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const sc = arena.allocator();
-    const ctx: lower.ExtCtx = .{ .gpa = sc, .env = &loaded.env, .store = loaded.env.store };
+    var model = try core_desugar.desugar_model(sc, &loaded.env);
+    const ctx = try lower.ExtCtx.init(sc, &model, loaded.env.strings, &.{});
     var pool: DomPool = .{ .gpa = sc };
     const vars = try sc.alloc(VarLayoutInfo, loaded.env.var_count());
     @memset(vars, .{});
-    for (loaded.env.invariants.items) |inv| {
-        const tm: lower.Term = .{ .node = inv.node, .env = inv.env };
+    for (model.groups) |g| if (g.kind == .invariant) {
+        const tm: lower.Term = .{ .node = g.root, .env = 0 };
         try lower.scan_term_for_domains(ctx, &pool, vars, tm, true);
-    }
+    };
     try pool.compute_bits();
     var total_bits: u32 = 0;
     for (vars) |*v| {
@@ -533,7 +536,7 @@ fn check_synth_matches_eval(
     }
     const wk = try ir.WordKind.from_bits(total_bits);
     var tables: lower.LayoutTables = .{};
-    for (vars) |v| try tables.register_var(sc, &pool, &loaded.env.pool, v.dom, v.offset);
+    for (vars) |v| try tables.register_var(sc, &pool, ctx.pool, v.dom, v.offset);
     const synth = try init_mod.try_synthesize_inits(.{
         .gpa = gpa,
         .scratch = sc,
@@ -550,7 +553,7 @@ fn check_synth_matches_eval(
         return;
     }
     try testing.expect(synth != null);
-    const expected = try pack_eval_inits_sorted(gpa, sc, ctx, &pool, vars, wk);
+    const expected = try pack_eval_inits_sorted(gpa, sc, ctx, &loaded.env, &pool, vars, wk);
     const got = try sc.dupe(gpu_ir.WordVal, synth.?);
     std.mem.sort(gpu_ir.WordVal, got, wk, word_lt);
     try testing.expectEqualSlices(gpu_ir.WordVal, expected, got);
@@ -695,4 +698,38 @@ test "gpu_lower: A5 regressions (fold op, primed bitsets, static DOMAIN, empty f
         "Init == f = [i \\in 1..2 |-> 1] /\\ s = 0\n" ++
         "Next == s' = FoldFunctionOnSet(+, 0, f', 1..2) /\\ f' = [i \\in 1..2 |-> 1]\n====\n";
     try check_a5_case(a6_fold, cf, null);
+}
+
+test "gpu_lower: A-T438-4a regressions (primed host origin, lambda bail, Len totality)" {
+    const prime_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    const prime_foo =
+        "---- MODULE PrimeHostFoo ----\nEXTENDS Naturals\nVARIABLES x, y\n" ++
+        "TypeOK == x \\in 0..2 /\\ y \\in 0..2\nInit == x = 0 /\\ y = 0\n" ++
+        "Foo == [a |-> y].a + 1\nNext == x' = Foo' /\\ y' = (y + 1) % 3\n" ++
+        "Inv == x # 2\n====\n";
+    const prime_rec =
+        "---- MODULE PrimeHostRec ----\nEXTENDS Naturals\nVARIABLES x, y\n" ++
+        "TypeOK == x \\in 0..2 /\\ y \\in 0..2\nInit == x = 0 /\\ y = 0\n" ++
+        "MakeRec(z) == [a |-> z + 1]\nNext == x' = MakeRec(y)'.a /\\ y' = (y + 1) % 3\n" ++
+        "Inv == x # 2\n====\n";
+    try check_a5_case(prime_foo, prime_cfg, null);
+    try check_a5_case(prime_rec, prime_cfg, null);
+
+    const lambda_tla =
+        "---- MODULE LambdaHost ----\nEXTENDS Naturals\nVARIABLE x\n" ++
+        "TypeOK == x \\in 0..3\nInit == x = 0\n" ++
+        "Apply(F(_), v) == F(v)\n" ++
+        "Next == x' = Apply(LAMBDA z : z + 1, x) /\\ x < 3\n====\n";
+    try check_a5_case(lambda_tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n", null);
+
+    const len_tup =
+        "---- MODULE LenTupErr ----\nEXTENDS Naturals, Sequences\nVARIABLE x\n" ++
+        "TypeOK == x \\in 0..2\nInit == x = 0\n" ++
+        "Next == Len(<<1 \\div 0>>) = 1 /\\ x' = 1\n====\n";
+    const len_app =
+        "---- MODULE LenAppErr ----\nEXTENDS Naturals, Sequences\nVARIABLE s\n" ++
+        "TypeOK == s \\in Seq(0..1)\nInit == s = <<>>\n" ++
+        "Next == Len(Append(s, 1 \\div 0)) = 1 /\\ s' = s\n====\n";
+    try check_a5_case(len_tup, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n", null);
+    try check_a5_case(len_app, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n", null);
 }

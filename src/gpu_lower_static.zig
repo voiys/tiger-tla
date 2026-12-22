@@ -1,20 +1,26 @@
-//! Static AST eligibility checks, term walkers, and unconfigured `TypeOK` scan.
+//! Static CoreIR eligibility checks, term walkers, and unconfigured `TypeOK` scan.
+//!
+//! Zero imports of `ast.zig` or `eval.zig`. Zero recursion.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const ast_kids = @import("ast_kids.zig");
+const core_ir = @import("core_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const intern = @import("intern.zig");
 const lower = @import("gpu_lower.zig");
+const lower_types = @import("gpu_lower_types.zig");
 const plan = @import("plan.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
-const Allocator = std.mem.Allocator;
-const none = ast.invalid_id;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
+const CoreOp = core_ir.CoreOp;
+const none = intern.invalid_id;
 const LowerDiag = gpu_ir.LowerDiag;
 const Err = lower.Err;
 const Term = lower.Term;
+const CoreExpr = lower_types.CoreExpr;
 const ExtCtx = lower.ExtCtx;
 const ExtCompiler = lower.ExtCompiler;
 const DomId = lower.DomId;
@@ -23,21 +29,35 @@ const VarLayoutInfo = lower.VarLayoutInfo;
 const scan_term_for_domains = lower.scan_term_for_domains;
 
 pub fn static_ast_eligible(ctx: ExtCtx, diag: *LowerDiag) Err!bool {
-    const env = ctx.env;
-    assert(env.frozen);
-    assert(env.actions.items.len > 0);
-    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    defer seen.deinit(ctx.gpa);
-    if (!try static_ast_check_list(ctx, env.init_preds.items, false, &seen, diag)) return false;
-    if (!try static_ast_check_list(ctx, env.actions.items, false, &seen, diag)) return false;
-    if (!try static_ast_check_list(ctx, env.invariants.items, false, &seen, diag)) return false;
-    if (!try static_ast_check_list(ctx, env.constraints.items, false, &seen, diag)) return false;
-    if (!try static_ast_check_list(ctx, env.implied_inits.items, false, &seen, diag)) return false;
-    if (!try static_ast_check_list(ctx, env.implied_actions.items, true, &seen, diag)) return false;
+    assert(ctx.model.var_names.len == ctx.model.var_count);
+    assert(ctx.model.groups.len > 0);
+    const kinds = [_]core_ir.PinsKind{
+        .init, .action, .invariant, .constraint, .implied_init, .implied_action,
+    };
+    var seen_defs: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen_defs.deinit(ctx.gpa);
+    var seen_exprs: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen_exprs.deinit(ctx.gpa);
+    for (kinds) |kind| {
+        const allow_box = kind == .implied_action;
+        var steps: u32 = 0;
+        for (ctx.model.groups) |g| {
+            if (g.kind != kind) continue;
+            if (!try static_check_expr(
+                ctx,
+                g.root,
+                allow_box,
+                &seen_defs,
+                &seen_exprs,
+                &steps,
+                diag,
+            )) return false;
+        }
+    }
     return true;
 }
 
-fn is_blocked_gpu_op(kind: ast.OpKind, allow_box: bool) bool {
+fn is_blocked_gpu_op(kind: CoreOp, allow_box: bool) bool {
     assert(@backingInt(kind) <= 255);
     const blocked = switch (kind) {
         .enabled,
@@ -57,203 +77,183 @@ fn is_blocked_gpu_op(kind: ast.OpKind, allow_box: bool) bool {
     return blocked;
 }
 
-fn static_ast_check_list(
+fn is_impure_builtin(id: u32) bool {
+    return id < stdlib.table.len and stdlib.table[id].info.kind == .impure;
+}
+
+fn is_unchanged_eq(ctx: ExtCtx, args: []const ExprId) bool {
+    assert(ctx.node_count() > 0);
+    if (args.len != 2) return false;
+    assert(args[0] < ctx.node_count());
+    const l = ctx.expr_id(args[0]);
+    const r = ctx.expr_id(args[1]);
+    return l == .state_var and r == .state_var and
+        l.state_var.idx == r.state_var.idx and
+        l.state_var.primed != r.state_var.primed;
+}
+
+fn static_check_expr(
     ctx: ExtCtx,
-    preds: anytype,
+    root: ExprId,
     allow_box: bool,
-    seen: *std.AutoHashMapUnmanaged(u64, void),
+    seen_defs: *std.AutoHashMapUnmanaged(u32, void),
+    seen_exprs: *std.AutoHashMapUnmanaged(u32, void),
+    steps: *u32,
     diag: *LowerDiag,
 ) Err!bool {
-    assert(ctx.env.frozen);
-    if (preds.len == 0) return true;
-    var work: std.ArrayList(Term) = .empty;
+    assert(root < ctx.node_count());
+    var work: std.ArrayList(ExprId) = .empty;
     defer work.deinit(ctx.gpa);
-    for (preds) |p| try work.append(ctx.gpa, .{ .node = p.node, .env = p.env });
-    var steps: u32 = 0;
-    while (work.pop()) |cur| {
-        steps += 1;
-        if (steps > plan.GpuThresholds.static_walk_cap) {
+    try work.append(ctx.gpa, root);
+    while (work.pop()) |id| {
+        steps.* += 1;
+        if (steps.* > plan.GpuThresholds.static_walk_cap) {
             diag.reason = "static AST eligibility check exceeded 8192-node limit";
             return false;
         }
-        const n = ctx.expr(cur);
+        const egop = try seen_exprs.getOrPut(ctx.gpa, id);
+        if (egop.found_existing) continue;
+        const n = ctx.expr_id(id);
         switch (n) {
             .op => |o| {
                 if (is_blocked_gpu_op(o.kind, allow_box)) {
                     diag.reason = "specification uses ENABLED or temporal operators";
                     return false;
                 }
-                for (ctx.args(o.args)) |a| try work.append(ctx.gpa, cur.with(a));
+                if (o.kind == .eq and is_unchanged_eq(ctx, o.args)) continue;
+                for (o.args) |a| try work.append(ctx.gpa, a);
             },
             .temporal_quant => {
                 diag.reason = "specification uses temporal quantifiers";
                 return false;
             },
-            .ident => |id| {
-                if (!try static_check_ref(
-                    ctx,
-                    cur,
-                    id.name,
-                    id.module_alias,
-                    .{},
-                    seen,
-                    &work,
-                    diag,
-                )) return false;
+            .builtin_call => |bc| {
+                if (is_impure_builtin(bc.bi)) {
+                    diag.reason = "specification calls impure TLC/IO operator";
+                    return false;
+                }
+                for (bc.args) |a| try work.append(ctx.gpa, a);
             },
-            .apply => |ap| {
-                for (ctx.args(ap.args)) |a| try work.append(ctx.gpa, cur.with(a));
-                if (!try static_check_ref(
-                    ctx,
-                    cur,
-                    ap.op_name,
-                    ap.module_alias,
-                    ap.args,
-                    seen,
-                    &work,
-                    diag,
-                )) return false;
+            .local_ref => |sym| {
+                if (ctx.sym_info(sym).nxt_phase_lost) {
+                    diag.reason = "specification primes a local or parameter binding";
+                    return false;
+                }
             },
-            else => try push_ast_children(ctx, cur, n, &work),
+            .op_call => |oc| {
+                if (ctx.sym_info(oc.sym).nxt_phase_lost) {
+                    diag.reason = "specification primes a local or parameter binding";
+                    return false;
+                }
+                for (oc.args) |a| try work.append(ctx.gpa, a);
+                if (ctx.def_of_sym(oc.sym)) |d| {
+                    if (d.impure) {
+                        diag.reason = "specification calls impure TLC/IO operator";
+                        return false;
+                    }
+                    const gop = try seen_defs.getOrPut(ctx.gpa, ctx.sym_info(oc.sym).def_idx);
+                    if (!gop.found_existing) try work.append(ctx.gpa, d.body);
+                }
+            },
+            else => try push_expr_kids(ctx, n, &work),
         }
     }
-    assert(steps > 0);
+    assert(steps.* > 0);
     return true;
 }
 
-fn is_impure_builtin(id: u32) bool {
-    return id < stdlib.table.len and stdlib.table[id].info.kind == .impure;
-}
-
-fn static_check_def(
-    ctx: ExtCtx,
-    def_id: ast.DefId,
-    scope: u32,
-    seen: *std.AutoHashMapUnmanaged(u64, void),
-    work: *std.ArrayList(Term),
-    diag: *LowerDiag,
-) Err!bool {
-    assert(def_id < ctx.store.defs.items.len);
-    const td = (ctx.resolve_override_def(def_id, scope) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Bail => return true,
-    }) orelse {
-        const ov = ctx.env.def_over.get(def_id) orelse return true;
-        if (!is_impure_builtin(ov.builtin)) return true;
-        diag.reason = "specification calls impure overridden operator";
-        return false;
-    };
-    if (td.def < ctx.env.def_impure.items.len and ctx.env.def_impure.items[td.def]) {
-        diag.reason = "specification calls impure TLC/IO operator";
-        return false;
-    }
-    const gop = try seen.getOrPut(ctx.gpa, (@as(u64, td.def) << 32) | td.scope);
-    if (gop.found_existing) return true;
-    const d = ctx.store.defs.items[td.def];
-    if (d.body != none) {
-        const base = ctx.env.scopes.items[td.scope].root;
-        try work.append(ctx.gpa, .{ .node = d.body, .env = base });
-    }
-    return true;
-}
-
-fn static_check_ref(
-    ctx: ExtCtx,
-    cur: Term,
-    name: ast.StrId,
-    alias: ast.StrId,
-    args_r: ast.RangeSlice,
-    seen: *std.AutoHashMapUnmanaged(u64, void),
-    work: *std.ArrayList(Term),
-    diag: *LowerDiag,
-) Err!bool {
-    assert(cur.env < ctx.env.cells.items.len);
-    assert(name < ctx.env.strings.count());
-    const r = ctx.env.resolve_ref(name, alias, cur.env, ctx.args(args_r)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => return true,
-    };
-    const bid: ?u32 = switch (r.kind) {
-        .builtin => r.builtin,
-        .sym => if (r.sym.kind == .builtin) r.sym.id else null,
-        else => null,
-    };
-    if (bid) |id| {
-        if (!is_impure_builtin(id)) return true;
-        diag.reason = "specification calls impure TLC/IO operator";
-        return false;
-    }
-    switch (r.kind) {
-        .sym => if (r.sym.kind == .def) {
-            return static_check_def(ctx, r.sym.id, r.scope, seen, work, diag);
+pub fn push_expr_kids(ctx: ExtCtx, n: CoreExpr, work: *std.ArrayList(ExprId)) Err!void {
+    assert(ctx.node_count() > 0);
+    assert(work.items.len <= lower_types.max_work);
+    switch (n) {
+        .bool_lit, .int_lit, .str_lit, .const_val, .state_var, .local_ref, .trap => {},
+        .op => |o| try work.appendSlice(ctx.gpa, o.args),
+        .builtin_call => |bc| try work.appendSlice(ctx.gpa, bc.args),
+        .op_call => |oc| try work.appendSlice(ctx.gpa, oc.args),
+        .apply_expr => |ae| {
+            try work.append(ctx.gpa, ae.callee);
+            try work.appendSlice(ctx.gpa, ae.args);
         },
-        .expr => try work.append(ctx.gpa, .{ .node = r.node, .env = r.env }),
-        .local => {
-            const c = ctx.env.cells.items[r.cell];
-            if (c.kind == .thunk) try work.append(ctx.gpa, .{ .node = c.a, .env = c.b });
+        .fcn_apply => |fa| {
+            try work.append(ctx.gpa, fa.fcn);
+            try work.appendSlice(ctx.gpa, fa.args);
         },
-        else => {},
+        .field_get => |fg| try work.append(ctx.gpa, fg.rec),
+        .tuple_proj => |tp| try work.append(ctx.gpa, tp.tuple),
+        .if_expr => |ie| {
+            try work.append(ctx.gpa, ie.cond);
+            try work.append(ctx.gpa, ie.then_br);
+            try work.append(ctx.gpa, ie.else_br);
+        },
+        .let_bind => |lb| {
+            try work.append(ctx.gpa, lb.val);
+            try work.append(ctx.gpa, lb.body);
+        },
+        .quant => |q| {
+            if (q.bound.set_node != none) try work.append(ctx.gpa, q.bound.set_node);
+            try work.append(ctx.gpa, q.body);
+        },
+        .choose => |ch| {
+            if (ch.bound.set_node != none) try work.append(ctx.gpa, ch.bound.set_node);
+            try work.append(ctx.gpa, ch.body);
+        },
+        .set_filter => |sf| {
+            if (sf.bound.set_node != none) try work.append(ctx.gpa, sf.bound.set_node);
+            try work.append(ctx.gpa, sf.pred);
+        },
+        .set_map => |sm| {
+            if (sm.bound.set_node != none) try work.append(ctx.gpa, sm.bound.set_node);
+            try work.append(ctx.gpa, sm.elem);
+        },
+        .fcn_def => |fd| {
+            try work.append(ctx.gpa, fd.set_expr);
+            try work.append(ctx.gpa, fd.body);
+        },
+        .record, .record_set => |fs| for (fs) |f| try work.append(ctx.gpa, f.expr),
+        .except_one => |es| {
+            try work.append(ctx.gpa, es.base);
+            if (!es.is_field) try work.append(ctx.gpa, es.key_or_field);
+            try work.append(ctx.gpa, es.val_expr);
+        },
+        .lambda => |lm| try work.append(ctx.gpa, lm.body),
+        .temporal_quant => |tq| try work.append(ctx.gpa, tq.body),
     }
-    return true;
 }
 
-/// Adapts `ast_kids` to a `Term` worklist: every child is pushed in `env`, source order.
-const TermSink = struct {
-    gpa: Allocator,
-    work: *std.ArrayList(Term),
-    env: u32,
-
-    pub const Error = Err;
-
-    pub fn emit(self: *TermSink, id: ast.NodeId) Err!void {
-        assert(id != none);
-        const before = self.work.items.len;
-        try self.work.append(self.gpa, .{ .node = id, .env = self.env });
-        assert(self.work.items.len == before + 1);
-    }
-};
-
-/// Worklist traversal shape: `let_in` instance substitutions are never walked.
-const term_kid_opts: ast_kids.VisitOpts = .{ .include_let_insts = false };
-
-/// Pushes every child of `node` as a `Term` in `env`. A `subexpr` contributes only its base.
+/// Pushes every child of `node` as a `Term` in `env`.
 pub fn push_term_kids(
     ctx: ExtCtx,
-    node: ast.NodeId,
+    node: ExprId,
     env: u32,
     work: *std.ArrayList(Term),
 ) Err!void {
-    assert(node < ctx.store.nodes.items.len);
-    assert(env < ctx.env.cells.items.len);
-    var sink: TermSink = .{ .gpa = ctx.gpa, .work = work, .env = env };
-    switch (ctx.store.node(node)) {
-        .subexpr => |se| try sink.emit(se.base),
-        else => try ast_kids.visit_children(ctx.store, node, term_kid_opts, TermSink, &sink),
-    }
+    assert(node < ctx.node_count());
+    assert(env < ctx.cell_count());
+    var kids: std.ArrayList(ExprId) = .empty;
+    defer kids.deinit(ctx.gpa);
+    try push_expr_kids(ctx, ctx.expr_id(node), &kids);
+    for (kids.items) |k| try work.append(ctx.gpa, .{ .node = k, .env = env });
 }
 
-/// `let_in` body/def scope for a walker: `Bail` when the scope cannot be built.
+/// CoreIR `let_bind` has no AST scope object; returns `t.env`.
 pub fn walk_scope(ctx: ExtCtx, t: Term) Err!u32 {
-    assert(t.env < ctx.env.cells.items.len);
-    const n = ctx.expr(t);
-    if (n != .let_in) return t.env;
-    return ctx.let_scope(t.env, n.let_in);
+    assert(t.env < ctx.cell_count());
+    assert(t.node < ctx.node_count());
+    return t.env;
 }
 
-/// Pushes the children of `n` for callers that handle `op`/`apply` themselves (those add
-/// nothing here). A `let_in` that cannot build a scope falls back to the parent env.
-pub fn push_ast_children(ctx: ExtCtx, cur: Term, n: ast.Expr, work: *std.ArrayList(Term)) Err!void {
-    assert(cur.node < ctx.store.nodes.items.len);
-    assert(cur.env < ctx.env.cells.items.len);
+/// Pushes the children of `n` for callers that handle `op`/`op_call` themselves.
+pub fn push_ast_children(
+    ctx: ExtCtx,
+    cur: Term,
+    n: CoreExpr,
+    work: *std.ArrayList(Term),
+) Err!void {
+    assert(cur.node < ctx.node_count());
+    assert(cur.env < ctx.cell_count());
     switch (n) {
-        .op, .apply => {},
-        else => {
-            const env = walk_scope(ctx, cur) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Bail => cur.env,
-            };
-            try push_term_kids(ctx, cur.node, env, work);
-        },
+        .op, .op_call => {},
+        else => try push_term_kids(ctx, cur.node, cur.env, work),
     }
 }
 
@@ -266,9 +266,7 @@ pub const TermWalkOpts = struct {
     skip_unexpandable: bool = false,
 };
 
-/// Early-exit worklist walk over `root`'s expanded terms (zero recursion). Budget exhaustion,
-/// an unbuildable `let_in` scope and (unless skipped) an unexpandable term all count as a hit,
-/// so callers stay conservative.
+/// Early-exit worklist walk over `root`'s expanded terms (zero recursion).
 pub fn term_any(
     ctx: ExtCtx,
     root: Term,
@@ -276,8 +274,8 @@ pub fn term_any(
     P: type,
     p: *P,
 ) Err!bool {
-    assert(root.node < ctx.store.nodes.items.len);
-    assert(root.env < ctx.env.cells.items.len);
+    assert(root.node < ctx.node_count());
+    assert(root.env < ctx.cell_count());
     var work: std.ArrayList(Term) = .empty;
     defer work.deinit(ctx.gpa);
     try work.append(ctx.gpa, root);
@@ -292,50 +290,42 @@ pub fn term_any(
         switch (try p.visit(ctx, t, ctx.expr(t), &work)) {
             .hit => return true,
             .stop => {},
-            .descend => {
-                const env = walk_scope(ctx, t) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Bail => return true,
-                };
-                try push_term_kids(ctx, t.node, env, &work);
-            },
+            .descend => try push_term_kids(ctx, t.node, t.env, &work),
         }
     }
     assert(steps > 0);
     return false;
 }
 
-/// True when the term mentions `'` or `UNCHANGED`; unexpandable terms are skipped.
+/// True when the term mentions a primed `state_var`; unexpandable terms are skipped.
 pub const PrimeScan = struct {
     fn visit(
         _: *PrimeScan,
         ctx: ExtCtx,
         t: Term,
-        n: ast.Expr,
+        n: CoreExpr,
         _: *std.ArrayList(Term),
     ) Err!WalkVerdict {
-        assert(t.node < ctx.store.nodes.items.len);
-        assert(t.env < ctx.env.cells.items.len);
-        const prime = n == .op and (n.op.kind == .prime or n.op.kind == .unchanged);
-        return if (prime) .hit else .descend;
+        assert(t.node < ctx.node_count());
+        assert(t.env < ctx.cell_count());
+        return if (n == .state_var and n.state_var.primed) .hit else .descend;
     }
 };
 
-/// True when the term holds a `CASE` without `OTHER`. Legacy shape: `op`/`apply` operands are
-/// not scanned.
+/// CoreIR desugars `CASE` into nested `if_expr` + `trap`.
 pub const BareCaseScan = struct {
     fn visit(
         _: *BareCaseScan,
         ctx: ExtCtx,
         t: Term,
-        n: ast.Expr,
+        n: CoreExpr,
         _: *std.ArrayList(Term),
     ) Err!WalkVerdict {
-        assert(t.node < ctx.store.nodes.items.len);
-        assert(t.env < ctx.env.cells.items.len);
+        assert(t.node < ctx.node_count());
+        assert(t.env < ctx.cell_count());
         return switch (n) {
-            .case_expr => |ce| if (ce.other == none) .hit else .descend,
-            .op, .apply => .stop,
+            .trap => .hit,
+            .op, .op_call => .stop,
             else => .descend,
         };
     }
@@ -349,16 +339,15 @@ pub const AtScan = struct {
         s: *AtScan,
         ctx: ExtCtx,
         t: Term,
-        n: ast.Expr,
+        n: CoreExpr,
         work: *std.ArrayList(Term),
     ) Err!WalkVerdict {
-        assert(t.node < ctx.store.nodes.items.len);
-        assert(t.env < ctx.env.cells.items.len);
+        assert(t.node < ctx.node_count());
+        assert(t.env < ctx.cell_count());
         switch (n) {
-            .at_val => return .hit,
-            .ident => |id| {
-                if (id.module_alias != none) return .stop;
-                const sb = s.c.lookup_sym(id.name) orelse return .stop;
+            .local_ref => |sym| {
+                if (ctx.sym_info(sym).kind == .at_val) return .hit;
+                const sb = s.c.lookup_sym_id(sym) orelse return .stop;
                 if (sb.kind == .term_alias) try work.append(ctx.gpa, sb.kind.term_alias);
                 return .stop;
             },
@@ -368,50 +357,36 @@ pub const AtScan = struct {
 };
 
 /// True when the term can take a positive (non-`\A`) existential or a real disjunction on a
-/// branch-selecting path (`/\`, `\/`, `=>` consequent, `IF`/`CASE` arms, `LET` body).
+/// branch-selecting path (`/\`, `\/`, `=>` consequent, `IF` arms, `LET` body).
 pub const PositiveExistsScan = struct {
     fn visit(
         _: *PositiveExistsScan,
         ctx: ExtCtx,
         t: Term,
-        n: ast.Expr,
+        n: CoreExpr,
         work: *std.ArrayList(Term),
     ) Err!WalkVerdict {
-        assert(t.node < ctx.store.nodes.items.len);
-        assert(t.env < ctx.env.cells.items.len);
+        assert(t.node < ctx.node_count());
+        assert(t.env < ctx.cell_count());
         switch (n) {
             .quant => |q| return if (q.is_forall) .stop else .hit,
             .op => |o| {
-                const xs = ctx.args(o.args);
                 switch (o.kind) {
-                    .or_op, .disj_list => if (xs.len > 1) return .hit,
-                    .and_op, .conj_list => {},
+                    .or_ => if (o.args.len > 1) return .hit,
+                    .and_ => {},
                     .imp => {
-                        if (xs.len == 2) try work.append(ctx.gpa, t.with(xs[1]));
+                        if (o.args.len == 2) try work.append(ctx.gpa, t.with(o.args[1]));
                         return .stop;
                     },
                     else => return .stop,
                 }
-                for (xs) |a| try work.append(ctx.gpa, t.with(a));
+                for (o.args) |a| try work.append(ctx.gpa, t.with(a));
             },
             .if_expr => |ie| {
                 try work.append(ctx.gpa, t.with(ie.then_br));
                 try work.append(ctx.gpa, t.with(ie.else_br));
             },
-            .case_expr => |ce| {
-                for (ctx.arms(ce.arms)) |arm| {
-                    try work.append(ctx.gpa, t.with(arm.body));
-                }
-                if (ce.other != none) try work.append(ctx.gpa, t.with(ce.other));
-            },
-            .let_in => |li| {
-                const le = ctx.let_scope(t.env, li) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Bail => return .stop,
-                };
-                try work.append(ctx.gpa, .{ .node = li.body, .env = le });
-            },
-            .label => |lb| try work.append(ctx.gpa, t.with(lb.body)),
+            .let_bind => |lb| try work.append(ctx.gpa, t.with(lb.body)),
             else => {},
         }
         return .stop;
@@ -426,28 +401,20 @@ pub fn has_missing_dom(vars: []const VarLayoutInfo) bool {
     return false;
 }
 
-/// Resolves the unconfigured root `TypeOK` definition (zero-parameter, non-instanced) if any.
+/// Resolves an unconfigured `TypeOK` definition in `model.defs` if desugared.
 pub fn unconfigured_type_ok(ctx: ExtCtx) Err!?Term {
-    const env = ctx.env;
-    assert(env.frozen);
-    assert(env.root_module < env.store.modules.items.len);
-    const name = env.strings.lookup("TypeOK") orelse return null;
-    const r = env.resolve_ref(name, none, env.root_env(), &.{}) catch |err| switch (err) {
-        error.EvalFailed => return null,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    if (r.kind != .sym or r.sym.kind != .def) return null;
-    const td = (try ctx.resolve_override_def(r.sym.id, r.scope)) orelse return null;
-    const def = ctx.store.defs.items[td.def];
-    if (def.params.len != 0 or def.body == none or def.inst_id != none) return null;
-    return .{ .node = def.body, .env = env.scopes.items[td.scope].root };
+    assert(ctx.model.var_names.len == ctx.model.var_count);
+    const name = ctx.strings.lookup("TypeOK") orelse return null;
+    for (ctx.model.defs) |d| {
+        if (d.name == name and d.params.len == 0 and !d.is_recursive) {
+            return .{ .node = d.body, .env = 0 };
+        }
+    }
+    return null;
 }
 
-/// Scans an unconfigured `TypeOK` for domains. Every variable it newly bounds (domain or
-/// sequence cap) is marked speculative, so `trusted_domains` stays false and runtime
-/// bounds checks remain in force: an unchecked `TypeOK` is never trusted.
 pub fn scan_unconfigured_type_ok(ctx: ExtCtx, pool: *DomPool, vars: []VarLayoutInfo) Err!void {
-    assert(vars.len == ctx.env.var_count());
+    assert(vars.len == ctx.var_count());
     assert(vars.len <= 64);
     const root = (try unconfigured_type_ok(ctx)) orelse return;
     var before_dom: [64]DomId = undefined;
@@ -464,13 +431,12 @@ pub fn scan_unconfigured_type_ok(ctx: ExtCtx, pool: *DomPool, vars: []VarLayoutI
 
 const max_init_filter_steps: u32 = 4096;
 
-/// Iterative AST pre-check for bit-space `Init` filters. Rejects primes/`UNCHANGED`,
-/// unbounded binders, unexpanded definitions, and any state variable not in `covered_vars`.
+/// Iterative CoreIR pre-check for bit-space `Init` filters.
 pub fn init_filter_ast_ok(ctx: ExtCtx, tm: Term, covered_vars: u64) Err!bool {
-    assert(tm.node < ctx.store.nodes.items.len);
-    assert(tm.env < ctx.env.cells.items.len);
-    const saved_cells = ctx.env.cells.items.len;
-    defer ctx.env.cells.shrinkRetainingCapacity(saved_cells);
+    assert(tm.node < ctx.node_count());
+    assert(tm.env < ctx.cell_count());
+    const saved_cells = ctx.cells.items.len;
+    defer ctx.cells.shrinkRetainingCapacity(saved_cells);
     var work: std.ArrayList(Term) = .empty;
     defer work.deinit(ctx.gpa);
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -494,15 +460,11 @@ fn init_filter_step(
     covered: u64,
     work: *std.ArrayList(Term),
 ) Err!bool {
-    assert(raw.node < ctx.store.nodes.items.len);
-    assert(raw.env < ctx.env.cells.items.len);
+    assert(raw.node < ctx.node_count());
+    assert(raw.env < ctx.cell_count());
     const rn = ctx.expr(raw);
-    if (rn == .label) {
-        try work.append(ctx.gpa, raw.with(rn.label.body));
-        return true;
-    }
-    if (rn == .apply) {
-        for (ctx.args(rn.apply.args)) |a| try work.append(ctx.gpa, raw.with(a));
+    if (rn == .op_call) {
+        for (rn.op_call.args) |a| try work.append(ctx.gpa, raw.with(a));
     }
     const cur = ctx.expand_shallow(raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -515,196 +477,105 @@ fn init_filter_step(
     return init_filter_visit(ctx, cur, ctx.expr(cur), covered, work);
 }
 
-fn init_filter_visit(
-    ctx: ExtCtx,
-    cur: Term,
-    n: ast.Expr,
-    covered: u64,
-    work: *std.ArrayList(Term),
-) Err!bool {
-    assert(cur.node < ctx.store.nodes.items.len);
-    assert(cur.env < ctx.env.cells.items.len);
-    switch (n) {
-        .bool_lit, .int_lit, .str_lit, .at_val => return true,
-        .temporal_quant, .subexpr => return false,
-        .op => |o| {
-            if (o.kind == .prime or o.kind == .unchanged) return false;
-            for (ctx.args(o.args)) |a| try work.append(ctx.gpa, cur.with(a));
-            return true;
-        },
-        .ident => |id| return init_check_ident(ctx, cur, id, covered),
-        .apply => |ap| return init_check_apply_unexpanded(ctx, cur, ap),
-        .quant => |q| return init_push_bounds(ctx, cur, ctx.bounds(q.bounds), none, q.body, work),
-        .set_map => |sm| {
-            return init_push_bounds(ctx, cur, ctx.bounds(sm.bounds), none, sm.elem, work);
-        },
-        .fcn_def => |fd| {
-            return init_push_bounds(ctx, cur, ctx.bounds(fd.bounds), fd.rec_name, fd.body, work);
-        },
-        .choose => |ch| return init_push_bounds(ctx, cur, &.{ch.bound}, none, ch.body, work),
-        .set_filter => |sf| return init_push_bounds(ctx, cur, &.{sf.bound}, none, sf.pred, work),
-        .let_in => |li| return init_push_let(ctx, cur, li, work),
-        .lambda => |lm| return init_push_lambda(ctx, cur, lm, work),
-        .apply_expr => |ae| {
-            try work.append(ctx.gpa, cur.with(ae.callee));
-            for (ctx.args(ae.args)) |a| try work.append(ctx.gpa, cur.with(a));
-            return true;
-        },
-        .fcn_apply, .field_access, .if_expr, .case_expr, .record, .record_set, .except => {
-            try push_term_kids(ctx, cur.node, cur.env, work);
-            return true;
-        },
-        .label => unreachable,
-    }
-}
-
-fn init_bind_val_cell(ctx: ExtCtx, env: u32, name: ast.StrId) Err!?u32 {
-    assert(env < ctx.env.cells.items.len);
-    assert(name < ctx.env.strings.count());
-    return ctx.emit_cell(env, name, .val, value.none, 0) catch |err| switch (err) {
+fn init_bind_sym(ctx: ExtCtx, env: u32, sym: SymId) Err!?u32 {
+    assert(env < ctx.cell_count());
+    assert(sym < ctx.model.ir.syms.len);
+    return ctx.emit_cell(env, sym, .val, value.none, 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Bail => return null,
     };
 }
 
-fn init_push_bounds(
+fn init_filter_visit(
     ctx: ExtCtx,
     cur: Term,
-    bs: []const ast.Bound,
-    rec_name: ast.StrId,
-    body: ast.NodeId,
+    n: CoreExpr,
+    covered: u64,
     work: *std.ArrayList(Term),
 ) Err!bool {
-    assert(cur.env < ctx.env.cells.items.len);
-    assert(body < ctx.store.nodes.items.len);
-    var env = cur.env;
-    for (bs) |b| {
-        if (b.set_node == none) return false;
-        try work.append(ctx.gpa, .{ .node = b.set_node, .env = cur.env });
-        const names = ast.AstStore.get_slice(ast.StrId, &ctx.store.str_ids, b.names);
-        for (names) |nm| env = (try init_bind_val_cell(ctx, env, nm)) orelse return false;
+    assert(cur.node < ctx.node_count());
+    assert(cur.env < ctx.cell_count());
+    switch (n) {
+        .bool_lit, .int_lit, .str_lit, .const_val, .trap => return true,
+        .temporal_quant => return false,
+        .state_var => |sv| return !sv.primed and sv.idx < 64 and
+            (covered & (@as(u64, 1) << @intCast(sv.idx))) != 0,
+        .local_ref => |sym| {
+            const si = ctx.sym_info(sym);
+            if (si.kind == .at_val) return true;
+            const ci = ctx.lookup_local(cur, sym) orelse return false;
+            return ctx.cells.items[ci].kind == .val;
+        },
+        .op_call => return false,
+        .builtin_call => |bc| {
+            for (bc.args) |a| try work.append(ctx.gpa, cur.with(a));
+            return true;
+        },
+        .op => |o| {
+            for (o.args) |a| try work.append(ctx.gpa, cur.with(a));
+            return true;
+        },
+        .quant => |q| return init_push_bound(ctx, cur, q.bound, q.body, work),
+        .choose => |ch| return init_push_bound(ctx, cur, ch.bound, ch.body, work),
+        .set_filter => |sf| return init_push_bound(ctx, cur, sf.bound, sf.pred, work),
+        .set_map => |sm| return init_push_bound(ctx, cur, sm.bound, sm.elem, work),
+        .fcn_def => |fd| {
+            if (fd.set_expr == none) return false;
+            try work.append(ctx.gpa, cur.with(fd.set_expr));
+            var env = (try init_bind_sym(ctx, cur.env, fd.sym)) orelse return false;
+            if (fd.rec_sym != none) {
+                env = (try init_bind_sym(ctx, env, fd.rec_sym)) orelse return false;
+            }
+            try work.append(ctx.gpa, .{ .node = fd.body, .env = env });
+            return true;
+        },
+        .let_bind => |lb| {
+            try work.append(ctx.gpa, cur.with(lb.val));
+            const env = (try init_bind_sym(ctx, cur.env, lb.sym)) orelse return false;
+            try work.append(ctx.gpa, .{ .node = lb.body, .env = env });
+            return true;
+        },
+        .lambda => |lm| {
+            var env = cur.env;
+            for (lm.syms) |s| env = (try init_bind_sym(ctx, env, s)) orelse return false;
+            try work.append(ctx.gpa, .{ .node = lm.body, .env = env });
+            return true;
+        },
+        .except_one => |es| {
+            try work.append(ctx.gpa, cur.with(es.base));
+            if (!es.is_field) try work.append(ctx.gpa, cur.with(es.key_or_field));
+            const env = (try init_bind_sym(ctx, cur.env, es.val_sym)) orelse return false;
+            try work.append(ctx.gpa, .{ .node = es.val_expr, .env = env });
+            return true;
+        },
+        else => {
+            try push_term_kids(ctx, cur.node, cur.env, work);
+            return true;
+        },
     }
-    if (rec_name != none) env = (try init_bind_val_cell(ctx, env, rec_name)) orelse return false;
+}
+
+fn init_push_bound(
+    ctx: ExtCtx,
+    cur: Term,
+    bound: lower_types.CoreBound,
+    body: ExprId,
+    work: *std.ArrayList(Term),
+) Err!bool {
+    assert(cur.env < ctx.cell_count());
+    assert(body < ctx.node_count());
+    if (bound.set_node == none) return false;
+    try work.append(ctx.gpa, cur.with(bound.set_node));
+    const env = (try init_bind_sym(ctx, cur.env, bound.sym)) orelse return false;
     try work.append(ctx.gpa, .{ .node = body, .env = env });
     return true;
-}
-
-fn init_push_let(
-    ctx: ExtCtx,
-    cur: Term,
-    li: @FieldType(ast.Expr, "let_in"),
-    work: *std.ArrayList(Term),
-) Err!bool {
-    assert(cur.env < ctx.env.cells.items.len);
-    assert(li.body < ctx.store.nodes.items.len);
-    const le = ctx.let_scope(cur.env, li) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Bail => return false,
-    };
-    try work.append(ctx.gpa, .{ .node = li.body, .env = le });
-    for (ctx.defs(li.defs)) |did| {
-        const d = ctx.store.defs.items[did];
-        if (d.body == none) continue;
-        var de = le;
-        const ps = ast.AstStore.get_slice(ast.Param, &ctx.store.params, d.params);
-        for (ps) |p| de = (try init_bind_val_cell(ctx, de, p.name)) orelse return false;
-        try work.append(ctx.gpa, .{ .node = d.body, .env = de });
-    }
-    return true;
-}
-
-fn init_push_lambda(
-    ctx: ExtCtx,
-    cur: Term,
-    lm: @FieldType(ast.Expr, "lambda"),
-    work: *std.ArrayList(Term),
-) Err!bool {
-    assert(cur.env < ctx.env.cells.items.len);
-    assert(lm.body < ctx.store.nodes.items.len);
-    var env = cur.env;
-    const ps = ast.AstStore.get_slice(ast.Param, &ctx.store.params, lm.params);
-    for (ps) |p| env = (try init_bind_val_cell(ctx, env, p.name)) orelse return false;
-    try work.append(ctx.gpa, .{ .node = lm.body, .env = env });
-    return true;
-}
-
-fn init_override_is_val_or_builtin(ctx: ExtCtx, def_id: ast.DefId, scope: u32) Err!bool {
-    assert(def_id < ctx.store.defs.items.len);
-    assert(scope < ctx.env.scopes.items.len);
-    const td = ctx.resolve_override_def(def_id, scope) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Bail => return false,
-    };
-    if (td != null) return false;
-    const ov = ctx.env.def_over.get(def_id) orelse return false;
-    return ov.val != value.none or ov.builtin != none;
-}
-
-fn init_check_ident(
-    ctx: ExtCtx,
-    cur: Term,
-    id: @FieldType(ast.Expr, "ident"),
-    covered: u64,
-) Err!bool {
-    assert(cur.env < ctx.env.cells.items.len);
-    assert(id.name < ctx.env.strings.count());
-    const r = ctx.env.resolve_ref(
-        id.name,
-        id.module_alias,
-        cur.env,
-        &.{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => return false,
-    };
-    return switch (r.kind) {
-        .local => ctx.env.cells.items[r.cell].kind == .val,
-        .value, .builtin => true,
-        .sym => switch (r.sym.kind) {
-            .variable => blk: {
-                if (id.module_alias != none) break :blk false;
-                const vi = ctx.env.var_index.get(id.name) orelse break :blk false;
-                break :blk vi < 64 and (covered & (@as(u64, 1) << @intCast(vi))) != 0;
-            },
-            .constant, .builtin => true,
-            .def => init_override_is_val_or_builtin(ctx, r.sym.id, r.scope),
-            else => false,
-        },
-        else => false,
-    };
-}
-
-fn init_check_apply_unexpanded(
-    ctx: ExtCtx,
-    cur: Term,
-    ap: @FieldType(ast.Expr, "apply"),
-) Err!bool {
-    assert(cur.env < ctx.env.cells.items.len);
-    assert(ap.op_name < ctx.env.strings.count());
-    const r = ctx.env.resolve_ref(
-        ap.op_name,
-        ap.module_alias,
-        cur.env,
-        ctx.args(ap.args),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => return false,
-    };
-    return switch (r.kind) {
-        .builtin, .value => true,
-        .sym => switch (r.sym.kind) {
-            .builtin => true,
-            .def => init_override_is_val_or_builtin(ctx, r.sym.id, r.scope),
-            else => false,
-        },
-        else => false,
-    };
 }
 
 test "gpu_lower_static: exceeding 8192-node AST check limit fails closed" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
+    const core_desugar = @import("core_desugar.zig");
     var buf: std.Io.Writer.Allocating = .init(gpa);
     defer buf.deinit();
     try buf.writer.writeAll(
@@ -726,8 +597,12 @@ test "gpu_lower_static: exceeding 8192-node AST check limit fails closed" {
     var loaded: gpu_ir.LoadedEnv = undefined;
     try loaded.load_buffers(gpa, io, buf.written(), "INIT Init\nNEXT Next\n");
     defer loaded.deinit(gpa);
+    var model = try core_desugar.desugar_model(gpa, &loaded.env);
+    defer model.deinit(gpa);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ctx = try ExtCtx.init(arena.allocator(), &model, loaded.env.strings, &.{});
     var diag: LowerDiag = .{};
-    const ctx: ExtCtx = .{ .gpa = gpa, .env = &loaded.env, .store = loaded.env.store };
     try testing.expect(!try static_ast_eligible(ctx, &diag));
     try testing.expect(std.mem.indexOf(u8, diag.reason, "8192") != null);
 }

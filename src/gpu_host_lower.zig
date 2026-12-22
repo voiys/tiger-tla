@@ -7,23 +7,16 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
-const ast_kids = @import("ast_kids.zig");
+const core_ir = @import("core_ir.zig");
+const eval = @import("eval.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const intern = @import("intern.zig");
 const lower = @import("gpu_lower.zig");
+const static_mod = @import("gpu_lower_static.zig");
+const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
-const Allocator = std.mem.Allocator;
-const Id = value.ValueId;
-const none = ast.invalid_id;
-const Err = lower.Err;
-const Term = lower.Term;
-const ExtCtx = lower.ExtCtx;
-const DomId = lower.DomId;
-const DomPool = lower.DomPool;
-const VarLayoutInfo = lower.VarLayoutInfo;
-const WordKind = gpu_ir.WordKind;
-const WordVal = gpu_ir.WordVal;
+const none = intern.invalid_id;
 const HostRegion = gpu_ir.HostRegion;
 const HostBinding = gpu_ir.HostBinding;
 const HostDom = gpu_ir.HostDom;
@@ -39,35 +32,39 @@ const Analysis = struct {
 };
 
 pub const RegionReq = struct {
-    term: Term,
+    term: lower.Term,
     kind: gpu_ir.HostRegionKind,
-    target_dom: DomId,
+    target_dom: lower.DomId,
     target_off: u16 = 0,
     target_bits: u16 = 0,
     target_patch: bool = false,
 };
 
 pub fn register_region(
-    ctx: ExtCtx,
-    vars: []const VarLayoutInfo,
-    word_kind: WordKind,
+    ctx: lower.ExtCtx,
+    vars: []const lower.VarLayoutInfo,
+    word_kind: gpu_ir.WordKind,
     regions: *std.ArrayList(HostRegion),
     req: RegionReq,
-) Err!u16 {
-    assert(vars.len == ctx.env.var_count());
-    assert(req.term.node < ctx.store.nodes.items.len);
+) lower.Err!u16 {
+    assert(vars.len == ctx.var_count());
+    assert(req.term.node < ctx.node_count());
     if (regions.items.len >= max_regions) return error.Bail;
+
+    const origin = ctx.origin_of(req.term.node);
+    if (origin.node == none or origin.env == none) return error.Bail;
 
     const info = try analyze_term(ctx, vars, req.term);
     if (info.impure) return error.Bail;
     if (info.reads_primed and req.kind == .eval_scalar) return error.Bail;
 
-    const snap = try snapshot_bindings(ctx, req.term);
+    const snap = try snapshot_bindings(ctx, req.term, origin.env);
     const word_mask = build_word_mask(vars, word_kind, info.read_vars);
     const group = try find_or_assign_group(
         ctx,
         regions.items,
         req,
+        origin.node,
         snap.base_env,
         snap.bindings,
         info.read_vars,
@@ -75,7 +72,7 @@ pub fn register_region(
     );
     const rid: u16 = @intCast(regions.items.len);
     try regions.append(ctx.gpa, .{
-        .node = req.term.node,
+        .node = origin.node,
         .base_env = snap.base_env,
         .bindings = snap.bindings,
         .kind = req.kind,
@@ -92,7 +89,11 @@ pub fn register_region(
     return rid;
 }
 
-fn build_word_mask(vars: []const VarLayoutInfo, kind: WordKind, var_mask: u64) WordVal {
+fn build_word_mask(
+    vars: []const lower.VarLayoutInfo,
+    kind: gpu_ir.WordKind,
+    var_mask: u64,
+) gpu_ir.WordVal {
     assert(vars.len <= 64);
     var m = gpu_ir.word_zero;
     var vm = var_mask;
@@ -113,19 +114,20 @@ fn build_word_mask(vars: []const VarLayoutInfo, kind: WordKind, var_mask: u64) W
 }
 
 fn find_or_assign_group(
-    ctx: ExtCtx,
+    ctx: lower.ExtCtx,
     existing: []const HostRegion,
     req: RegionReq,
+    origin_node: u32,
     base_env: u32,
     bindings: []const HostBinding,
     read_vars: u64,
     reads_primed: bool,
-) Err!u16 {
+) lower.Err!u16 {
     assert(existing.len < max_regions);
     var max_g: u16 = 0;
     for (existing) |r| {
         if (r.memo_group >= max_g) max_g = r.memo_group + 1;
-        if (r.node == req.term.node and r.base_env == base_env and r.kind == req.kind and
+        if (r.node == origin_node and r.base_env == base_env and r.kind == req.kind and
             r.read_vars_mask == read_vars and r.reads_primed == reads_primed and
             r.target_dom == req.target_dom and try bindings_eql(ctx, r.bindings, bindings))
         {
@@ -136,13 +138,13 @@ fn find_or_assign_group(
     return max_g;
 }
 
-fn bindings_eql(ctx: ExtCtx, a: []const HostBinding, b: []const HostBinding) Err!bool {
+fn bindings_eql(ctx: lower.ExtCtx, a: []const HostBinding, b: []const HostBinding) lower.Err!bool {
     assert(a.len <= 256);
     assert(b.len <= 256);
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
         if (x.name != y.name) return false;
-        const eq = ctx.env.pool.value_eq(x.val, y.val) catch |err| return lower.map_eval_err(err);
+        const eq = ctx.pool.value_eq(x.val, y.val) catch |err| return lower.map_eval_err(err);
         if (!eq) return false;
     }
     return true;
@@ -153,97 +155,80 @@ const SnapResult = struct {
     bindings: []const HostBinding,
 };
 
-fn snapshot_bindings(ctx: ExtCtx, term: Term) Err!SnapResult {
-    assert(term.env < ctx.env.cells.items.len);
-    const orig_scope = ctx.env.cells.items[term.env].scope;
-    var needed: std.AutoHashMapUnmanaged(ast.StrId, void) = .empty;
+fn snapshot_bindings(ctx: lower.ExtCtx, term: lower.Term, origin_env: u32) lower.Err!SnapResult {
+    assert(term.env < ctx.cell_count());
+    var needed: std.AutoHashMapUnmanaged(core_ir.SymId, void) = .empty;
     defer needed.deinit(ctx.gpa);
-    try collect_free_names(ctx, term.node, &needed);
+    try collect_free_syms(ctx, term.node, &needed);
 
     var rev: std.ArrayList(HostBinding) = .empty;
     defer rev.deinit(ctx.gpa);
     var cur = term.env;
     var hops: u32 = 0;
-    while (true) {
-        const cell = ctx.env.cells.items[cur];
-        if (cell.kind == .root or cell.scope != orig_scope) break;
+    while (ctx.cells.items[cur].kind != .root) {
+        const cell = ctx.cells.items[cur];
         hops += 1;
         if (hops > 256) return error.Bail;
-        if (needed.contains(cell.name)) {
+        if (cell.sym != none and needed.contains(cell.sym)) {
             const val = try snapshot_cell_val(ctx, cell);
-            const perm = ctx.env.pool.promote(val) catch |err| return lower.map_eval_err(err);
-            try rev.append(ctx.gpa, .{ .name = cell.name, .val = perm });
-            _ = needed.remove(cell.name);
+            try rev.append(ctx.gpa, .{ .name = cell.name, .val = val });
+            _ = needed.remove(cell.sym);
         }
         assert(cell.next < cur);
         cur = cell.next;
     }
     const out = try ctx.gpa.alloc(HostBinding, rev.items.len);
     for (rev.items, 0..) |b, i| out[rev.items.len - 1 - i] = b;
-    assert(cur < ctx.env.cells_frozen);
-    return .{ .base_env = cur, .bindings = out };
+    return .{ .base_env = origin_env, .bindings = out };
 }
 
-fn snapshot_cell_val(ctx: ExtCtx, cell: anytype) Err!Id {
+fn snapshot_cell_val(ctx: lower.ExtCtx, cell: anytype) lower.Err!value.ValueId {
     assert(cell.kind != .root);
     return switch (cell.kind) {
         .val => cell.a,
         .thunk => (try ctx.eval_const(.{ .node = cell.a, .env = cell.b })) orelse error.Bail,
-        .let_val => blk: {
-            const d = ctx.store.defs.items[cell.a];
-            if (d.body == none) return error.Bail;
-            break :blk (try ctx.eval_const(.{ .node = d.body, .env = cell.b })) orelse error.Bail;
-        },
         else => error.Bail,
     };
 }
 
-fn collect_free_names(
-    ctx: ExtCtx,
-    root: ast.NodeId,
-    out: *std.AutoHashMapUnmanaged(ast.StrId, void),
-) Err!void {
-    assert(root < ctx.store.nodes.items.len);
-    var stk: std.ArrayList(ast.NodeId) = .empty;
+fn collect_free_syms(
+    ctx: lower.ExtCtx,
+    root: core_ir.ExprId,
+    out: *std.AutoHashMapUnmanaged(core_ir.SymId, void),
+) lower.Err!void {
+    assert(root < ctx.node_count());
+    var stk: std.ArrayList(core_ir.ExprId) = .empty;
     defer stk.deinit(ctx.gpa);
     try stk.append(ctx.gpa, root);
     var steps: u32 = 0;
     while (stk.pop()) |nid| {
         steps += 1;
         if (steps > max_walk_steps) return error.Bail;
-        try push_node_names_and_kids(ctx, nid, out, &stk);
+        const n = ctx.expr_id(nid);
+        switch (n) {
+            .local_ref => |sym| try out.put(ctx.gpa, sym, {}),
+            .op_call => |oc| {
+                try out.put(ctx.gpa, oc.sym, {});
+                for (oc.args) |a| try stk.append(ctx.gpa, a);
+            },
+            .apply_expr, .lambda, .temporal_quant => return error.Bail,
+            else => try static_mod.push_expr_kids(ctx, n, &stk),
+        }
     }
     assert(steps > 0);
 }
 
-fn push_node_names_and_kids(
-    ctx: ExtCtx,
-    nid: ast.NodeId,
-    out: *std.AutoHashMapUnmanaged(ast.StrId, void),
-    stk: *std.ArrayList(ast.NodeId),
-) Err!void {
-    assert(nid < ctx.store.nodes.items.len);
-    switch (ctx.store.node(nid)) {
-        .ident => |id| {
-            if (id.module_alias == none) try out.put(ctx.gpa, id.name, {});
-            return;
-        },
-        .apply => |a| if (a.module_alias == none) try out.put(ctx.gpa, a.op_name, {}),
-        // Legacy walk shape: these never contributed children.
-        .apply_expr, .lambda, .temporal_quant, .subexpr => return,
-        else => {},
-    }
-    try ast_kids.push_children_list(ctx.store, ctx.gpa, stk, nid, .{ .include_let_insts = false });
-    assert(stk.items.len <= max_walk_steps);
-}
-
-fn analyze_term(ctx: ExtCtx, vars: []const VarLayoutInfo, root: Term) Err!Analysis {
-    assert(vars.len == ctx.env.var_count());
-    assert(root.node < ctx.store.nodes.items.len);
+fn analyze_term(
+    ctx: lower.ExtCtx,
+    vars: []const lower.VarLayoutInfo,
+    root: lower.Term,
+) lower.Err!Analysis {
+    assert(vars.len == ctx.var_count());
+    assert(root.node < ctx.node_count());
     var res: Analysis = .{};
-    var seen_defs: std.AutoHashMapUnmanaged(ast.DefId, void) = .empty;
+    var seen_defs: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer seen_defs.deinit(ctx.gpa);
-    var stk: std.ArrayList(Term) = .empty;
+    var stk: std.ArrayList(lower.Term) = .empty;
     defer stk.deinit(ctx.gpa);
     try stk.append(ctx.gpa, root);
 
@@ -258,96 +243,74 @@ fn analyze_term(ctx: ExtCtx, vars: []const VarLayoutInfo, root: Term) Err!Analys
 }
 
 fn step_analyze(
-    ctx: ExtCtx,
-    t: Term,
+    ctx: lower.ExtCtx,
+    t: lower.Term,
     res: *Analysis,
-    seen_defs: *std.AutoHashMapUnmanaged(ast.DefId, void),
-    stk: *std.ArrayList(Term),
-) Err!void {
-    assert(t.node < ctx.store.nodes.items.len);
+    seen_defs: *std.AutoHashMapUnmanaged(u32, void),
+    stk: *std.ArrayList(lower.Term),
+) lower.Err!void {
+    assert(t.node < ctx.node_count());
     switch (ctx.expr(t)) {
-        .ident => |id| try analyze_ref(ctx, t, id.name, id.module_alias, .{}, res, seen_defs, stk),
-        .apply => |a| {
+        .state_var => |sv| {
+            res.read_vars |= @as(u64, 1) << @intCast(sv.idx);
+            if (sv.primed) res.reads_primed = true;
+        },
+        .local_ref => |sym| try analyze_sym(ctx, t, sym, res, seen_defs, stk),
+        .op_call => |oc| {
             try lower.push_term_kids(ctx, t.node, t.env, stk);
-            try analyze_ref(ctx, t, a.op_name, a.module_alias, a.args, res, seen_defs, stk);
+            try analyze_sym(ctx, t, oc.sym, res, seen_defs, stk);
+        },
+        .builtin_call => |bc| {
+            if (bc.bi < stdlib.table.len and stdlib.table[bc.bi].info.kind == .impure) {
+                res.impure = true;
+                return;
+            }
+            try lower.push_term_kids(ctx, t.node, t.env, stk);
         },
         .op => |o| {
-            if (o.kind == .prime or o.kind == .unchanged) res.reads_primed = true;
             if (o.kind == .enabled) res.impure = true;
             try lower.push_term_kids(ctx, t.node, t.env, stk);
         },
-        .let_in => |li| {
-            const le = ctx.let_scope(t.env, li) catch {
+        .let_bind => |lb| {
+            const le = ctx.emit_cell(t.env, lb.sym, .thunk, lb.val, t.env) catch {
                 res.impure = true;
                 return;
             };
-            try stk.append(ctx.gpa, .{ .node = li.body, .env = le });
+            try stk.append(ctx.gpa, .{ .node = lb.body, .env = le });
         },
-        // Legacy walk shape: these never contributed children.
-        .apply_expr, .lambda, .temporal_quant, .subexpr => {},
+        .apply_expr, .lambda, .temporal_quant => return error.Bail,
         else => try lower.push_term_kids(ctx, t.node, t.env, stk),
     }
     assert(stk.items.len <= max_walk_steps);
 }
 
-fn analyze_ref(
-    ctx: ExtCtx,
-    t: Term,
-    name: ast.StrId,
-    alias: ast.StrId,
-    args_r: ast.RangeSlice,
+fn analyze_sym(
+    ctx: lower.ExtCtx,
+    t: lower.Term,
+    sym: core_ir.SymId,
     res: *Analysis,
-    seen_defs: *std.AutoHashMapUnmanaged(ast.DefId, void),
-    stk: *std.ArrayList(Term),
-) Err!void {
-    assert(name < ctx.env.strings.count());
-    const r = ctx.env.resolve_ref(name, alias, t.env, ctx.args(args_r)) catch return;
-    switch (r.kind) {
-        .sym => switch (r.sym.kind) {
-            .variable => {
-                const vi = ctx.env.var_index.get(name) orelse return;
-                res.read_vars |= @as(u64, 1) << @intCast(vi);
-            },
-            .def => {
-                const did = r.sym.id;
-                if (did < ctx.env.def_impure.items.len and ctx.env.def_impure.items[did]) {
-                    res.impure = true;
-                    return;
-                }
-                const gop = try seen_defs.getOrPut(ctx.gpa, did);
-                if (!gop.found_existing) {
-                    const d = ctx.store.defs.items[did];
-                    if (d.body != none) {
-                        const base = ctx.env.scopes.items[r.scope].root;
-                        try stk.append(ctx.gpa, .{ .node = d.body, .env = base });
-                    }
-                }
-            },
-            else => {},
-        },
-        .local => {
-            const c = ctx.env.cells.items[r.cell];
-            if (c.kind == .thunk) {
-                try stk.append(ctx.gpa, .{ .node = c.a, .env = c.b });
-            } else if (c.kind == .let_val or c.kind == .op_let) {
-                const d = ctx.store.defs.items[c.a];
-                if (d.body != none) try stk.append(ctx.gpa, .{ .node = d.body, .env = c.b });
-            }
-        },
-        .expr => try stk.append(ctx.gpa, .{ .node = r.node, .env = r.env }),
-        .builtin => {
-            const nm = ctx.env.strings.get(name);
-            if (std.mem.eql(u8, nm, "Print") or std.mem.eql(u8, nm, "PrintT") or
-                std.mem.eql(u8, nm, "Assert") or std.mem.eql(u8, nm, "TLCSet") or
-                std.mem.eql(u8, nm, "TLCGet") or std.mem.eql(u8, nm, "RandomElement") or
-                std.mem.eql(u8, nm, "JavaTime"))
-            {
-                res.impure = true;
-            }
-        },
-        else => {},
+    seen_defs: *std.AutoHashMapUnmanaged(u32, void),
+    stk: *std.ArrayList(lower.Term),
+) lower.Err!void {
+    assert(sym < ctx.model.ir.syms.len);
+    if (ctx.lookup_local(t, sym)) |ci| {
+        const c = ctx.cells.items[ci];
+        if (c.kind == .thunk) try stk.append(ctx.gpa, .{ .node = c.a, .env = c.b });
+        return;
     }
-    assert(t.env < ctx.env.cells.items.len);
+    const si = ctx.sym_info(sym);
+    if (si.kind == .user_def and si.def_idx != none) {
+        const d = ctx.def_at(si.def_idx);
+        if (d.impure) {
+            res.impure = true;
+            return;
+        }
+        const gop = try seen_defs.getOrPut(ctx.gpa, si.def_idx);
+        if (!gop.found_existing) {
+            try stk.append(ctx.gpa, .{ .node = d.body, .env = 0 });
+        }
+    }
+    assert(t.env < ctx.cell_count());
 }
 
 pub const BuiltHostDoms = struct {
@@ -356,13 +319,22 @@ pub const BuiltHostDoms = struct {
 };
 
 pub fn build_host_doms(
-    scratch: Allocator,
-    ctx: ExtCtx,
-    pool: *const DomPool,
-    vars: []const VarLayoutInfo,
-) Err!BuiltHostDoms {
+    scratch: std.mem.Allocator,
+    ctx: lower.ExtCtx,
+    env: *eval.ModelEnv,
+    pool: *const lower.DomPool,
+    vars: []const lower.VarLayoutInfo,
+    regions: []HostRegion,
+) lower.Err!BuiltHostDoms {
     assert(pool.nodes.items.len > 0);
-    assert(vars.len == ctx.env.var_count());
+    assert(vars.len == env.var_count());
+    for (regions) |*r| {
+        const exp_b = try scratch.alloc(HostBinding, r.bindings.len);
+        for (r.bindings, exp_b) |b, *db| {
+            db.* = .{ .name = b.name, .val = try export_perm(ctx, &env.pool, b.val) };
+        }
+        r.bindings = exp_b;
+    }
     const doms = try scratch.alloc(HostDom, pool.nodes.items.len);
     for (pool.nodes.items, doms) |src, *dst| {
         dst.* = .{
@@ -370,8 +342,10 @@ pub fn build_host_doms(
             .kind = switch (src.kind) {
                 .boolean => .boolean,
                 .integer => |r| .{ .integer = r },
-                .enumeration => |xs| .{ .enumeration = try promote_slice(scratch, ctx, xs) },
-                .subset => |xs| .{ .subset = try promote_slice(scratch, ctx, xs) },
+                .enumeration => |xs| .{
+                    .enumeration = try promote_slice(scratch, ctx, &env.pool, xs),
+                },
+                .subset => |xs| .{ .subset = try promote_slice(scratch, ctx, &env.pool, xs) },
                 .record => |fields| blk: {
                     const out_f = try scratch.alloc(gpu_ir.HostRecField, fields.len);
                     for (fields, out_f) |rf, *df| {
@@ -380,7 +354,7 @@ pub fn build_host_doms(
                     break :blk .{ .record = out_f };
                 },
                 .function => |f| .{ .function = .{
-                    .keys = try promote_slice(scratch, ctx, f.keys),
+                    .keys = try promote_slice(scratch, ctx, &env.pool, f.keys),
                     .elem = f.elem,
                     .elem_bits = f.elem_bits,
                 } },
@@ -400,12 +374,27 @@ pub fn build_host_doms(
     return .{ .doms = doms, .var_doms = vdoms };
 }
 
-fn promote_slice(scratch: Allocator, ctx: ExtCtx, xs: []const Id) Err![]const Id {
-    assert(xs.len <= lower.max_items);
-    const out = try scratch.alloc(Id, xs.len);
-    for (xs, out) |v, *dv| {
-        dv.* = ctx.env.pool.promote(v) catch |err| return lower.map_eval_err(err);
+fn export_perm(
+    ctx: lower.ExtCtx,
+    env_pool: *value.ValuePool,
+    id: value.ValueId,
+) lower.Err!value.ValueId {
+    const exp = try ctx.export_val(env_pool, id);
+    if (value.ValuePool.is_scratch(exp)) {
+        return env_pool.promote(exp) catch |err| return lower.map_eval_err(err);
     }
+    return exp;
+}
+
+fn promote_slice(
+    scratch: std.mem.Allocator,
+    ctx: lower.ExtCtx,
+    env_pool: *value.ValuePool,
+    xs: []const value.ValueId,
+) lower.Err![]const value.ValueId {
+    assert(xs.len <= lower.max_items);
+    const out = try scratch.alloc(value.ValueId, xs.len);
+    for (xs, out) |v, *dv| dv.* = try export_perm(ctx, env_pool, v);
     assert(out.len == xs.len);
     return out;
 }

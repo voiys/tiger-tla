@@ -3,11 +3,13 @@
 //! `Sum` lowering, flat `SYMMETRY`/`VIEW` lowering, and the retained BTOR2 static layout.
 //! Imports `gpu_lower.zig` for the shared compiler types (circular imports are fine in Zig).
 
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
 const fold = @import("gpu_lower_rules_fold.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const intern = @import("intern.zig");
 const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
+const lower_types = @import("gpu_lower_types.zig");
 const btor = @import("gpu_lower_rules_btor.zig");
 const pat = @import("gpu_lower_rules_pat.zig");
 const std = @import("std");
@@ -16,7 +18,9 @@ const value = @import("value.zig");
 
 const assert = std.debug.assert;
 const Id = value.ValueId;
-const none = ast.invalid_id;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
+const none = intern.invalid_id;
 const LowerDiag = gpu_ir.LowerDiag;
 const Err = lower.Err;
 const Term = lower.Term;
@@ -45,131 +49,114 @@ pub const infer_btor_layout = btor.infer_btor_layout;
 
 // ---- Recursive `Sum(f, S)` Set-Sum Lowering ----
 
-fn sum_literal_int(store: *const ast.AstStore, node: ast.NodeId, n: i64) bool {
-    assert(node < store.nodes.items.len);
+fn sum_literal_int(ctx: ExtCtx, node: ExprId, n: i64) bool {
+    assert(node < ctx.node_count());
     assert(n >= 0);
-    const e = store.node(node);
+    const e = ctx.expr_id(node);
     return e == .int_lit and e.int_lit == n;
 }
 
-fn sum_plain_ident(store: *const ast.AstStore, node: ast.NodeId, name: ast.StrId) bool {
-    assert(node < store.nodes.items.len);
-    assert(name != none);
-    const e = store.node(node);
-    return e == .ident and e.ident.name == name and e.ident.module_alias == none;
+fn sum_plain_ref(ctx: ExtCtx, node: ExprId, sym_id: SymId) bool {
+    assert(node < ctx.node_count());
+    assert(sym_id != none);
+    const e = ctx.expr_id(node);
+    return e == .local_ref and e.local_ref == sym_id;
 }
 
-fn sum_match_op(ctx: ExtCtx, node: ast.NodeId, kind: ast.OpKind, len: u32) ?[]const ast.NodeId {
-    assert(node < ctx.store.nodes.items.len);
-    const n = ctx.store.node(node);
+fn sum_match_op(ctx: ExtCtx, node: ExprId, kind: core_ir.CoreOp, len: usize) ?[]const ExprId {
+    assert(node < ctx.node_count());
+    const n = ctx.expr_id(node);
     if (n != .op or n.op.kind != kind or n.op.args.len != len) return null;
-    const xs = ctx.args(n.op.args);
-    assert(xs.len == len);
-    return xs;
+    assert(n.op.args.len == len);
+    return n.op.args;
 }
 
-/// `CHOOSE x \in S : TRUE` over the second parameter `set_name`.
-fn sum_choose(ctx: ExtCtx, node: ast.NodeId, set_name: ast.StrId) bool {
-    assert(set_name < ctx.env.strings.count());
-    const term = ctx.store.node(node);
+fn sum_choose(ctx: ExtCtx, node: ExprId, set_sym: SymId) bool {
+    assert(set_sym < ctx.model.ir.syms.len);
+    const term = ctx.expr_id(node);
     if (term != .choose) return false;
     const c = term.choose;
-    if (c.bound.set_node == none or c.bound.is_tuple or c.bound.names.len != 1) return false;
-    const predicate = ctx.store.node(c.body);
-    assert(c.bound.set_node < ctx.store.nodes.items.len);
+    if (c.bound.set_node == none) return false;
+    const predicate = ctx.expr_id(c.body);
+    assert(c.bound.set_node < ctx.node_count());
     return predicate == .bool_lit and predicate.bool_lit and
-        sum_plain_ident(ctx.store, c.bound.set_node, set_name);
+        sum_plain_ref(ctx, c.bound.set_node, set_sym);
 }
 
-/// Matches `RECURSIVE Sum(_, _); Sum(f, S) == IF S = {} THEN 0
-/// ELSE LET x == CHOOSE x \in S : TRUE IN f[x] + Sum(f, S \ {x})` structurally.
-fn is_recursive_sum(ctx: ExtCtx, def: ast.DefNode) bool {
-    assert(ctx.store.defs.items.len > 0);
-    assert(def.name != none);
-    if (!def.is_recursive or def.params.len != 2 or def.body == none) return false;
-    const ps = ast.AstStore.get_slice(ast.Param, &ctx.store.params, def.params);
-    if (ps[0].arity != 0 or ps[1].arity != 0 or ps[0].name == ps[1].name) return false;
-    if (ps[0].name == def.name or ps[1].name == def.name) return false;
-    const body = ctx.store.node(def.body);
-    if (body != .if_expr or !sum_literal_int(ctx.store, body.if_expr.then_br, 0)) return false;
+fn is_recursive_sum(ctx: ExtCtx, def: core_ir.CoreDef) bool {
+    assert(ctx.model.defs.len > 0);
+    assert(def.sym != none);
+    if (!def.is_recursive or def.params.len != 2) return false;
+    const ps = ctx.def_params(def);
+    if (ctx.sym_info(ps[0]).arity != 0 or ctx.sym_info(ps[1]).arity != 0) return false;
+    if (ps[0] == ps[1] or ps[0] == def.sym or ps[1] == def.sym) return false;
+    const body = ctx.expr_id(def.body);
+    if (body != .if_expr or !sum_literal_int(ctx, body.if_expr.then_br, 0)) return false;
     const cond = sum_match_op(ctx, body.if_expr.cond, .eq, 2) orelse return false;
-    if (!sum_plain_ident(ctx.store, cond[0], ps[1].name)) return false;
+    if (!sum_plain_ref(ctx, cond[0], ps[1])) return false;
     if (sum_match_op(ctx, cond[1], .set_enum, 0) == null) return false;
-    const let_ = ctx.store.node(body.if_expr.else_br);
-    if (let_ != .let_in or let_.let_in.defs.len != 1 or let_.let_in.insts.len != 0) return false;
-    const l = let_.let_in;
-    const local = ctx.store.defs.items[ctx.store.def_ids.items[l.defs.start]];
-    if (local.params.len != 0 or local.is_recursive or local.inst_id != none) return false;
-    if (local.body == none or local.name == def.name) return false;
-    if (local.name == ps[0].name or local.name == ps[1].name) return false;
-    if (!sum_choose(ctx, local.body, ps[1].name)) return false;
+    const let_ = ctx.expr_id(body.if_expr.else_br);
+    if (let_ != .let_bind) return false;
+    const l = let_.let_bind;
+    if (l.sym == def.sym or l.sym == ps[0] or l.sym == ps[1]) return false;
+    if (!sum_choose(ctx, l.val, ps[1])) return false;
     const plus = sum_match_op(ctx, l.body, .add, 2) orelse return false;
-    const lookup = ctx.store.node(plus[0]);
+    const lookup = ctx.expr_id(plus[0]);
     if (lookup != .fcn_apply or lookup.fcn_apply.args.len != 1) return false;
-    if (!sum_plain_ident(ctx.store, lookup.fcn_apply.fcn, ps[0].name)) return false;
-    if (!sum_plain_ident(ctx.store, ctx.args(lookup.fcn_apply.args)[0], local.name)) return false;
-    return sum_recursive_step(ctx, plus[1], def.name, ps, local.name);
+    if (!sum_plain_ref(ctx, lookup.fcn_apply.fcn, ps[0])) return false;
+    if (!sum_plain_ref(ctx, lookup.fcn_apply.args[0], l.sym)) return false;
+    return sum_recursive_step(ctx, plus[1], def.sym, ps, l.sym);
 }
 
 fn sum_recursive_step(
     ctx: ExtCtx,
-    node: ast.NodeId,
-    def_name: ast.StrId,
-    ps: []const ast.Param,
-    local_name: ast.StrId,
+    node: ExprId,
+    def_sym: SymId,
+    ps: []const SymId,
+    local_sym: SymId,
 ) bool {
     assert(ps.len == 2);
-    assert(node < ctx.store.nodes.items.len);
-    const step = ctx.store.node(node);
-    if (step != .apply or step.apply.op_name != def_name) return false;
-    if (step.apply.module_alias != none or step.apply.args.len != 2) return false;
-    const actuals = ctx.args(step.apply.args);
-    if (!sum_plain_ident(ctx.store, actuals[0], ps[0].name)) return false;
-    const diff = sum_match_op(ctx, actuals[1], .set_diff, 2) orelse return false;
+    assert(node < ctx.node_count());
+    const step = ctx.expr_id(node);
+    if (step != .op_call or step.op_call.sym != def_sym or step.op_call.args.len != 2) return false;
+    if (!sum_plain_ref(ctx, step.op_call.args[0], ps[0])) return false;
+    const diff = sum_match_op(ctx, step.op_call.args[1], .set_diff, 2) orelse return false;
     const one = sum_match_op(ctx, diff[1], .set_enum, 1) orelse return false;
-    return sum_plain_ident(ctx.store, diff[0], ps[1].name) and
-        sum_plain_ident(ctx.store, one[0], local_name);
+    return sum_plain_ref(ctx, diff[0], ps[1]) and sum_plain_ref(ctx, one[0], local_sym);
 }
 
-/// Whether `t` applies the user's structurally-matched recursive `Sum(f, S)` definition.
 fn sum_definition(ctx: ExtCtx, t: Term) bool {
-    const call = ctx.expr(t).apply;
-    assert(t.env < ctx.env.cells.items.len);
-    if (call.module_alias != none or call.args.len != 2) return false;
-    if (ctx.lookup_local(t, call.op_name) != null) return false;
-    const scope_id = ctx.env.cells.items[t.env].scope;
-    const did = ctx.env.lookup_unoverridden_def(scope_id, call.op_name) orelse return false;
-    assert(did < ctx.store.defs.items.len);
-    const def = ctx.store.defs.items[did];
-    assert(def.name == call.op_name);
+    const call = ctx.expr(t).op_call;
+    assert(t.env < ctx.cell_count());
+    if (call.args.len != 2) return false;
+    if (ctx.lookup_local(t, call.sym) != null) return false;
+    const def = ctx.def_of_sym(call.sym) orelse return false;
     return is_recursive_sum(ctx, def);
 }
 
 const SumInd = struct { term: Term, positive: bool };
 
-/// Pushes the operands of `not` / matching-polarity `/\` or `\/`; false if `n` is a leaf.
 fn sum_push_junct(
     ctx: ExtCtx,
     work: *std.ArrayList(SumInd),
     t: Term,
-    op: @FieldType(ast.Expr, "op"),
+    kind: core_ir.CoreOp,
+    xs: []const ExprId,
     item: SumInd,
 ) Err!bool {
-    const xs = ctx.args(op.args);
-    assert(t.env < ctx.env.cells.items.len);
+    assert(t.env < ctx.cell_count());
     assert(work.items.len <= max_work);
-    if (op.kind == .not_op and xs.len == 1) {
+    if (kind == .not_op and xs.len == 1) {
         try work.append(ctx.gpa, .{ .term = t.with(xs[0]), .positive = !item.positive });
         return true;
     }
-    const all = op.kind == .and_op or op.kind == .conj_list;
-    const any = op.kind == .or_op or op.kind == .disj_list;
+    const all = kind == .and_;
+    const any = kind == .or_;
     if (!((item.positive and all) or (!item.positive and any))) return false;
     for (xs) |id| try work.append(ctx.gpa, .{ .term = t.with(id), .positive = item.positive });
     return true;
 }
 
-/// `grid[key]` reading a boolean state bit of the current state: its bit offset.
 fn sum_boolean_bit(self: *ExtCompiler, t: Term) Err!u16 {
     assert(self.prime_depth == 0);
     const pl = (try self.resolve_place(t)) orelse return error.Bail;
@@ -181,7 +168,7 @@ fn sum_boolean_bit(self: *ExtCompiler, t: Term) Err!u16 {
 }
 
 fn sum_indicator_bit(self: *ExtCompiler, term: Term, positive: bool) Err!?u16 {
-    assert(term.node < self.ctx.store.nodes.items.len);
+    assert(term.node < self.ctx.node_count());
     assert(self.prime_depth == 0);
     const ctx = self.ctx;
     var work: std.ArrayList(SumInd) = .empty;
@@ -194,75 +181,80 @@ fn sum_indicator_bit(self: *ExtCompiler, term: Term, positive: bool) Err!?u16 {
         if (visits > max_work) return error.Bail;
         const t = try ctx.expand(item.term);
         if (try ctx.eval_const(t)) |id| {
-            if (ctx.env.pool.tag(id) != .bool_v) return error.Bail;
-            if (ctx.env.pool.bool_of(id) != item.positive) return error.Bail;
+            if (ctx.pool.tag(id) != .bool_v) return error.Bail;
+            if (ctx.pool.bool_of(id) != item.positive) return error.Bail;
             continue;
         }
         const n = ctx.expr(t);
-        if (n == .op and try sum_push_junct(ctx, &work, t, n.op, item)) continue;
+        if (n == .op and try sum_push_junct(ctx, &work, t, n.op.kind, n.op.args, item)) continue;
         if (!item.positive or bit != null or n != .fcn_apply) return error.Bail;
         bit = try sum_boolean_bit(self, t);
     }
     return bit orelse error.Bail;
 }
 
-/// `f(key)` must be `IF c THEN 1 ELSE 0` / `CASE c -> 0 [] OTHER -> 1` over one state bit.
 fn sum_indicator(
     self: *ExtCompiler,
     fn_term: Term,
-    body_node: ast.NodeId,
-    bound: ast.Bound,
+    body_node: ExprId,
+    bound: lower_types.CoreBound,
     key: Id,
 ) Err!?u16 {
     assert(body_node != none);
     assert(key != none);
     const ctx = self.ctx;
-    const t = try ctx.expand(try ctx.bind_bound(fn_term.with(body_node), bound, key));
-    if (try ctx.eval_const(t)) |id| {
-        const p = &ctx.env.pool;
-        if (p.tag(id) == .int_v and p.int_of(id) == 0) return null;
-        return error.Bail;
+    var t = try ctx.expand(try ctx.bind_bound(fn_term.with(body_node), bound, key));
+    for (0..16) |_| {
+        if (try ctx.eval_const(t)) |id| {
+            if (ctx.pool.tag(id) == .int_v and ctx.pool.int_of(id) == 0) return null;
+            return error.Bail;
+        }
+        switch (ctx.expr(t)) {
+            .let_bind => |lb| {
+                const le = try ctx.emit_cell(t.env, lb.sym, .thunk, lb.val, t.env);
+                t = try ctx.expand(.{ .node = lb.body, .env = le });
+                continue;
+            },
+            .if_expr => |b| {
+                if (try ctx.eval_const(t.with(b.cond))) |cid| {
+                    if (ctx.pool.tag(cid) != .bool_v) return error.Bail;
+                    const nxt = if (ctx.pool.bool_of(cid)) b.then_br else b.else_br;
+                    t = try ctx.expand(t.with(nxt));
+                    continue;
+                }
+                const cond, const positive = if (sum_literal_int(ctx, b.then_br, 1) and
+                    sum_literal_int(ctx, b.else_br, 0))
+                    .{ b.cond, true }
+                else if (sum_literal_int(ctx, b.then_br, 0) and
+                    sum_literal_int(ctx, b.else_br, 1))
+                    .{ b.cond, false }
+                else
+                    return error.Bail;
+                return sum_indicator_bit(self, t.with(cond), positive);
+            },
+            else => return error.Bail,
+        }
     }
-    const cond, const positive = switch (ctx.expr(t)) {
-        .if_expr => |b| pair: {
-            if (sum_literal_int(ctx.store, b.then_br, 1) and
-                sum_literal_int(ctx.store, b.else_br, 0)) break :pair .{ b.cond, true };
-            if (sum_literal_int(ctx.store, b.then_br, 0) and
-                sum_literal_int(ctx.store, b.else_br, 1)) break :pair .{ b.cond, false };
-            return error.Bail;
-        },
-        .case_expr => |c| pair: {
-            if (c.arms.len != 1 or c.other == none) return error.Bail;
-            const arm = ctx.store.case_arms.items[c.arms.start];
-            if (sum_literal_int(ctx.store, arm.body, 0) and
-                sum_literal_int(ctx.store, c.other, 1)) break :pair .{ arm.guard, false };
-            if (sum_literal_int(ctx.store, arm.body, 1) and
-                sum_literal_int(ctx.store, c.other, 0)) break :pair .{ arm.guard, true };
-            return error.Bail;
-        },
-        else => return error.Bail,
-    };
-    return sum_indicator_bit(self, t.with(cond), positive);
+    return error.Bail;
 }
 
-/// Lowers `Sum(f, keys)` into one `pop_count` over the indicator bits; false if not a Sum.
 pub fn try_sum_pop_count(self: *ExtCompiler, t: Term, last_kind: *ValKind) Err!bool {
     const ctx = self.ctx;
-    assert(ctx.expr(t) == .apply);
+    assert(ctx.expr(t) == .op_call);
     if (self.prime_depth != 0 or !sum_definition(ctx, t)) return false;
-    const args = ctx.args(ctx.expr(t).apply.args);
+    const args = ctx.expr(t).op_call.args;
     const fn_term = try ctx.expand(t.with(args[0]));
     const fn_expr = ctx.expr(fn_term);
-    if (fn_expr != .fcn_def or fn_expr.fcn_def.bounds.len != 1) return error.Bail;
+    if (fn_expr != .fcn_def) return error.Bail;
     const f = fn_expr.fcn_def;
-    const bound = ctx.store.bounds.items[f.bounds.start];
-    if (bound.set_node == none) return error.Bail;
+    if (f.set_expr == none) return error.Bail;
+    const bound: lower_types.CoreBound = .{ .sym = f.sym, .set_node = f.set_expr };
     const keys = (try ctx.eval_const(t.with(args[1]))) orelse return error.Bail;
-    const domain = (try ctx.eval_const(fn_term.with(bound.set_node))) orelse return error.Bail;
+    const domain = (try ctx.eval_const(fn_term.with(f.set_expr))) orelse return error.Bail;
     const wk = self.word_kind;
     var mask = gpu_ir.word_zero;
     for (try ctx.enumerate_set(keys, 63)) |key| {
-        const inside = ctx.env.pool.contains(domain, key) catch |err| return map_eval_err(err);
+        const inside = ctx.pool.contains(domain, key) catch |err| return map_eval_err(err);
         if (!inside) return error.Bail;
         const bit = (try sum_indicator(self, fn_term, f.body, bound, key)) orelse continue;
         if (bit >= self.total_bits or gpu_ir.word_test_bit(wk, mask, bit)) return error.Bail;

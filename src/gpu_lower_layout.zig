@@ -3,8 +3,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const ast = @import("ast.zig");
-const none = ast.invalid_id;
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
+const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const ExtCtx = ctx_mod.ExtCtx;
 const max_lut_prod = ctx_mod.max_lut_prod;
@@ -19,6 +20,7 @@ const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
 const max_subset_elems = lower.max_subset_elems;
 const lower_types = @import("gpu_lower_types.zig");
+const CoreBound = lower_types.CoreBound;
 const DomId = lower_types.DomId;
 const DomKind = lower_types.DomKind;
 const Err = lower_types.Err;
@@ -31,7 +33,7 @@ const value = @import("value.zig");
 const Id = value.ValueId;
 
 fn root_var_of_expr(ctx: ExtCtx, term0: Term) Err!?u32 {
-    assert(term0.node < ctx.store.nodes.items.len);
+    assert(term0.node < ctx.node_count());
     var t = term0;
     for (0..16) |_| {
         t = try ctx.expand(t);
@@ -39,22 +41,12 @@ fn root_var_of_expr(ctx: ExtCtx, term0: Term) Err!?u32 {
         const n = ctx.expr(t);
         switch (n) {
             .fcn_apply => |fa| t = t.with(fa.fcn),
-            .field_access => |fa| t = t.with(fa.rec),
+            .field_get => |fg| t = t.with(fg.rec),
             else => return null,
         }
     }
-    assert(t.env < ctx.env.cells.items.len);
+    assert(t.env < ctx.cell_count());
     return null;
-}
-
-fn bind_probe_bound(ctx: ExtCtx, t: Term, b: ast.Bound, val: Id) Err!Term {
-    const names = ast.AstStore.get_slice(ast.StrId, &ctx.store.str_ids, b.names);
-    assert(names.len > 0);
-    assert(val != none);
-    if (b.is_tuple) return ctx.bind_bound(t, b, val);
-    var res = t;
-    for (names) |nm| res.env = try ctx.emit_cell(res.env, nm, .val, val, 0);
-    return res;
 }
 
 pub fn scan_term_for_domains(
@@ -64,7 +56,7 @@ pub fn scan_term_for_domains(
     root: Term,
     from_inv: bool,
 ) Err!void {
-    assert(vars.len == ctx.env.var_count());
+    assert(vars.len == ctx.var_count());
     var work: std.ArrayList(Term) = .empty;
     defer work.deinit(ctx.gpa);
     try work.append(ctx.gpa, root);
@@ -74,48 +66,56 @@ pub fn scan_term_for_domains(
         if (steps > max_work) return error.Bail;
         const t = try ctx.expand(raw);
         const n = ctx.expr(t);
-        if (n == .op and (n.op.kind == .and_op or n.op.kind == .conj_list)) {
-            for (ctx.args(n.op.args)) |a| try work.append(ctx.gpa, t.with(a));
+        if (n == .op and n.op.kind == .and_) {
+            for (n.op.args) |a| try work.append(ctx.gpa, t.with(a));
             continue;
         }
         if (n == .quant and n.quant.is_forall) {
-            const body = (try probe_forall_body(ctx, t, n.quant)) orelse continue;
+            const body = (try probe_forall_body(
+                ctx,
+                t,
+                n.quant.bound,
+                n.quant.body,
+            )) orelse continue;
             try work.append(ctx.gpa, body);
             continue;
         }
         if (n == .op and (n.op.kind == .in_set or n.op.kind == .subseteq)) {
-            const xs = ctx.args(n.op.args);
-            try try_record_var_dom(ctx, pool, vars, t, n.op.kind, xs, from_inv);
-            if (n.op.kind == .in_set) try try_record_len_in_bound(ctx, vars, t, xs, from_inv);
+            try try_record_var_dom(ctx, pool, vars, t, n.op.kind, n.op.args, from_inv);
+            if (n.op.kind == .in_set) {
+                try try_record_len_in_bound(ctx, vars, t, n.op.args, from_inv);
+            }
             continue;
         }
         if (n == .op and (n.op.kind == .le or n.op.kind == .lt or
             n.op.kind == .ge or n.op.kind == .gt or n.op.kind == .eq))
         {
-            try try_record_len_bound(ctx, vars, t, n.op.kind, ctx.args(n.op.args), from_inv);
+            try try_record_len_bound(ctx, vars, t, n.op.kind, n.op.args, from_inv);
         }
     }
     assert(steps > 0);
 }
 
-/// The body of `\A x \in S : body` bound to the first element of constant `S`, so domain scans
-/// see through it; null when `S` is not a small constant set or the binding fails.
-fn probe_forall_body(ctx: ExtCtx, t: Term, q: @FieldType(ast.Expr, "quant")) Err!?Term {
-    assert(q.is_forall);
-    assert(q.body < ctx.store.nodes.items.len);
-    const bounds = ctx.bounds(q.bounds);
-    if (bounds.len != 1 or bounds[0].set_node == none) return null;
-    const set_v = (try ctx.eval_const(t.with(bounds[0].set_node))) orelse return null;
+fn probe_forall_body(
+    ctx: ExtCtx,
+    t: Term,
+    bound: CoreBound,
+    body: core_ir.ExprId,
+) Err!?Term {
+    assert(body < ctx.node_count());
+    assert(t.env < ctx.cell_count());
+    if (bound.set_node == none) return null;
+    const set_v = (try ctx.eval_const(t.with(bound.set_node))) orelse return null;
     const elems = ctx.enumerate_set(set_v, 32) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Bail => return null,
     };
     if (elems.len == 0) return null;
-    const bterm = bind_probe_bound(ctx, t, bounds[0], elems[0]) catch |err| switch (err) {
+    const bterm = ctx.bind_bound(t, bound, elems[0]) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Bail => return null,
     };
-    return bterm.with(q.body);
+    return bterm.with(body);
 }
 
 fn try_record_var_dom(
@@ -123,8 +123,8 @@ fn try_record_var_dom(
     pool: *DomPool,
     vars: []VarLayoutInfo,
     t: Term,
-    kind: ast.OpKind,
-    xs: []const ast.NodeId,
+    kind: core_ir.CoreOp,
+    xs: []const core_ir.ExprId,
     from_inv: bool,
 ) Err!void {
     assert(kind == .in_set or kind == .subseteq);
@@ -158,14 +158,13 @@ fn try_record_var_dom(
 }
 
 fn len_var_of_term(ctx: ExtCtx, raw: Term) Err!?u32 {
-    assert(raw.node < ctx.store.nodes.items.len);
+    assert(raw.node < ctx.node_count());
     const t = try ctx.expand(raw);
     const n = ctx.expr(t);
-    if (n != .apply or !try ctx.is_builtin_named(t, n.apply, "Len")) return null;
-    const largs = ctx.args(n.apply.args);
-    if (largs.len != 1) return null;
-    assert(largs[0] < ctx.store.nodes.items.len);
-    return root_var_of_expr(ctx, t.with(largs[0]));
+    if (n != .builtin_call or !ctx.is_builtin_named(n.builtin_call.bi, "Len")) return null;
+    if (n.builtin_call.args.len != 1) return null;
+    assert(n.builtin_call.args[0] < ctx.node_count());
+    return root_var_of_expr(ctx, t.with(n.builtin_call.args[0]));
 }
 
 pub fn record_seq_cap(vars: []VarLayoutInfo, vi: u32, max_len: i64, from_inv: bool) void {
@@ -183,14 +182,14 @@ fn try_record_len_in_bound(
     ctx: ExtCtx,
     vars: []VarLayoutInfo,
     t: Term,
-    xs: []const ast.NodeId,
+    xs: []const core_ir.ExprId,
     from_inv: bool,
 ) Err!void {
-    assert(vars.len == ctx.env.var_count());
+    assert(vars.len == ctx.var_count());
     if (xs.len != 2) return;
     const vi = (try len_var_of_term(ctx, t.with(xs[0]))) orelse return;
     const rhs_v = (try ctx.eval_const(t.with(xs[1]))) orelse return;
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     assert(vi < vars.len);
     if (p.tag(rhs_v) == .interval) {
         record_seq_cap(vars, vi, p.interval_hi(rhs_v), from_inv);
@@ -204,13 +203,13 @@ fn try_record_len_bound(
     ctx: ExtCtx,
     vars: []VarLayoutInfo,
     t: Term,
-    kind: ast.OpKind,
-    xs: []const ast.NodeId,
+    kind: core_ir.CoreOp,
+    xs: []const core_ir.ExprId,
     from_inv: bool,
 ) Err!void {
     assert(kind == .le or kind == .lt or kind == .ge or kind == .gt or kind == .eq);
     if (xs.len != 2) return;
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     if (try len_var_of_term(ctx, t.with(xs[0]))) |vi| {
         if (kind == .ge or kind == .gt) return;
         const rhs_v = (try ctx.eval_const(t.with(xs[1]))) orelse return;
@@ -275,7 +274,7 @@ pub fn pack_val_into_word_buf(
     assert(root_val != none);
     work.clearRetainingCapacity();
     try work.append(wgpa, .{ .dom = root_dom, .off = root_off, .val = root_val });
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     while (work.pop()) |t| {
         const node = pool.nodes.items[t.dom];
         switch (node.kind) {
@@ -326,7 +325,7 @@ fn pack_rec_children(
     base_off: u16,
     val: Id,
 ) Err!void {
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     assert(fields.len > 0);
     assert(val != none);
     if (p.tag(val) != .record) return error.Bail;
@@ -356,7 +355,7 @@ fn pack_seq_children(
     val: Id,
     word: *WordVal,
 ) Err!void {
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     assert(s.capacity > 0);
     assert(val != none);
     if (p.tag(val) != .tuple) return error.Bail;
@@ -406,7 +405,7 @@ fn pack_fcn_children(
     base_off: u16,
     val: Id,
 ) Err!void {
-    const p = &ctx.env.pool;
+    const p = ctx.pool;
     assert(keys.len > 0);
     assert(val != none);
     if (p.tag(val) == .fcn) {
@@ -627,7 +626,7 @@ pub fn choose_branch_hint(outer: ?ValKind, inferred: ?ValKind) ?ValKind {
     return branch_eval_hint(inferred);
 }
 
-pub fn extract_record_field(p: *const value.ValuePool, rec_val: Id, fname: ast.StrId) Err!Id {
+pub fn extract_record_field(p: *const value.ValuePool, rec_val: Id, fname: intern.StrId) Err!Id {
     assert(rec_val != none);
     if (p.tag(rec_val) != .record) return error.Bail;
     const re = p.get(rec_val);

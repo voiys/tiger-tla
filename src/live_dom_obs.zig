@@ -16,7 +16,6 @@ const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const ValueId = value.ValueId;
-const ExtCtx = lower.ExtCtx;
 const ObsShape = obs_mod.ObsShape;
 
 pub const upgrade_at_steps_default: u64 = 100_000;
@@ -216,16 +215,19 @@ pub const LiveObs = struct {
         row: []const ValueId,
     ) lower.Err!bool {
         assert(row.len == self.nvars);
-        const ctx: ExtCtx = .{
-            .gpa = self.shape_arena.allocator(),
-            .env = env,
-            .store = env.store,
-        };
+        const sa = self.shape_arena.allocator();
         var extra_bits: u32 = 0;
         for (0..self.nvars) |vi| {
             const bit = @as(u64, 1) << @intCast(vi);
             if ((self.plan.need_obs_mask & bit) != 0) {
-                _ = try obs_mod.observe_val_with_scratch(ctx, self.gpa, self.obs[vi], row[vi]);
+                const ov = obs_mod.observe_val_with_scratch(
+                    sa,
+                    &env.pool,
+                    self.gpa,
+                    self.obs[vi],
+                    row[vi],
+                );
+                _ = try ov;
                 obs_mod.promote_obs_ids(
                     &env.pool,
                     self.gpa,
@@ -239,7 +241,7 @@ pub const LiveObs = struct {
             } else if ((self.plan.need_seq_mask & bit) != 0) {
                 const v = self.plan.vars[vi];
                 _ = try obs_mod.observe_seq_len_into(
-                    ctx,
+                    &env.pool,
                     self.plan.pool,
                     v.dom,
                     row[vi],

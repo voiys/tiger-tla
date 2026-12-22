@@ -14,6 +14,46 @@ pub fn analyze_model(gpa: std.mem.Allocator, model: *CoreModel) !void {
     return dom_mod.analyze_and_pins(gpa, model, null);
 }
 
+pub const AstOrigin = struct {
+    node: u32 = invalid,
+    env: u32 = invalid,
+};
+
+pub fn push_work_origin(d: anytype, origin: AstOrigin) !void {
+    if (d.opts.origins == null) return;
+    assert(d.work_origins.items.len + 1 == d.work.items.len);
+    try d.work_origins.append(d.gpa, origin);
+}
+
+pub fn pop_work_origin(d: anytype) AstOrigin {
+    if (d.opts.origins == null) return .{};
+    assert(d.work_origins.items.len == d.work.items.len + 1);
+    return d.work_origins.pop().?;
+}
+
+pub fn record_origin(d: anytype, id: ExprId, origin: AstOrigin) !void {
+    const out = d.opts.origins orelse return;
+    assert(id < d.ir.tags.items.len);
+    assert(out.items.len <= d.ir.tags.items.len);
+    while (out.items.len <= id) try out.append(d.gpa, .{});
+    out.items[id] = origin;
+}
+
+pub fn pad_origins(d: anytype) !void {
+    const out = d.opts.origins orelse return;
+    const total = d.ir.tags.items.len;
+    assert(out.items.len <= total);
+    while (out.items.len < total) try out.append(d.gpa, .{});
+}
+
+pub fn frozen_origin(node: u32, env_ref: u32, phase: core_ir.Phase) AstOrigin {
+    const local_bit: u32 = 1 << 31;
+    assert(node != invalid);
+    if (phase == .nxt) return .{};
+    const base_env = if ((env_ref & local_bit) == 0) env_ref else invalid;
+    return .{ .node = node, .env = base_env };
+}
+
 pub const LowerReq = struct {
     node: u32,
     env: u32,
@@ -48,6 +88,14 @@ pub const Work = union(enum) {
     finish_ov_table: struct { table_start: u32, table_len: u32, count: u32, loc: core_ir.SrcLoc },
 };
 
+pub fn emit_int_push(d: anytype, v: i64, loc: core_ir.SrcLoc) !void {
+    assert(d.ir.tags.items.len == d.ir.locs.items.len);
+    const id = try d.ir.emit_int(d.gpa, v, loc);
+    try record_origin(d, id, d.cur_origin);
+    try d.out.append(d.gpa, id);
+    assert(d.out.items.len > 0);
+}
+
 pub fn dispatch_finish(d: anytype, w: Work) !void {
     assert(d.ir.tags.items.len == d.ir.locs.items.len);
     switch (w) {
@@ -55,6 +103,7 @@ pub fn dispatch_finish(d: anytype, w: Work) !void {
         .push_expr => |id| try d.out.append(d.gpa, id),
         .finish_op => |fo| {
             const e = try d.ir.emit_op(d.gpa, fo.kind, d.pop_out(fo.count), fo.loc);
+            try record_origin(d, e, d.cur_origin);
             try d.out.append(d.gpa, e);
         },
         .finish_builtin => |fb| {
@@ -264,4 +313,20 @@ pub fn collect_groups(d: anytype, env: anytype) !void {
     if (env.alias) |p| try d.add_group(.alias, p.name, p.node, p.env);
     if (env.symmetry) |p| try d.add_group(.symmetry, p.name, p.node, p.env);
     if (env.rl_reward) |p| try d.add_group(.rl_reward, p.name, p.node, p.env);
+    if (d.opts.include_type_ok) try collect_type_ok(d, env);
+}
+
+fn collect_type_ok(d: anytype, env: anytype) !void {
+    assert(env.frozen);
+    assert(env.root_module < env.store.modules.items.len);
+    const name = env.strings.lookup("TypeOK") orelse return;
+    const r = d.res.resolve_ref(name, invalid, env.root_env(), &.{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    if (r.kind != .sym or r.sym.kind != .def) return;
+    const def = env.store.defs.items[r.sym.id];
+    if (def.params.len != 0 or def.body == invalid or def.inst_id != invalid) return;
+    const root = d.res.scope_view(r.scope).root;
+    _ = try d.ensure_def(r.sym.id, r.scope, root, .cur);
 }

@@ -11,7 +11,7 @@ const ctx_mod = @import("gpu_lower_ctx.zig");
 const IntBound = ctx_mod.IntBound;
 const IntBoundKind = ctx_mod.IntBoundKind;
 const max_branches = ctx_mod.max_branches;
-const eval = @import("eval.zig");
+const core_ir = @import("core_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
@@ -42,10 +42,13 @@ const Id = value.ValueId;
 const tape_may_error = ExtCompiler.tape_may_error;
 
 pub fn compile_all_actions(self: *ExtCompiler) Err!void {
-    assert(self.ctx.env.actions.items.len > 0);
-    for (self.ctx.env.actions.items, 0..) |act, aid| {
-        try self.compile_action_root(.{ .node = act.node, .env = act.env }, @intCast(aid));
+    var aid: u32 = 0;
+    for (self.ctx.model.groups) |g| {
+        if (g.kind != .action) continue;
+        try self.compile_action_root(.{ .node = g.root, .env = 0 }, aid);
+        aid += 1;
     }
+    assert(aid > 0);
     if (self.actions.items.len == 0) {
         self.begin_tape();
         try self.emit(.{ .push = 0 });
@@ -61,7 +64,7 @@ pub fn compile_all_actions(self: *ExtCompiler) Err!void {
 }
 
 pub fn compile_action_root(self: *ExtCompiler, root: Term, action_id: u32) Err!void {
-    assert(root.node < self.ctx.store.nodes.items.len);
+    assert(root.node < self.ctx.node_count());
     var work: BranchWork = .empty;
     defer work.deinit(self.ctx.gpa);
     const init_t = try self.ctx.gpa.alloc(ActionTerm, 1);
@@ -180,10 +183,10 @@ pub fn branch_is_unsat(self: *ExtCompiler, flat: []const ActionTerm) Err!bool {
 }
 
 pub fn extract_int_bound(self: *ExtCompiler, at: ActionTerm) Err!?IntBound {
-    assert(at.term.node < self.ctx.store.nodes.items.len);
+    assert(at.term.node < self.ctx.node_count());
     const n = self.ctx.expr(at.term);
     if (n != .op) return null;
-    const xs = self.ctx.args(n.op.args);
+    const xs = n.op.args;
     if (xs.len != 2) return null;
     const raw_k: IntBoundKind = switch (n.op.kind) {
         .eq => .eq,
@@ -212,7 +215,7 @@ pub fn extract_int_bound(self: *ExtCompiler, at: ActionTerm) Err!?IntBound {
     if (pl.source != .current) return null;
     const dnode = self.pool.nodes.items[pl.dom];
     if (dnode.kind != .integer) return null;
-    if (self.ctx.env.pool.tag(cv) != .int_v) return null;
+    if (self.ctx.pool.tag(cv) != .int_v) return null;
     var k: IntBoundKind = if (swapped) switch (raw_k) {
         .eq => .eq,
         .ne => .ne,
@@ -237,7 +240,7 @@ pub fn extract_int_bound(self: *ExtCompiler, at: ActionTerm) Err!?IntBound {
         .dom_lo = dnode.kind.integer.lo,
         .dom_hi = dnode.kind.integer.hi,
         .kind = k,
-        .val = self.ctx.env.pool.int_of(cv),
+        .val = self.ctx.pool.int_of(cv),
     };
 }
 
@@ -261,8 +264,8 @@ pub fn apply_int_bound(lo: *i64, hi: *i64, kind: IntBoundKind, v: i64) void {
 }
 
 pub fn has_prime_in_term(self: *ExtCompiler, root: Term) Err!bool {
-    assert(root.node < self.ctx.store.nodes.items.len);
-    assert(root.env < self.ctx.env.cells.items.len);
+    assert(root.node < self.ctx.node_count());
+    assert(root.env < self.ctx.cell_count());
     var scan: PrimeScan = .{};
     return term_any(
         self.ctx,
@@ -274,8 +277,8 @@ pub fn has_prime_in_term(self: *ExtCompiler, root: Term) Err!bool {
 }
 
 pub fn has_bare_case(self: *ExtCompiler, root: Term) Err!bool {
-    assert(root.node < self.ctx.store.nodes.items.len);
-    assert(root.env < self.ctx.env.cells.items.len);
+    assert(root.node < self.ctx.node_count());
+    assert(root.env < self.ctx.cell_count());
     var scan: BareCaseScan = .{};
     return term_any(self.ctx, root, .{ .max_steps = 4096 }, BareCaseScan, &scan);
 }
@@ -318,7 +321,7 @@ pub fn finish_unsat_branch(self: *ExtCompiler, action_id: u32, mult_slot: ?u4) E
 
 pub fn compile_flat_branch(self: *ExtCompiler, br: ActionBranch) Err!void {
     assert(br.terms.len > 0);
-    assert(br.action_id < self.ctx.env.actions.items.len);
+    assert(br.action_id < self.ctx.model.groups.len);
     var flat: std.ArrayList(ActionTerm) = .empty;
     try self.flatten_action_terms(br.terms, &flat);
     const save_binds = self.binds.items.len;
@@ -389,7 +392,7 @@ pub fn compile_ordered_terms(self: *ExtCompiler, ordered: []const ActionTerm) Er
 
 pub fn finish_flat_branch(self: *ExtCompiler, action_id: u32, mult_slot: ?u4) Err!void {
     assert(self.tape_start <= self.ops.items.len);
-    assert(action_id < self.ctx.env.actions.items.len);
+    assert(action_id < self.ctx.model.groups.len);
     if (mult_slot) |ms| {
         try self.emit(.{ .load_local = ms });
         try self.emit(.emit_state_mult);
@@ -410,15 +413,16 @@ pub fn finish_flat_branch(self: *ExtCompiler, action_id: u32, mult_slot: ?u4) Er
 
 pub fn compile_pred_list(
     self: *ExtCompiler,
-    preds: []const eval.Pred,
+    kind: core_ir.PinsKind,
     out_invs: ?*std.ArrayList(gpu_ir.GpuInvariant),
     out_ranges: ?*std.ArrayList(ir.Range),
 ) Err!void {
     assert(out_invs != null or out_ranges != null);
-    for (preds) |pred| {
+    for (self.ctx.model.groups) |g| {
+        if (g.kind != kind) continue;
         var terms: std.ArrayList(Term) = .empty;
         defer terms.deinit(self.ctx.gpa);
-        try self.ctx.flatten_conj(.{ .node = pred.node, .env = pred.env }, &terms);
+        try self.ctx.flatten_conj(.{ .node = g.root, .env = 0 }, &terms);
         for (terms.items) |tm| {
             if (try self.is_tautology_type_conj(tm)) continue;
             self.begin_tape();
@@ -435,10 +439,10 @@ pub fn compile_pred_list(
                     self.ops.shrinkRetainingCapacity(rg.start);
                     continue;
                 }
-                const nm = if (pred.name == none)
+                const nm = if (g.name == none)
                     "Invariant"
                 else
-                    try self.ctx.gpa.dupe(u8, self.ctx.str(pred.name));
+                    try self.ctx.gpa.dupe(u8, self.ctx.str(g.name));
                 try oi.append(self.ctx.gpa, .{ .name = nm, .ops = rg, .fast = fast });
             }
             if (out_ranges) |orr| try orr.append(self.ctx.gpa, rg);
@@ -491,7 +495,7 @@ pub fn int_range_in_set(self: *const ExtCompiler, lo: i64, hi: i64, set_v: Id) E
     const span: i128 = @as(i128, hi) - @as(i128, lo) + 1;
     if (span > max_items) return false;
     const es = (try self.enumerate_or_bail(set_v, max_items)) orelse return false;
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     var v: i64 = lo;
     while (true) {
         var found = false;
@@ -530,7 +534,7 @@ pub fn set_has_both_bools(p: *const value.ValuePool, es: []const Id) bool {
 
 pub fn int_dom_in_set(self: *const ExtCompiler, r: ir.IntRange, set_v: Id) Err!bool {
     assert(r.lo <= r.hi);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     const se = p.get(set_v);
     return switch (se.tag) {
         .inf_int => true,
@@ -547,7 +551,7 @@ pub fn dom_included_in_set(self: *const ExtCompiler, root_dom: DomId, root_set: 
     var stack: [64]Pair = undefined;
     var sp: usize = 1;
     stack[0] = .{ .dom = root_dom, .set_v = root_set };
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     while (sp > 0) {
         sp -= 1;
         const cur = stack[sp];
@@ -597,10 +601,10 @@ pub fn dom_included_in_set(self: *const ExtCompiler, root_dom: DomId, root_set: 
 
 pub fn is_tautology_type_conj(self: *ExtCompiler, tm: Term) Err!bool {
     const n = self.ctx.expr(tm);
-    assert(tm.node < self.ctx.store.nodes.items.len);
+    assert(tm.node < self.ctx.node_count());
     assert(self.vars.len <= 64);
     if (n != .op or (n.op.kind != .in_set and n.op.kind != .subseteq)) return false;
-    const xs = self.ctx.args(n.op.args);
+    const xs = n.op.args;
     if (xs.len != 2) return false;
     const lhs = try self.ctx.expand(tm.with(xs[0]));
     const vi = self.ctx.variable_of(lhs) orelse return false;
@@ -616,12 +620,12 @@ pub fn is_tautology_type_conj(self: *ExtCompiler, tm: Term) Err!bool {
 }
 
 pub fn compile_constraints(self: *ExtCompiler) Err!?ir.Range {
-    const cs = self.ctx.env.constraints.items;
-    if (cs.len == 0) return null;
-    assert(cs.len > 0);
     var terms: std.ArrayList(Term) = .empty;
     defer terms.deinit(self.ctx.gpa);
-    for (cs) |c| try self.ctx.flatten_conj(.{ .node = c.node, .env = c.env }, &terms);
+    for (self.ctx.model.groups) |g| {
+        if (g.kind == .constraint) try self.ctx.flatten_conj(.{ .node = g.root, .env = 0 }, &terms);
+    }
+    if (terms.items.len == 0) return null;
     self.begin_tape();
     const js = try self.ctx.gpa.create(JuncState);
     js.* = .{ .terms = terms.items, .is_all = true };

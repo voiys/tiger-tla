@@ -2,13 +2,15 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
 const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
 const value = @import("value.zig");
 
+const ExprId = core_ir.ExprId;
 const Id = value.ValueId;
-const none = ast.invalid_id;
+const none = intern.invalid_id;
 const Err = lower.Err;
 const Term = lower.Term;
 const DomPool = lower.DomPool;
@@ -42,7 +44,7 @@ pub fn assign_seq_tuple(
     pl: Place,
     dst_id: u32,
     rhs: Term,
-    xs: []const ast.NodeId,
+    xs: []const ExprId,
     patch: bool,
 ) Err!void {
     assert(dst_id < self.tables.sequences.items.len);
@@ -108,17 +110,16 @@ const SeqSliceArg = struct {
 
 pub fn parse_seq_slice_arg(self: *ExtCompiler, pl: Place, raw: Term) Err!?SeqSliceArg {
     assert(pl.dom < self.pool.nodes.items.len);
-    assert(raw.node < self.ctx.store.nodes.items.len);
+    assert(raw.node < self.ctx.node_count());
     const t = try self.ctx.expand(raw);
     if (try self.resolve_matching_seq(t, pl)) |s| {
         return .{ .src_pl = s.pl, .src_id = s.id };
     }
     const n = self.ctx.expr(t);
-    if (n == .apply and n.apply.args.len == 3 and
-        try self.ctx.is_builtin_named(t, n.apply, "SubSeq"))
+    if (n == .builtin_call and n.builtin_call.args.len == 3 and
+        self.ctx.is_builtin_named(n.builtin_call.bi, "SubSeq"))
     {
-        const xs = self.ctx.args(n.apply.args);
-        if (xs.len != 3) return null;
+        const xs = n.builtin_call.args;
         const s = (try self.resolve_matching_seq(t.with(xs[0]), pl)) orelse return null;
         return .{
             .src_pl = s.pl,
@@ -295,8 +296,10 @@ pub fn try_assign_subseq_tail(
 ) Err!bool {
     const hi_t = try self.ctx.expand(hi_raw);
     const hi_n = self.ctx.expr(hi_t);
-    if (hi_n != .apply or !try self.ctx.is_builtin_named(hi_t, hi_n.apply, "Len")) return false;
-    const la = self.ctx.args(hi_n.apply.args);
+    if (hi_n != .builtin_call or !self.ctx.is_builtin_named(hi_n.builtin_call.bi, "Len")) {
+        return false;
+    }
+    const la = hi_n.builtin_call.args;
     if (la.len != 1) return false;
     const lpl = (try self.resolve_place(hi_t.with(la[0]))) orelse return false;
     if (lpl.off != src_pl.off or lpl.source != src_pl.source) return false;
@@ -317,24 +320,24 @@ pub fn assign_seq_subseq(
     pl: Place,
     dst_id: u32,
     rhs: Term,
-    xs: []const ast.NodeId,
+    xs: []const ExprId,
     patch: bool,
 ) Err!void {
     assert(xs.len == 3);
     assert(dst_id < self.tables.sequences.items.len);
     const src = (try self.resolve_matching_seq(rhs.with(xs[0]), pl)) orelse return error.Bail;
     if (try self.ctx.eval_const(rhs.with(xs[1]))) |mv| {
-        if (self.ctx.env.pool.tag(mv) != .int_v) return error.Bail;
-        const m = self.ctx.env.pool.int_of(mv);
+        if (self.ctx.pool.tag(mv) != .int_v) return error.Bail;
+        const m = self.ctx.pool.int_of(mv);
         if (try self.ctx.eval_const(rhs.with(xs[2]))) |nv| {
-            if (self.ctx.env.pool.tag(nv) != .int_v) return error.Bail;
+            if (self.ctx.pool.tag(nv) != .int_v) return error.Bail;
             return assign_seq_subseq_const(
                 self,
                 src.pl,
                 src.id,
                 dst_id,
                 m,
-                self.ctx.env.pool.int_of(nv),
+                self.ctx.pool.int_of(nv),
                 patch,
             );
         }
@@ -356,10 +359,10 @@ pub fn assign_seq_subseq(
 }
 
 pub fn is_empty_tuple_term(self: *const ExtCompiler, t: Term) bool {
-    assert(t.node < self.ctx.store.nodes.items.len);
+    assert(t.node < self.ctx.node_count());
     const n = self.ctx.expr(t);
-    assert(t.env < self.ctx.env.cells.items.len);
-    return n == .op and n.op.kind == .tuple and self.ctx.args(n.op.args).len == 0;
+    assert(t.env < self.ctx.cell_count());
+    return n == .op and n.op.kind == .tuple and n.op.args.len == 0;
 }
 
 pub fn try_assign_seq_cat_tuple(
@@ -368,7 +371,7 @@ pub fn try_assign_seq_cat_tuple(
     dst_id: u32,
     lt: Term,
     rt: Term,
-    items: []const ast.NodeId,
+    items: []const ExprId,
     patch: bool,
 ) Err!bool {
     const src_pl = (try self.resolve_place(lt)) orelse return false;
@@ -396,7 +399,7 @@ pub fn assign_seq_cat(
     pl: Place,
     dst_id: u32,
     rhs: Term,
-    xs: []const ast.NodeId,
+    xs: []const ExprId,
     patch: bool,
 ) Err!void {
     assert(xs.len == 2);
@@ -404,9 +407,8 @@ pub fn assign_seq_cat(
     const lt = try self.ctx.expand(rhs.with(xs[0]));
     const rt = try self.ctx.expand(rhs.with(xs[1]));
     const rn = self.ctx.expr(rt);
-    if (rn == .op and rn.op.kind == .tuple and self.ctx.args(rn.op.args).len > 0) {
-        const r_args = self.ctx.args(rn.op.args);
-        if (try try_assign_seq_cat_tuple(self, pl, dst_id, lt, rt, r_args, patch)) {
+    if (rn == .op and rn.op.kind == .tuple and rn.op.args.len > 0) {
+        if (try try_assign_seq_cat_tuple(self, pl, dst_id, lt, rt, rn.op.args, patch)) {
             return;
         }
     }
@@ -419,28 +421,25 @@ pub fn assign_seq_cat(
 }
 
 pub fn strip_empty_seq_cat(self: *const ExtCompiler, rhs0: Term) Err!Term {
-    assert(rhs0.node < self.ctx.store.nodes.items.len);
+    assert(rhs0.node < self.ctx.node_count());
     var rhs = rhs0;
     for (0..8) |_| {
         const cur_n = self.ctx.expr(rhs);
-        if (cur_n == .op and cur_n.op.kind == .seq_cat) {
-            const cxs = self.ctx.args(cur_n.op.args);
-            if (cxs.len == 2) {
-                const lt = try self.ctx.expand(rhs.with(cxs[0]));
-                const rt = try self.ctx.expand(rhs.with(cxs[1]));
-                if (is_empty_tuple_term(self, rt)) {
-                    rhs = lt;
-                    continue;
-                }
-                if (is_empty_tuple_term(self, lt)) {
-                    rhs = rt;
-                    continue;
-                }
+        if (cur_n == .op and cur_n.op.kind == .seq_cat and cur_n.op.args.len == 2) {
+            const lt = try self.ctx.expand(rhs.with(cur_n.op.args[0]));
+            const rt = try self.ctx.expand(rhs.with(cur_n.op.args[1]));
+            if (is_empty_tuple_term(self, rt)) {
+                rhs = lt;
+                continue;
+            }
+            if (is_empty_tuple_term(self, lt)) {
+                rhs = rt;
+                continue;
             }
         }
         break;
     }
-    assert(rhs.env < self.ctx.env.cells.items.len);
+    assert(rhs.env < self.ctx.cell_count());
     return rhs;
 }
 
@@ -449,15 +448,15 @@ pub fn try_assign_seq_apply(
     pl: Place,
     dst_id: u32,
     rhs: Term,
-    ap: @FieldType(ast.Expr, "apply"),
+    bi: u32,
+    xs: []const ExprId,
     patch: bool,
 ) Err!bool {
-    const xs = self.ctx.args(ap.args);
-    if (xs.len == 3 and try self.ctx.is_builtin_named(rhs, ap, "SubSeq")) {
+    if (xs.len == 3 and self.ctx.is_builtin_named(bi, "SubSeq")) {
         try assign_seq_subseq(self, pl, dst_id, rhs, xs, patch);
         return true;
     }
-    if (xs.len == 1 and try self.ctx.is_builtin_named(rhs, ap, "Tail")) {
+    if (xs.len == 1 and self.ctx.is_builtin_named(bi, "Tail")) {
         const s = (try self.resolve_matching_seq(rhs.with(xs[0]), pl)) orelse
             return error.Bail;
         try self.emit(.{ .seq_tail = .{
@@ -467,7 +466,7 @@ pub fn try_assign_seq_apply(
         } });
         return true;
     }
-    if (xs.len == 2 and try self.ctx.is_builtin_named(rhs, ap, "Append")) {
+    if (xs.len == 2 and self.ctx.is_builtin_named(bi, "Append")) {
         const s = (try self.resolve_matching_seq(rhs.with(xs[0]), pl)) orelse
             return error.Bail;
         const ek = try self.val_kind_of_dom(self.pool.nodes.items[pl.dom].kind.sequence.elem);
@@ -490,19 +489,27 @@ pub fn assign_sequence(self: *ExtCompiler, pl: Place, rhs0: Term, patch: bool) E
     const rhs = try strip_empty_seq_cat(self, rhs0);
     const n = self.ctx.expr(rhs);
     if (n == .op and n.op.kind == .tuple) {
-        return assign_seq_tuple(self, pl, dst_id, rhs, self.ctx.args(n.op.args), patch);
+        return assign_seq_tuple(self, pl, dst_id, rhs, n.op.args, patch);
     }
     if (n == .fcn_def) {
         return assign_seq_fcn_def(self, pl, dst_id, rhs, n.fcn_def, patch);
     }
-    if (n == .except) {
-        return assign_seq_except(self, pl, dst_id, rhs, n.except, patch);
+    if (n == .except_one) {
+        return assign_seq_except(self, pl, dst_id, rhs, n.except_one, patch);
     }
     if (n == .op and n.op.kind == .seq_cat) {
-        return assign_seq_cat(self, pl, dst_id, rhs, self.ctx.args(n.op.args), patch);
+        return assign_seq_cat(self, pl, dst_id, rhs, n.op.args, patch);
     }
-    if (n == .apply and n.apply.module_alias == none) {
-        if (try try_assign_seq_apply(self, pl, dst_id, rhs, n.apply, patch)) return;
+    if (n == .builtin_call) {
+        if (try try_assign_seq_apply(
+            self,
+            pl,
+            dst_id,
+            rhs,
+            n.builtin_call.bi,
+            n.builtin_call.args,
+            patch,
+        )) return;
     }
     if (try self.resolve_matching_seq(rhs, pl)) |s| {
         if (patch and s.id == dst_id and s.pl.source == .current) return;
@@ -521,16 +528,13 @@ pub fn assign_seq_fcn_def(
     pl: Place,
     dst_id: u32,
     rhs: Term,
-    fd: @FieldType(ast.Expr, "fcn_def"),
+    fd: core_ir.FcnDefInfo,
     patch: bool,
 ) Err!void {
     assert(dst_id < self.tables.sequences.items.len);
     assert(pl.dom < self.pool.nodes.items.len);
-    const bs = self.ctx.bounds(fd.bounds);
-    if (bs.len != 1 or bs[0].is_tuple or bs[0].names.len != 1 or bs[0].set_node == none) {
-        return error.Bail;
-    }
-    const dom_v = (try self.ctx.eval_const(rhs.with(bs[0].set_node))) orelse return error.Bail;
+    if (fd.set_expr == none) return error.Bail;
+    const dom_v = (try self.ctx.eval_const(rhs.with(fd.set_expr))) orelse return error.Bail;
     const seq_len = (try DomPool.fcn_set_seq_len(self.ctx, dom_v)) orelse return error.Bail;
     const sq = self.tables.sequences.items[dst_id];
     if (seq_len > sq.capacity) return error.Bail;
@@ -541,7 +545,11 @@ pub fn assign_seq_fcn_def(
     for (0..sq.capacity) |i| {
         if (i < seq_len) {
             const kv = try self.ctx.mk_int(@intCast(i + 1));
-            const bt = try self.ctx.bind_bound(rhs, bs[0], kv);
+            const bt = try self.ctx.bind_bound(
+                rhs,
+                .{ .sym = fd.sym, .set_node = fd.set_expr },
+                kv,
+            );
             const got = try self.compile_expr(bt.with(fd.body), ek);
             try self.emit_coerce_kind(got, ek);
         } else {
@@ -576,17 +584,14 @@ pub fn assign_seq_except(
     pl: Place,
     dst_id: u32,
     rhs: Term,
-    ex: @FieldType(ast.Expr, "except"),
+    step: core_ir.ExceptStep,
     patch: bool,
 ) Err!void {
     assert(dst_id < self.tables.sequences.items.len);
     assert(pl.dom < self.pool.nodes.items.len);
-    const upds = self.ctx.ex_upds(ex.updates);
-    if (upds.len != 1) return error.Bail;
-    const path = self.ctx.ex_paths(upds[0].path);
-    if (path.len != 1 or path[0].is_field) return error.Bail;
-    if (try self.has_at_in_term(rhs.with(upds[0].value))) return error.Bail;
-    const base_t = try self.ctx.expand(rhs.with(ex.base));
+    if (step.is_field) return error.Bail;
+    if (try self.has_at_in_term(rhs.with(step.val_expr))) return error.Bail;
+    const base_t = try self.ctx.expand(rhs.with(step.base));
     const base_n = self.ctx.expr(base_t);
     if (base_n == .fcn_def) {
         try assign_seq_fcn_def(self, pl, dst_id, base_t, base_n.fcn_def, patch);
@@ -602,7 +607,7 @@ pub fn assign_seq_except(
     const val_slot = self.next_local + 1;
     self.next_local += 2;
     defer self.next_local -= 2;
-    try self.compile_int_expr(rhs.with(path[0].key_node));
+    try self.compile_int_expr(rhs.with(step.key_or_field));
     try self.emit(.{ .store_local = idx_slot });
     try self.emit(.{ .load_local = idx_slot });
     try self.emit_push_cmp(ir.int_value(1), .ge);
@@ -613,7 +618,7 @@ pub fn assign_seq_except(
     const j_hi = try self.emit_jump(.{ .jump_if_false = 0 });
     const sdom = self.pool.nodes.items[pl.dom].kind.sequence;
     const ek = try self.val_kind_of_dom(sdom.elem);
-    const got = try self.compile_expr(rhs.with(upds[0].value), ek);
+    const got = try self.compile_expr(rhs.with(step.val_expr), ek);
     try self.emit_coerce_kind(got, ek);
     try self.emit(.{ .store_local = val_slot });
     try emit_seq_patch_at_idx(self, dst_id, idx_slot, val_slot);
@@ -631,17 +636,14 @@ pub fn assign_wide_subset(
     const n = self.ctx.expr(rhs);
     assert(elems.len > 64);
     assert(elems.len <= max_subset_elems);
-    if (n != .op or n.op.kind != .cup) return error.Bail;
-    const xs = self.ctx.args(n.op.args);
-    if (xs.len != 2) return error.Bail;
-    const base_pl = (try self.resolve_place(rhs.with(xs[0]))) orelse return error.Bail;
+    if (n != .op or n.op.kind != .cup or n.op.args.len != 2) return error.Bail;
+    const base_pl = (try self.resolve_place(rhs.with(n.op.args[0]))) orelse return error.Bail;
     if (base_pl.dom != pl.dom or base_pl.off != pl.off) return error.Bail;
     if (!patch) try self.emit(.{ .unchanged = self.dom_mask(pl.off, @intCast(elems.len)) });
-    const add_t = try self.ctx.expand(rhs.with(xs[1]));
+    const add_t = try self.ctx.expand(rhs.with(n.op.args[1]));
     const an = self.ctx.expr(add_t);
     if (an != .op or an.op.kind != .set_enum) return error.Bail;
-    const items = self.ctx.args(an.op.args);
-    for (items) |item_node| {
+    for (an.op.args) |item_node| {
         const it_t = try self.ctx.expand(add_t.with(item_node));
         if (try self.ctx.eval_const(it_t)) |cv| {
             const idx = (try self.ctx.find_val(elems, cv)) orelse return error.Bail;
@@ -652,5 +654,5 @@ pub fn assign_wide_subset(
             try self.compile_dyn_record_wide(it_t, in_expr.record, elems, pl.off);
         }
     }
-    assert(items.len > 0);
+    assert(an.op.args.len > 0);
 }

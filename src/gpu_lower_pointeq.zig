@@ -3,8 +3,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ExprWork = std.ArrayList(lower_types.ExprTask);
-const ast = @import("ast.zig");
-const none = ast.invalid_id;
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
+const none = intern.invalid_id;
+const ExprId = core_ir.ExprId;
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const DomSetPair = ctx_mod.DomSetPair;
 const dompool_mod = @import("gpu_lower_dompool.zig");
@@ -79,7 +81,7 @@ pub fn step_point_eq_rhs(
     rhs_at: ?lower_types.Place,
     last_kind: *lower_types.ValKind,
 ) lower_types.Err!void {
-    assert(rhs.node < self.ctx.store.nodes.items.len);
+    assert(rhs.node < self.ctx.node_count());
     const h = last_kind.*;
     if (rhs_pl) |rpl| {
         const rf = self.pool.scalar_field(rpl.dom, rpl.off, null) orelse return error.Bail;
@@ -113,7 +115,7 @@ pub fn emit_member_in_narrow_test(
     assert(univ.len > 0);
     assert(univ.len <= 64);
     assert(self.tape_start <= self.ops.items.len);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     switch (last_kind.*) {
         .int => {
             for (univ) |u| {
@@ -145,7 +147,7 @@ pub fn step_member_in_narrow(
     elem_t: lower_types.Term,
     last_kind: *lower_types.ValKind,
 ) lower_types.Err!void {
-    assert(elem_t.node < self.ctx.store.nodes.items.len);
+    assert(elem_t.node < self.ctx.node_count());
     if (last_kind.* != .narrow_set) return error.Bail;
     const univ = last_kind.narrow_set;
     assert(univ.len <= 64);
@@ -177,7 +179,7 @@ pub fn step_narrow_quant_after(
     nq: *lower_types.NarrowQuantState,
     last_kind: *lower_types.ValKind,
 ) lower_types.Err!void {
-    assert(nq.body.node < self.ctx.store.nodes.items.len);
+    assert(nq.body.node < self.ctx.node_count());
     if (last_kind.* != .narrow_set) return error.Bail;
     if (self.next_local >= 15) return error.Bail;
     nq.slot = self.next_local;
@@ -228,7 +230,7 @@ pub fn compile_in_set(
     work: *ExprWork,
     t: lower_types.Term,
     neg: bool,
-    xs: []const ast.NodeId,
+    xs: []const ExprId,
     last_kind: *lower_types.ValKind,
 ) lower_types.Err!void {
     assert(xs.len == 2);
@@ -304,7 +306,7 @@ pub fn step_dom_contained(
     assert(cur.dom < self.pool.nodes.items.len);
     assert(cur.set_v != none);
     assert(sp.* <= stack.len);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     var set_v = cur.set_v;
     for (0..4) |_| {
         const ue = p.get(set_v);
@@ -362,7 +364,7 @@ pub fn step_dom_contained(
 pub fn val_in_const_set(self: *ExtCompiler, val: Id, root_set: Id) lower_types.Err!bool {
     assert(val != none);
     assert(root_set != none);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     var stack: [16]Id = undefined;
     var sp: usize = 1;
     stack[0] = root_set;
@@ -400,7 +402,7 @@ pub fn scalar_dom_contained(
 ) lower_types.Err!bool {
     assert(dom < self.pool.nodes.items.len);
     assert(set_v != none);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     const se = p.get(set_v);
     switch (self.pool.nodes.items[dom].kind) {
         .boolean => {
@@ -457,7 +459,7 @@ pub fn step_set_bin(
     op: GpuOp,
     last_kind: *lower_types.ValKind,
 ) lower_types.Err!void {
-    assert(rhs.node < self.ctx.store.nodes.items.len);
+    assert(rhs.node < self.ctx.node_count());
     if (last_kind.* != .narrow_set) return error.Bail;
     if (try self.ctx.eval_const(rhs)) |rv| {
         const re = try self.ctx.enumerate_set(rv, 64);
@@ -497,7 +499,7 @@ pub fn try_compile_const_subseteq_bitset(
     rhs: lower_types.Term,
     last_kind: *lower_types.ValKind,
 ) lower_types.Err!bool {
-    assert(lhs.node < self.ctx.store.nodes.items.len);
+    assert(lhs.node < self.ctx.node_count());
     const lv = (try self.ctx.eval_const(lhs)) orelse return false;
     const bitems = (try self.resolve_bit_set(rhs)) orelse return false;
     const any_next = self.prime_depth > 0 or bitems_have_next(bitems);
@@ -533,17 +535,17 @@ pub fn try_compile_in_seq_domain(
     set_t: lower_types.Term,
     last_kind: *lower_types.ValKind,
 ) lower_types.Err!bool {
-    assert(elem_t.node < self.ctx.store.nodes.items.len);
-    assert(set_t.node < self.ctx.store.nodes.items.len);
+    assert(elem_t.node < self.ctx.node_count());
+    assert(set_t.node < self.ctx.node_count());
     const sn = self.ctx.expr(set_t);
     if (sn != .op or sn.op.kind != .domain) return false;
-    const dxs = self.ctx.args(sn.op.args);
+    const dxs = sn.op.args;
     if (dxs.len != 1) return false;
     const pl = (try self.resolve_place(set_t.with(dxs[0]))) orelse return false;
     if (self.pool.nodes.items[pl.dom].kind != .sequence) return false;
     const lid = self.tables.find_seq(pl.off) orelse return false;
     if (try self.ctx.eval_const(elem_t)) |ev| {
-        if (self.ctx.env.pool.tag(ev) != .int_v) {
+        if (self.ctx.pool.tag(ev) != .int_v) {
             try self.emit(.{ .seq_len = .{ .layout = lid, .source = pl.source } });
             try self.emit(.{ .push = 0 });
             try self.emit(.eq);
@@ -552,7 +554,7 @@ pub fn try_compile_in_seq_domain(
             last_kind.* = .boolean;
             return true;
         }
-        const kv = self.ctx.env.pool.int_of(ev);
+        const kv = self.ctx.pool.int_of(ev);
         if (kv < 1 or kv > 64) {
             try self.emit(.{ .push = 0 });
         } else {
@@ -624,11 +626,11 @@ pub fn finish_member_in_set(
     set_t: lower_types.Term,
     last_kind: *lower_types.ValKind,
 ) lower_types.Err!void {
-    assert(set_t.node < self.ctx.store.nodes.items.len);
-    assert(set_t.env < self.ctx.env.cells.items.len);
+    assert(set_t.node < self.ctx.node_count());
+    assert(set_t.env < self.ctx.cell_count());
     _ = work;
     if (try self.ctx.eval_const(set_t)) |sv| {
-        const stag = self.ctx.env.pool.tag(sv);
+        const stag = self.ctx.pool.tag(sv);
         if (stag == .inf_int and last_kind.* == .int) {
             try self.emit(.drop);
             try self.emit(.{ .push = 1 });

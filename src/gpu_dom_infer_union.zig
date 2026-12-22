@@ -3,12 +3,16 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
 const lower = @import("gpu_lower.zig");
+const lower_types = @import("gpu_lower_types.zig");
 const value = @import("value.zig");
 
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 const Id = value.ValueId;
-const none = ast.invalid_id;
+const none = intern.invalid_id;
 const Err = lower.Err;
 const Term = lower.Term;
 const ExtCtx = lower.ExtCtx;
@@ -18,7 +22,7 @@ const scan = @import("gpu_dom_infer_scan.zig");
 const oom_or = scan.oom_or;
 
 const SupersetBind = struct {
-    name: ast.StrId,
+    sym: SymId,
     elems: []const Id,
 };
 
@@ -63,7 +67,7 @@ pub fn infer_static_unions(
     vars: []VarLayoutInfo,
     init_rows: []const Id,
 ) Err!void {
-    assert(vars.len == ctx.env.var_count());
+    assert(vars.len == ctx.var_count());
     const nvars = vars.len;
     assert(init_rows.len > 0);
     assert(init_rows.len % nvars == 0);
@@ -89,7 +93,7 @@ pub fn infer_static_unions(
         for (0..nvars) |vi| {
             if (!is_set_var[vi]) continue;
             const val = init_rows[ri * nvars + vi];
-            if (!value.ValuePool.is_set_tag(ctx.env.pool.tag(val))) {
+            if (!value.ValuePool.is_set_tag(ctx.pool.tag(val))) {
                 is_set_var[vi] = false;
                 continue;
             }
@@ -130,8 +134,10 @@ fn run_union_fixpoint(
         var before: usize = 0;
         for (sets) |sl| before += sl.items.len;
         @memset(opaque_assign, false);
-        for (col.ctx.env.actions.items) |act| {
-            try walk_action_unions(col, .{ .node = act.node, .env = act.env });
+        for (col.ctx.model.groups) |g| {
+            if (g.kind == .action) {
+                try walk_action_unions(col, .{ .node = g.root, .env = 0 });
+            }
         }
         var after: usize = 0;
         for (sets) |sl| after += sl.items.len;
@@ -150,7 +156,7 @@ fn mark_all_opaque(col: *UnionCollector) void {
 }
 
 fn expand_or_opaque(col: *UnionCollector, t: Term) Err!?Term {
-    assert(t.node < col.ctx.store.nodes.items.len);
+    assert(t.node < col.ctx.node_count());
     return col.ctx.expand(t) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Bail => {
@@ -160,32 +166,15 @@ fn expand_or_opaque(col: *UnionCollector, t: Term) Err!?Term {
     };
 }
 
-fn is_pure_union_builtin(nm: []const u8) bool {
-    assert(nm.len > 0);
-    assert(nm.len < 256);
-    return std.mem.eql(u8, nm, "Len") or std.mem.eql(u8, nm, "Head") or
-        std.mem.eql(u8, nm, "Tail") or std.mem.eql(u8, nm, "Cardinality") or
-        std.mem.eql(u8, nm, "Append") or std.mem.eql(u8, nm, "SubSeq");
-}
-
-fn mark_primed_target(col: *UnionCollector, cur: Term, pxs: []const ast.NodeId) Err!bool {
-    assert(col.vars.len <= 64);
-    assert(cur.node < col.ctx.store.nodes.items.len);
-    if (pxs.len != 1) return false;
-    const vn = col.ctx.expand(cur.with(pxs[0])) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Bail => return false,
-    };
-    const vi = col.ctx.variable_of(vn) orelse return false;
-    if (col.is_set_var[vi] and col.vars[vi].dom == none) {
-        col.opaque_assign[vi] = true;
-    }
-    return true;
+fn is_pure_union_builtin(ctx: ExtCtx, bi: u32) bool {
+    return ctx.is_builtin_named(bi, "Len") or ctx.is_builtin_named(bi, "Head") or
+        ctx.is_builtin_named(bi, "Tail") or ctx.is_builtin_named(bi, "Cardinality") or
+        ctx.is_builtin_named(bi, "Append") or ctx.is_builtin_named(bi, "SubSeq");
 }
 
 fn union_mark_primed_set_vars(col: *UnionCollector, root: Term) Err!void {
-    assert(root.node < col.ctx.store.nodes.items.len);
-    assert(root.env < col.ctx.env.cells.items.len);
+    assert(root.node < col.ctx.node_count());
+    assert(root.env < col.ctx.cell_count());
     var work: std.ArrayList(Term) = .empty;
     defer work.deinit(col.ctx.gpa);
     try work.append(col.ctx.gpa, root);
@@ -196,24 +185,17 @@ fn union_mark_primed_set_vars(col: *UnionCollector, root: Term) Err!void {
         const cur = try expand_or_opaque(col, raw) orelse return;
         const n = col.ctx.expr(cur);
         switch (n) {
-            .op => |o| {
-                if (o.kind == .prime) {
-                    if (!try mark_primed_target(col, cur, col.ctx.args(o.args))) {
-                        return mark_all_opaque(col);
-                    }
-                    continue;
+            .state_var => |sv| {
+                if (sv.primed and col.is_set_var[sv.idx] and col.vars[sv.idx].dom == none) {
+                    col.opaque_assign[sv.idx] = true;
                 }
+            },
+            .builtin_call => |bc| {
+                if (!is_pure_union_builtin(col.ctx, bc.bi)) return mark_all_opaque(col);
                 try lower.push_term_kids(col.ctx, cur.node, cur.env, &work);
             },
-            .apply => |ap| {
-                if (ap.module_alias != none or
-                    !is_pure_union_builtin(col.ctx.env.strings.get(ap.op_name)))
-                {
-                    return mark_all_opaque(col);
-                }
-                try lower.push_term_kids(col.ctx, cur.node, cur.env, &work);
-            },
-            .let_in => {
+            .op_call => return mark_all_opaque(col),
+            .let_bind => {
                 const le = lower.walk_scope(col.ctx, cur) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Bail => return mark_all_opaque(col),
@@ -232,7 +214,7 @@ const UnionTask = struct {
 };
 
 fn walk_action_unions(col: *UnionCollector, root: Term) Err!void {
-    assert(root.node < col.ctx.store.nodes.items.len);
+    assert(root.node < col.ctx.node_count());
     var work: std.ArrayList(UnionTask) = .empty;
     defer work.deinit(col.ctx.gpa);
     try work.append(col.ctx.gpa, .{ .term = root });
@@ -246,25 +228,19 @@ fn walk_action_unions(col: *UnionCollector, root: Term) Err!void {
         const t = try expand_or_opaque(col, task.term) orelse return;
         const n = col.ctx.expr(t);
         switch (n) {
-            .op => |o| try step_union_op(col, &work, task, t, o),
-            .if_expr => |ie| try step_union_if(col, &work, task, t, ie),
-            .case_expr => |ce| {
-                const arms = ast.AstStore.get_slice(ast.CaseArm, &col.ctx.store.case_arms, ce.arms);
-                for (arms) |arm| {
-                    try work.append(col.ctx.gpa, .{
-                        .term = t.with(arm.body),
-                        .supers = task.supers,
-                    });
-                }
-                if (ce.other != none) {
-                    try work.append(col.ctx.gpa, .{
-                        .term = t.with(ce.other),
-                        .supers = task.supers,
-                    });
-                }
-            },
-            .let_in => |li| try step_union_let(col, &work, task, t, li),
-            .quant => |q| try step_union_quant(col, &work, task, t, q),
+            .op => |o| try step_union_op(col, &work, task, t, o.kind, o.args),
+            .if_expr => |ie| try step_union_if(
+                col,
+                &work,
+                task,
+                t,
+                ie.cond,
+                ie.then_br,
+                ie.else_br,
+            ),
+            .trap => {},
+            .let_bind => |lb| try step_union_let(col, &work, task, t, lb.sym, lb.val, lb.body),
+            .quant => |q| try step_union_quant(col, &work, task, t, q.is_forall, q.bound, q.body),
             else => try union_mark_primed_set_vars(col, t),
         }
     }
@@ -276,44 +252,38 @@ fn step_union_op(
     work: *std.ArrayList(UnionTask),
     task: UnionTask,
     t: Term,
-    o: @FieldType(ast.Expr, "op"),
+    kind: core_ir.CoreOp,
+    xs: []const ExprId,
 ) Err!void {
-    assert(t.node < col.ctx.store.nodes.items.len);
-    if (o.kind == .and_op or o.kind == .conj_list or o.kind == .or_op or o.kind == .disj_list) {
-        for (col.ctx.args(o.args)) |a| {
+    assert(t.node < col.ctx.node_count());
+    if (kind == .and_ or kind == .or_) {
+        for (xs) |a| {
             try work.append(col.ctx.gpa, .{ .term = t.with(a), .supers = task.supers });
         }
         return;
     }
-    const xs = col.ctx.args(o.args);
-    if (o.kind == .imp) {
+    if (kind == .imp) {
         if (xs.len == 2) {
             try work.append(col.ctx.gpa, .{ .term = t.with(xs[1]), .supers = task.supers });
         }
         return;
     }
-    if (o.kind == .in_set and xs.len == 2) {
+    if (kind == .in_set and xs.len == 2) {
         try union_mark_primed_set_vars(col, t.with(xs[0]));
         return;
     }
-    if (o.kind != .eq) {
-        if (o.kind != .unchanged) try union_mark_primed_set_vars(col, t);
+    if (kind != .eq) {
+        try union_mark_primed_set_vars(col, t);
         return;
     }
     if (xs.len != 2) return;
     const lhs = try expand_or_opaque(col, t.with(xs[0])) orelse return;
     const ln = col.ctx.expr(lhs);
-    if (ln != .op or ln.op.kind != .prime) {
+    if (ln != .state_var or !ln.state_var.primed) {
         try union_mark_primed_set_vars(col, t);
         return;
     }
-    const px = col.ctx.args(ln.op.args);
-    if (px.len != 1) return;
-    const vn = try expand_or_opaque(col, lhs.with(px[0])) orelse return;
-    const vi = col.ctx.variable_of(vn) orelse {
-        mark_all_opaque(col);
-        return;
-    };
+    const vi = ln.state_var.idx;
     if (!col.is_set_var[vi] or col.vars[vi].dom != none) return;
     const rhs = col.ctx.expand(t.with(xs[1])) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -333,22 +303,24 @@ fn step_union_if(
     work: *std.ArrayList(UnionTask),
     task: UnionTask,
     t: Term,
-    ie: @FieldType(ast.Expr, "if_expr"),
+    cond: ExprId,
+    then_br: ExprId,
+    else_br: ExprId,
 ) Err!void {
-    assert(ie.cond < col.ctx.store.nodes.items.len);
-    const cond_v = col.ctx.eval_const(t.with(ie.cond)) catch |err| switch (err) {
+    assert(cond < col.ctx.node_count());
+    const cond_v = col.ctx.eval_const(t.with(cond)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Bail => null,
     };
     if (cond_v) |cv| {
-        if (col.ctx.env.pool.tag(cv) == .bool_v) {
-            const br = if (col.ctx.env.pool.get(cv).i != 0) ie.then_br else ie.else_br;
+        if (col.ctx.pool.tag(cv) == .bool_v) {
+            const br = if (col.ctx.pool.get(cv).i != 0) then_br else else_br;
             try work.append(col.ctx.gpa, .{ .term = t.with(br), .supers = task.supers });
             return;
         }
     }
-    try work.append(col.ctx.gpa, .{ .term = t.with(ie.then_br), .supers = task.supers });
-    try work.append(col.ctx.gpa, .{ .term = t.with(ie.else_br), .supers = task.supers });
+    try work.append(col.ctx.gpa, .{ .term = t.with(then_br), .supers = task.supers });
+    try work.append(col.ctx.gpa, .{ .term = t.with(else_br), .supers = task.supers });
     assert(work.items.len > 0);
 }
 
@@ -357,10 +329,12 @@ fn step_union_let(
     work: *std.ArrayList(UnionTask),
     task: UnionTask,
     t: Term,
-    li: @FieldType(ast.Expr, "let_in"),
+    sym: SymId,
+    val: ExprId,
+    body: ExprId,
 ) Err!void {
-    assert(li.body < col.ctx.store.nodes.items.len);
-    const let_env = col.ctx.let_scope(t.env, li) catch |err| switch (err) {
+    assert(body < col.ctx.node_count());
+    const let_env = col.ctx.emit_cell(t.env, sym, .thunk, val, t.env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Bail => {
             mark_all_opaque(col);
@@ -368,7 +342,7 @@ fn step_union_let(
         },
     };
     try work.append(col.ctx.gpa, .{
-        .term = .{ .node = li.body, .env = let_env },
+        .term = .{ .node = body, .env = let_env },
         .supers = task.supers,
     });
     assert(work.items.len > 0);
@@ -379,18 +353,17 @@ fn step_union_quant(
     work: *std.ArrayList(UnionTask),
     task: UnionTask,
     t: Term,
-    q: @FieldType(ast.Expr, "quant"),
+    is_forall: bool,
+    b0: lower_types.CoreBound,
+    body: ExprId,
 ) Err!void {
-    const bounds = ast.AstStore.get_slice(ast.Bound, &col.ctx.store.bounds, q.bounds);
-    assert(bounds.len > 0);
-    if (q.is_forall or bounds.len != 1) {
-        try union_mark_primed_set_vars(col, t.with(q.body));
+    assert(body < col.ctx.node_count());
+    if (is_forall) {
+        try union_mark_primed_set_vars(col, t.with(body));
         return;
     }
-    const b0 = bounds[0];
-    if (try step_union_exists_one(col, work, task, t, b0, q.body)) return;
-    try union_mark_primed_set_vars(col, t.with(q.body));
-    assert(bounds.len == 1);
+    if (try step_union_exists_one(col, work, task, t, b0, body)) return;
+    try union_mark_primed_set_vars(col, t.with(body));
 }
 
 fn step_union_exists_one(
@@ -398,11 +371,11 @@ fn step_union_exists_one(
     work: *std.ArrayList(UnionTask),
     task: UnionTask,
     t: Term,
-    b0: ast.Bound,
-    body: ast.NodeId,
+    b0: lower_types.CoreBound,
+    body: ExprId,
 ) Err!bool {
-    assert(body < col.ctx.store.nodes.items.len);
-    assert(b0.set_node < col.ctx.store.nodes.items.len);
+    assert(body < col.ctx.node_count());
+    assert(b0.set_node < col.ctx.node_count());
     const const_set = col.ctx.eval_const(t.with(b0.set_node)) catch |e| try oom_or(?Id, e, null);
     if (const_set) |sv| return push_bound_elems(col, work, task, t, b0, body, sv);
     const set_t = col.ctx.expand(t.with(b0.set_node)) catch |e| return oom_or(bool, e, false);
@@ -412,16 +385,14 @@ fn step_union_exists_one(
         const base_v = col.ctx.eval_const(base_t) catch |e| try oom_or(?Id, e, null);
         if (base_v) |csv| return push_bound_elems(col, work, task, t, b0, body, csv);
     }
-    if (sn != .op or sn.op.kind != .powerset or b0.is_tuple) return false;
-    const names = ast.AstStore.get_slice(ast.StrId, &col.ctx.store.str_ids, b0.names);
-    if (names.len != 1) return false;
-    const pxs = col.ctx.args(sn.op.args);
+    if (sn != .op or sn.op.kind != .powerset) return false;
+    const pxs = sn.op.args;
     if (pxs.len != 1) return false;
     const elems = (try resolve_superset(col, set_t.with(pxs[0]), task.supers)) orelse
         return false;
     const next_s = try col.ctx.gpa.alloc(SupersetBind, task.supers.len + 1);
     @memcpy(next_s[0..task.supers.len], task.supers);
-    next_s[task.supers.len] = .{ .name = names[0], .elems = elems };
+    next_s[task.supers.len] = .{ .sym = b0.sym, .elems = elems };
     try work.append(col.ctx.gpa, .{ .term = t.with(body), .supers = next_s });
     return true;
 }
@@ -431,12 +402,12 @@ fn push_bound_elems(
     work: *std.ArrayList(UnionTask),
     task: UnionTask,
     t: Term,
-    b0: ast.Bound,
-    body: ast.NodeId,
+    b0: lower_types.CoreBound,
+    body: ExprId,
     set_v: Id,
 ) Err!bool {
     assert(set_v != none);
-    assert(body < col.ctx.store.nodes.items.len);
+    assert(body < col.ctx.node_count());
     const elems = col.ctx.enumerate_set(set_v, 64) catch |e| return oom_or(bool, e, false);
     for (elems) |el| {
         const bt = col.ctx.bind_bound(t, b0, el) catch |e| return oom_or(bool, e, false);
@@ -464,7 +435,7 @@ fn resolve_superset(
     raw: Term,
     supers: []const SupersetBind,
 ) Err!?[]const Id {
-    assert(raw.node < col.ctx.store.nodes.items.len);
+    assert(raw.node < col.ctx.node_count());
     var filters: [max_filter_chain]Term = undefined;
     var depth: usize = 0;
     var cur = raw;
@@ -494,19 +465,18 @@ fn superset_step(
     t: Term,
     supers: []const SupersetBind,
 ) Err!SupersetStep {
-    assert(t.node < col.ctx.store.nodes.items.len);
-    assert(t.env < col.ctx.env.cells.items.len);
+    assert(t.node < col.ctx.node_count());
+    assert(t.env < col.ctx.cell_count());
     const n = col.ctx.expr(t);
-    if (n == .ident and n.ident.module_alias == none) {
+    if (n == .local_ref) {
         var i = supers.len;
         while (i > 0) {
             i -= 1;
-            if (supers[i].name == n.ident.name) return .{ .elems = supers[i].elems };
+            if (supers[i].sym == n.local_ref) return .{ .elems = supers[i].elems };
         }
-        if (col.ctx.variable_of(t)) |vi| {
-            const xs = col.known_subset_elems(vi) orelse return .unknown;
-            return .{ .elems = xs };
-        }
+    } else if (n == .state_var) {
+        if (col.known_subset_elems(n.state_var.idx)) |xs| return .{ .elems = xs };
+        return .unknown;
     }
     const const_v = col.ctx.eval_const(t) catch |e| try oom_or(?Id, e, null);
     if (const_v) |sv| {
@@ -521,8 +491,8 @@ fn superset_step(
 fn filter_superset(col: *const UnionCollector, t: Term, base: []const Id) Err!?[]const Id {
     const n = col.ctx.expr(t);
     assert(n == .set_filter);
-    assert(t.node < col.ctx.store.nodes.items.len);
-    const p = &col.ctx.env.pool;
+    assert(t.node < col.ctx.node_count());
+    const p = col.ctx.pool;
     var out: std.ArrayList(Id) = .empty;
     for (base) |el| {
         const bt = col.ctx.bind_bound(t, n.set_filter.bound, el) catch |e|
@@ -559,7 +529,7 @@ fn collect_set_rhs(
     supers: []const SupersetBind,
 ) Err!bool {
     assert(vi < col.vars.len);
-    assert(rhs.node < col.ctx.store.nodes.items.len);
+    assert(rhs.node < col.ctx.node_count());
     var stack: [rhs_stack_cap]Term = undefined;
     stack[0] = rhs;
     var sp: usize = 1;
@@ -593,7 +563,7 @@ fn collect_rhs_step(
     supers: []const SupersetBind,
 ) Err!RhsStep {
     assert(vi < col.vars.len);
-    assert(rhs.node < col.ctx.store.nodes.items.len);
+    assert(rhs.node < col.ctx.node_count());
     if (col.ctx.variable_of(rhs)) |v2| return if (v2 == vi) .done else .fail;
     const const_v = col.ctx.eval_const(rhs) catch |e| try oom_or(?Id, e, null);
     if (const_v) |cv| {
@@ -604,7 +574,7 @@ fn collect_rhs_step(
     }
     const n = col.ctx.expr(rhs);
     if (n == .op and (n.op.kind == .cup or n.op.kind == .set_diff)) {
-        const xs = col.ctx.args(n.op.args);
+        const xs = n.op.args;
         if (xs.len != 2) return .fail;
         const l = col.ctx.expand(rhs.with(xs[0])) catch |e| return oom_or(RhsStep, e, .fail);
         if (n.op.kind == .set_diff) return .{ .split = .{ .first = l, .second = null } };
@@ -612,17 +582,17 @@ fn collect_rhs_step(
         return .{ .split = .{ .first = l, .second = r } };
     }
     const ok = if (n == .op and n.op.kind == .set_enum)
-        try collect_set_enum(col, vi, rhs, col.ctx.args(n.op.args))
+        try collect_set_enum(col, vi, rhs, n.op.args)
     else if (n == .set_map)
-        try collect_set_map(col, vi, rhs, n.set_map, supers)
+        try collect_set_map(col, vi, rhs, n.set_map.bound, n.set_map.elem, supers)
     else
         false;
     return if (ok) .done else .fail;
 }
 
-fn collect_set_enum(col: *UnionCollector, vi: u32, rhs: Term, xs: []const ast.NodeId) Err!bool {
+fn collect_set_enum(col: *UnionCollector, vi: u32, rhs: Term, xs: []const ExprId) Err!bool {
     assert(vi < col.vars.len);
-    assert(rhs.node < col.ctx.store.nodes.items.len);
+    assert(rhs.node < col.ctx.node_count());
     for (xs) |a| {
         const it = col.ctx.expand(rhs.with(a)) catch |e| return oom_or(bool, e, false);
         const maybe = col.ctx.eval_const(it) catch |e| try oom_or(?Id, e, null);
@@ -636,18 +606,17 @@ fn collect_set_map(
     col: *UnionCollector,
     vi: u32,
     rhs: Term,
-    sm: @FieldType(ast.Expr, "set_map"),
+    b0: lower_types.CoreBound,
+    elem: ExprId,
     supers: []const SupersetBind,
 ) Err!bool {
     assert(vi < col.vars.len);
-    assert(rhs.node < col.ctx.store.nodes.items.len);
-    const bs = ast.AstStore.get_slice(ast.Bound, &col.ctx.store.bounds, sm.bounds);
-    if (bs.len != 1) return false;
-    const base = (try resolve_superset(col, rhs.with(bs[0].set_node), supers)) orelse
+    assert(rhs.node < col.ctx.node_count());
+    const base = (try resolve_superset(col, rhs.with(b0.set_node), supers)) orelse
         return false;
     for (base) |el| {
-        const bt = col.ctx.bind_bound(rhs, bs[0], el) catch |e| return oom_or(bool, e, false);
-        const maybe = col.ctx.eval_const(bt.with(sm.elem)) catch |e| try oom_or(?Id, e, null);
+        const bt = col.ctx.bind_bound(rhs, b0, el) catch |e| return oom_or(bool, e, false);
+        const maybe = col.ctx.eval_const(bt.with(elem)) catch |e| try oom_or(?Id, e, null);
         const cv = maybe orelse return false;
         _ = try col.add_elem(vi, cv);
     }

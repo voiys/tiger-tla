@@ -3,8 +3,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ExprWork = std.ArrayList(ExprTask);
-const ast = @import("ast.zig");
-const none = ast.invalid_id;
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
+const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const max_fold_univ = ctx_mod.max_fold_univ;
 const max_lut_prod = ctx_mod.max_lut_prod;
@@ -16,16 +17,14 @@ const GpuOp = gpu_ir.GpuOp;
 const ir = @import("bitpack_ir.zig");
 const layout_mod = @import("gpu_lower_layout.zig");
 const any_int_kind = layout_mod.any_int_kind;
-const branch_eval_hint = layout_mod.branch_eval_hint;
 const extract_record_field = layout_mod.extract_record_field;
 const infer_slice_val_kind = layout_mod.infer_slice_val_kind;
-const union_int_range = layout_mod.union_int_range;
 const val_kind_card = layout_mod.val_kind_card;
 const lower = @import("gpu_lower.zig");
 const ExtCompiler = lower.ExtCompiler;
 const lower_types = @import("gpu_lower_types.zig");
-const CaseState = lower_types.CaseState;
 const ChooseState = lower_types.ChooseState;
+const CoreExpr = lower_types.CoreExpr;
 const DynRecState = lower_types.DynRecState;
 const Err = lower_types.Err;
 const ExprTask = lower_types.ExprTask;
@@ -76,67 +75,6 @@ pub fn emit_expr_op(self: *ExtCompiler, op: GpuOp, last_kind: *ValKind) Err!void
         else => {},
     }
     assert(self.ops.items.len > self.tape_start);
-}
-
-pub fn step_case_after_guard(
-    self: *ExtCompiler,
-    work: *ExprWork,
-    cs: *CaseState,
-    guard_kind: ValKind,
-) Err!void {
-    assert(cs.idx > 0);
-    assert(cs.idx <= cs.arms.len);
-    assert(self.tape_start <= self.ops.items.len);
-    try self.emit_coerce_kind(guard_kind, .boolean);
-    cs.skip_jump = try self.emit_jump(.{ .jump_if_false = 0 });
-    try work.append(self.ctx.gpa, .{ .case_after_body = cs });
-    const h = branch_eval_hint(cs.out_kind orelse cs.hint);
-    try self.push_eval(work, cs.term.with(cs.arms[cs.idx - 1].body), h);
-}
-
-pub fn merge_case_branch_kind(self: *ExtCompiler, cs: *CaseState, body_kind: ValKind) Err!void {
-    assert(cs.idx <= cs.arms.len);
-    assert(self.tape_start <= self.ops.items.len);
-    if (cs.out_kind) |target| {
-        try self.emit_coerce_lossless(body_kind, target);
-        if (target == .int and body_kind == .int) {
-            cs.out_kind = .{ .int = union_int_range(target.int, body_kind.int) };
-        }
-        return;
-    }
-    var out_k = body_kind;
-    if (cs.hint) |h| {
-        if (h != .int and try self.can_coerce_lossless(body_kind, h)) {
-            try self.emit_coerce_lossless(body_kind, h);
-            out_k = h;
-        }
-    }
-    cs.out_kind = out_k;
-}
-
-pub fn step_case_after_body(
-    self: *ExtCompiler,
-    work: *ExprWork,
-    cs: *CaseState,
-    body_kind: ValKind,
-) Err!void {
-    assert(cs.idx <= cs.arms.len);
-    assert(self.tape_start <= self.ops.items.len);
-    try self.merge_case_branch_kind(cs, body_kind);
-    try cs.end_jumps.append(self.ctx.gpa, try self.emit_jump(.{ .jump = 0 }));
-    if (cs.skip_jump) |sj| {
-        self.patch_jump(sj);
-        cs.skip_jump = null;
-    }
-    try work.append(self.ctx.gpa, .{ .case_step = cs });
-}
-
-pub fn step_case_after_tail(self: *ExtCompiler, cs: *CaseState, last_kind: *ValKind) Err!void {
-    assert(cs.idx <= cs.arms.len);
-    assert(self.tape_start <= self.ops.items.len);
-    try self.merge_case_branch_kind(cs, last_kind.*);
-    self.patch_all(cs.end_jumps.items);
-    last_kind.* = cs.out_kind.?;
 }
 
 pub fn step_junc(
@@ -257,7 +195,7 @@ pub fn step_choose_check(
     cs.idx += 1;
     const j_no = try self.emit_jump(.{ .jump_if_false = 0 });
     const out_val = if (cs.proj_field) |fnm|
-        try extract_record_field(&self.ctx.env.pool, it.val, fnm)
+        try extract_record_field(self.ctx.pool, it.val, fnm)
     else
         it.val;
     const code = try self.encode_const_for_kind(out_val, cs.out_kind);
@@ -312,7 +250,7 @@ pub fn begin_box_unchanged(
     vterm: Term,
     last_kind: *ValKind,
 ) Err!void {
-    assert(vterm.node < self.ctx.store.nodes.items.len);
+    assert(vterm.node < self.ctx.node_count());
     assert(self.prime_depth <= 8);
     try self.emit_coerce_kind(last_kind.*, .boolean);
     const hit = try self.emit_jump(.{ .jump_if_true = 0 });
@@ -326,14 +264,13 @@ pub fn push_unchanged_check(
     raw_v: Term,
     last_kind: *ValKind,
 ) Err!void {
-    assert(raw_v.node < self.ctx.store.nodes.items.len);
+    assert(raw_v.node < self.ctx.node_count());
     assert(self.prime_depth < 8);
     const vt = try self.ctx.expand(raw_v);
     const n = self.ctx.expr(vt);
     if (n == .op and n.op.kind == .tuple) {
-        const xs = self.ctx.args(n.op.args);
-        const terms = try self.ctx.gpa.alloc(Term, xs.len);
-        for (xs, terms) |x, *dst| dst.* = vt.with(x);
+        const terms = try self.ctx.gpa.alloc(Term, n.op.args.len);
+        for (n.op.args, terms) |x, *dst| dst.* = vt.with(x);
         const js = try self.ctx.gpa.create(JuncState);
         js.* = .{ .terms = terms, .is_all = true, .is_unchanged = true };
         try work.append(self.ctx.gpa, .{ .junc = js });
@@ -346,12 +283,12 @@ pub fn push_unchanged_check(
     try work.append(self.ctx.gpa, .{ .eval = .{ .term = vt, .hint = null } });
 }
 
-pub fn emit_enum_field_proj(self: *ExtCompiler, fname: ast.StrId, last_kind: *ValKind) Err!void {
-    assert(fname < self.ctx.env.strings.count());
+pub fn emit_enum_field_proj(self: *ExtCompiler, fname: intern.StrId, last_kind: *ValKind) Err!void {
+    assert(fname < self.ctx.strings.count());
     if (last_kind.* != .enum_vals) return error.Bail;
     const recs = last_kind.enum_vals;
     assert(recs.len > 0);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     const field_vals = try self.ctx.gpa.alloc(?Id, recs.len);
     var valid: std.ArrayList(Id) = .empty;
     var valid_mask: u64 = 0;
@@ -388,22 +325,35 @@ pub fn emit_enum_field_proj(self: *ExtCompiler, fname: ast.StrId, last_kind: *Va
     last_kind.* = out_kind;
 }
 
-pub fn emit_fold_lut(
+fn eval_rec_subset_fcn(
     self: *ExtCompiler,
     univ: []const Id,
-    def_id: ast.DefId,
-    def_scope: u32,
-    last_kind: *ValKind,
-) Err!void {
+    def_env: u32,
+    param_sym: core_ir.SymId,
+    dbody: core_ir.ExprId,
+    results: []Id,
+) Err!bool {
     assert(univ.len <= max_fold_univ);
-    const count: usize = @as(usize, 1) << @intCast(univ.len);
-    const d = self.ctx.store.defs.items[def_id];
-    const params = ast.AstStore.get_slice(ast.Param, &self.ctx.store.params, d.params);
-    if (params.len != 1) return error.Bail;
-    const base_env = self.ctx.env.scopes.items[def_scope].root;
-    const results = try self.ctx.gpa.alloc(Id, count);
+    assert(results.len == @as(usize, 1) << @intCast(univ.len));
+    const lb_expr = self.ctx.expr_id(dbody);
+    if (lb_expr != .let_bind) return false;
+    const lb = lb_expr.let_bind;
+    const fn_e = self.ctx.expr_id(lb.val);
+    if (fn_e != .fcn_def or fn_e.fcn_def.rec_sym == none) return false;
+    const fd = fn_e.fcn_def;
+    const body_e = self.ctx.expr_id(lb.body);
+    if (body_e != .fcn_apply or body_e.fcn_apply.args.len != 1) return false;
+    const f_ref = self.ctx.expr_id(body_e.fcn_apply.fcn);
+    const a_ref = self.ctx.expr_id(body_e.fcn_apply.args[0]);
+    if (f_ref != .local_ref or f_ref.local_ref != lb.sym) return false;
+    if (a_ref != .local_ref or a_ref.local_ref != param_sym) return false;
+    const set_e = self.ctx.expr_id(fd.set_expr);
+    if (set_e != .op or set_e.op.kind != .powerset or set_e.op.args.len != 1) return false;
+    const sub_ref = self.ctx.expr_id(set_e.op.args[0]);
+    if (sub_ref != .local_ref or sub_ref.local_ref != param_sym) return false;
+    const keys = try self.ctx.gpa.alloc(Id, results.len);
     var buf: [max_fold_univ]Id = undefined;
-    for (0..count) |mask| {
+    for (0..results.len) |mask| {
         var n: usize = 0;
         for (univ, 0..) |u_id, bi| {
             if ((mask & (@as(usize, 1) << @intCast(bi))) != 0) {
@@ -411,14 +361,63 @@ pub fn emit_fold_lut(
                 n += 1;
             }
         }
-        const set_id = try self.ctx.mk_set(buf[0..n]);
-        const pname = params[0].name;
-        const cell = try self.ctx.emit_cell(base_env, pname, .val, set_id, 0);
-        const val = (try self.ctx.eval_const(.{ .node = d.body, .env = cell })) orelse
-            return error.Bail;
-        results[mask] = val;
+        keys[mask] = try self.ctx.mk_set(buf[0..n]);
     }
-    const out_kind = try infer_slice_val_kind(self.ctx.gpa, &self.ctx.env.pool, results);
+    var sub_k: std.ArrayList(Id) = .empty;
+    defer sub_k.deinit(self.ctx.gpa);
+    var sub_v: std.ArrayList(Id) = .empty;
+    defer sub_v.deinit(self.ctx.gpa);
+    for (0..results.len) |mask| {
+        sub_k.clearRetainingCapacity();
+        sub_v.clearRetainingCapacity();
+        var s = mask;
+        while (s > 0) {
+            s = (s - 1) & mask;
+            try sub_k.append(self.ctx.gpa, keys[s]);
+            try sub_v.append(self.ctx.gpa, results[s]);
+        }
+        const fcn_id = self.ctx.pool.mk_fcn_pairs(sub_k.items, sub_v.items) catch |err|
+            return map_eval_err(err);
+        const c1 = try self.ctx.emit_cell(def_env, param_sym, .val, keys[mask], 0);
+        const c2 = try self.ctx.emit_cell(c1, fd.rec_sym, .val, fcn_id, 0);
+        const c3 = try self.ctx.emit_cell(c2, fd.sym, .val, keys[mask], 0);
+        results[mask] = (try self.ctx.eval_const(.{ .node = fd.body, .env = c3 })) orelse
+            return error.Bail;
+    }
+    return true;
+}
+
+pub fn emit_fold_lut(
+    self: *ExtCompiler,
+    univ: []const Id,
+    def_idx: u32,
+    def_env: u32,
+    last_kind: *ValKind,
+) Err!void {
+    assert(univ.len <= max_fold_univ);
+    const count: usize = @as(usize, 1) << @intCast(univ.len);
+    const d = self.ctx.def_at(def_idx);
+    const params = self.ctx.def_params(d);
+    if (params.len != 1) return error.Bail;
+    const results = try self.ctx.gpa.alloc(Id, count);
+    if (!try eval_rec_subset_fcn(self, univ, def_env, params[0], d.body, results)) {
+        var buf: [max_fold_univ]Id = undefined;
+        for (0..count) |mask| {
+            var n: usize = 0;
+            for (univ, 0..) |u_id, bi| {
+                if ((mask & (@as(usize, 1) << @intCast(bi))) != 0) {
+                    buf[n] = u_id;
+                    n += 1;
+                }
+            }
+            const set_id = try self.ctx.mk_set(buf[0..n]);
+            const cell = try self.ctx.emit_cell(def_env, params[0], .val, set_id, 0);
+            const val = (try self.ctx.eval_const(.{ .node = d.body, .env = cell })) orelse
+                return error.Bail;
+            results[mask] = val;
+        }
+    }
+    const out_kind = try infer_slice_val_kind(self.ctx.gpa, self.ctx.pool, results);
     const start: u32 = @intCast(self.tables.values.items.len);
     for (results) |rv| {
         try self.tables.values.append(
@@ -445,7 +444,7 @@ pub fn step_dyn_rec(
         dr.idx += 1;
         const node_id = if (dr.is_tuple) dr.tuple_nodes[fi] else blk: {
             dr.field_names[fi] = dr.field_nodes[fi].name;
-            break :blk dr.field_nodes[fi].node;
+            break :blk dr.field_nodes[fi].expr;
         };
         const ft = dr.term.with(node_id);
         if (try self.ctx.eval_const(ft)) |cv| {
@@ -497,7 +496,7 @@ pub fn finish_dyn_rec(self: *ExtCompiler, dr: *const DynRecState, last_kind: *Va
     if (dr.dyn_indices.items.len == 0) return error.Bail;
     assert(dr.prod <= max_lut_prod);
     assert(dr.dyn_indices.items.len == dr.dyn_cards.items.len);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     const count = if (dr.is_tuple) dr.tuple_nodes.len else dr.field_names.len;
     const fvals = try self.ctx.gpa.alloc(Id, count);
     const start: u32 = @intCast(self.tables.values.items.len);
@@ -541,12 +540,12 @@ pub fn finish_dyn_rec(self: *ExtCompiler, dr: *const DynRecState, last_kind: *Va
 pub fn try_emit_bound_sym(
     self: *ExtCompiler,
     work: *ExprWork,
-    n: ast.Expr,
+    n: CoreExpr,
     hint: ?ValKind,
     last_kind: *ValKind,
 ) Err!bool {
-    if (n != .ident or n.ident.module_alias != none) return false;
-    const sb = self.lookup_sym(n.ident.name) orelse return false;
+    if (n != .local_ref) return false;
+    const sb = self.lookup_sym_id(n.local_ref) orelse return false;
     switch (sb.kind) {
         .local_val => |lv| {
             try self.emit(.{ .load_local = lv.slot });

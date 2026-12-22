@@ -2,10 +2,13 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ExprWork = std.ArrayList(ExprTask);
-const ast = @import("ast.zig");
-const none = ast.invalid_id;
-const expr_mentions_any = @import("general_ir_match.zig").expr_mentions_any;
+const ExprWork = std.ArrayList(lower_types.ExprTask);
+const apply_mod = @import("gpu_lower_apply.zig");
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
+const none = intern.invalid_id;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const max_lut_prod = ctx_mod.max_lut_prod;
 const ir = @import("bitpack_ir.zig");
@@ -18,12 +21,6 @@ const lower = @import("gpu_lower.zig");
 const ExtCompiler = lower.ExtCompiler;
 const max_items = lower.max_items;
 const lower_types = @import("gpu_lower_types.zig");
-const BitItem = lower_types.BitItem;
-const Err = lower_types.Err;
-const ExprTask = lower_types.ExprTask;
-const SetMapNarrowState = lower_types.SetMapNarrowState;
-const Term = lower_types.Term;
-const ValKind = lower_types.ValKind;
 const value = @import("value.zig");
 const Id = value.ValueId;
 
@@ -33,26 +30,21 @@ const seq_set_srcs_equal = ExtCompiler.seq_set_srcs_equal;
 /// places and `SelectSeq(seq, pred)` onto existing `seq_len` / `seq_index` / `set_add_int`.
 pub fn try_compile_seq_to_set(
     self: *ExtCompiler,
-    t: Term,
-    b0: ast.Bound,
-    elem_node: ast.NodeId,
-    last_kind: *ValKind,
-) Err!bool {
-    assert(elem_node < self.ctx.store.nodes.items.len);
-    if (b0.is_tuple or b0.names.len != 1 or b0.set_node == none) return false;
+    t: lower_types.Term,
+    b0: lower_types.CoreBound,
+    elem_node: ExprId,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!bool {
+    assert(elem_node < self.ctx.node_count());
+    if (b0.set_node == none) return false;
     const dom_src = (try self.resolve_seq_dom_src(t.with(b0.set_node))) orelse return false;
-    const elem_t = try self.ctx.strip_labels(t.with(elem_node));
-    assert(elem_t.env == t.env);
+    const elem_t = t.with(elem_node);
     const en = self.ctx.expr(elem_t);
     if (en != .fcn_apply) return false;
-    const fargs = self.ctx.args(en.fcn_apply.args);
-    if (fargs.len != 1) return false;
-    const arg_n = self.ctx.expr(elem_t.with(fargs[0]));
-    const bname = ast.AstStore.get_slice(ast.StrId, &self.ctx.store.str_ids, b0.names)[0];
-    if (arg_n != .ident or arg_n.ident.module_alias != none or arg_n.ident.name != bname) {
-        return false;
-    }
-    if (expr_mentions_any(self.ctx.env, en.fcn_apply.fcn, &.{bname})) return false;
+    if (en.fcn_apply.args.len != 1) return false;
+    const arg_n = self.ctx.expr(elem_t.with(en.fcn_apply.args[0]));
+    if (arg_n != .local_ref or arg_n.local_ref != b0.sym) return false;
+    if (try apply_mod.expr_mentions_syms(self.ctx, en.fcn_apply.fcn, &.{b0.sym})) return false;
     const elem_src = (try self.resolve_seq_set_src(elem_t.with(en.fcn_apply.fcn))) orelse
         return false;
     if (!seq_set_srcs_equal(dom_src, elem_src)) return false;
@@ -96,7 +88,7 @@ pub fn try_compile_seq_to_set(
     return true;
 }
 
-pub fn emit_local_bit_test(self: *ExtCompiler, slot: u4, mask: u64) Err!void {
+pub fn emit_local_bit_test(self: *ExtCompiler, slot: u4, mask: u64) lower_types.Err!void {
     assert(slot < 15);
     try self.emit(.{ .load_local = slot });
     try self.emit(.{ .push = mask });
@@ -107,15 +99,15 @@ pub fn emit_local_bit_test(self: *ExtCompiler, slot: u4, mask: u64) Err!void {
 pub fn compile_set_map_bitems_dyn(
     self: *ExtCompiler,
     work: *ExprWork,
-    sm: SetMapNarrowState,
-    items: []const BitItem,
-    last_kind: *ValKind,
-) Err!void {
+    sm: lower_types.SetMapNarrowState,
+    items: []const lower_types.BitItem,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     if (sm.hint == null or sm.hint.? != .narrow_set) return error.Bail;
     const target = sm.hint.?.narrow_set;
     assert(target.len <= 64);
     if (target.len == 0) return error.Bail;
-    const want: ValKind = .{ .enum_vals = target };
+    const want: lower_types.ValKind = .{ .enum_vals = target };
     try self.emit(.{ .push = 0 });
     var prog = try self.new_prog();
     for (items) |it| {
@@ -135,10 +127,10 @@ pub fn compile_set_map_bitems_dyn(
 pub fn compile_set_map_narrow(
     self: *ExtCompiler,
     work: *ExprWork,
-    sm: *SetMapNarrowState,
-) Err!void {
-    assert(sm.elem_node < self.ctx.store.nodes.items.len);
-    assert(sm.b0.set_node < self.ctx.store.nodes.items.len);
+    sm: *lower_types.SetMapNarrowState,
+) lower_types.Err!void {
+    assert(sm.elem_node < self.ctx.node_count());
+    assert(sm.b0.set_node < self.ctx.node_count());
     var prog = try self.new_prog();
     try prog.sub(sm.t.with(sm.b0.set_node), null, null);
     try prog.add(.{ .set_map_narrow_after = sm });
@@ -149,10 +141,10 @@ pub fn compile_set_map_narrow(
 pub fn step_set_map_narrow_after(
     self: *ExtCompiler,
     work: *ExprWork,
-    sm: *const SetMapNarrowState,
-    last_kind: *ValKind,
-) Err!void {
-    assert(sm.elem_node < self.ctx.store.nodes.items.len);
+    sm: *const lower_types.SetMapNarrowState,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
+    assert(sm.elem_node < self.ctx.node_count());
     const src_kind = last_kind.*;
     if (src_kind != .narrow_set) return error.Bail;
     const elems = src_kind.narrow_set;
@@ -189,17 +181,17 @@ pub fn step_set_map_narrow_after(
 pub fn compile_set_map_narrow_dyn(
     self: *ExtCompiler,
     work: *ExprWork,
-    sm: *const SetMapNarrowState,
+    sm: *const lower_types.SetMapNarrowState,
     slot: u4,
     elems: []const Id,
-    last_kind: *ValKind,
-) Err!void {
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!void {
     if (sm.hint == null or sm.hint.? != .narrow_set) return error.Bail;
     const target = sm.hint.?.narrow_set;
     assert(target.len <= 64);
     assert(slot < 15);
     if (target.len == 0) return error.Bail;
-    const want: ValKind = .{ .enum_vals = target };
+    const want: lower_types.ValKind = .{ .enum_vals = target };
     try self.emit(.{ .push = 0 });
     var prog = try self.new_prog();
     for (elems, 0..) |el, idx| {
@@ -217,24 +209,31 @@ pub fn compile_set_map_narrow_dyn(
     self.next_local = slot + 1;
 }
 
-/// Binds a plain (non-parametric, non-recursive) `LET` def as a filtered bit-set or an
-/// inline alias when it can be; returns its term only when it still needs a local slot.
-pub fn bind_let_def(self: *ExtCompiler, did: ast.DefId, let_env: u32) Err!?Term {
-    assert(did < self.ctx.store.defs.items.len);
-    assert(let_env < self.ctx.env.cells.items.len);
-    const d = self.ctx.store.defs.items[did];
-    if (d.params.len != 0 or d.is_recursive) return null;
-    const dt: Term = .{ .node = d.body, .env = let_env };
+/// Binds a single `LET` binding as a filtered bit-set or inline alias when possible;
+/// returns its term only when it still needs a local slot.
+pub fn bind_let_val(
+    self: *ExtCompiler,
+    sym: SymId,
+    val: ExprId,
+    val_env: u32,
+) lower_types.Err!?lower_types.Term {
+    assert(val < self.ctx.node_count());
+    assert(val_env < self.ctx.cell_count());
+    const si = self.ctx.sym_info(sym);
+    if (si.arity != 0) return null;
+    const dt: lower_types.Term = .{ .node = val, .env = val_env };
     if (try self.resolve_bit_set(dt)) |bitems| {
         try self.binds.append(self.ctx.gpa, .{
-            .name = d.name,
+            .sym = sym,
+            .name = si.name,
             .kind = .{ .filtered_set = bitems },
         });
         return null;
     }
     if (try self.let_def_should_inline(dt)) {
         try self.binds.append(self.ctx.gpa, .{
-            .name = d.name,
+            .sym = sym,
+            .name = si.name,
             .kind = .{ .term_alias = dt },
         });
         return null;
@@ -245,45 +244,39 @@ pub fn bind_let_def(self: *ExtCompiler, did: ast.DefId, let_env: u32) Err!?Term 
 pub fn compile_let_expr(
     self: *ExtCompiler,
     work: *ExprWork,
-    t: Term,
-    li: @FieldType(ast.Expr, "let_in"),
-    hint: ?ValKind,
-) Err!void {
-    assert(li.body < self.ctx.store.nodes.items.len);
+    t: lower_types.Term,
+    sym: SymId,
+    val: ExprId,
+    body: ExprId,
+    hint: ?lower_types.ValKind,
+) lower_types.Err!void {
+    assert(body < self.ctx.node_count());
+    assert(val < self.ctx.node_count());
     const save_binds = self.binds.items.len;
     const save_loc = self.next_local;
     try work.append(self.ctx.gpa, .{ .let_pop = .{
         .bind_len = save_binds,
         .next_loc = save_loc,
     } });
-    const let_env = try self.ctx.let_scope(t.env, li);
-    const body_t: Term = .{ .node = li.body, .env = let_env };
+    const let_env = try self.ctx.emit_cell(t.env, sym, .thunk, val, t.env);
+    const body_t: lower_types.Term = .{ .node = body, .env = let_env };
     try work.append(self.ctx.gpa, .{ .eval = .{ .term = body_t, .hint = hint } });
-    const defs = self.ctx.defs(li.defs);
-    const Pending = struct { name: ast.StrId, slot: u4, term: Term };
-    var pending: [16]Pending = undefined;
-    var plen: usize = 0;
-    for (defs) |did| {
-        const dt = (try self.bind_let_def(did, let_env)) orelse continue;
-        const d = self.ctx.store.defs.items[did];
-        if (self.next_local >= 15 or plen >= pending.len) return error.Bail;
+    if (try self.bind_let_val(sym, val, t.env)) |dt| {
+        if (self.next_local >= 15) return error.Bail;
         const slot = self.next_local;
         self.next_local += 1;
-        pending[plen] = .{ .name = d.name, .slot = slot, .term = dt };
-        plen += 1;
-    }
-    var i = plen;
-    while (i > 0) {
-        i -= 1;
-        const p = pending[i];
-        try work.append(self.ctx.gpa, .{ .store_let = .{ .name = p.name, .slot = p.slot } });
-        try work.append(self.ctx.gpa, .{ .eval = .{ .term = p.term, .hint = null } });
+        try work.append(self.ctx.gpa, .{ .store_let = .{
+            .sym = sym,
+            .name = self.ctx.sym_name(sym),
+            .slot = slot,
+        } });
+        try work.append(self.ctx.gpa, .{ .eval = .{ .term = dt, .hint = null } });
     }
     assert(self.next_local >= save_loc);
 }
 
-pub fn let_def_should_inline(self: *ExtCompiler, dt: Term) Err!bool {
-    assert(dt.node < self.ctx.store.nodes.items.len);
+pub fn let_def_should_inline(self: *ExtCompiler, dt: lower_types.Term) lower_types.Err!bool {
+    assert(dt.node < self.ctx.node_count());
     if (try self.ctx.eval_const(dt) != null) return true;
     if (try self.resolve_place(dt)) |pl| {
         const dk = self.pool.nodes.items[pl.dom].kind;
@@ -291,9 +284,9 @@ pub fn let_def_should_inline(self: *ExtCompiler, dt: Term) Err!bool {
     }
     const exp = try self.ctx.expand(dt);
     const en = self.ctx.expr(exp);
-    assert(exp.env < self.ctx.env.cells.items.len);
+    assert(exp.env < self.ctx.cell_count());
     return switch (en) {
-        .fcn_def, .record, .except, .set_map, .set_filter => true,
+        .fcn_def, .record, .except_one, .set_map, .set_filter => true,
         .op => |o| switch (o.kind) {
             .set_enum, .cup, .cap, .set_diff, .domain, .tuple => true,
             else => false,
@@ -302,7 +295,11 @@ pub fn let_def_should_inline(self: *ExtCompiler, dt: Term) Err!bool {
     };
 }
 
-pub fn append_unique_vals(self: *ExtCompiler, dst: *std.ArrayList(Id), src: []const Id) Err!bool {
+pub fn append_unique_vals(
+    self: *ExtCompiler,
+    dst: *std.ArrayList(Id),
+    src: []const Id,
+) lower_types.Err!bool {
     assert(dst.items.len <= max_items);
     assert(src.len <= max_items);
     for (src) |v| {
@@ -318,7 +315,11 @@ pub fn append_unique_vals(self: *ExtCompiler, dst: *std.ArrayList(Id), src: []co
     return true;
 }
 
-pub fn append_kind_vals(self: *ExtCompiler, dst: *std.ArrayList(Id), vk: ValKind) Err!bool {
+pub fn append_kind_vals(
+    self: *ExtCompiler,
+    dst: *std.ArrayList(Id),
+    vk: lower_types.ValKind,
+) lower_types.Err!bool {
     assert(dst.items.len <= max_items);
     switch (vk) {
         .enum_vals => |xs| return self.append_unique_vals(dst, xs),
@@ -340,8 +341,12 @@ pub fn append_kind_vals(self: *ExtCompiler, dst: *std.ArrayList(Id), vk: ValKind
     }
 }
 
-pub fn merge_hint_kinds(self: *ExtCompiler, a: ValKind, b: ValKind) Err!?ValKind {
-    assert(@sizeOf(ValKind) <= 32);
+pub fn merge_hint_kinds(
+    self: *ExtCompiler,
+    a: lower_types.ValKind,
+    b: lower_types.ValKind,
+) lower_types.Err!?lower_types.ValKind {
+    assert(@sizeOf(lower_types.ValKind) <= 32);
     assert(self.pool.nodes.items.len > 0);
     if (a == .boolean and b == .boolean) return .boolean;
     if (a == .int and b == .int) return .{ .int = union_int_range(a.int, b.int) };
@@ -363,11 +368,11 @@ pub fn merge_hint_kinds(self: *ExtCompiler, a: ValKind, b: ValKind) Err!?ValKind
 
 pub fn accum_hint_kind(
     self: *ExtCompiler,
-    dyn_kind: *?ValKind,
+    dyn_kind: *?lower_types.ValKind,
     conflict: *bool,
-    pk: ValKind,
-) Err!void {
-    assert(@sizeOf(ValKind) <= 32);
+    pk: lower_types.ValKind,
+) lower_types.Err!void {
+    assert(@sizeOf(lower_types.ValKind) <= 32);
     assert(!conflict.* or dyn_kind.* != null);
     if (conflict.*) return;
     if (dyn_kind.*) |prev| {
@@ -383,11 +388,11 @@ pub fn accum_hint_kind(
 
 pub fn finalize_inferred_hint(
     self: *ExtCompiler,
-    dyn_kind: ?ValKind,
+    dyn_kind: ?lower_types.ValKind,
     consts: []const Id,
-) Err!?ValKind {
+) lower_types.Err!?lower_types.ValKind {
     assert(consts.len <= max_items);
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     if (dyn_kind) |dk| {
         if (consts.len == 0) return dk;
         if (dk == .int) {
@@ -433,16 +438,20 @@ pub fn finalize_inferred_hint(
     };
 }
 
-pub fn infer_if_hint(self: *ExtCompiler, yes_t: Term, no_t: Term) Err!?ValKind {
-    assert(yes_t.node < self.ctx.store.nodes.items.len);
-    assert(no_t.node < self.ctx.store.nodes.items.len);
-    var stack: [32]Term = undefined;
+pub fn infer_if_hint(
+    self: *ExtCompiler,
+    yes_t: lower_types.Term,
+    no_t: lower_types.Term,
+) lower_types.Err!?lower_types.ValKind {
+    assert(yes_t.node < self.ctx.node_count());
+    assert(no_t.node < self.ctx.node_count());
+    var stack: [32]lower_types.Term = undefined;
     stack[0] = no_t;
     stack[1] = yes_t;
     var sp: usize = 2;
     var consts: [32]Id = undefined;
     var n_consts: usize = 0;
-    var dyn_kind: ?ValKind = null;
+    var dyn_kind: ?lower_types.ValKind = null;
     var dyn_conflict = false;
     var steps: u32 = 0;
     while (sp > 0 and steps < 64) {
@@ -463,19 +472,7 @@ pub fn infer_if_hint(self: *ExtCompiler, yes_t: Term, no_t: Term) Err!?ValKind {
             sp += 2;
             continue;
         }
-        if (cn == .case_expr) {
-            if (cn.case_expr.other != none and sp < stack.len) {
-                stack[sp] = cur.with(cn.case_expr.other);
-                sp += 1;
-            }
-            for (self.ctx.arms(cn.case_expr.arms)) |arm| {
-                if (sp < stack.len) {
-                    stack[sp] = cur.with(arm.body);
-                    sp += 1;
-                }
-            }
-            continue;
-        }
+        if (cn == .trap) continue;
         if (try self.peek_kind_or_null(cur)) |pk| {
             try self.accum_hint_kind(&dyn_kind, &dyn_conflict, pk);
         }
@@ -484,27 +481,33 @@ pub fn infer_if_hint(self: *ExtCompiler, yes_t: Term, no_t: Term) Err!?ValKind {
     return self.finalize_inferred_hint(dyn_kind, consts[0..n_consts]);
 }
 
-pub fn peek_kind_or_null(self: *ExtCompiler, root: Term) error{OutOfMemory}!?ValKind {
-    assert(root.node < self.ctx.store.nodes.items.len);
-    assert(root.env < self.ctx.env.cells.items.len);
+pub fn peek_kind_or_null(
+    self: *ExtCompiler,
+    root: lower_types.Term,
+) error{OutOfMemory}!?lower_types.ValKind {
+    assert(root.node < self.ctx.node_count());
+    assert(root.env < self.ctx.cell_count());
     return self.peek_expr_kind(root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Bail => return null,
     };
 }
 
-pub fn peek_expr_kind(self: *ExtCompiler, root: Term) Err!?ValKind {
-    assert(root.node < self.ctx.store.nodes.items.len);
+pub fn peek_expr_kind(
+    self: *ExtCompiler,
+    root: lower_types.Term,
+) lower_types.Err!?lower_types.ValKind {
+    assert(root.node < self.ctx.node_count());
     const t = try self.ctx.expand(root);
     if (try self.resolve_place(t)) |pl| return try self.val_kind_of_dom(pl.dom);
     const n = self.ctx.expr(t);
-    if (n == .ident and n.ident.module_alias == none) {
-        if (self.lookup_sym(n.ident.name)) |sb| {
+    if (n == .local_ref) {
+        if (self.lookup_sym_id(n.local_ref)) |sb| {
             if (sb.kind == .local_val) return sb.kind.local_val.vk;
         }
     }
-    if (n == .field_access) {
-        const rec_t = try self.ctx.expand(t.with(n.field_access.rec));
+    if (n == .field_get) {
+        const rec_t = try self.ctx.expand(t.with(n.field_get.rec));
         const rn = self.ctx.expr(rec_t);
         if (rn == .choose and rn.choose.bound.set_node != none) {
             const sn = rec_t.with(rn.choose.bound.set_node);
@@ -513,14 +516,14 @@ pub fn peek_expr_kind(self: *ExtCompiler, root: Term) Err!?ValKind {
             const sample = try self.ctx.gpa.alloc(Id, items.len);
             for (items, sample) |it, *dst| {
                 dst.* = try extract_record_field(
-                    &self.ctx.env.pool,
+                    self.ctx.pool,
                     it.val,
-                    n.field_access.field,
+                    n.field_get.field,
                 );
             }
-            return try infer_slice_val_kind(self.ctx.gpa, &self.ctx.env.pool, sample);
+            return try infer_slice_val_kind(self.ctx.gpa, self.ctx.pool, sample);
         }
     }
-    assert(t.env < self.ctx.env.cells.items.len);
+    assert(t.env < self.ctx.cell_count());
     return null;
 }

@@ -3,14 +3,18 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ast = @import("ast.zig");
+const core_ir = @import("core_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const intern = @import("intern.zig");
 const ir = @import("bitpack_ir.zig");
 const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
 const Id = value.ValueId;
-const none = ast.invalid_id;
+const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
+const StrId = intern.StrId;
+const none = intern.invalid_id;
 const GpuOp = gpu_ir.GpuOp;
 const WordKind = gpu_ir.WordKind;
 const WordVal = gpu_ir.WordVal;
@@ -19,20 +23,54 @@ pub const Err = error{ Bail, OutOfMemory };
 pub const max_work: u32 = 1 << 18;
 
 pub const Term = struct {
-    node: ast.NodeId,
+    node: ExprId,
     env: u32,
 
-    pub fn with(self: Term, id: ast.NodeId) Term {
+    pub fn with(self: Term, id: ExprId) Term {
         assert(self.env != none);
         assert(id != none);
         return .{ .node = id, .env = self.env };
     }
 };
 
+pub const CoreBound = struct {
+    sym: SymId,
+    set_node: ExprId,
+};
+
+pub const CoreExpr = union(enum) {
+    bool_lit: bool,
+    int_lit: i64,
+    str_lit: StrId,
+    const_val: core_ir.ConstIdx,
+    state_var: struct { idx: u32, primed: bool },
+    local_ref: SymId,
+    op: struct { kind: core_ir.CoreOp, args: []const ExprId },
+    builtin_call: struct { bi: u32, args: []const ExprId },
+    op_call: struct { sym: SymId, args: []const ExprId },
+    apply_expr: struct { callee: ExprId, args: []const ExprId },
+    fcn_apply: struct { fcn: ExprId, args: []const ExprId },
+    field_get: struct { rec: ExprId, field: StrId },
+    tuple_proj: struct { tuple: ExprId, idx: u32 },
+    if_expr: struct { cond: ExprId, then_br: ExprId, else_br: ExprId },
+    let_bind: struct { sym: SymId, val: ExprId, body: ExprId },
+    quant: struct { is_forall: bool, bound: CoreBound, body: ExprId },
+    choose: struct { bound: CoreBound, body: ExprId },
+    set_filter: struct { bound: CoreBound, pred: ExprId },
+    set_map: struct { bound: CoreBound, elem: ExprId },
+    fcn_def: core_ir.FcnDefInfo,
+    record: []const core_ir.CoreField,
+    record_set: []const core_ir.CoreField,
+    except_one: core_ir.ExceptStep,
+    lambda: struct { syms: []const SymId, body: ExprId },
+    temporal_quant: struct { sym: SymId, body: ExprId, is_forall: bool },
+    trap: StrId,
+};
+
 pub const DomId = u32;
 
 pub const RecFieldDom = struct {
-    name: ast.StrId,
+    name: StrId,
     dom: DomId,
     rel_off: u16 = 0,
     width: u16 = 0,
@@ -82,7 +120,8 @@ pub const Place = struct {
 };
 
 pub const SymBinding = struct {
-    name: ast.StrId,
+    sym: SymId = none,
+    name: StrId = none,
     kind: union(enum) {
         filtered_set: []const BitItem,
         local_val: struct { slot: u4, vk: ValKind },
@@ -98,10 +137,6 @@ pub const ExprTask = union(enum) {
     after_if: struct { yes: Term, no: Term, hint: ?ValKind },
     after_if_yes: struct { no: Term, hint: ?ValKind, j_false: u32 },
     after_if_no: struct { yes_kind: ValKind, j_end: u32 },
-    case_step: *CaseState,
-    case_after_guard: *CaseState,
-    case_after_body: *CaseState,
-    case_after_tail: *CaseState,
     imp_after_lhs: Term,
     imp_after_rhs: u32,
     junc: *JuncState,
@@ -114,7 +149,7 @@ pub const ExprTask = union(enum) {
     member_in_set: struct { set_term: Term },
     member_in_narrow_after: struct { elem_term: Term },
     member_in_narrow_test: []const Id,
-    field_proj: ast.StrId,
+    field_proj: StrId,
     fcn_idx_after: struct {
         layout: u32,
         source: ir.StateSource,
@@ -146,11 +181,11 @@ pub const ExprTask = union(enum) {
     quant_step: *QuantState,
     mquant_item: *MultiQuantState,
     mquant_step: *MultiQuantState,
-    fold_lut: struct { def_id: ast.DefId, def_scope: u32 },
+    fold_lut: struct { def_idx: u32, def_env: u32 },
     dyn_rec_idx: *DynRecState,
     dyn_rec_after: *DynRecState,
     let_pop: struct { bind_len: usize, next_loc: u4 },
-    store_let: struct { name: ast.StrId, slot: u4 },
+    store_let: struct { sym: SymId, name: StrId, slot: u4 },
     frame: *ExprFrame,
     sub_expr: struct { term: Term, hint: ?ValKind },
     set_kind: ValKind,
@@ -276,22 +311,23 @@ pub const ExprProg = struct {
 
 pub const ChooseNarrowState = struct {
     t: Term,
-    ch: @FieldType(ast.Expr, "choose"),
-    proj_field: ?ast.StrId,
+    bound: CoreBound,
+    body: ExprId,
+    proj_field: ?StrId,
     hint: ?ValKind,
 };
 
 pub const SetMapNarrowState = struct {
     t: Term,
-    b0: ast.Bound,
-    elem_node: ast.NodeId,
+    b0: CoreBound,
+    elem_node: ExprId,
     hint: ?ValKind,
 };
 
 pub const DynDefState = struct {
     ft: Term,
-    b0: ast.Bound,
-    body: ast.NodeId,
+    b0: CoreBound,
+    body: ExprId,
     keys: []const Id,
     slot: u4,
     res_k: ?ValKind,
@@ -305,24 +341,13 @@ pub const DynTupleState = struct {
     t: Term,
     pl: Place,
     fdom: @FieldType(DomKind, "function"),
-    fargs: []const ast.NodeId,
+    fargs: []const ExprId,
     save_loc: u4,
     const_vals: [8]?Id = @splat(null),
     dyn_pos: [4]usize = undefined,
     dyn_slots: [4]u4 = undefined,
     dyn_kinds: [4]ValKind = undefined,
     n_dyn: usize = 0,
-};
-
-pub const CaseState = struct {
-    term: Term,
-    arms: []const ast.CaseArm,
-    other: ast.NodeId,
-    hint: ?ValKind,
-    idx: usize = 0,
-    skip_jump: ?u32 = null,
-    end_jumps: std.ArrayList(u32) = .empty,
-    out_kind: ?ValKind = null,
 };
 
 pub const JuncState = struct {
@@ -336,9 +361,9 @@ pub const JuncState = struct {
 pub const ChooseState = struct {
     items: []const BitItem,
     idx: usize = 0,
-    bound: ast.Bound,
+    bound: CoreBound,
     pred: Term,
-    proj_field: ?ast.StrId,
+    proj_field: ?StrId,
     out_kind: ValKind,
     end_jumps: std.ArrayList(u32) = .empty,
 };
@@ -346,7 +371,7 @@ pub const ChooseState = struct {
 pub const SetMaskState = struct {
     items: []const Id,
     idx: usize = 0,
-    bound: ast.Bound,
+    bound: CoreBound,
     pred: Term,
     out_kind: ValKind,
 };
@@ -358,15 +383,15 @@ pub const QuantState = struct {
     negate_bits: bool = false,
     idx: usize = 0,
     skip_jump: ?u32 = null,
-    bound: ast.Bound,
+    bound: CoreBound,
     body: Term,
     exits: std.ArrayList(u32) = .empty,
 };
 
 pub const MultiQuantState = struct {
     is_forall: bool,
-    bounds: []const ast.Bound,
-    body_node: ast.NodeId,
+    bounds: []const CoreBound,
+    body_node: ExprId,
     pre_frames: [8]QuantFrame = undefined,
     frames: [8]QuantFrame = undefined,
     sp: usize = 0,
@@ -394,7 +419,7 @@ pub const PointEqState = struct {
 
 pub const NarrowQuantState = struct {
     is_forall: bool,
-    bound: ast.Bound,
+    bound: CoreBound,
     body: Term,
     slot: u4 = 0,
     items: []const Id = &.{},
@@ -405,14 +430,14 @@ pub const NarrowQuantState = struct {
 
 pub const DynRecState = struct {
     term: Term,
-    field_nodes: []const ast.FieldNode = &.{},
-    tuple_nodes: []const ast.NodeId = &.{},
+    field_nodes: []const core_ir.CoreField = &.{},
+    tuple_nodes: []const ExprId = &.{},
     is_tuple: bool = false,
     target_elems: []const Id,
     target_base_off: u16,
     is_wide_bitset: bool,
     patch_bit_after: bool = false,
-    field_names: []ast.StrId = &.{},
+    field_names: []StrId = &.{},
     const_vals: []?Id,
     dyn_indices: std.ArrayList(usize) = .empty,
     dyn_kinds: std.ArrayList(ValKind) = .empty,
@@ -422,7 +447,7 @@ pub const DynRecState = struct {
     cur_field_idx: usize = 0,
 };
 
-pub const BoundedQuant = struct { is_forall: bool, b0: ast.Bound, body: Term };
+pub const BoundedQuant = struct { is_forall: bool, b0: CoreBound, body: Term };
 
 pub const QuantFrame = struct {
     term: Term,
@@ -458,7 +483,7 @@ pub const ActionBranch = struct {
 
 pub const WAndState = struct {
     term: Term,
-    args: []const ast.NodeId,
+    args: []const ExprId,
     idx: usize = 0,
     zero_jumps: std.ArrayList(u32) = .empty,
 };
@@ -471,13 +496,13 @@ pub const WIfState = struct {
 
 pub const WQuantFilter = struct {
     term: Term,
-    bound: ast.Bound,
-    pred: ast.NodeId,
+    bound: CoreBound,
+    pred: ExprId,
 };
 
 pub const WQuantState = struct {
     is_forall: bool,
-    bounds: []const ast.Bound,
+    bounds: []const CoreBound,
     body: Term,
     outer: Term,
     items: []const Id,
@@ -505,22 +530,9 @@ pub const WitnessTask = union(enum) {
 pub const DynExceptState = struct {
     pl: Place,
     rhs: Term,
-    suffix: []const ast.ExceptPathElem,
-    val_node: ast.NodeId,
+    val_node: ExprId,
     key_slot: u4,
     key_kind: ValKind,
-    idx: usize = 0,
-    skip_jump: ?u32 = null,
-    end_jumps: std.ArrayList(u32) = .empty,
-};
-
-pub const AssignCaseState = struct {
-    pl: Place,
-    rhs: Term,
-    arms: []const ast.CaseArm,
-    other: ast.NodeId,
-    patch: bool,
-    at_pl: ?Place,
     idx: usize = 0,
     skip_jump: ?u32 = null,
     end_jumps: std.ArrayList(u32) = .empty,
@@ -530,9 +542,7 @@ pub const AssignTask = union(enum) {
     assign: struct { pl: Place, rhs: Term, patch: bool, at_pl: ?Place },
     patch: u32,
     if_after_then: struct { pl: Place, no: Term, patch: bool, at_pl: ?Place, j_false: u32 },
-    case_step: *AssignCaseState,
-    case_after_body: *AssignCaseState,
-    except_upd: struct { pl: Place, rhs: Term, upd: ast.ExceptUpdate },
+    except_upd: struct { pl: Place, rhs: Term, step: core_ir.ExceptStep },
     dyn_except_step: *DynExceptState,
     dyn_except_after: *DynExceptState,
 };

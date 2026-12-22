@@ -1,17 +1,20 @@
 //! Assignment lowering (places, functions, records, EXCEPT roots) for `ExtCompiler`.
+//!
+//! Zero imports of `ast.zig` or `eval.zig`. Zero recursion.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const AssignWork = std.ArrayList(AssignTask);
-const ast = @import("ast.zig");
-const none = ast.invalid_id;
+const core_ir = @import("core_ir.zig");
+const intern = @import("intern.zig");
+const none = intern.invalid_id;
 const ir = @import("bitpack_ir.zig");
 const lower = @import("gpu_lower.zig");
 const ExtCompiler = lower.ExtCompiler;
 const max_items = lower.max_items;
 const lower_types = @import("gpu_lower_types.zig");
-const AssignCaseState = lower_types.AssignCaseState;
 const AssignTask = lower_types.AssignTask;
+const CoreExpr = lower_types.CoreExpr;
 const DomId = lower_types.DomId;
 const DomKind = lower_types.DomKind;
 const DomNode = lower_types.DomNode;
@@ -20,57 +23,71 @@ const Place = lower_types.Place;
 const Term = lower_types.Term;
 const max_work = lower_types.max_work;
 const value = @import("value.zig");
+const ExprId = core_ir.ExprId;
 const Id = value.ValueId;
 
-pub fn is_assignment_term(self: *ExtCompiler, tm: Term) Err!bool {
-    assert(tm.node < self.ctx.store.nodes.items.len);
-    const n = self.ctx.expr(tm);
-    if (n != .op) return false;
-    if (n.op.kind == .unchanged) return true;
-    if (n.op.kind == .eq) {
-        const xs = self.ctx.args(n.op.args);
-        if (xs.len == 2) {
-            const l = try self.ctx.expand(tm.with(xs[0]));
-            const ln = self.ctx.expr(l);
-            return ln == .op and ln.op.kind == .prime;
-        }
+pub fn unchanged_tuple_eq_mask(self: *ExtCompiler, lhs: Term, rhs: Term) Err!?u64 {
+    assert(self.vars.len <= 64);
+    assert(lhs.node < self.ctx.node_count());
+    const ln = self.ctx.expr(lhs);
+    const rn = self.ctx.expr(rhs);
+    if (ln != .op or ln.op.kind != .tuple or rn != .op or rn.op.kind != .tuple) return null;
+    if (ln.op.args.len != rn.op.args.len) return null;
+    var mask: u64 = 0;
+    for (ln.op.args, rn.op.args) |la, ra| {
+        const le = try self.ctx.expand(lhs.with(la));
+        const re = try self.ctx.expand(rhs.with(ra));
+        const lne = self.ctx.expr(le);
+        const rne = self.ctx.expr(re);
+        if (lne != .state_var or rne != .state_var) return null;
+        if (!lne.state_var.primed or rne.state_var.primed) return null;
+        if (lne.state_var.idx != rne.state_var.idx) return null;
+        mask |= @as(u64, 1) << @intCast(lne.state_var.idx);
     }
-    assert(tm.env < self.ctx.env.cells.items.len);
-    return false;
+    return mask;
+}
+
+pub fn is_assignment_term(self: *ExtCompiler, tm: Term) Err!bool {
+    assert(tm.node < self.ctx.node_count());
+    const n = self.ctx.expr(tm);
+    if (n != .op or n.op.kind != .eq or n.op.args.len != 2) return false;
+    const l = try self.ctx.expand(tm.with(n.op.args[0]));
+    const ln = self.ctx.expr(l);
+    assert(tm.env < self.ctx.cell_count());
+    if (ln == .state_var and ln.state_var.primed) return true;
+    const r = try self.ctx.expand(tm.with(n.op.args[1]));
+    return (try unchanged_tuple_eq_mask(self, l, r)) != null;
 }
 
 pub fn compile_assignment(self: *ExtCompiler, tm: Term) Err!void {
     const n = self.ctx.expr(tm);
     assert(n == .op);
-    const xs = self.ctx.args(n.op.args);
-    if (n.op.kind == .unchanged) {
-        try self.compile_unchanged_assign(tm.with(xs[0]));
-        return;
-    }
     assert(n.op.kind == .eq);
-    assert(xs.len == 2);
-    const lhs = try self.ctx.expand(tm.with(xs[0]));
+    assert(n.op.args.len == 2);
+    const lhs = try self.ctx.expand(tm.with(n.op.args[0]));
     const ln = self.ctx.expr(lhs);
-    assert(ln == .op);
-    assert(ln.op.kind == .prime);
-    const pxs = self.ctx.args(ln.op.args);
-    const v_term = try self.ctx.expand(lhs.with(pxs[0]));
-    const vi = self.ctx.variable_of(v_term) orelse return error.Bail;
+    if (ln != .state_var) {
+        const rhs = try self.ctx.expand(tm.with(n.op.args[1]));
+        assert((try unchanged_tuple_eq_mask(self, lhs, rhs)) != null);
+        return self.compile_unchanged_assign(rhs);
+    }
+    assert(ln.state_var.primed);
+    const vi = ln.state_var.idx;
     const pl: Place = .{
         .dom = self.vars[vi].dom,
         .off = self.vars[vi].offset,
         .source = .next,
         .var_idx = @intCast(vi),
     };
-    try self.assign_place(pl, tm.with(xs[1]), false);
+    try self.assign_place(pl, tm.with(n.op.args[1]), false);
 }
 
 pub fn compile_unchanged_assign(self: *ExtCompiler, root: Term) Err!void {
-    assert(root.node < self.ctx.store.nodes.items.len);
+    assert(root.node < self.ctx.node_count());
     const t = try self.ctx.expand(root);
     const n = self.ctx.expr(t);
     if (n == .op and n.op.kind == .tuple) {
-        for (self.ctx.args(n.op.args)) |a| {
+        for (n.op.args) |a| {
             const elem = try self.ctx.expand(t.with(a));
             const vi = self.ctx.variable_of(elem) orelse return error.Bail;
             try self.emit(.{ .unchanged = self.var_mask(vi) });
@@ -109,11 +126,7 @@ pub fn finish_assign_arm(
     }
 }
 
-pub fn step_assign_task(
-    self: *ExtCompiler,
-    work: *AssignWork,
-    task: AssignTask,
-) Err!void {
+pub fn step_assign_task(self: *ExtCompiler, work: *AssignWork, task: AssignTask) Err!void {
     assert(self.tape_start <= self.ops.items.len);
     assert(self.next_local <= 15);
     switch (task) {
@@ -130,12 +143,7 @@ pub fn step_assign_task(
             try work.append(self.ctx.gpa, .{ .patch = jend });
             try self.push_assign_at(work, it.pl, it.no, it.patch, it.at_pl);
         },
-        .case_step => |cs| try self.step_assign_case(work, cs),
-        .case_after_body => |cs| {
-            try self.finish_assign_arm(&cs.end_jumps, &cs.skip_jump);
-            try work.append(self.ctx.gpa, .{ .case_step = cs });
-        },
-        .except_upd => |eu| try self.run_except_update(work, eu.pl, eu.rhs, eu.upd),
+        .except_upd => |eu| try self.run_except_update(work, eu.pl, eu.rhs, eu.step),
         .dyn_except_step => |de| try self.step_dyn_except(work, de),
         .dyn_except_after => |de| {
             try self.finish_assign_arm(&de.end_jumps, &de.skip_jump);
@@ -157,14 +165,27 @@ pub fn assign_place_one(
     const dnode = self.pool.nodes.items[pl.dom];
 
     if (try self.try_assign_place_alias(pl, rhs, dnode, patch)) return;
-    if (n == .let_in) {
-        const le = try self.ctx.let_scope(rhs.env, n.let_in);
-        try self.push_assign(work, pl, .{ .node = n.let_in.body, .env = le }, patch);
+    if (n == .let_bind) {
+        const le = try self.ctx.emit_cell(rhs.env, n.let_bind.sym, .thunk, n.let_bind.val, rhs.env);
+        try self.push_assign(work, pl, .{ .node = n.let_bind.body, .env = le }, patch);
         return;
     }
-    if (n == .if_expr) return self.assign_if_one(work, pl, rhs, n.if_expr, patch);
-    if (n == .case_expr) return self.assign_case_one(work, pl, rhs, n.case_expr, patch);
-    if ((n == .except and dnode.kind != .sequence) or
+    if (n == .if_expr) {
+        return self.assign_if_one(
+            work,
+            pl,
+            rhs,
+            n.if_expr.cond,
+            n.if_expr.then_br,
+            n.if_expr.else_br,
+            patch,
+        );
+    }
+    if (n == .trap) {
+        try self.emit(.bail);
+        return;
+    }
+    if ((n == .except_one and dnode.kind != .sequence) or
         (n == .fcn_def and dnode.kind == .function) or
         (n == .record and dnode.kind == .record) or
         (n == .op and n.op.kind == .tuple and dnode.kind == .function))
@@ -207,83 +228,28 @@ pub fn assign_if_one(
     work: *AssignWork,
     pl: Place,
     rhs: Term,
-    ie: @FieldType(ast.Expr, "if_expr"),
+    cond: ExprId,
+    then_br: ExprId,
+    else_br: ExprId,
     patch: bool,
 ) Err!void {
-    assert(ie.cond < self.ctx.store.nodes.items.len);
+    assert(cond < self.ctx.node_count());
     assert(pl.dom < self.pool.nodes.items.len);
-    if (try self.eval_static_filter(rhs.with(ie.cond))) |cv| {
-        const chosen = if (cv) ie.then_br else ie.else_br;
+    if (try self.eval_static_filter(rhs.with(cond))) |cv| {
+        const chosen = if (cv) then_br else else_br;
         try self.push_assign(work, pl, rhs.with(chosen), patch);
         return;
     }
-    try self.compile_bool_expr(rhs.with(ie.cond));
+    try self.compile_bool_expr(rhs.with(cond));
     const jf = try self.emit_jump(.{ .jump_if_false = 0 });
     try work.append(self.ctx.gpa, .{ .if_after_then = .{
         .pl = pl,
-        .no = rhs.with(ie.else_br),
+        .no = rhs.with(else_br),
         .patch = patch,
         .at_pl = self.at_place,
         .j_false = jf,
     } });
-    try self.push_assign(work, pl, rhs.with(ie.then_br), patch);
-}
-
-pub fn assign_case_one(
-    self: *ExtCompiler,
-    work: *AssignWork,
-    pl: Place,
-    rhs: Term,
-    ce: @FieldType(ast.Expr, "case_expr"),
-    patch: bool,
-) Err!void {
-    const arms = self.ctx.arms(ce.arms);
-    assert(arms.len > 0);
-    assert(pl.dom < self.pool.nodes.items.len);
-    const cs = try self.ctx.gpa.create(AssignCaseState);
-    cs.* = .{
-        .pl = pl,
-        .rhs = rhs,
-        .arms = arms,
-        .other = ce.other,
-        .patch = patch,
-        .at_pl = self.at_place,
-    };
-    try work.append(self.ctx.gpa, .{ .case_step = cs });
-}
-
-pub fn step_assign_case(
-    self: *ExtCompiler,
-    work: *AssignWork,
-    cs: *AssignCaseState,
-) Err!void {
-    assert(cs.idx <= cs.arms.len);
-    while (cs.idx < cs.arms.len) {
-        const arm = cs.arms[cs.idx];
-        cs.idx += 1;
-        const prev_at = self.at_place;
-        self.at_place = cs.at_pl;
-        defer self.at_place = prev_at;
-        if (try self.eval_static_filter(cs.rhs.with(arm.guard))) |cv| {
-            if (!cv) continue;
-            for (cs.end_jumps.items) |ej| try work.append(self.ctx.gpa, .{ .patch = ej });
-            try self.push_assign_at(work, cs.pl, cs.rhs.with(arm.body), cs.patch, cs.at_pl);
-            return;
-        }
-        try self.compile_bool_expr(cs.rhs.with(arm.guard));
-        cs.skip_jump = try self.emit_jump(.{ .jump_if_false = 0 });
-        try work.append(self.ctx.gpa, .{ .case_after_body = cs });
-        try self.push_assign_at(work, cs.pl, cs.rhs.with(arm.body), cs.patch, cs.at_pl);
-        return;
-    }
-    if (cs.other != none) {
-        for (cs.end_jumps.items) |ej| try work.append(self.ctx.gpa, .{ .patch = ej });
-        try self.push_assign_at(work, cs.pl, cs.rhs.with(cs.other), cs.patch, cs.at_pl);
-        return;
-    }
-    try self.emit(.bail);
-    self.patch_all(cs.end_jumps.items);
-    assert(cs.idx == cs.arms.len);
+    try self.push_assign(work, pl, rhs.with(then_br), patch);
 }
 
 pub fn slices_val_equal(self: *ExtCompiler, a: []const Id, b: []const Id) Err!bool {
@@ -368,7 +334,7 @@ pub fn try_assign_place_alias(
     patch: bool,
 ) Err!bool {
     assert(pl.dom < self.pool.nodes.items.len);
-    assert(rhs.node < self.ctx.store.nodes.items.len);
+    assert(rhs.node < self.ctx.node_count());
     const rpl = (try self.resolve_place(rhs)) orelse return false;
     if (rpl.source == .current and rpl.dom == pl.dom and rpl.off == pl.off) {
         if (!patch) try self.emit(.{ .unchanged = self.dom_mask(pl.off, dnode.bits) });
@@ -410,14 +376,14 @@ pub fn assign_tuple_to_fcn(
     work: *AssignWork,
     pl: Place,
     rhs: Term,
-    xs: []const ast.NodeId,
+    xs: []const ExprId,
     f: @FieldType(DomKind, "function"),
     patch: bool,
 ) Err!void {
     assert(pl.dom < self.pool.nodes.items.len);
-    assert(rhs.node < self.ctx.store.nodes.items.len);
+    assert(rhs.node < self.ctx.node_count());
     if (xs.len != f.keys.len) return error.Bail;
-    const p = &self.ctx.env.pool;
+    const p = self.ctx.pool;
     for (f.keys, 0..) |k_id, ki| {
         if (p.tag(k_id) != .int_v or p.int_of(k_id) != @as(i64, @intCast(ki + 1))) {
             return error.Bail;
@@ -440,34 +406,26 @@ pub fn assign_composite_one(
     work: *AssignWork,
     pl: Place,
     rhs: Term,
-    n: ast.Expr,
+    n: CoreExpr,
     dnode: DomNode,
     patch: bool,
 ) Err!void {
     assert(pl.dom < self.pool.nodes.items.len);
-    assert(rhs.node < self.ctx.store.nodes.items.len);
-    if (n == .except) {
-        return self.assign_except_one(work, pl, rhs, n.except, dnode.bits, patch);
+    assert(rhs.node < self.ctx.node_count());
+    if (n == .except_one) {
+        return self.assign_except_one(work, pl, rhs, n.except_one, dnode.bits, patch);
     }
     if (n == .op and n.op.kind == .tuple) {
-        return self.assign_tuple_to_fcn(
-            work,
-            pl,
-            rhs,
-            self.ctx.args(n.op.args),
-            dnode.kind.function,
-            patch,
-        );
+        return self.assign_tuple_to_fcn(work, pl, rhs, n.op.args, dnode.kind.function, patch);
     }
     if (n == .fcn_def) {
         return self.assign_fcn_def_one(work, pl, rhs, n.fcn_def, dnode.kind.function, patch);
     }
-    const fns = self.ctx.field_nodes(n.record);
-    if (fns.len != dnode.kind.record.len) return error.Bail;
+    if (n.record.len != dnode.kind.record.len) return error.Bail;
     for (dnode.kind.record) |rf| {
-        var found: ?ast.NodeId = null;
-        for (fns) |fn_n| if (fn_n.name == rf.name) {
-            found = fn_n.node;
+        var found: ?ExprId = null;
+        for (n.record) |fn_n| if (fn_n.name == rf.name) {
+            found = fn_n.expr;
             break;
         };
         const rhs_id = found orelse return error.Bail;
@@ -485,18 +443,15 @@ pub fn assign_fcn_def_one(
     work: *AssignWork,
     pl: Place,
     rhs: Term,
-    fd: @FieldType(ast.Expr, "fcn_def"),
+    fd: core_ir.FcnDefInfo,
     f: @FieldType(DomKind, "function"),
     patch: bool,
 ) Err!void {
     assert(pl.dom < self.pool.nodes.items.len);
-    assert(rhs.node < self.ctx.store.nodes.items.len);
-    if (fd.rec_name != none) return error.Bail;
-    const bs = self.ctx.bounds(fd.bounds);
-    if (bs.len != 1 or bs[0].set_node == none) return error.Bail;
-    if (!bs[0].is_tuple and bs[0].names.len != 1) return error.Bail;
+    assert(rhs.node < self.ctx.node_count());
+    if (fd.rec_sym != none or fd.set_expr == none) return error.Bail;
     const dom_keys = (try self.resolve_const_set_elems(
-        rhs.with(bs[0].set_node),
+        rhs.with(fd.set_expr),
         max_items,
     )) orelse return error.Bail;
     if (dom_keys.len != f.keys.len) return error.Bail;
@@ -504,7 +459,11 @@ pub fn assign_fcn_def_one(
     var ki = f.keys.len;
     while (ki > 0) {
         ki -= 1;
-        const bt = try self.ctx.bind_bound(rhs, bs[0], f.keys[ki]);
+        const bt = try self.ctx.bind_bound(
+            rhs,
+            .{ .sym = fd.sym, .set_node = fd.set_expr },
+            f.keys[ki],
+        );
         const sub: Place = .{
             .dom = f.elem,
             .off = pl.off + @as(u16, @intCast(ki)) * f.elem_bits,
