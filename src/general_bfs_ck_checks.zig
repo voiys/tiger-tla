@@ -5,6 +5,7 @@ const disk_store = @import("disk_store.zig");
 const eval = @import("eval.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const intern = @import("intern.zig");
+const plan = @import("plan.zig");
 const simulate = @import("simulate.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
@@ -213,7 +214,7 @@ pub fn add_edge_from_worker(
 
 pub fn maybe_periodic_live(self: *Checker) BfsError!?Failure {
     assert(self.metadata_valid());
-    assert(self.live_interval_ms >= 5_000);
+    assert(self.live_interval_ms >= plan.GeneralThresholds.live_interval_ms);
     const h = self.hooks orelse return null;
     const cb = h.periodic_live_fn orelse return null;
     const hit_distinct = self.count() >= self.next_live_check;
@@ -263,7 +264,10 @@ pub fn maybe_periodic_live(self: *Checker) BfsError!?Failure {
     res.deinit(self.gpa);
     if (gate_time) {
         self.last_live_ms = self.now_ms();
-        self.live_interval_ms = @min(self.live_interval_ms * 2, 30_000);
+        self.live_interval_ms = @min(
+            self.live_interval_ms * 2,
+            plan.GeneralThresholds.live_interval_max_ms,
+        );
     }
     return null;
 }

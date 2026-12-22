@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const pr_types = @import("packed_row_types.zig");
+const plan = @import("plan.zig");
 const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;
@@ -18,7 +19,7 @@ pub const can_atomic64: bool =
 pub const max_shard_slabs: usize = 16;
 pub const slab_base_cap: usize = 256;
 pub const total_slab_cap: u32 = slab_base_cap * ((1 << max_shard_slabs) - 1);
-pub const pool_rss_limit_bytes: usize = 128 * 1024 * 1024;
+pub const pool_rss_limit_bytes: usize = plan.GeneralThresholds.leaf_pool_rss_limit_bytes;
 pub const node_none: u32 = std.math.maxInt(u32);
 comptime {
     assert(total_slab_cap <= pr_types.max_shard_leaves);
@@ -60,11 +61,20 @@ pub fn SlabList(T: type) type {
             }
         }
         pub fn ensure_slab(self: *Self, gpa: Allocator, slab: u5, rss: *Rss) ![*]T {
+            return self.ensure_slab_capped(gpa, slab, rss, pool_rss_limit_bytes);
+        }
+        pub fn ensure_slab_capped(
+            self: *Self,
+            gpa: Allocator,
+            slab: u5,
+            rss: *Rss,
+            limit_bytes: usize,
+        ) ![*]T {
             if (self.slabs[slab].raw) |ptr| return ptr;
             const cap = slab_cap(slab);
             const bytes = cap * @sizeOf(T);
             const prev = rss.fetchAdd(bytes, .monotonic);
-            if (prev > pool_rss_limit_bytes or bytes > pool_rss_limit_bytes - prev) {
+            if (prev > limit_bytes or bytes > limit_bytes - prev) {
                 _ = rss.fetchSub(bytes, .monotonic);
                 return error.LeafTableFull;
             }
@@ -74,6 +84,16 @@ pub fn SlabList(T: type) type {
             };
             st_rel(?[*]T, &self.slabs[slab], buf.ptr);
             return buf.ptr;
+        }
+        pub inline fn ensure_slot_capped(
+            self: *Self,
+            gpa: Allocator,
+            idx: u32,
+            rss: *Rss,
+            limit_bytes: usize,
+        ) !*T {
+            const loc = slab_loc(idx);
+            return &(try self.ensure_slab_capped(gpa, loc.slab, rss, limit_bytes))[loc.inner];
         }
         pub inline fn ensure_slot(self: *Self, gpa: Allocator, idx: u32, rss: *Rss) !*T {
             const loc = slab_loc(idx);

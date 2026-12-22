@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 const dst_yield = @import("dst_yield.zig");
 const pr_arena = @import("packed_row_leaf_arena.zig");
 const pr_types = @import("packed_row_types.zig");
+const plan = @import("plan.zig");
 const value = @import("value.zig");
 
 const ValueId = value.ValueId;
@@ -27,8 +28,10 @@ pub const node_none: u32 = pr_arena.node_none;
 pub const slot_empty: u64 = 0;
 pub const slot_claiming: u64 = 1;
 pub const atomic_batch_sz: u32 = 128;
-const rehash_chunk_bytes: usize = 4 * 1024 * 1024;
-const rehash_dontneed_min_bytes: usize = 8 * 1024 * 1024;
+const rehash_pol = plan.RehashPolicy.for_preset(.leaf_shard);
+const rehash_chunk_bytes: usize = @intCast(rehash_pol.chunk_bytes);
+const rehash_dontneed_min_bytes: usize = @intCast(rehash_pol.dontneed_min_bytes);
+const hugepage_min_bytes: usize = plan.AotThresholds.hugepage_min_bytes;
 
 pub const SlabLoc = pr_arena.SlabLoc;
 pub const slab_cap = pr_arena.slab_cap;
@@ -179,7 +182,7 @@ pub const ShardedLeafIndex = struct {
             return error.OutOfMemory;
         };
         if (comptime builtin.target.os.tag == .linux) {
-            if (bytes >= 2 * 1024 * 1024) {
+            if (bytes >= hugepage_min_bytes) {
                 std.posix.madvise(mem.ptr, mem.len, std.posix.MADV.HUGEPAGE) catch {};
             }
         }

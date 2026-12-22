@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const dst_yield = @import("dst_yield.zig");
+const plan = @import("plan.zig");
 const spin_barrier = @import("spin_barrier.zig");
 
 const Allocator = std.mem.Allocator;
@@ -14,8 +15,8 @@ const ThreadGate = spin_barrier.ThreadGate;
 pub const is_single_thread_target: bool =
     builtin.target.cpu.arch == .wasm32 or builtin.target.os.tag == .freestanding;
 
-pub const max_workers: u32 = 256;
-pub const default_stack_size: usize = 2 * 1024 * 1024;
+pub const max_workers: u32 = plan.AotThresholds.workers_max;
+pub const default_stack_size: usize = plan.AotThresholds.worker_stack_size;
 pub const Error = error{OutOfMemory};
 pub const JobFn = *const fn (ctx: *anyopaque, worker_id: u32) void;
 

@@ -7,6 +7,7 @@ const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
 const live_obs_mod = @import("live_dom_obs.zig");
 const packed_row = @import("packed_row.zig");
+const plan = @import("plan.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
 const no_parent = fpset_mod.no_parent;
@@ -526,9 +527,12 @@ pub fn disk_batch_cap(self: *const Checker) u32 {
     if (!self.can_parallel_base()) return disk_batch_max;
     if (self.opts.workers <= 1 and !self.has_spilled_fps()) return disk_batch_max;
     if (self.opts.fp_spill_threshold > 0) return disk_batch_max;
-    if (self.opts.fp_mem_mib > 0 and self.opts.fp_mem_mib <= 32) {
+    if (self.opts.fp_mem_mib > 0 and
+        self.opts.fp_mem_mib <= plan.GeneralThresholds.tight_batch_fp_mem_mib)
+    {
         return disk_parallel_batch_tight;
     }
+    if (self.mem.pressure() != .ok) return disk_parallel_batch_tight;
     return disk_parallel_batch_max;
 }
 

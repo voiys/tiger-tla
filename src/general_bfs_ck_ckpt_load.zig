@@ -7,6 +7,7 @@ const disk_store = @import("disk_store.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
 const packed_row = @import("packed_row.zig");
+const plan = @import("plan.zig");
 const value = @import("value.zig");
 const ValueId = value.ValueId;
 const no_parent = fpset_mod.no_parent;
@@ -20,10 +21,6 @@ const gb_sym_util = @import("general_bfs_sym_util.zig");
 const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
 const parallel_frontier_min_default = gb_common.parallel_frontier_min_default;
-const parallel_packed_large_frontier = gb_common.parallel_packed_large_frontier;
-const parallel_packed_large_level = gb_common.parallel_packed_large_level;
-const parallel_packed_level_min = gb_common.parallel_packed_level_min;
-const parallel_packed_spawn_min = gb_common.parallel_packed_spawn_min;
 const BfsError = general_bfs.BfsError;
 const Failure = gb_sym_util.Failure;
 
@@ -203,7 +200,10 @@ pub fn decode_ckpt_disk_fp(self: *Checker, dir: []const u8) disk_store.StoreErro
     assert(self.disk_fp == null);
     const work_dir = self.opts.store_dir orelse dir;
     const budget = self.fp_budget orelse disk_store.compute_fp_budget(
-        if (self.opts.fp_mem_mib > 0) self.opts.fp_mem_mib else 64,
+        if (self.opts.fp_mem_mib > 0)
+            self.opts.fp_mem_mib
+        else
+            plan.GeneralThresholds.default_fp_mem_mib,
         self.opts.fp_spill_threshold,
     );
     const same_dir = std.mem.eql(u8, dir, work_dir);
@@ -547,40 +547,22 @@ pub fn setup_unpacked_pool(
 pub fn parallel_work_ready(self: *const Checker, frontier_len: u32) bool {
     assert(self.metadata_valid());
     assert(self.opts.workers >= 1);
-    const spilled_disk = self.disk_frontier_active() and self.has_spilled_fps();
-    if (self.parallel_min_frontier != parallel_frontier_min_default or spilled_disk) {
-        return frontier_len >= self.parallel_min_frontier;
-    }
-    if (self.env.implied_actions.items.len > 0 and frontier_len >= 64) {
-        return true;
-    }
-    if (!self.packed_active or self.has_symmetry()) {
-        return frontier_len >= parallel_frontier_min_default;
-    }
-    const spawned = self.worker_pool != null;
-    const packed_jit = self.packed_code.jit.buf.code_ptr != null;
-    if (self.record or !packed_jit or self.eval_fallbacks >= 64) {
-        const min_lvl: u32 = if (spawned)
-            parallel_packed_level_min
-        else
-            parallel_packed_level_min * 2;
-        return frontier_len >= min_lvl;
-    }
-    const min_f: u32 = if (spawned) parallel_packed_level_min else parallel_packed_spawn_min;
-    if (frontier_len < min_f) return false;
-    const large_f: u32 = if (spawned)
-        parallel_packed_large_level
-    else
-        parallel_packed_large_frontier;
-    if (frontier_len >= large_f) return true;
-    const avg_gen: u64 = if (self.head >= 16)
-        @max(self.generated / self.head, 1)
-    else
-        @max(@as(u64, @intCast(self.env.actions.items.len)), 4);
-    const work_est: u64 = @as(u64, frontier_len) * avg_gen;
-    const w_eff: u64 = @min(@as(u64, self.opts.workers), 8);
-    const work_min: u64 = if (spawned) 8_192 * w_eff else 65_536 + 8_192 * w_eff;
-    return work_est >= work_min;
+    return plan.parallel_work_ready(.{
+        .spawned = self.worker_pool != null,
+        .packed_active = self.packed_active,
+        .packed_jit = self.packed_code.jit.buf.code_ptr != null,
+        .record = self.record,
+        .has_sym = self.has_symmetry(),
+        .spilled_disk = self.disk_frontier_active() and self.has_spilled_fps(),
+        .has_implied_actions = self.env.implied_actions.items.len > 0,
+        .parallel_min_frontier = self.parallel_min_frontier,
+        .frontier_len = frontier_len,
+        .head = self.head,
+        .generated = self.generated,
+        .n_actions = self.env.actions.items.len,
+        .eval_fallbacks = self.eval_fallbacks,
+        .workers = self.opts.workers,
+    });
 }
 
 pub fn can_parallel_level(self: *const Checker, frontier_len: u32) bool {

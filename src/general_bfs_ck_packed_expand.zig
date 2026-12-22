@@ -646,6 +646,7 @@ pub fn ensure_fast_fps_mode(self: *Checker, force: bool) BfsError!void {
     self.fps.deinit(self.gpa);
     self.fast_fps = fset;
     self.fast_fps_active = true;
+    self.mem.set_usage(.seen, self.fast_fps.byte_len());
 }
 
 pub fn migrate_fast_fps_to_fps(self: *Checker) BfsError!void {

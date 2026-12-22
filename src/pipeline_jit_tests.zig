@@ -807,3 +807,51 @@ test "flying start audit: Repro4 impure PrintT in Init declines static and runs 
         std.mem.count(u8, env4.env.ctx.print_log.items, "INIT_MARKER"),
     );
 }
+
+test "plan: >511-bit spec declines JIT cleanly and succeeds via general hybrid compare" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Two 300-bit subset variables (600 bits > 511-bit JIT word limit) toggled deterministically.
+    const big_tla =
+        \\---- MODULE Wide511 ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b
+        \\Univ == 1..300
+        \\TypeOK == a \in SUBSET Univ /\ b \in SUBSET Univ
+        \\Init == a = {} /\ b = {}
+        \\Next ==
+        \\  \/ (a = {} /\ a' = {1} /\ b' = b)
+        \\  \/ (a = {1} /\ b = {} /\ a' = a /\ b' = {1})
+        \\  \/ (a = {1} /\ b = {1} /\ a' = {} /\ b' = {})
+        \\Inv == ~(a = {1} /\ b = {2})
+        \\InvBad == ~(a = {1} /\ b = {1})
+        \\====
+    ;
+    const ok_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANTS TypeOK Inv\n";
+    const bad_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANTS TypeOK InvBad\n";
+
+    for ([_]types.TierMode{ .auto, .compare_tiers }) |mode| {
+        var r = pipeline.check_buffers(gpa, io, big_tla, ok_cfg, .{
+            .workers = 1,
+            .tier_mode = mode,
+        });
+        defer r.deinit(gpa);
+        try testing.expectEqual(types.CheckStatus.ok, r.status);
+        try testing.expectEqual(@as(u64, 3), r.distinct);
+        try testing.expectEqual(@as(u64, 4), r.generated);
+        if (mode == .auto) {
+            try testing.expect(!r.used_jit);
+            try testing.expect(r.jit_decline_reason != null);
+        } else {
+            try testing.expect(!r.used_bitpack);
+        }
+    }
+
+    var bad_res = pipeline.check_buffers(gpa, io, big_tla, bad_cfg, .{
+        .workers = 1,
+        .tier_mode = .auto,
+    });
+    defer bad_res.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, bad_res.status);
+    try testing.expectEqualStrings("InvBad", bad_res.violated_name.?);
+}

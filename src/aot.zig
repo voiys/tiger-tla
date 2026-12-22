@@ -12,6 +12,7 @@ const gpu_jit_rt = @import("gpu_jit_rt.zig");
 const gpu_jit_x64 = @import("gpu_jit_x64.zig");
 const gpu_lower = @import("gpu_lower.zig");
 const host_rt = @import("gpu_host_rt.zig");
+const plan = @import("plan.zig");
 const simulate = @import("simulate.zig");
 const types = @import("types.zig");
 const wasm_pool = @import("aot_wasm_pool.zig");
@@ -111,10 +112,10 @@ pub fn run_prepared_jit(
     };
 }
 
-pub const workers_max: u32 = 256;
+pub const workers_max: u32 = plan.AotThresholds.workers_max;
 
 /// Upper bound of fresh successors per expanded state (a larger fan-out bails to the default).
-pub const max_fresh: u32 = 4096;
+pub const max_fresh: u32 = plan.AotThresholds.max_fresh;
 /// Outdegree histogram length (degrees `0..max_fresh`).
 pub const deg_cap: u32 = max_fresh + 1;
 /// Distinct-state reservation granule (also the per-state headroom a worker must hold).
@@ -191,7 +192,8 @@ pub fn jit_budget_decline(env: *const eval.ModelEnv, prog: *const gpu_ir.GpuProg
     const high_host = prog.host_regions.len > 0 and
         (env.actions.items.len >= gpu_lower.max_host_root_actions or
             prog.host_regions.len > gpu_lower.max_host_regions or
-            prog.actions.len > 256 or prog.ops.len > 32_768);
+            prog.actions.len > plan.AotThresholds.host_rt_max_actions or
+            prog.ops.len > plan.AotThresholds.host_rt_max_ops);
     if (high_host) return "JIT lowering budget exceeded (high-action host-runtime spec)";
     if (prog.actions.len > gpu_lower.max_total_branches or prog.ops.len > gpu_lower.max_total_ops)
         return "JIT lowering budget exceeded (IR graph size)";
@@ -388,11 +390,13 @@ pub fn run_jit_program(
 
 const Job = enum { work, seed, rehash };
 
-const grow_quad_max_bytes: u64 = 4 * 1024 * 1024;
-const rehash_chunk_bytes: u64 = 2 * 1024 * 1024;
-const rehash_dontneed_min_bytes: u64 = 8 * 1024 * 1024;
-const dense_load_min_bytes: u64 = 128 * 1024 * 1024;
-const par_seed_min_inits: usize = 4096;
+const rehash_pol = plan.RehashPolicy.for_preset(.aot);
+const grow_quad_max_bytes: u64 = plan.AotThresholds.grow_quad_max_bytes;
+const rehash_chunk_bytes: u64 = rehash_pol.chunk_bytes;
+const rehash_dontneed_min_bytes: u64 = rehash_pol.dontneed_min_bytes;
+const dense_load_min_bytes: u64 = plan.AotThresholds.dense_load_min_bytes;
+const par_seed_min_inits: usize = plan.AotThresholds.par_seed_min_inits;
+const hugepage_min_bytes: usize = plan.AotThresholds.hugepage_min_bytes;
 
 pub const Engine = struct {
     gpa: Allocator,
@@ -413,6 +417,7 @@ pub const Engine = struct {
     has_sym: bool = false,
     seed_inits: []const gpu_ir.WordVal = &.{},
     old_tab: []u64 = &.{},
+    mem: plan.MemAccountant = .init(plan.default_mem_cap_bytes),
     rehash_cursor: std.atomic.Value(u32) = .init(0),
     rehash_failed: std.atomic.Value(u32) = .init(0),
     grows: u32 = 0,
@@ -467,6 +472,7 @@ pub const Engine = struct {
             w.seed_fail_idx = std.math.maxInt(u64);
         }
         self.pool = try WorkerPool.init(gpa, workers, null, worker_stack_size);
+        self.mem.set_usage(.seen, @as(u64, self.tab.len) * @sizeOf(u64));
     }
 
     pub fn deinit(self: *Engine) void {
@@ -593,7 +599,9 @@ pub const Engine = struct {
         self.shared.morsels = null;
         self.shared.morsel_count = 0;
         self.shared.segs = null;
-        self.bags.recycle_curr();
+        self.bags.recycle_curr_capped(
+            self.mem.free_pool_cap_for_pressure(bag.free_pool_max_bytes),
+        );
         for (self.ws, 0..) |*w, wid| {
             if (self.bags.seal_worker(wid, w.out_len)) {
                 w.out = self.tab.ptr;
@@ -716,7 +724,7 @@ pub const Engine = struct {
     pub fn grow(self: *Engine) Error!void {
         const old = self.tab;
         const old_bytes: u64 = @as(u64, old.len) * @sizeOf(u64);
-        const factor = grow_factor(old_bytes);
+        const factor = self.mem.grow_factor_for_pressure(old_bytes, grow_quad_max_bytes);
         const new_slots = self.slots() * factor;
         assert(new_slots <= 1 << 40);
         const parallel = self.ws.len > 1 and old.len / self.lanes >= 32768;
@@ -739,6 +747,7 @@ pub const Engine = struct {
         }
         self.old_tab = &.{};
         table_free(self.gpa, old);
+        self.mem.set_usage(.seen, @as(u64, self.tab.len) * @sizeOf(u64));
         self.grows += 1;
         assert(self.rehash_failed.load(.monotonic) == 0);
     }
@@ -884,7 +893,7 @@ fn table_alloc(gpa: Allocator, len: u64) Error![]u64 {
         .ANONYMOUS = true,
     }, -1, 0) catch return error.OutOfMemory;
     if (comptime builtin.os.tag == .linux) {
-        if (len * 8 >= 2 * 1024 * 1024) {
+        if (len * 8 >= hugepage_min_bytes) {
             _ = std.os.linux.madvise(mem.ptr, len * 8, std.os.linux.MADV.HUGEPAGE);
         }
     }
@@ -938,7 +947,7 @@ pub fn table_slots(workers: u32, n_init: usize) u64 {
     return slots;
 }
 
-const worker_stack_size: usize = 2 * 1024 * 1024;
+const worker_stack_size: usize = plan.AotThresholds.worker_stack_size;
 
 test {
     _ = @import("aot_tests.zig");

@@ -15,6 +15,7 @@ const intern = @import("intern.zig");
 const ir = @import("bitpack_ir.zig");
 const module_loader = @import("module_loader.zig");
 const parser = @import("parser.zig");
+const plan = @import("plan.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
 
@@ -28,7 +29,7 @@ pub const word_zero: WordVal = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
 pub const no_action: u32 = std.math.maxInt(u32);
 pub const all_invariants: u64 = ir.all_invariants;
 pub const no_except_key: u64 = ir.no_except_key;
-pub const max_init_states: usize = 1 << 22;
+pub const max_init_states: usize = plan.GpuThresholds.max_init_states;
 
 pub const LowerError = error{
     GpuUnsupported,
@@ -249,8 +250,8 @@ pub const HashLayout = struct {
     slot_bytes: u32,
     tag_bytes: u32,
     empty_sentinel: u64,
-    threadgroup_stage_cap: u32 = 256,
-    max_probe: u32 = 4096,
+    threadgroup_stage_cap: u32 = plan.GpuThresholds.threadgroup_stage_cap,
+    max_probe: u32 = plan.GpuThresholds.max_probe,
 
     pub fn for_word_kind(kind: WordKind) HashLayout {
         assert(@backingInt(kind) <= @backingInt(WordKind.w512));
@@ -608,7 +609,7 @@ pub const GpuProgram = struct {
 // =========================================================================
 
 /// Largest `total_bits` served by the dense 1-bit-per-state bitmap (2^28 bits = 32 MiB).
-pub const dense_visited_max_bits: u32 = 28;
+pub const dense_visited_max_bits: u32 = plan.GpuThresholds.dense_visited_max_bits;
 
 pub const VisitedMode = enum(u8) {
     /// Lock-free open-addressing hash table (`HashLayout.strategy`).

@@ -6,6 +6,7 @@ pub const ast_kids = @import("ast_kids.zig");
 pub const intern = @import("intern.zig");
 pub const lexer = @import("lexer.zig");
 pub const mem_util = @import("mem_util.zig");
+pub const plan = @import("plan.zig");
 pub const parser = @import("parser.zig");
 pub const parser_bounds = @import("parser_bounds.zig");
 pub const cfg_parser = @import("cfg_parser.zig");

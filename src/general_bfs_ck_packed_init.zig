@@ -7,6 +7,7 @@ const eval_cold = @import("eval_cold.zig");
 const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
 const packed_row = @import("packed_row.zig");
+const plan_mod = @import("plan.zig");
 const value = @import("value.zig");
 const ValueId = value.ValueId;
 const none = value.none;
@@ -454,6 +455,12 @@ pub fn try_init_dense_bitmap(self: *Checker, n_inits: u32) BfsError!void {
         self.clear_dense_plan();
         return;
     }
+    const dense_bytes = plan_mod.dense_bitmap_bytes(total);
+    if (!self.mem.try_reserve(.seen, dense_bytes)) {
+        self.clear_dense_plan();
+        return;
+    }
+    errdefer self.mem.release(.seen, dense_bytes);
     try self.activate_dense_bitmap(total, n_inits);
 }
 
@@ -497,6 +504,7 @@ pub fn activate_dense_bitmap(self: *Checker, total: u64, n_inits: u32) BfsError!
                 self.dense_flat_table = &.{};
             }
             self.clear_dense_plan();
+            self.mem.release(.seen, plan_mod.dense_bitmap_bytes(total));
             return;
         };
         self.dense_bits[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);

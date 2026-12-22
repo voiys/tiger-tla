@@ -12,6 +12,7 @@ const general_bfs = @import("general_bfs.zig");
 const intern = @import("intern.zig");
 const pipe_base = @import("pipeline_base.zig");
 const pipe_lowered = @import("pipeline_lowered.zig");
+const plan_mod = @import("plan.zig");
 const por = @import("por.zig");
 const types = @import("types.zig");
 const pipe_live_report = @import("pipeline_live_report.zig");
@@ -97,13 +98,46 @@ fn bitpack_err(gpa: Allocator, why: []const u8) OomError!types.CheckResult {
     );
 }
 
+fn plan_for_run(run: *const Run, known_bits: u32) plan_mod.ExecutionPlan {
+    assert(run.env.frozen);
+    assert(run.opts.workers >= 1);
+    return plan_mod.choose_plan(.{
+        .n_vars = @intCast(@min(run.env.var_count(), std.math.maxInt(u16))),
+        .total_bits = known_bits,
+        .has_view = run.env.view != null,
+        .has_sym = run.env.symmetry != null,
+        .has_record_graph = run.opts.record_graph,
+        .has_liveness = run.env.live_props.items.len > 0,
+        .has_constraints = run.env.constraints.items.len > 0,
+        .has_action_constraints = run.env.action_constraints.items.len > 0,
+        .has_implied_actions = run.env.implied_actions.items.len > 0,
+        .exact_keys = run.opts.exact_keys,
+        .force_zero_fp = run.opts.force_zero_fp,
+        .has_store_dir = run.opts.store_dir != null,
+        .has_checkpoint = run.opts.checkpoint_dir != null or
+            run.opts.checkpoint_mins > 0 or run.opts.checkpoint_levels > 0,
+        .fp_mem_mib = run.opts.fp_mem_mib,
+        .fp_spill_threshold = run.opts.fp_spill_threshold,
+        .workers = run.opts.workers,
+    }, plan_mod.default_mem_cap_bytes);
+}
+
 fn forced_jit_with_obs(
     run: *Run,
     jit_opts: types.CheckOptions,
-    plan: aot_handoff.StaticDomPlan,
+    static_plan: aot_handoff.StaticDomPlan,
 ) OomError!types.CheckResult {
+    const ep = plan_for_run(run, static_plan.known_bits);
+    if (ep.route_general_oversized) {
+        var pm = static_plan;
+        pm.deinit(run.gpa);
+        return try bitpack_err(
+            run.gpa,
+            ep.degrade_reason orelse "packed state bit width exceeds 511-bit word limit",
+        );
+    }
     var hctx: aot_handoff.HandoffCtx = .{ .gpa = run.gpa, .env = run.env, .opts = jit_opts };
-    var obs = try aot_handoff.LiveObs.init(run.gpa, run.env, plan, .{
+    var obs = try aot_handoff.LiveObs.init(run.gpa, run.env, static_plan, .{
         .promote_ctx = &hctx,
         .promote_fn = aot_handoff.promote_callback,
     });
@@ -171,15 +205,23 @@ fn search_auto_native(run: *Run) OomError!types.CheckResult {
 fn auto_run_with_obs(
     run: *Run,
     jit_opts: types.CheckOptions,
-    plan: aot_handoff.StaticDomPlan,
+    static_plan: aot_handoff.StaticDomPlan,
 ) OomError!types.CheckResult {
+    const ep = plan_for_run(run, static_plan.known_bits);
+    if (ep.route_general_oversized) {
+        var pm = static_plan;
+        pm.deinit(run.gpa);
+        var res = try general(run.*);
+        res.jit_decline_reason = ep.degrade_reason;
+        return res;
+    }
     if (run.skip_live_obs) {
-        var pm = plan;
+        var pm = static_plan;
         pm.deinit(run.gpa);
         return general(run.*);
     }
     var hctx: aot_handoff.HandoffCtx = .{ .gpa = run.gpa, .env = run.env, .opts = jit_opts };
-    var obs = try aot_handoff.LiveObs.init(run.gpa, run.env, plan, .{
+    var obs = try aot_handoff.LiveObs.init(run.gpa, run.env, static_plan, .{
         .promote_ctx = &hctx,
         .promote_fn = aot_handoff.promote_callback,
     });

@@ -16,6 +16,7 @@ const fp_num_partitions = disk_store_format.fp_num_partitions;
 const fp_per_chunk = disk_store_format.fp_per_chunk;
 const parse_file_header = disk_store_format.parse_file_header;
 const join_path = disk_store_io.join_path;
+const plan = @import("plan.zig");
 
 // ==================================================================== DiskFpStore (Issue #3)
 
@@ -29,36 +30,13 @@ pub const FpBudget = struct {
 /// Computes bounded RAM limits for hot `FpSet128`, Bloom filters, and chunk cache.
 pub fn compute_fp_budget(fp_mem_mib: u32, fp_spill_threshold: u32) FpBudget {
     assert(fp_mem_mib > 0 or fp_spill_threshold > 0);
-    assert(fp_num_partitions == 64);
-    if (fp_spill_threshold > 0) {
-        const min_slots = @max(@as(u64, 64), (@as(u64, fp_spill_threshold) * 4 + 2) / 3);
-        const cap = std.math.ceilPowerOfTwo(u64, min_slots) catch (@as(u64, 1) << 26);
-        return .{
-            .hot_cap = cap,
-            .hot_limit = fp_spill_threshold,
-            .bloom_words_per_part = 64,
-            .cache_slots = 4,
-        };
-    }
-    const budget_bytes: u64 = @as(u64, fp_mem_mib) * 1024 * 1024;
-    const hot_budget = budget_bytes / 2;
-    var hot_cap: u64 = 1024;
-    while (hot_cap < (@as(u64, 1) << 27) and hot_cap * 2 * 29 <= hot_budget) : (hot_cap *= 2) {}
-    const hot_limit: u32 = @intCast((hot_cap / 4) * 3);
-    const bloom_quarter = @max(@as(u64, 32 * 1024), budget_bytes / 4);
-    const bloom_total = @min(@as(u64, 64 * 1024 * 1024), bloom_quarter);
-    const per_part_cap = bloom_total / fp_num_partitions;
-    var bloom_bytes: usize = 512;
-    while (bloom_bytes * 2 <= per_part_cap) : (bloom_bytes *= 2) {}
-    var cache_slots: usize = 4;
-    while (cache_slots < 4096 and @as(u64, cache_slots * 2) * fp_chunk_size <= budget_bytes / 8) {
-        cache_slots *= 2;
-    }
+    assert(fp_num_partitions == plan.FpBudgetPolicy.num_partitions);
+    const spec = plan.compute_fp_budget(fp_mem_mib, fp_spill_threshold, fp_chunk_size);
     return .{
-        .hot_cap = hot_cap,
-        .hot_limit = hot_limit,
-        .bloom_words_per_part = bloom_bytes / 8,
-        .cache_slots = cache_slots,
+        .hot_cap = spec.hot_cap,
+        .hot_limit = spec.hot_limit,
+        .bloom_words_per_part = spec.bloom_words_per_part,
+        .cache_slots = spec.cache_slots,
     };
 }
 

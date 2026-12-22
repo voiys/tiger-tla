@@ -5,6 +5,7 @@ const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
 const intern = @import("intern.zig");
 const packed_row = @import("packed_row.zig");
+const plan = @import("plan.zig");
 const value = @import("value.zig");
 const invalid = intern.invalid_id;
 const no_parent = fpset_mod.no_parent;
@@ -399,7 +400,7 @@ pub fn can_parallel_commit_packed(
     const min_staged: usize = if (self.parallel_min_frontier == default_min)
         gb_common.parallel_commit_min_staged
     else
-        256;
+        plan.GeneralThresholds.parallel_commit_custom_min;
     return staged_total >= min_staged;
 }
 
@@ -426,7 +427,7 @@ pub fn can_parallel_commit_packed_record(
     const min_work: usize = if (self.parallel_min_frontier == default_min)
         gb_common.parallel_commit_min_staged
     else
-        256;
+        plan.GeneralThresholds.parallel_commit_custom_min;
     return total_work >= min_work;
 }
 

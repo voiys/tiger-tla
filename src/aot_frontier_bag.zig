@@ -12,18 +12,17 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const plan = @import("plan.zig");
 
 const Allocator = std.mem.Allocator;
 const is_wasm_or_freestanding = builtin.target.cpu.arch == .wasm32 or
     builtin.target.os.tag == .freestanding;
 
 /// Fixed power-of-two states per segment (`>= 2 * aot.max_fresh`, asserted in `aot.zig`).
-pub const seg_cap: u32 = 8192;
+pub const seg_cap: u32 = plan.AotThresholds.seg_cap;
 /// Maximum retained free-pool bytes across levels before excess segments are freed.
-pub const free_pool_max_bytes: usize = if (is_wasm_or_freestanding)
-    8 * 1024 * 1024
-else
-    32 * 1024 * 1024;
+pub const free_pool_max_bytes: usize =
+    plan.for_target(if (is_wasm_or_freestanding) .wasm else .cpu).free_pool_max_bytes;
 
 pub fn seg_bytes(lanes: usize) usize {
     assert(lanes >= 1);
@@ -258,6 +257,10 @@ pub const BagPool = struct {
     /// Barrier-only: compacts remaining free pool entries, returns `curr_bag` segments up to
     /// `free_pool_max_bytes` (freeing excess), and clears current-level indices/morsels.
     pub fn recycle_curr(self: *BagPool) void {
+        self.recycle_curr_capped(free_pool_max_bytes);
+    }
+
+    pub fn recycle_curr_capped(self: *BagPool, cap_bytes: usize) void {
         assert(self.active_segs.len == self.out_bags.len);
         const used = @min(self.free_cursor.load(.acquire), self.free_segs.items.len);
         const rem = self.free_segs.items.len - used;
@@ -266,7 +269,10 @@ pub const BagPool = struct {
         }
         self.free_segs.items.len = rem;
         self.free_cursor.store(0, .release);
-        const max_segs = free_pool_max_bytes / seg_bytes(self.lanes);
+        const max_segs = cap_bytes / seg_bytes(self.lanes);
+        while (self.free_segs.items.len > max_segs) {
+            self.destroy_seg(self.free_segs.pop().?);
+        }
         var cur = self.curr_bag.head;
         while (cur) |seg| {
             const next = seg.next;
@@ -432,4 +438,9 @@ test "aot_frontier_bag: SegBag append, splice, recycle cap, and zero-copy morsel
     const reused = try pool.roll_worker_out(0, 0);
     try t.expect(reused == s0 or reused == s1 or reused == s2);
     try t.expectEqual(2 * seg_bytes(1), pool.free_pool_bytes());
+
+    // Pressure drop from ok -> hard (cap=0) must destroy retained unconsumed free_segs.
+    pool.recycle_curr_capped(0);
+    try t.expectEqual(@as(usize, 0), pool.free_segs.items.len);
+    try t.expectEqual(@as(usize, 0), pool.free_pool_bytes());
 }

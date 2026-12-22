@@ -8,6 +8,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const dst_yield = @import("dst_yield.zig");
 const fpset = @import("general_bfs_fpset.zig");
+const plan = @import("plan.zig");
 const value = @import("value.zig");
 
 const BfsError = fpset.BfsError;
@@ -19,8 +20,10 @@ pub const slot_empty: u64 = 0;
 pub const slot_claiming: u64 = 1;
 pub const special_init_cap: usize = 16;
 pub const atomic_batch_sz: u32 = 128;
-const rehash_chunk_bytes: usize = 4 * 1024 * 1024;
-const rehash_dontneed_min_bytes: usize = 16 * 1024 * 1024;
+const rehash_pol = plan.RehashPolicy.for_preset(.fast_fp);
+const rehash_chunk_bytes: usize = @intCast(rehash_pol.chunk_bytes);
+const rehash_dontneed_min_bytes: usize = @intCast(rehash_pol.dontneed_min_bytes);
+const hugepage_min_bytes: usize = plan.AotThresholds.hugepage_min_bytes;
 
 pub const AtomicLookupResult = enum(u8) { hit, miss };
 pub const AtomicInsertResult = enum(u8) { inserted, hit, table_full };
@@ -132,7 +135,7 @@ pub const FastFpSet128 = struct {
                     0,
                 ) catch return error.OutOfMemory;
                 if (comptime builtin.target.os.tag == .linux) {
-                    if (bytes >= 2 * 1024 * 1024) {
+                    if (bytes >= hugepage_min_bytes) {
                         std.posix.madvise(mem.ptr, mem.len, std.posix.MADV.HUGEPAGE) catch {};
                     }
                 }
@@ -564,6 +567,14 @@ pub const FastFpSet128 = struct {
         next.table_grows = self.table_grows;
         self.free_buckets(gpa);
         self.* = next;
+    }
+
+    pub fn byte_len(self: *const FastFpSet128) u64 {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.special.len == 0 or self.special_size <= self.special.len);
+        const b_bytes: u64 = @as(u64, self.buckets.len) * @sizeOf(FastFpBucket);
+        const s_bytes: u64 = @as(u64, self.special.len) * @sizeOf(SpecialSlot);
+        return b_bytes + s_bytes;
     }
 
     pub fn ensureTotalCapacity(

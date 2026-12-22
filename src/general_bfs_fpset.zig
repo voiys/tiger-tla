@@ -6,13 +6,14 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const dst_yield = @import("dst_yield.zig");
+const plan = @import("plan.zig");
 const value = @import("value.zig");
 
 pub const BfsError = error{OutOfMemory};
 
 pub const no_parent: u32 = std.math.maxInt(u32);
 pub const disk_seen_id: u32 = no_parent - 1;
-pub const max_general_workers: u32 = 64;
+pub const max_general_workers: u32 = plan.GeneralThresholds.max_general_workers;
 
 pub const group_width: usize = 16;
 pub const ctrl_empty: u8 = 0x00;

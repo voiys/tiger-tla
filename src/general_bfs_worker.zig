@@ -5,6 +5,7 @@ const dispatch_mod = @import("general_bfs_dispatch.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
+const plan = @import("plan.zig");
 const std = @import("std");
 const value = @import("value.zig");
 const ValueId = value.ValueId;
@@ -131,7 +132,7 @@ pub const GeneralWorker = struct {
         leaves: *const packed_row.PackedLeafPool,
     };
 
-    pub const seen_cache_len: usize = 4096;
+    pub const seen_cache_len: usize = plan.GeneralThresholds.seen_cache_len;
 
     pub const PackedBatchItem = struct {
         key: PackedFpKey,

@@ -12,6 +12,7 @@ const Suite = enum { parser, eval, bfs, gpu, jit, core, tools, all };
 
 const parser_mods = [_][]const u8{
     "mem_util",
+    "plan",
     "intern",
     "types",
     "ast",

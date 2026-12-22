@@ -7,6 +7,7 @@ const disk_store = @import("disk_store.zig");
 const eval = @import("eval.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const intern = @import("intern.zig");
+const plan = @import("plan.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 const ValueId = value.ValueId;
@@ -147,27 +148,18 @@ pub const ReplayBindings = struct {
     }
 };
 
-pub const worker_spin_limit: u32 = 64;
-
-pub const parallel_frontier_min_default: u32 = 512;
-
-pub const parallel_packed_level_min: u32 = 1024;
-
-pub const parallel_packed_spawn_min: u32 = 4096;
-
-pub const parallel_packed_large_frontier: u32 = 32_768;
-
-pub const parallel_packed_large_level: u32 = 8_192;
-
-pub const parallel_commit_min_staged: usize = 4096;
-
-pub const relaxed_narrow_streak_min: u32 = 4;
-
-pub const relaxed_narrow_per_worker: u32 = 32;
-
-pub const relaxed_min_states: u32 = 1024;
-
-pub const relaxed_min_vm_steps: u64 = 50_000;
+pub const worker_spin_limit: u32 = plan.GeneralThresholds.worker_spin_limit;
+pub const parallel_frontier_min_default: u32 = plan.GeneralThresholds.parallel_frontier_min_default;
+pub const parallel_packed_level_min: u32 = plan.GeneralThresholds.parallel_packed_level_min;
+pub const parallel_packed_spawn_min: u32 = plan.GeneralThresholds.parallel_packed_spawn_min;
+pub const parallel_packed_large_frontier: u32 =
+    plan.GeneralThresholds.parallel_packed_large_frontier;
+pub const parallel_packed_large_level: u32 = plan.GeneralThresholds.parallel_packed_large_level;
+pub const parallel_commit_min_staged: usize = plan.GeneralThresholds.parallel_commit_min_staged;
+pub const relaxed_narrow_streak_min: u32 = plan.GeneralThresholds.relaxed_narrow_streak_min;
+pub const relaxed_narrow_per_worker: u32 = plan.GeneralThresholds.relaxed_narrow_per_worker;
+pub const relaxed_min_states: u32 = plan.GeneralThresholds.relaxed_min_states;
+pub const relaxed_min_vm_steps: u64 = plan.GeneralThresholds.relaxed_min_vm_steps;
 
 pub const PendingSucc = struct {
     ordinal: u32,
@@ -236,7 +228,7 @@ pub const PermFrame = struct {
     expanded: bool = false,
 };
 
-pub const max_flat_curr_stage: u32 = 4_000_000;
+pub const max_flat_curr_stage: u32 = plan.GeneralThresholds.max_flat_curr_stage;
 pub const fast_fp_won: u32 = no_parent - 2;
 
 pub const WorkerThread = if (builtin.target.os.tag == .freestanding) void else std.Thread;
@@ -285,7 +277,7 @@ pub fn decode_store_err(code: u8) disk_store.StoreError {
 pub fn maybe_reset_packed_scratch_env(env: *ModelEnv) void {
     assert(env.frozen);
     assert(env.pool.empty_set != none);
-    if (env.pool.scratch_count() >= 4096 or
+    if (env.pool.scratch_count() >= plan.GeneralThresholds.scratch_reset_min or
         env.cells.items.len > env.cells_frozen or
         env.scopes.items.len > env.scopes_frozen or
         env.lazy_fns.items.len > env.lazy_frozen or

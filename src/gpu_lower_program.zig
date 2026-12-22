@@ -44,6 +44,7 @@ const static_mod = @import("gpu_lower_static.zig");
 const has_missing_dom = static_mod.has_missing_dom;
 const scan_unconfigured_type_ok = static_mod.scan_unconfigured_type_ok;
 const static_ast_eligible = static_mod.static_ast_eligible;
+const plan_mod = @import("plan.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
 const Id = value.ValueId;
@@ -307,10 +308,11 @@ fn layout_var_bits(pool: *DomPool, vars: []VarLayoutInfo, diag: *LowerDiag) Err!
         if (v.seq_cap > 0) try pool.apply_seq_cap(v.dom, v.seq_cap);
     }
     try pool.compute_bits();
+    const max_bits = plan_mod.for_target(.cpu).max_state_bits;
     var total_bits: u32 = 0;
     for (vars) |*v| {
         const w = pool.nodes.items[v.dom].bits;
-        if (total_bits + w >= 512) {
+        if (total_bits + w > max_bits) {
             diag.reason = "packed state bit width exceeds 511-bit GPU word limit";
             return error.Bail;
         }
@@ -318,7 +320,7 @@ fn layout_var_bits(pool: *DomPool, vars: []VarLayoutInfo, diag: *LowerDiag) Err!
         v.width = w;
         total_bits += w;
     }
-    assert(total_bits < 512);
+    assert(total_bits <= max_bits);
     return total_bits;
 }
 
@@ -337,6 +339,33 @@ fn load_body_sym_perms(ctx: ExtCtx, jit: bool, diag: *LowerDiag) Err![]const Sym
         if (err == error.Bail and diag.reason.len == 0) diag.reason = view_sym_reason;
         return err;
     };
+}
+
+fn needs_obs_outcome(
+    arena: *std.heap.ArenaAllocator,
+    env: *eval.ModelEnv,
+    pool: *DomPool,
+    vars: []VarLayoutInfo,
+    ext_opts: ExtendedLowerOpts,
+    diag: *LowerDiag,
+) Err!LowerOutcome {
+    assert(vars.len > 0);
+    assert(env.frozen);
+    const known = dom_infer.known_static_bits(pool, vars);
+    const exec_plan = plan_mod.choose_plan(
+        .{ .n_vars = @intCast(vars.len), .total_bits = known },
+        plan_mod.default_mem_cap_bytes,
+    );
+    if (exec_plan.route_general_oversized) {
+        diag.reason = exec_plan.degrade_reason orelse
+            "packed state bit width exceeds 511-bit GPU word limit";
+        return error.Bail;
+    }
+    const static_plan: ?StaticDomPlan = if (ext_opts.want_plan)
+        try build_static_plan(arena, env, pool, vars)
+    else
+        null;
+    return .{ .needs_obs = static_plan };
 }
 
 fn compile_extended_body(
@@ -363,11 +392,7 @@ fn compile_extended_body(
 
     const inf = try discover_var_domains(ctx, pool, vars, opts, diag, ext_opts);
     if (inf == .needs_obs) {
-        const plan: ?StaticDomPlan = if (ext_opts.want_plan)
-            try build_static_plan(arena, env, pool, vars)
-        else
-            null;
-        return .{ .needs_obs = plan };
+        return needs_obs_outcome(arena, env, pool, vars, ext_opts, diag);
     }
     const total_bits = try layout_var_bits(pool, vars, diag);
     const word_kind = ir.WordKind.from_bits(total_bits) catch return error.Bail;

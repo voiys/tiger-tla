@@ -6,6 +6,7 @@ const ast = @import("ast.zig");
 const ast_kids = @import("ast_kids.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const lower = @import("gpu_lower.zig");
+const plan = @import("plan.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 
@@ -71,7 +72,7 @@ fn static_ast_check_list(
     var steps: u32 = 0;
     while (work.pop()) |cur| {
         steps += 1;
-        if (steps > 8192) {
+        if (steps > plan.GpuThresholds.static_walk_cap) {
             diag.reason = "static AST eligibility check exceeded 8192-node limit";
             return false;
         }

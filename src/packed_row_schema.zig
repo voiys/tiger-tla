@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const intern = @import("intern.zig");
 const pr_builder = @import("packed_row_builder.zig");
 const pr_types = @import("packed_row_types.zig");
+const plan = @import("plan.zig");
 const value = @import("value.zig");
 
 const StrId = intern.StrId;
@@ -112,6 +113,17 @@ pub const PackedSchema = struct {
         const nd = self.nodes[self.var_roots[vi]];
         if (nd.kind != .bitset_set) return null;
         return &self.bitset_univs[nd.key_start];
+    }
+
+    /// Maps a schema variable root shape onto the shared L0 `plan.VarRepr` taxonomy.
+    pub fn var_repr(self: *const PackedSchema, vi: u16) plan.VarRepr {
+        assert(self.active);
+        assert(vi < self.n_vars);
+        return switch (self.nodes[self.var_roots[vi]].kind) {
+            .bitset_set => .bitset_word,
+            .fixed_tuple, .fixed_record, .fixed_fcn => .fixed_fcn,
+            .leaf => .interned_leaf,
+        };
     }
 
     pub inline fn child_at(self: *const PackedSchema, node_idx: u16, dom_idx: u16) ChildStep {

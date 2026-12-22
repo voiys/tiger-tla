@@ -4,6 +4,7 @@ const disk_store = @import("disk_store.zig");
 const eval = @import("eval.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
+const plan = @import("plan.zig");
 const por = @import("por.zig");
 const std = @import("std");
 const types = @import("types.zig");
@@ -141,12 +142,12 @@ pub const Checker = struct {
     skip_step_hooks: bool = false,
     fail_sid_passed_step: bool = false,
     fail_sid_passed_edges: u32 = 0,
-    next_live_check: u64 = 16384,
-    next_live_gen: u64 = 262144,
+    next_live_check: u64 = plan.GeneralThresholds.next_live_check,
+    next_live_gen: u64 = plan.GeneralThresholds.next_live_gen,
     cached_level: u32 = 0,
     cached_level_end: u32 = 0,
     last_live_ms: i64 = 0,
-    live_interval_ms: i64 = 5_000,
+    live_interval_ms: i64 = plan.GeneralThresholds.live_interval_ms,
     vm: general_ir.VmExec = .{},
     eval_fallbacks: u64 = 0,
     worker_pool: ?*GeneralWorkerPool = null,
@@ -211,14 +212,16 @@ pub const Checker = struct {
     live_obs: ?*live_obs_mod.LiveObs = null,
     /// True once `live_obs` handed off the search to `aot_handoff` (promoted or declined).
     promoted_to_jit: bool = false,
+    /// Bounded 500 MiB memory accountant shared across seen/frontier/trace/worker_memo.
+    mem: plan.MemAccountant = plan.MemAccountant.init(plan.default_mem_cap_bytes),
 
     pub const DedupRef = struct { worker_id: u16, succ_idx: u32 };
-    pub const recent_fp_len: usize = 2048;
+    pub const recent_fp_len: usize = plan.GeneralThresholds.recent_fp_len;
     pub const recent_fp_mask: usize = recent_fp_len - 1;
-    pub const recent_fp_min_states: u32 = 2048;
-    pub const fast_fp_min_states: u32 = 4096;
-    pub const dense_max_states: u64 = @as(u64, 1) << 28;
-    pub const dense_min_states: u64 = 4096;
+    pub const recent_fp_min_states: u32 = plan.GeneralThresholds.recent_fp_min_states;
+    pub const fast_fp_min_states: u32 = plan.GeneralThresholds.fast_fp_min_states;
+    pub const dense_max_states: u64 = plan.GeneralThresholds.dense_max_states;
+    pub const dense_min_states: u64 = plan.GeneralThresholds.dense_min_states;
 
     pub const FastPackedCand = struct {
         k: usize,
@@ -256,10 +259,10 @@ pub const Checker = struct {
         fe: u32,
     };
 
-    pub const disk_batch_max: u32 = 512;
-    pub const disk_parallel_batch_max: u32 = 4096;
-    pub const disk_parallel_batch_tight: u32 = 2048;
-    pub const disk_batch_arena_cap: usize = 65536;
+    pub const disk_batch_max: u32 = plan.GeneralThresholds.disk_batch_max;
+    pub const disk_parallel_batch_max: u32 = plan.GeneralThresholds.disk_parallel_batch_max;
+    pub const disk_parallel_batch_tight: u32 = plan.GeneralThresholds.disk_parallel_batch_tight;
+    pub const disk_batch_arena_cap: usize = plan.GeneralThresholds.disk_batch_arena_cap;
 
     pub const InitFpCfg = struct {
         budget: ?disk_store.FpBudget = null,
@@ -303,7 +306,7 @@ pub const Checker = struct {
 
     // ---------------------------------------------------------------- the search
 
-    pub const max_packed_restarts: u8 = 8;
+    pub const max_packed_restarts: u8 = plan.GeneralThresholds.max_packed_restarts;
 
     pub const ViewHead = struct { nid: ast.NodeId, env_id: u32, var_idx: ?u6 = null };
 
