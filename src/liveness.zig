@@ -315,6 +315,12 @@ pub const GroupRunner = struct {
         return self.chk.precheck_enabled();
     }
 
+    pub fn precheck_atoms(self: *GroupRunner, norm: *const Normalized) Error!void {
+        assert(self.chk.state_cache.len == self.chk.pool.atoms.items.len);
+        assert(self.chk.live.state_count == self.chk.csr.state_count);
+        return self.chk.precheck_atoms(norm);
+    }
+
     pub fn check_group(
         self: *GroupRunner,
         norm: *const Normalized,
@@ -341,7 +347,7 @@ pub fn check_liveness(
     defer live.deinit(gpa);
     var runner = try GroupRunner.init(gpa, pool, csr, &live, evaluator);
     defer runner.deinit();
-    try runner.precheck_enabled();
+    try runner.precheck_atoms(norm);
     var group: u32 = 0;
     while (group < norm.groups.items.len) : (group += 1) {
         if (try runner.check_group(norm, group)) |cx| {

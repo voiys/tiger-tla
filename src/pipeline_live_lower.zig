@@ -116,6 +116,7 @@ pub const Lowerer = struct {
     /// the evaluator's error text when an evaluation during lowering failed
     err_text: std.ArrayList(u8) = .empty,
     name: StrId = invalid,
+    in_fairness: bool = false,
     why: []const u8 = "",
     why_node: NodeId = invalid,
 
@@ -535,7 +536,15 @@ pub const Lowerer = struct {
             }
             try self.atoms.append(self.gpa, a);
         }
-        return self.pool.add_atom(self.gpa, kind, index);
+        const prev_len = self.pool.atoms.items.len;
+        const tid = try self.pool.add_atom(self.gpa, kind, index);
+        const atom_idx = self.pool.node(tid).a;
+        if (self.pool.atoms.items.len > prev_len) {
+            self.pool.atoms.items[atom_idx].from_fairness = self.in_fairness;
+        } else if (!self.in_fairness) {
+            self.pool.atoms.items[atom_idx].from_fairness = false;
+        }
+        return tid;
     }
 
     /// `WF_v(A)` / `SF_v(A)` (args `[v, A]`).

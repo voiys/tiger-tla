@@ -649,7 +649,7 @@ pub fn check_rows_parallel(
     const ev = main_ctx.evaluator();
     var pre = liveness.GroupRunner.init(gpa, &low.pool, graph, live, ev) catch |err|
         return live_failure(gpa, err, err_text.items, r);
-    pre.precheck_enabled() catch |err| {
+    pre.precheck_atoms(&low.norm) catch |err| {
         pre.deinit();
         return live_failure(gpa, err, err_text.items, r);
     };

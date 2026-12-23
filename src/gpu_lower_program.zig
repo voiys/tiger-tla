@@ -530,8 +530,24 @@ fn pack_all_inits(
     return out;
 }
 
+fn validate_dom_fps(pool: *value.ValuePool, doms: *const dompool_mod.DomPool) lower_types.Err!void {
+    assert(pool.consistent());
+    for (doms.nodes.items) |nd| {
+        switch (nd.kind) {
+            .enumeration => |xs| for (xs) |v| {
+                _ = pool.value_fp(v) catch |err| return map_eval_err(err);
+            },
+            .subset => |xs| for (xs) |v| {
+                _ = pool.value_fp(v) catch |err| return map_eval_err(err);
+            },
+            else => {},
+        }
+    }
+}
+
 fn pack_all_inits_inner(ic: init_mod.InitCtx, env: *eval.ModelEnv) lower_types.Err![]const WordVal {
     assert(ic.vars.len == env.var_count());
+    try validate_dom_fps(ic.ctx.pool, ic.pool);
     if (try init_mod.try_synthesize_inits(ic)) |synth| {
         assert(synth.len > 0);
         return synth;
@@ -547,6 +563,7 @@ fn pack_all_inits_inner(ic: init_mod.InitCtx, env: *eval.ModelEnv) lower_types.E
         env.pool.enum_cap = prev_cap;
     }
     env.eval_init(&rows) catch |err| return map_eval_err(err);
+    for (rows.items) |v| _ = env.pool.value_fp(v) catch |err| return map_eval_err(err);
     const nvars = ic.vars.len;
     if (rows.items.len == 0 or rows.items.len % nvars != 0) return error.Bail;
     const n_init = rows.items.len / nvars;

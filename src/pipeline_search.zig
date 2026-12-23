@@ -426,6 +426,11 @@ fn finish_general_temporal(
         {
             try check_deferred_safety_on_err(run, lp, graph, rows, pg_opt, r);
         }
+        if (!run.opts.continue_on_error and lp.norm.branch_count() > 0 and
+            is_mid_bfs_error(r.status) and !r.safety_temporal and !r.initial_violation)
+        {
+            try check_deferred_live_tableau_on_err(run, lp, graph, rows, pg_opt, r);
+        }
         return;
     }
     if (r.status != .ok) return;
@@ -507,6 +512,44 @@ fn check_deferred_safety_on_err(
             reset_err_for_safety_hit(run.gpa, r);
             pipe_live_report.copy_failure_fields(r, probe);
         },
+    }
+}
+
+fn check_deferred_live_tableau_on_err(
+    run: Run,
+    low: *Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    pg_opt: ?*const general_bfs.PackedGraph,
+    r: *types.CheckResult,
+) OomError!void {
+    assert(is_mid_bfs_error(r.status));
+    if (graph.state_count == 0) return;
+    const completed_states: u64 = r.completed_expands;
+    if (completed_states == 0 and r.fail_sid_passed_edges == 0) return;
+    var has_preds = false;
+    for (low.norm.groups.items) |*grp| {
+        if (grp.tableau.pred_ids.items.len > 0) {
+            has_preds = true;
+            break;
+        }
+    }
+    if (!has_preds) return;
+    var prefix_graph: types.CsrGraph = undefined;
+    var clamped_offsets: []u32 = &.{};
+    defer if (clamped_offsets.len > 0) run.gpa.free(clamped_offsets);
+    const probe_graph = if (try clamp_graph_prefix(
+        run.gpa,
+        graph,
+        completed_states,
+        r.fail_sid_passed_edges,
+        run.env.var_count(),
+        &prefix_graph,
+        &clamped_offsets,
+    )) &prefix_graph else graph;
+    if (try pipe_live_report.probe_live_tableau_graph(run, low, probe_graph, rows, pg_opt)) |er| {
+        reset_err_for_safety_hit(run.gpa, r);
+        pipe_live_report.copy_failure_fields(r, er);
     }
 }
 

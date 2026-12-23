@@ -287,6 +287,7 @@ pub const LiveAtomPlan = struct {
     is_enabled: bool = false,
     is_value: bool = false,
     enabled_plain: bool = false,
+    may_error: bool = true,
     changed_vars: [max_mask_vars]u8 = undefined,
     changed_len: u8 = 0,
 };
@@ -309,7 +310,8 @@ pub const LiveCompiled = struct {
         assert(env.frozen);
         assert(env.pool.consistent());
         if (specs.len == 0 or env.any_shadowed_ops != 0) return .empty;
-        const extras = try gpa.alloc(core_desugar.ExtraExpr, specs.len);
+        const inv_n = env.invariants.items.len;
+        const extras = try gpa.alloc(core_desugar.ExtraExpr, specs.len + inv_n);
         defer gpa.free(extras);
         const kinds = try gpa.alloc(LiveAtomKind, specs.len);
         defer gpa.free(kinds);
@@ -318,34 +320,40 @@ pub const LiveCompiled = struct {
         var valid_n: usize = 0;
         for (specs, 0..) |sp, i| {
             if (sp.kind == .skip or sp.node == invalid or sp.env >= env.cells.items.len) continue;
-            extras[valid_n] = .{ .node = sp.node, .env = sp.env, .kind = .invariant };
+            extras[valid_n] = .{ .node = sp.node, .env = sp.env, .kind = .live_prop };
             kinds[valid_n] = sp.kind;
             orig_idx[valid_n] = i;
             valid_n += 1;
         }
+        var total_extra = valid_n;
+        for (env.invariants.items) |inv| {
+            if (inv.node == invalid or inv.env >= env.cells.items.len) continue;
+            extras[total_extra] = .{ .node = inv.node, .env = inv.env, .kind = .invariant };
+            total_extra += 1;
+        }
         const plans = try gpa.alloc(LiveAtomPlan, specs.len);
         errdefer gpa.free(plans);
         @memset(plans, .{});
+        for (specs, plans) |sp, *p| {
+            if (sp.kind == .skip) p.may_error = false;
+        }
         if (valid_n == 0) return .{ .model = .empty, .atoms = plans };
         var origins: std.ArrayList(core_desugar_ana.AstOrigin) = .empty;
         defer origins.deinit(gpa);
         var cm = core_desugar.desugar_model_opts(
             gpa,
             env,
-            .{ .extra = extras[0..valid_n], .origins = &origins },
-        ) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => .{ .model = .empty, .atoms = plans },
-            };
-        };
+            .{ .extra = extras[0..total_extra], .origins = &origins },
+        ) catch |err| return if (err == error.OutOfMemory)
+            error.OutOfMemory
+        else
+            .{ .model = .empty, .atoms = plans };
         defer cm.deinit(gpa);
-        const iso_pool = core_ir_const.init_const_pool(gpa, env.strings) catch |err| {
+        const iso_pool = core_ir_const.init_const_pool(gpa, env.strings) catch |err|
             return if (err == error.OutOfMemory)
                 error.OutOfMemory
             else
                 .{ .model = .empty, .atoms = plans };
-        };
         defer core_ir_const.destroy_const_pool(gpa, iso_pool);
         var c = Compiler.init(gpa, &cm, iso_pool, env.strings);
         c.origins = origins.items;

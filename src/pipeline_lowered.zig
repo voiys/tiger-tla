@@ -394,6 +394,17 @@ pub const Lowered = struct {
             .label => |lb| {
                 top.n = lb.body;
             },
+            .if_expr => |ie| {
+                const cond = try prop_const_tri(env, ie.cond, top.e);
+                switch (cond) {
+                    .t => top.n = ie.then_br,
+                    .f => top.n = ie.else_br,
+                    .u => {
+                        res.* = .u;
+                        sp.* -= 1;
+                    },
+                }
+            },
             .ident => {
                 const expanded = env.expand_goal(top.n, top.e) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -509,7 +520,9 @@ fn lower_all(
 ) LowerError!void {
     assert(fair.items.len == 0);
     assert(props.items.len == 0);
+    lw.in_fairness = true;
     for (lw.env.fairness.items) |p| try fair.append(lw.gpa, try lw.lower(p));
+    lw.in_fairness = false;
     for (lw.env.live_props.items) |p| try props.append(lw.gpa, try lw.lower(p));
     assert(props.items.len == lw.env.live_props.items.len);
 }

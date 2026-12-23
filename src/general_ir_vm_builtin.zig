@@ -519,6 +519,7 @@ pub fn try_inline_contains_leaf(pool: *const ValuePool, s: ValueId, v: ValueId) 
                     if (pool.try_cmp_scalar(k, v)) |ord| {
                         if (ord == .eq) return true;
                     } else {
+                        if (es.b != 0) return null;
                         all_known = false;
                     }
                 }

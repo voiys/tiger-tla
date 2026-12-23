@@ -98,6 +98,7 @@ pub const AtomKind = enum(u8) {
 pub const AtomInfo = struct {
     kind: AtomKind,
     ext_id: u32,
+    from_fairness: bool = false,
 };
 
 /// Flat hash-consed arena of temporal formulas. No reference counting: nodes live until `deinit`.

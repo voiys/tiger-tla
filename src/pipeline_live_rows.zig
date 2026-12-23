@@ -269,7 +269,7 @@ fn check_single_group_ufscc(
         return true;
     };
     defer main_chk.deinit();
-    main_chk.precheck_enabled() catch |err| {
+    main_chk.precheck_atoms(&low.norm) catch |err| {
         try live_failure(gpa, err, err_text.items, r);
         return true;
     };
@@ -328,7 +328,7 @@ fn check_rows_serial_live(
     var runner = liveness.GroupRunner.init(gpa, &low.pool, graph, live, ctx.evaluator()) catch |err|
         return live_failure(gpa, err, err_text.items, r);
     defer runner.deinit();
-    runner.precheck_enabled() catch |err| return live_failure(gpa, err, err_text.items, r);
+    runner.precheck_atoms(&low.norm) catch |err| return live_failure(gpa, err, err_text.items, r);
     var group: u32 = 0;
     while (group < low.norm.groups.items.len) : (group += 1) {
         const maybe_cx = runner.check_group(&low.norm, group) catch |err|

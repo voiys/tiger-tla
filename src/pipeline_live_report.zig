@@ -432,7 +432,11 @@ pub fn check_safety_graph_ext(
     }
 }
 
-fn set_safety_eval_failure(gpa: Allocator, text: []const u8, r: *types.CheckResult) OomError!void {
+pub fn set_safety_eval_failure(
+    gpa: Allocator,
+    text: []const u8,
+    r: *types.CheckResult,
+) OomError!void {
     const is_undef = std.mem.indexOf(u8, text, "is either undefined or not an operator.") != null;
     if (is_undef) {
         try set_failure(gpa, r, .config_error, "{s}", .{text});
@@ -441,6 +445,113 @@ fn set_safety_eval_failure(gpa: Allocator, text: []const u8, r: *types.CheckResu
     }
     try set_failure(gpa, r, .runtime_error, "Evaluating a temporal property failed:\n{s}", .{text});
     if (!types.keep_eval_255(text)) r.eval_code = types.eval_code_spec;
+}
+
+fn eval_tableau_preds(
+    pool: *const liveness.TempExprPool,
+    preds: []const liveness.TempId,
+    state_id: u32,
+    ev: liveness.SafetyEval,
+) OomError!enum { hold, skip, err } {
+    for (preds) |pred| {
+        const v = liveness.eval_state_temp(pool, pred, state_id, ev) catch |e| {
+            return if (e == error.OutOfMemory) error.OutOfMemory else .err;
+        };
+        if (!v) return .skip;
+    }
+    return .hold;
+}
+
+const ProbePair = struct { s: u32, p: u32 };
+
+fn probe_enqueue(
+    gpa: Allocator,
+    pool: *const liveness.TempExprPool,
+    tab: *const liveness.Tableau,
+    s: u32,
+    nodes: []const u32,
+    ev: liveness.SafetyEval,
+    seen: *std.AutoHashMapUnmanaged(u64, void),
+    work: *std.ArrayList(ProbePair),
+) OomError!bool {
+    assert(pool.nodes.items.len > 0);
+    assert(tab.particles.items.len > 0);
+    for (nodes) |p| {
+        switch (try eval_tableau_preds(pool, tab.preds_of(p), s, ev)) {
+            .err => return true,
+            .skip => continue,
+            .hold => {},
+        }
+        const key = (@as(u64, s) << 32) | p;
+        if (!(try seen.getOrPut(gpa, key)).found_existing) {
+            try work.append(gpa, .{ .s = s, .p = p });
+        }
+    }
+    return false;
+}
+
+fn probe_one_live_tableau(
+    gpa: Allocator,
+    pool: *const liveness.TempExprPool,
+    tab: *const liveness.Tableau,
+    graph: *const types.CsrGraph,
+    ev: liveness.SafetyEval,
+) OomError!bool {
+    assert(graph.offsets.len == graph.state_count + 1);
+    assert(tab.particles.items.len > 0);
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen.deinit(gpa);
+    var work: std.ArrayList(ProbePair) = .empty;
+    defer work.deinit(gpa);
+    for (graph.init_indices) |s| {
+        if (try probe_enqueue(gpa, pool, tab, s, tab.init.items, ev, &seen, &work)) return true;
+    }
+    var head: usize = 0;
+    while (head < work.items.len) : (head += 1) {
+        const cur = work.items[head];
+        for (graph.edges[graph.offsets[cur.s]..graph.offsets[cur.s + 1]]) |dst| {
+            const succs = tab.succ_of(cur.p);
+            if (try probe_enqueue(gpa, pool, tab, dst, succs, ev, &seen, &work)) return true;
+        }
+    }
+    return false;
+}
+
+/// Checks reachable tableau state predicates of `low.norm` on `graph`; returns an eval-error
+/// `CheckResult` when any reachable state triggers a temporal predicate error, else null.
+pub fn probe_live_tableau_graph(
+    run: Run,
+    low: *Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    pg_opt: ?*const general_bfs.PackedGraph,
+) OomError!?types.CheckResult {
+    assert(run.env.frozen);
+    var err_text: std.ArrayList(u8) = .empty;
+    defer err_text.deinit(run.gpa);
+    var vm: general_ir.VmExec = .{};
+    defer vm.deinit(run.gpa);
+    const actx: SafetyAtomCtx = .{
+        .env = run.env,
+        .atoms = low.lw.atoms.items,
+        .all_rows = rows,
+        .packed_graph = pg_opt,
+        .n = run.env.var_count(),
+        .err_text = &err_text,
+        .gpa = run.gpa,
+        .live_ir = &low.live_ir,
+        .vm = &vm,
+    };
+    const ev = actx.safety_eval();
+    for (low.norm.groups.items) |*grp| {
+        if (grp.tableau.pred_ids.items.len == 0) continue;
+        if (try probe_one_live_tableau(run.gpa, &low.pool, &grp.tableau, graph, ev)) {
+            var er: types.CheckResult = .{ .status = .ok };
+            try set_safety_eval_failure(run.gpa, err_text.items, &er);
+            return er;
+        }
+    }
+    return null;
 }
 
 fn hit_row(

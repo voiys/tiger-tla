@@ -233,6 +233,104 @@ pub const Checker = struct {
         }
     }
 
+    fn precomputed_single_root(self: *const Checker, root: TempId) bool {
+        var cur = root;
+        if (self.pool.node(cur).kind == .not_op) cur = self.pool.node(cur).a;
+        const nd = self.pool.node(cur);
+        if (nd.kind != .atom) return false;
+        const info = self.pool.atoms.items[nd.a];
+        if (info.kind == .action_pred) {
+            return info.ext_id < self.evaluator.action_bits.len and
+                self.evaluator.action_bits[info.ext_id].len > 0;
+        }
+        return self.precomputed_bits(info) != null;
+    }
+
+    fn is_fairness_only_root(self: *const Checker, root: TempId) bool {
+        var stk: [64]TempId = undefined;
+        var sp: usize = 1;
+        stk[0] = root;
+        var saw_atom = false;
+        while (sp > 0) {
+            sp -= 1;
+            const id = stk[sp];
+            const nd = self.pool.node(id);
+            switch (nd.kind) {
+                .bool_const => {},
+                .atom => {
+                    saw_atom = true;
+                    if (!self.pool.atoms.items[nd.a].from_fairness) return false;
+                },
+                .not_op, .always, .eventually => {
+                    if (sp >= stk.len) return false;
+                    stk[sp] = nd.a;
+                    sp += 1;
+                },
+                .and_op, .or_op => {
+                    for (self.pool.kids_of(id)) |k| {
+                        if (sp >= stk.len) return false;
+                        stk[sp] = k;
+                        sp += 1;
+                    }
+                },
+            }
+        }
+        return saw_atom;
+    }
+
+    fn precheck_temp_root(self: *Checker, root: TempId) Error!void {
+        assert(root < self.pool.nodes.items.len);
+        const lvl = self.pool.level(root);
+        if (lvl > level_action) return;
+        if (lvl == level_action and self.is_fairness_only_root(root)) return;
+        if (self.precomputed_single_root(root)) return;
+        if (lvl < level_action) {
+            var s: u32 = 0;
+            while (s < self.live.state_count) : (s += 1) {
+                _ = try self.eval_pred(root, s, null);
+            }
+            return;
+        }
+        var s: u32 = 0;
+        while (s < self.live.state_count) : (s += 1) {
+            var e = self.live.edge_start[s];
+            while (e < self.live.edge_start[s + 1]) : (e += 1) {
+                _ = try self.eval_pred(root, s, e);
+            }
+        }
+    }
+
+    /// Evaluates every state, ENABLED, and action formula referenced by `norm` on every
+    /// reachable state and liveness-graph step up front, preserving short-circuit semantics
+    /// within compound action formulas like `<<A>>_v` and `[A]_v` (matching Java TLC).
+    pub fn precheck_atoms(self: *Checker, norm: *const liveness.Normalized) Error!void {
+        assert(self.state_cache.len == self.pool.atoms.items.len);
+        assert(self.live.state_count == self.csr.state_count);
+        try self.precheck_enabled();
+        var seen: std.AutoHashMapUnmanaged(TempId, void) = .empty;
+        defer seen.deinit(self.gpa);
+        for (norm.lits.items) |lit| {
+            if (!(try seen.getOrPut(self.gpa, lit)).found_existing) {
+                try self.precheck_temp_root(lit);
+            }
+        }
+        for (norm.streett.items) |sp| {
+            if (!(try seen.getOrPut(self.gpa, sp.ea_body)).found_existing) {
+                try self.precheck_temp_root(sp.ea_body);
+            }
+            if (!(try seen.getOrPut(self.gpa, sp.ae_body)).found_existing) {
+                try self.precheck_temp_root(sp.ae_body);
+            }
+        }
+        for (norm.groups.items) |*grp| {
+            for (grp.tableau.pred_ids.items) |pid| {
+                if (!(try seen.getOrPut(self.gpa, pid)).found_existing) {
+                    try self.precheck_temp_root(pid);
+                }
+            }
+        }
+    }
+
     pub fn eval_atom(self: *Checker, atom_index: u32, state: u32, edge: ?u32) Error!bool {
         assert(atom_index < self.pool.atoms.items.len);
         assert(state < self.live.state_count);

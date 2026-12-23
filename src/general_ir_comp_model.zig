@@ -9,6 +9,7 @@ const intern = @import("intern.zig");
 const ir_common = @import("general_ir_common.zig");
 const ir_comp = @import("general_ir_comp.zig");
 const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
+const ir_total = @import("general_ir_total.zig");
 const ir_types = @import("general_ir_types.zig");
 const mem_util = @import("mem_util.zig");
 const packed_row = @import("packed_row.zig");
@@ -174,13 +175,22 @@ pub fn compile_live_atoms(
     self: *Compiler,
     kinds: []const LiveAtomKind,
 ) error{OutOfMemory}!struct { model: CompiledModel, atoms: []LiveAtomPlan } {
-    assert(self.model.groups.len == kinds.len);
+    assert(self.model.groups.len >= kinds.len);
     assert(self.code.items.len == 0);
     try ensure_const_cache(self);
+    var var_tys: [ir_total.max_vars]ir_total.AbsTy = undefined;
+    try ir_total.collect_inv_var_tys(self, &var_tys);
     const plans = try self.gpa.alloc(LiveAtomPlan, kinds.len);
     errdefer self.gpa.free(plans);
-    for (self.model.groups, kinds, plans) |g, kind, *plan| {
+    for (self.model.groups[0..kinds.len], kinds, plans) |g, kind, *plan| {
         plan.* = try compile_one_live_atom(self, g.root, kind);
+        plan.may_error = switch (kind) {
+            .skip => false,
+            .enabled => try ir_total.live_atom_may_error(self, &var_tys, g.root, false),
+            .action_pred => try ir_total.live_atom_may_error(self, &var_tys, g.root, true),
+            else => g.may_error and
+                try ir_total.live_atom_may_error(self, &var_tys, g.root, false),
+        };
     }
     try self.compile_pending_rec_defs();
     if (self.oom) return error.OutOfMemory;

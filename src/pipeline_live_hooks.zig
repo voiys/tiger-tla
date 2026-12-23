@@ -183,12 +183,28 @@ pub const LiveHooksCtx = struct {
         return try self.convert_hit(hit);
     }
 
+    fn is_immediate_init_viol_group(norm: *const liveness.Normalized, grp_idx: usize) bool {
+        const grp = &norm.groups.items[grp_idx];
+        if (grp.tableau.promises.items.len > 0) return false;
+        for (norm.pems.items) |pem| {
+            if (pem.group != grp_idx) continue;
+            if (pem.ae_state.len == 0 and pem.ae_action.len == 0 and
+                pem.ea.len == 0 and pem.streett.len == 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn has_init_tableau_preds(self: *const LiveHooksCtx) bool {
         assert(self.run.env.frozen);
         assert(self.low.lw.pool == &self.low.pool);
-        for (self.low.norm.groups.items) |*grp| {
+        for (self.low.norm.groups.items, 0..) |*grp, gi| {
+            const imm = is_immediate_init_viol_group(&self.low.norm, gi);
             for (grp.tableau.init.items) |pi| {
                 if (grp.tableau.preds_of(pi).len > 0) return true;
+                if (imm and grp.tableau.particles.items[pi].next.len == 0) return true;
             }
         }
         return false;
@@ -261,8 +277,12 @@ pub const LiveHooksCtx = struct {
     ) OomError!?general_bfs.TemporalHit {
         assert(self.run.env.frozen);
         assert(self.low.lw.pool == &self.low.pool);
-        for (self.low.norm.groups.items) |*grp| {
+        var viol_hit = false;
+        for (self.low.norm.groups.items, 0..) |*grp, gi| {
+            const imm = !self.run.opts.continue_on_error and
+                is_immediate_init_viol_group(&self.low.norm, gi);
             for (grp.tableau.init.items) |pi| {
+                var ok_all = true;
                 for (grp.tableau.preds_of(pi)) |pred| {
                     const ok = liveness.eval_state_temp(
                         &self.low.pool,
@@ -277,9 +297,30 @@ pub const LiveHooksCtx = struct {
                         );
                         return .{ .eval_error = msg };
                     };
-                    if (!ok) break;
+                    if (!ok) {
+                        ok_all = false;
+                        break;
+                    }
+                }
+                if (ok_all and imm and grp.tableau.particles.items[pi].next.len == 0) {
+                    viol_hit = true;
                 }
             }
+        }
+        if (viol_hit) {
+            const states = try self.run.gpa.alloc(u32, 1);
+            errdefer self.run.gpa.free(states);
+            states[0] = state_id;
+            const actions = try self.run.gpa.alloc(i32, 1);
+            errdefer self.run.gpa.free(actions);
+            actions[0] = -1;
+            const p0 = self.run.env.live_props.items[0].name;
+            const pname = try self.run.gpa.dupe(u8, self.run.env.name_text(p0));
+            return .{ .violated = .{
+                .prop_name = pname,
+                .states = states,
+                .actions = actions,
+            } };
         }
         return null;
     }

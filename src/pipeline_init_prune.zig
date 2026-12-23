@@ -47,6 +47,10 @@ fn can_try_init_prune(run: Run, low: *const Lowered) bool {
     if (run.env.drivers.items.len > 0 or run.env.possible.items.len > 0) return false;
     if (run.env.init_preds.items.len == 0 or run.env.actions.items.len == 0) return false;
     if (run.env.var_count() == 0 or run.env.ctx.reg_keys.items.len > 0) return false;
+    if (low.live_ir.atoms.len != low.lw.atoms.items.len) return false;
+    for (low.live_ir.atoms) |ap| {
+        if (ap.may_error) return false;
+    }
     return true;
 }
 
@@ -329,7 +333,10 @@ pub fn try_init_pruned_general(run: Run, low: *Lowered) OomError!?types.CheckRes
     errdefer r.deinit(run.gpa);
     try auto_symmetry.refine_invariant_eval_nested(run.gpa, run.env, &r);
     var empty_graph = types.CsrGraph.init_empty();
-    if (r.status != .ok) return try finish_general_post(run, &empty_graph, &.{}, r);
+    if (r.status != .ok) {
+        r.deinit(run.gpa);
+        return null;
+    }
     const cap_u64 = @max(@as(u64, 4096), r.distinct / 2);
     const sub_cap: u32 = @intCast(@min(cap_u64, std.math.maxInt(u32) - 1));
     for (tasks.items) |t| {
