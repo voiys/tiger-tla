@@ -86,7 +86,7 @@ theorem bad_reachable_after_ample {S A : Type} (lts : Lts S A)
     | intro sab hpair =>
       cases hpair with
       | intro hsab_b hsab_a =>
-        cases ih sab hsab_a with
+        cases ih hbad sab hsab_a with
         | intro bad' hres =>
           exact ⟨bad', ReachOutside.step b hb hsab_b hres.1, hres.2⟩
 

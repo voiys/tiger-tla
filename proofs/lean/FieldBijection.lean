@@ -70,7 +70,7 @@ def decodeSigned (f : FieldSpec) (base : Int) (raw : Nat) : Option Int :=
 /-- Abstract signed-offset encode: `raw = (value - base).toNat` when nonnegative and in bounds. -/
 def encodeSigned (f : FieldSpec) (base : Int) (val : Int) : Option Nat :=
   let dist : Int := val - base
-  if hnonneg : dist ≥ 0 then
+  if dist ≥ 0 then
     let raw : Nat := dist.toNat
     if raw ≤ f.maxCode ∧ raw ≤ fieldMask f.width then some raw else none
   else
@@ -84,9 +84,7 @@ theorem encode_decode_signed (f : FieldSpec) (base : Int) (raw : Nat) (val : Int
   split at h
   · rename_i hok
     cases h
-    have hdist : (base + Int.ofNat raw) - base = Int.ofNat raw := by omega
-    have hnonneg : (base + Int.ofNat raw) - base ≥ 0 := by omega
-    simp [hnonneg, hdist, hok]
+    simp <;> omega
   · cases h
 
 theorem decode_encode_signed (f : FieldSpec) (base : Int) (val : Int) (raw : Nat)
@@ -100,8 +98,7 @@ theorem decode_encode_signed (f : FieldSpec) (base : Int) (val : Int) (raw : Nat
     split at h
     · rename_i hok
       cases h
-      have hback : base + Int.ofNat (val - base).toNat = val := by omega
-      simp [hok, hback]
+      simp [hok] <;> omega
     · cases h
   · cases h
 

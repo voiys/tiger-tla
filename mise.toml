@@ -1,5 +1,6 @@
 [tools]
 zig = "0.17.1"
+lean = "4.37.1"
 ast-grep = "0.51.4"
 jscpd = "5.4.4"
 

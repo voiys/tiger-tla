@@ -1,4 +1,4 @@
-/-!
+/-
   Axiom audit for `proofs/lean/`.
   Confirms every proved theorem depends only on standard Lean axioms (zero sorryAx).
 -/

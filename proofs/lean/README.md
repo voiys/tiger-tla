@@ -1,13 +1,23 @@
 # Lean 4 Abstract Certificates (`Std`-only)
 
-Pinned toolchain: `leanprover/lean4:v4.14.0` (see [`lean-toolchain`](lean-toolchain)).
+Pinned toolchain: `leanprover/lean4:v4.37.1` (see [`lean-toolchain`](lean-toolchain)).
 
 ## Verification Status
 
-> **Unverified locally**: `lean` and `elan` are NOT installed on the Mac host or the Boat
-> sandbox, and were intentionally not installed. These files are provided as `Std`-only
-> abstract proof artifacts (zero Mathlib, zero `sorry`, zero `admit`, zero `native_decide`)
-> and have **not** yet been compiled by Lean 4.
+Run from the repository root with the pinned mise toolchain. Check that the audit
+reports only standard axioms and no `sorryAx`.
+
+```sh
+(
+  set -e
+  mkdir -p .zig-cache/lean
+  export LEAN_PATH="$PWD/.zig-cache/lean"
+  cd proofs/lean
+  lean -o "$LEAN_PATH/FieldBijection.olean" FieldBijection.lean
+  lean -o "$LEAN_PATH/PorSoundness.olean" PorSoundness.lean
+  lean Audit.lean
+)
+```
 
 ## Files
 
