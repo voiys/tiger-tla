@@ -243,22 +243,26 @@ pub fn try_split_exists(
     body_in: ExprId,
     work: *BranchWork,
 ) Err!bool {
-    const fl = try self.flatten_bounds(tm, false, b0, body_in, 4);
-    const bounds = fl.bounds;
-    const body = fl.body;
-    assert(bounds.len > 0);
     assert(idx < flat.len);
-    for (bounds) |b| if (b.set_node == none) return false;
-    if (!try self.has_prime_in_term(tm.with(body))) return false;
+    if (b0.set_node == none) return false;
+    if (!try self.has_prime_in_term(tm.with(body_in))) return false;
     const saved_len = self.binds.items.len;
     defer self.binds.shrinkRetainingCapacity(saved_len);
     try self.binds.appendSlice(self.ctx.gpa, br.sym_binds);
 
-    if (bounds.len == 1) {
-        if (try self.resolve_bit_set(tm.with(bounds[0].set_node))) |bitems| {
-            return try self.split_exists_bitset(br, flat, idx, tm, bounds[0], body, bitems, work);
-        }
+    // Split an outer bitset or dynamic-filter/powerset bound before flattening nested \E's,
+    // so `\E t \in tx : \E k \in Key : ...` peels `tx` into bit-guarded branches first.
+    if (try self.resolve_bit_set(tm.with(b0.set_node))) |bitems| {
+        return try self.split_exists_bitset(br, flat, idx, tm, b0, body_in, bitems, work);
     }
+
+    const fl = try self.flatten_bounds(tm, false, b0, body_in, 4);
+    const bounds = fl.bounds;
+    const body = fl.body;
+    assert(bounds.len > 0);
+    for (bounds) |b| if (b.set_node == none) return false;
+    if (!try self.has_prime_in_term(tm.with(body))) return false;
+
     if (try self.resolve_const_set_elems(tm.with(bounds[0].set_node), max_items)) |elems| {
         if (bounds.len == 1) {
             var i = elems.len;
@@ -274,9 +278,7 @@ pub fn try_split_exists(
         try self.split_multi_exists(br, flat, idx, tm, bounds, body, work);
         return true;
     }
-    if (bounds.len == 1) {
-        if (try self.try_split_exists_extra(br, flat, idx, tm, bounds[0], body, work)) return true;
-    }
+    if (try self.try_split_exists_extra(br, flat, idx, tm, b0, body_in, work)) return true;
     return false;
 }
 

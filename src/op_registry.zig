@@ -284,7 +284,7 @@ pub const specs = builtin_specs ++ naturals_specs ++ [_]OpSpec{
     b_id("CBOR", .from_cbor, fl_pure(.pure, 0, false)),
     b_id("CBOR", .cbor_serialize, fl_impure_state()),
     b_id("CBOR", .cbor_deserialize, fl_impure_state()),
-    b_id("IOUtils", .io_env, fl_impure_state()),
+    b_id("IOUtils", .io_env, fl_impure_cached(false)),
     b_id("IOUtils", .io_exec, fl_impure_state()),
     b_id("IOUtils", .io_env_exec, fl_impure_state()),
     b_id("IOUtils", .io_exec_template, fl_impure_state()),
@@ -495,10 +495,10 @@ test "op_registry: drift fixes for io_env, unsupported ops, assert_op, and Apala
     const io_env = spec_of(.io_env);
     try testing.expectEqual(Kind.impure, io_env.kind);
     try testing.expect(!io_env.flags.pure);
-    try testing.expect(!io_env.flags.const_cacheable);
+    try testing.expect(io_env.flags.const_cacheable);
     try testing.expect(!io_env.flags.parallel_safe);
     try testing.expect(!io_env.flags.vm_lowerable);
-    try testing.expect(is_const_impure(.io_env));
+    try testing.expect(!is_const_impure(.io_env));
     try testing.expect(is_parallel_unsafe(.io_env));
 
     for ([_]Fn{ .tlc_get_and_set, .tlc_trace, .assert_error }) |uid| {

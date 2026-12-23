@@ -160,6 +160,23 @@ pub const MapFilterCtx = struct {
     skip_pc: u32 = 0,
 };
 
+pub const SetFilterPairCtx = struct {
+    has_exists: bool = false,
+    is_key_in_set: bool = false,
+    vset_expr: ExprId = invalid,
+    key_or_s_expr: ExprId = invalid,
+    edge_expr: ExprId = invalid,
+    bind_limit: u16 = 0,
+    primed: bool = false,
+    saved_local: u16 = 0,
+    vset_slot: u16 = 0,
+    c_slot: u16 = 0,
+    eset_slot: u16 = 0,
+    v_slot: u16 = 0,
+    empty_jmp1: u32 = ir_types.invalid_pc,
+    empty_jmp2: u32 = ir_types.invalid_pc,
+};
+
 pub const OnePointCtx = struct {
     is_forall: bool,
     is_action: bool = false,

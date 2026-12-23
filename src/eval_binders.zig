@@ -350,7 +350,14 @@ pub fn ev_set_filter_init(
         s,
         "",
     );
-    if (f.set_lazy or !self.pool.enumerable(s)) {
+    // Match Java TLC SetPredValue laziness: lazy/symbolic/infinite base sets stay lazy on
+    // membership tests, while eager finite sets (SetEnum, Interval, SetCup/Cap/Diff) evaluate
+    // the filter predicate over every element so undefined predicates surface as errors.
+    const s_lazy = switch (self.pool.tag(s)) {
+        .subset, .k_subset, .fcn_set, .union_set, .cross, .rec_set, .filter_set => true,
+        else => !self.pool.enumerable(s),
+    };
+    if ((f.set_lazy and s_lazy) or !self.pool.enumerable(s)) {
         try self.finish(try self.pool.mk_filter_set(s, try self.lazy_handle(f.node, f.env)));
         return true;
     }

@@ -248,7 +248,7 @@ fn step_assign_rhs_start(self: *Compiler, ti: usize, vi: u32) error{OutOfMemory}
         else => {},
     }
     self.tasks.items[ti].step = 9;
-    try self.push_child(t, .{ .kind = .expr, .expr = expr, .primed = false });
+    try self.push_child(t, .{ .kind = .expr, .expr = t.expr, .primed = false });
 }
 
 pub fn try_start_assign_set_rhs(

@@ -197,6 +197,15 @@ pub fn as_self_except(self: *const Compiler, vi: u32, rhs0: ExprId) ?ExprId {
     return as_self_except_bound(self, vi, rhs0, null);
 }
 
+fn push_promote_slice(stk: *[64]ValueId, sp: *usize, kids: []const ValueId) bool {
+    if (sp.* + kids.len > stk.len) return false;
+    for (kids) |k| {
+        stk[sp.*] = k;
+        sp.* += 1;
+    }
+    return true;
+}
+
 pub fn safe_to_promote_const(self: *const Compiler, v: ValueId, allow_set_enum: bool) bool {
     const p = self.pool;
     assert(v != none);
@@ -222,40 +231,26 @@ pub fn safe_to_promote_const(self: *const Compiler, v: ValueId, allow_set_enum: 
             .inf_string,
             .any_set,
             => {},
-            .tuple, .cross, .union_set => {
-                if (sp + e.n > stk.len) return false;
-                for (p.kids_slice(cur)) |k| {
-                    stk[sp] = k;
-                    sp += 1;
-                }
-            },
-            .set_enum => {
-                if (!allow_set_enum and e.n > 64) return false;
-                if (sp + e.n > stk.len) return false;
-                for (p.kids_slice(cur)) |k| {
-                    stk[sp] = k;
-                    sp += 1;
-                }
-            },
-            .record, .rec_set, .fcn => {
-                const r = ValuePool.value_kid_range(e);
-                const kids = p.kids_slice(cur)[r[0]..r[1]];
-                if (sp + kids.len > stk.len) return false;
-                for (kids) |k| {
-                    stk[sp] = k;
-                    sp += 1;
-                }
+            .cup, .cap, .diff, .fcn_set => {
+                if (!allow_set_enum and e.fin and p.known_size(cur) > 256) return false;
+                if (!push_promote_slice(&stk, &sp, &.{ e.a, e.b })) return false;
             },
             .subset, .seq_set, .k_subset => {
-                if (sp >= stk.len) return false;
-                stk[sp] = e.a;
-                sp += 1;
+                if (!allow_set_enum and e.fin and p.known_size(cur) > 256) return false;
+                if (!push_promote_slice(&stk, &sp, &.{e.a})) return false;
             },
-            .fcn_set, .cup, .cap, .diff => {
-                if (sp + 2 > stk.len) return false;
-                stk[sp] = e.a;
-                stk[sp + 1] = e.b;
-                sp += 2;
+            .tuple, .cross, .union_set, .set_enum => {
+                if (e.tag == .set_enum and !allow_set_enum and e.n > 64) return false;
+                if ((e.tag == .cross or e.tag == .union_set) and !allow_set_enum and e.fin and
+                    p.known_size(cur) > 256) return false;
+                if (!push_promote_slice(&stk, &sp, p.kids_slice(cur))) return false;
+            },
+            .record, .rec_set, .fcn => {
+                if (e.tag == .rec_set and !allow_set_enum and e.fin and p.known_size(cur) > 256) {
+                    return false;
+                }
+                const r = ValuePool.value_kid_range(e);
+                if (!push_promote_slice(&stk, &sp, p.kids_slice(cur)[r[0]..r[1]])) return false;
             },
             .filter_set, .lazy_fcn, .undef => return false,
         }
@@ -351,7 +346,7 @@ pub fn step_compile_expr(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         return;
     }
     if (t.step == 0 and self.const_fold_candidate(t.expr)) {
-        if (try self.try_const_fold(t.expr, t.enum_const_set)) {
+        if (try self.try_const_fold(t.expr, t.lazy, t.enum_const_set)) {
             _ = self.tasks.pop();
             return;
         }

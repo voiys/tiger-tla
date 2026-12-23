@@ -28,7 +28,12 @@ pub fn emit_const_and_pop(self: *Compiler, v: ValueId, span: ExprId) error{OutOf
     _ = try self.emit(.{ .op = .load_const, .a = cid }, span);
 }
 
-pub fn try_const_fold(self: *Compiler, expr: ExprId, allow_set_enum: bool) error{OutOfMemory}!bool {
+pub fn try_const_fold(
+    self: *Compiler,
+    expr: ExprId,
+    lazy: bool,
+    allow_set_enum: bool,
+) error{OutOfMemory}!bool {
     assert(expr < self.ir().tags.len);
     assert(self.pool.consistent());
     if (!self.allow_const_fold) return false;
@@ -45,8 +50,17 @@ pub fn try_const_fold(self: *Compiler, expr: ExprId, allow_set_enum: bool) error
         error.OutOfMemory => error.OutOfMemory,
         error.MayErrorSoundnessViolation => false,
     }) orelse return false;
-    if (!self.safe_to_promote_const(raw, allow_set_enum)) return false;
-    const prom = (try self.promote_const_or_null(raw)) orelse return false;
+    if (!self.safe_to_promote_const(raw, lazy or allow_set_enum)) return false;
+    const prom = (try self.promote_const_or_null_mode(raw, lazy)) orelse return false;
+    if (lazy and self.pool.is_set(prom)) {
+        self.pool.ensure(.prep, prom) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => {
+                self.pool.err_msg.clearRetainingCapacity();
+                return false;
+            },
+        };
+    }
     const cid = (try self.intern_const(prom)) orelse return false;
     _ = try self.emit(.{ .op = .load_const, .a = cid }, expr);
     return true;

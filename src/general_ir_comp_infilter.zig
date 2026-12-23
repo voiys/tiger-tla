@@ -6,10 +6,144 @@ const core_ir = @import("core_ir.zig");
 const ir_comp = @import("general_ir_comp.zig");
 const ir_types = @import("general_ir_types.zig");
 
+const stdlib = @import("stdlib.zig");
+const ir_common = @import("general_ir_common.zig");
+
 const Compiler = ir_comp.Compiler;
 const ExprId = core_ir.ExprId;
 const CoreOp = core_ir.CoreOp;
 const Op = ir_types.Op;
+const invalid = core_ir.invalid_id;
+const max_inline_depth = ir_common.max_inline_depth;
+
+fn is_lazy_set_expr(self: *const Compiler, expr0: ExprId, bind_limit0: u16) bool {
+    const ci = self.ir();
+    assert(expr0 < ci.tags.len);
+    var cur = expr0;
+    var bl = bind_limit0;
+    var hops: u8 = 0;
+    while (hops < 12) : (hops += 1) {
+        switch (ci.tags[cur]) {
+            .op => switch (ci.op_of(cur)) {
+                .powerset, .fcn_set, .big_union, .cross => return true,
+                else => return false,
+            },
+            .record_set => return true,
+            .set_filter => cur = ci.b[cur],
+            .builtin_call => {
+                const bi = ci.a[cur];
+                return bi < stdlib.table.len and stdlib.table[bi].info.id == .seq;
+            },
+            .const_val => {
+                const cp = ci.const_pool orelse self.pool;
+                const v = ci.consts[ci.a[cur]];
+                return switch (cp.tag(v)) {
+                    .subset,
+                    .k_subset,
+                    .fcn_set,
+                    .union_set,
+                    .cross,
+                    .rec_set,
+                    .seq_set,
+                    .filter_set,
+                    .inf_nat,
+                    .inf_int,
+                    .inf_real,
+                    .inf_string,
+                    .any_set,
+                    => true,
+                    else => false,
+                };
+            },
+            .local_ref => {
+                const sym = ci.a[cur];
+                if (ci.syms[sym].nxt_phase_lost) return false;
+                const lb = self.lookup_bind(sym, bl) orelse return false;
+                if (lb.kind != .thunk) return false;
+                cur = lb.expr;
+                bl = lb.bind_base;
+            },
+            .op_call => {
+                const sinfo = ci.syms[ci.a[cur]];
+                if (sinfo.def_idx == invalid or sinfo.def_idx >= self.model.defs.len) return false;
+                const def = self.def_of(sinfo.def_idx);
+                if (def.is_recursive) return false;
+                cur = def.body;
+                bl = 0;
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
+fn is_safe_in_filter(self: *const Compiler, sf: ExprId, sf_bind: u16) bool {
+    const ci = self.ir();
+    assert(ci.tags[sf] == .set_filter);
+    const sf_set = ci.b[sf];
+    const sf_pred = ci.c[sf];
+    if (!ci.meta[sf_pred].flags.may_error) return true;
+    return is_lazy_set_expr(self, sf_set, sf_bind);
+}
+
+const InFilterTarget = struct {
+    sf: ExprId,
+    sf_bind: u16,
+    call_def: u32 = invalid,
+    call_args_start: u32 = 0,
+    call_args_len: u32 = 0,
+    call_arg_bl: u16 = 0,
+};
+
+fn resolve_in_filter_target(
+    self: *const Compiler,
+    set_expr0: ExprId,
+    bind_limit0: u16,
+) ?InFilterTarget {
+    const ci = self.ir();
+    assert(set_expr0 < ci.tags.len);
+    var cur = self.unwrap_pure_expr(set_expr0);
+    var bl = bind_limit0;
+    var hops: u8 = 0;
+    while (hops < 8) : (hops += 1) {
+        switch (ci.tags[cur]) {
+            .set_filter => return .{ .sf = cur, .sf_bind = bl },
+            .local_ref => {
+                const sym = ci.a[cur];
+                if (ci.syms[sym].nxt_phase_lost) return null;
+                const lb = self.lookup_bind(sym, bl) orelse return null;
+                if (lb.kind != .thunk) return null;
+                cur = self.unwrap_pure_expr(lb.expr);
+                bl = lb.bind_base;
+            },
+            .op_call => {
+                const sinfo = ci.syms[ci.a[cur]];
+                if (sinfo.def_idx == invalid or sinfo.def_idx >= self.model.defs.len) return null;
+                const def = self.def_of(sinfo.def_idx);
+                if (def.is_recursive) return null;
+                const argc = ci.c[cur];
+                if (argc == 0 and def.params.len == 0) {
+                    cur = self.unwrap_pure_expr(def.body);
+                    bl = 0;
+                    continue;
+                }
+                if (argc == def.params.len and ci.tags[def.body] == .set_filter) {
+                    return .{
+                        .sf = def.body,
+                        .sf_bind = 0,
+                        .call_def = sinfo.def_idx,
+                        .call_args_start = ci.b[cur],
+                        .call_args_len = argc,
+                        .call_arg_bl = bl,
+                    };
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
 
 pub fn try_compile_in_filter(
     self: *Compiler,
@@ -20,17 +154,51 @@ pub fn try_compile_in_filter(
 ) error{OutOfMemory}!bool {
     const ci = self.ir();
     assert(ti < self.tasks.items.len);
-    const set_expr = self.unwrap_pure_expr(set_expr0);
-    if (ci.tags[set_expr] != .set_filter) return false;
     const t = self.tasks.items[ti];
+    const tgt = resolve_in_filter_target(self, set_expr0, t.bind_limit) orelse return false;
+    assert(ci.tags[tgt.sf] == .set_filter);
+    if (!is_safe_in_filter(self, tgt.sf, tgt.sf_bind)) return false;
+    if (tgt.call_def != invalid) {
+        if (self.inline_depth >= max_inline_depth) return false;
+        const params = self.def_params(tgt.call_def);
+        const args = ci.ids_slice(tgt.call_args_start, tgt.call_args_len);
+        assert(params.len == args.len);
+        const bbase: u32 = @intCast(self.binds.items.len);
+        var head: u16 = 0;
+        for (params, args) |psym, arg| {
+            const kind: @import("general_ir_comp_ctx.zig").LexBindKind =
+                if (ci.tags[arg] == .lambda) .op_lambda else .thunk;
+            head = (try self.push_bind(.{
+                .sym = psym,
+                .kind = kind,
+                .prev = head,
+                .expr = arg,
+                .bind_base = tgt.call_arg_bl,
+            })) orelse return true;
+        }
+        self.inline_depth += 1;
+        _ = self.tasks.pop();
+        try self.push_task(.{ .kind = .pop_depth });
+        try self.push_task(.{ .kind = .pop_binds, .aux1 = bbase });
+        try self.push_task(.{
+            .kind = .in_filter,
+            .expr = t.expr,
+            .primed = t.primed,
+            .bind_limit = t.bind_limit,
+            .aux1 = @as(u32, @intFromBool(negate)) | (@as(u32, head) << 16),
+            .aux2 = elem_expr,
+            .aux3 = tgt.sf,
+        });
+        return true;
+    }
     self.tasks.items[ti] = .{
         .kind = .in_filter,
         .expr = t.expr,
         .primed = t.primed,
         .bind_limit = t.bind_limit,
-        .aux1 = @intFromBool(negate),
+        .aux1 = @as(u32, @intFromBool(negate)) | (@as(u32, tgt.sf_bind) << 16),
         .aux2 = elem_expr,
-        .aux3 = set_expr,
+        .aux3 = tgt.sf,
     };
     return true;
 }
@@ -39,7 +207,8 @@ pub fn step_compile_in_filter(self: *Compiler, ti: usize) error{OutOfMemory}!voi
     const t = self.task_at(ti);
     const ci = self.ir();
     assert(t.kind == .in_filter);
-    const negate = t.aux1 != 0;
+    const negate = (t.aux1 & 1) != 0;
+    const sf_bind: u16 = @intCast(t.aux1 >> 16);
     const elem_expr = t.aux2;
     const sf = t.aux3;
     const sf_sym = ci.a[sf];
@@ -58,7 +227,7 @@ pub fn step_compile_in_filter(self: *Compiler, ti: usize) error{OutOfMemory}!voi
         _ = try self.emit_loc(.store_local, t.slot, t.expr);
         _ = try self.emit_loc(.load_local, t.slot, t.expr);
         self.tasks.items[ti].step = 2;
-        try self.push_expr_lazy(sf_set, t.primed, false, t.bind_limit);
+        try self.push_expr_lazy(sf_set, t.primed, true, sf_bind);
         return;
     }
     if (t.step == 2) {
@@ -66,7 +235,7 @@ pub fn step_compile_in_filter(self: *Compiler, ti: usize) error{OutOfMemory}!voi
         _ = try self.emit(.{ .op = .in_set, .a = 2 }, t.expr);
         const jfalse = try self.emit(.{ .op = .jmp_false_keep }, t.expr);
         const bbase: u32 = @intCast(self.binds.items.len);
-        const head = (try self.bind_slot(sf_sym, t.bind_limit, t.slot)) orelse return;
+        const head = (try self.bind_slot(sf_sym, sf_bind, t.slot)) orelse return;
         self.tasks.items[ti].aux2 = jfalse;
         self.tasks.items[ti].aux3 = bbase;
         self.tasks.items[ti].step = 3;
@@ -145,11 +314,13 @@ pub fn compile_simple_op(
         return;
     };
     if (t.step < args.len) {
+        const is_lazy_rhs = t.step == 1 and
+            (op == .in_set or op == .not_in_set or op == .subseteq);
         self.tasks.items[ti].step = t.step + 1;
         try self.push_child(t, .{
             .kind = .expr,
             .expr = args[t.step],
-            .lazy = op == .domain and t.lazy,
+            .lazy = is_lazy_rhs or (op == .domain and t.lazy),
         });
         return;
     }

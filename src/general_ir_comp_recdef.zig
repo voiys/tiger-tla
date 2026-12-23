@@ -191,6 +191,17 @@ fn rec_args_ok(
     return param_is_strict(self, def.body, params[unsafe_idx]);
 }
 
+fn is_param_memo_worthy(self: *const Compiler, def: core_ir.CoreDef) bool {
+    if (def.level == 1) {
+        // Keep set-valued aliases inlined so quantifier-filter fusion and tuple-proj folding fire.
+        switch (self.tag_of(def.body)) {
+            .set_filter, .set_map, .fcn_def, .op => return false,
+            else => {},
+        }
+    }
+    return has_memo_worthy_body(self, def.body);
+}
+
 pub fn try_compile_def_special(
     self: *Compiler,
     def_idx: u32,
@@ -237,7 +248,7 @@ pub fn try_compile_def_special(
         return true;
     }
     if (params.len >= 1 and !t.primed and def.level == 0 and
-        has_memo_worthy_body(self, def.body) and rec_args_ok(self, def, params, args, t.bind_limit))
+        is_param_memo_worthy(self, def) and rec_args_ok(self, def, params, args, t.bind_limit))
     {
         return emit_call_def_with_args(self, def_idx, args, false, t);
     }

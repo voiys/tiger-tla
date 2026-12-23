@@ -14,7 +14,6 @@ const build_options = @import("build_options");
 const builtin = @import("builtin");
 const core_desugar = @import("core_desugar.zig");
 const core_desugar_ana = @import("core_desugar_ana.zig");
-const core_eval = @import("core_eval.zig");
 const core_ir_const = @import("core_ir_const.zig");
 const NodeId = ast.NodeId;
 const intern = @import("intern.zig");
@@ -438,10 +437,22 @@ fn copy_one_val(
         dst.restore_err_len(saved_err);
         return if (err == error.OutOfMemory) error.OutOfMemory else error.CopyFailed;
     };
-    const prom = dst.promote(copied) catch |err| {
+    const norm = if (src.is_sorted_set(v)) blk: {
+        break :blk dst.elems(copied) catch |err| {
+            dst.restore_err_len(saved_err);
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.CopyFailed;
+        };
+    } else copied;
+    const prom = dst.promote_preserve_derived(norm) catch |err| {
         dst.restore_err_len(saved_err);
         return if (err == error.OutOfMemory) error.OutOfMemory else error.CopyFailed;
     };
+    if (dst.is_set(prom)) {
+        dst.ensure(.prep, prom) catch |err| {
+            dst.restore_err_len(saved_err);
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.CopyFailed;
+        };
+    }
     try map.put(gpa, v, prom);
     return prom;
 }
@@ -546,28 +557,48 @@ pub fn eval_const_node(env: *ModelEnv, node: NodeId, env_id: u32) error{OutOfMem
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
     };
     defer core_ir_const.destroy_const_pool(env.gpa, iso_pool);
-    var std_ctx: @import("stdlib.zig").Ctx = .{ .gpa = env.gpa, .pool = iso_pool };
-    const raw = (core_eval.eval_const_bounded(
-        env.gpa,
-        &cm,
-        iso_pool,
-        &std_ctx,
-        g.root,
-        ir_common.const_fold_budget,
-    ) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.MayErrorSoundnessViolation => null,
-    }) orelse return null;
-    const saved_err = env.pool.err_msg.items.len;
-    const copied = core_ir_const.copy_value_into(env.gpa, &env.pool, iso_pool, raw) catch |err| {
-        env.pool.restore_err_len(saved_err);
-        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    var c = Compiler.init(env.gpa, &cm, iso_pool, env.strings);
+    defer c.deinit();
+    c.allow_const_fold = false;
+    const entry = try c.compile_unit_expr(g.root, false, false);
+    if (entry == invalid_pc) return null;
+    try c.compile_pending_rec_defs();
+    for (c.rec_defs.items) |rd| {
+        if (rd.entry == invalid_pc) return null;
+    }
+    var model: CompiledModel = .{
+        .code = c.code.items,
+        .spans = c.spans.items,
+        .consts = c.consts.items,
+        .def_keys = c.def_keys.items,
+        .field_names = c.field_names.items,
+        .rec_defs = c.rec_defs.items,
+        .ps_filters = c.ps_filters.items,
+        .dead_ranges = c.dead_ranges.items,
     };
-    const prom = env.pool.promote(copied) catch |err| {
-        env.pool.restore_err_len(saved_err);
-        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    var map: std.AutoHashMapUnmanaged(ValueId, ValueId) = .empty;
+    defer map.deinit(env.gpa);
+    const consts_copy = try env.gpa.alloc(ValueId, model.consts.len);
+    defer env.gpa.free(consts_copy);
+    for (model.consts, consts_copy) |cv, *dst| {
+        const cp = copy_one_val(env.gpa, &env.pool, iso_pool, &map, cv) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.CopyFailed => null,
+            };
+        };
+        dst.* = cp;
+    }
+    model.consts = consts_copy;
+    var vm: VmExec = .{};
+    defer vm.deinit(env.gpa);
+    return switch (try vm.eval_val(&model, entry, env, &.{}, null)) {
+        .ok => |v| v,
+        .fallback, .eval_failed => blk: {
+            env.pool.err_msg.clearRetainingCapacity();
+            break :blk null;
+        },
     };
-    return prom;
 }
 
 // ==================================================================== stack-allocated VM

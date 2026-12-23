@@ -444,6 +444,49 @@ pub fn emit_word_chunks_eq(
     if (neg) try self.emit(.bool_not);
 }
 
+fn try_compile_tuple_eq(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    lhs_t: Term,
+    rhs_t: Term,
+    lhs_p: bool,
+    rhs_p: bool,
+    neg: bool,
+    last_kind: *ValKind,
+) Err!bool {
+    const ln = self.ctx.expr(lhs_t);
+    const rn = self.ctx.expr(rhs_t);
+    if (ln != .op or ln.op.kind != .tuple or rn != .op or rn.op.kind != .tuple or
+        ln.op.args.len != rn.op.args.len or ln.op.args.len == 0)
+    {
+        return false;
+    }
+    var pairs: std.ArrayList(PointEqPair) = .empty;
+    for (ln.op.args, rn.op.args) |la, ra| {
+        const le = try self.ctx.expand(lhs_t.with(la));
+        const re = try self.ctx.expand(rhs_t.with(ra));
+        const sub = try self.collect_point_eq_pairs(le, lhs_p, re, rhs_p, &pairs);
+        if (sub == .mismatch) {
+            try self.emit(.{ .push = @intFromBool(neg) });
+            last_kind.* = .boolean;
+            return true;
+        }
+        if (sub == .not_composite) {
+            try pairs.append(self.ctx.gpa, .{
+                .lhs = le,
+                .lhs_prime = lhs_p,
+                .rhs = re,
+                .rhs_prime = rhs_p,
+            });
+        }
+    }
+    const st = try self.ctx.gpa.create(PointEqState);
+    st.* = .{ .pairs = pairs.items, .neg = neg };
+    try work.append(self.ctx.gpa, .{ .point_eq = st });
+    last_kind.* = .boolean;
+    return true;
+}
+
 pub fn try_compile_composite_eq(
     self: *ExtCompiler,
     work: *ExprWork,
@@ -474,6 +517,9 @@ pub fn try_compile_composite_eq(
             last_kind.* = .boolean;
             return true;
         }
+    }
+    if (try try_compile_tuple_eq(self, work, lhs_t, rhs_t, lhs_p, rhs_p, neg, last_kind)) {
+        return true;
     }
     var pairs: std.ArrayList(PointEqPair) = .empty;
     const ok = try self.collect_point_eq_pairs(lhs_t, lhs_p, rhs_t, rhs_p, &pairs);

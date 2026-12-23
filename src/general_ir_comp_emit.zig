@@ -113,11 +113,11 @@ pub fn resolve_const_val(self: *Compiler, ci_idx: u32) error{OutOfMemory}!?Value
 pub fn clear_unit_scratch(self: *Compiler) void {
     assert(self.code.items.len == self.spans.items.len);
     inline for (.{
-        &self.tasks,   &self.binds,   &self.patches,     &self.thunk_patches,
-        &self.qf_ctxs, &self.ff_ctxs, &self.unroll_ctxs, &self.beta_ctxs,
-        &self.ho_ctxs, &self.hf_ctxs, &self.rf_ctxs,     &self.qh_ctxs,
-        &self.op_ctxs, &self.mf_ctxs, &self.cf_ctxs,     &self.flat_except,
-        &self.ev_ctxs,
+        &self.tasks,       &self.binds,   &self.patches,     &self.thunk_patches,
+        &self.qf_ctxs,     &self.ff_ctxs, &self.unroll_ctxs, &self.beta_ctxs,
+        &self.ho_ctxs,     &self.hf_ctxs, &self.rf_ctxs,     &self.qh_ctxs,
+        &self.op_ctxs,     &self.mf_ctxs, &self.sfp_ctxs,    &self.cf_ctxs,
+        &self.flat_except, &self.ev_ctxs,
     }) |list| list.clearRetainingCapacity();
     self.next_local = 0;
     self.max_unit_local = 0;

@@ -255,7 +255,8 @@ pub fn begin_box_unchanged(
     try self.emit_coerce_kind(last_kind.*, .boolean);
     const hit = try self.emit_jump(.{ .jump_if_true = 0 });
     try work.append(self.ctx.gpa, .{ .box_after_unch = hit });
-    try self.push_unchanged_check(work, vterm, last_kind);
+    try work.append(self.ctx.gpa, .{ .coerce = .boolean });
+    try work.append(self.ctx.gpa, .{ .eval = .{ .term = vterm, .hint = .boolean } });
 }
 
 pub fn push_unchanged_check(

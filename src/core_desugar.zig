@@ -173,14 +173,14 @@ const Desugar = struct {
         assert(env_ref != invalid);
         assert(self.work.items.len == 0);
         const base = self.out.items.len;
-        self.cur_origin = ana.frozen_origin(n, env_ref, phase);
+        self.cur_origin = ana.frozen_origin(&self.res, n, env_ref, phase);
         try self.push_w(.{ .lower = .{ .node = n, .env = env_ref, .phase = phase } });
         var steps: u32 = 0;
         while (self.work.pop()) |w| : (steps += 1) {
             if (steps > 1 << 22) return error.Cycle;
             const prev = ana.pop_work_origin(self);
             self.cur_origin = if (w == .lower)
-                ana.frozen_origin(w.lower.node, w.lower.env, w.lower.phase)
+                ana.frozen_origin(&self.res, w.lower.node, w.lower.env, w.lower.phase)
             else
                 prev;
             if (w == .lower) try self.lower_node(w.lower) else try ana.dispatch_finish(self, w);
@@ -565,6 +565,15 @@ const Desugar = struct {
                         return self.lower_local_call(r.sym.id, root, ua, env_ref, phase);
                     }
                     if (self.scope_captures_local(r.scope)) return error.Unsupported;
+                } else if (ua.len == 0 and self.env.store.defs.items[r.sym.id].params.len == 0) {
+                    const key = (@as(u64, r.sym.id) << 32) | r.scope;
+                    if (self.env.def_cache.get(key)) |cv| {
+                        if (self.add_env_const(cv)) |ci| {
+                            return self.emit_push(.const_val, ci, 0, 0, loc);
+                        } else |err| {
+                            if (err == error.OutOfMemory) return error.OutOfMemory;
+                        }
+                    }
                 }
                 const sym = try self.ensure_def(r.sym.id, r.scope, root, phase);
                 const d = self.env.store.defs.items[r.sym.id];
@@ -668,6 +677,17 @@ const Desugar = struct {
         }
         if (ov.def != invalid) {
             const osc = if (ov.scope != invalid) ov.scope else self.env.root_scope;
+            if (ua.len == 0) {
+                const key = (@as(u64, ov.def) << 32) | osc;
+                if (self.env.def_cache.get(key)) |cv| {
+                    if (self.add_env_const(cv)) |ci| {
+                        return self.emit_push(.const_val, ci, 0, 0, loc);
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {},
+                    }
+                }
+            }
             const sym = try self.ensure_def(ov.def, osc, self.res.scope_view(osc).root, phase);
             try self.push_w(.{ .finish_op_call = .{
                 .sym = sym,

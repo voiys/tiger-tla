@@ -247,7 +247,7 @@ pub fn step_compile_enabled_guard(self: *Compiler, ti: usize) error{OutOfMemory}
     assert(t.kind == .enabled_guard);
     assert(t.expr < ci.tags.len);
     const mi = self.analyze_mask(t.expr, true);
-    if (!mi.parallel_safe or !mi.closed) {
+    if (!mi.parallel_safe or mi.nxt_loss) {
         self.aborted = true;
         return;
     }

@@ -756,7 +756,7 @@ fn emit_ho_lambda_wrap(
     const e = self.env.store.node(arg_node);
     if (e != .ident) return error.Unsupported;
     const id = e.ident;
-    const orig = ana.frozen_origin(arg_node, env_ref, phase);
+    const orig = ana.frozen_origin(&self.res, arg_node, env_ref, phase);
     const r = try self.res.resolve_ref(id.name, id.module_alias, env_ref, &.{});
     var ps: [4]SymId = undefined;
     var refs: [4]core_ir.ExprId = undefined;
@@ -793,6 +793,66 @@ fn emit_ho_lambda_wrap(
     return lam;
 }
 
+fn push_ho_arg(
+    self: anytype,
+    arg_node: NodeId,
+    arity: u8,
+    env_ref: u32,
+    phase: Phase,
+    loc: SrcLoc,
+) DesugarError!void {
+    assert(arg_node != invalid);
+    assert(arity >= 1);
+    assert(arity <= 4);
+    const e = self.env.store.node(arg_node);
+    if (e == .ident) {
+        const id = e.ident;
+        const r = try self.res.resolve_ref(id.name, id.module_alias, env_ref, &.{});
+        if (r.kind == .lambda) {
+            const le = self.env.store.node(r.node);
+            if (le == .lambda and le.lambda.params.len == arity) {
+                return lower_lambda(
+                    self,
+                    le.lambda.params,
+                    le.lambda.body,
+                    .{ .node = arg_node, .env = r.env, .phase = phase },
+                    loc,
+                );
+            }
+        }
+        if (r.kind == .sym and r.sym.kind == .def) {
+            const d = self.env.store.defs.items[r.sym.id];
+            const is_local_let = r.scope == invalid and r.env != invalid;
+            const is_cap_local = r.scope != invalid and
+                (r.scope & res_mod.local_bit) != 0 and self.scope_captures_local(r.scope);
+            if ((is_local_let or is_cap_local) and
+                !d.is_recursive and d.body != invalid and d.params.len == arity)
+            {
+                const prms = AstStore.get_slice(ast.Param, &self.env.store.params, d.params);
+                var all_val = true;
+                for (prms) |p| if (p.arity > 0) {
+                    all_val = false;
+                };
+                if (all_val) {
+                    const body_env = if (is_local_let)
+                        r.env
+                    else
+                        self.res.scope_view(r.scope).root;
+                    return lower_lambda(
+                        self,
+                        d.params,
+                        d.body,
+                        .{ .node = arg_node, .env = body_env, .phase = phase },
+                        loc,
+                    );
+                }
+            }
+        }
+    }
+    const lam = try emit_ho_lambda_wrap(self, arg_node, arity, env_ref, phase, loc);
+    try self.push_w(.{ .push_expr = lam });
+}
+
 pub fn lower_builtin_call(
     self: anytype,
     bi: u32,
@@ -819,8 +879,7 @@ pub fn lower_builtin_call(
                 .map_then_fold_set => if (k == 0) 2 else 1,
                 else => 2,
             };
-            const lam = try emit_ho_lambda_wrap(self, args[k], ar, env_ref, phase, loc);
-            try self.push_w(.{ .push_expr = lam });
+            try push_ho_arg(self, args[k], ar, env_ref, phase, loc);
         } else {
             try self.push_lowers(&.{args[k]}, env_ref, phase);
         }
@@ -841,15 +900,7 @@ pub fn push_call_args_ho(
     while (k > 0) {
         k -= 1;
         if (params[k].arity > 0 and self.env.store.node(args[k]) != .lambda) {
-            const lam = try emit_ho_lambda_wrap(
-                self,
-                args[k],
-                params[k].arity,
-                env_ref,
-                phase,
-                loc,
-            );
-            try self.push_w(.{ .push_expr = lam });
+            try push_ho_arg(self, args[k], params[k].arity, env_ref, phase, loc);
         } else {
             try self.push_lowers(&.{args[k]}, env_ref, phase);
         }

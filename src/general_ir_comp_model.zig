@@ -66,14 +66,14 @@ pub fn deinit(self: *Compiler) void {
     if (self.const_cache.len > 0) self.gpa.free(self.const_cache);
     self.const_cache = &.{};
     inline for (.{
-        "code",          "spans",     "consts",      "def_keys",
-        "field_names",   "tasks",     "binds",       "patches",
-        "thunk_patches", "qf_ctxs",   "ff_ctxs",     "unroll_ctxs",
-        "beta_ctxs",     "ho_ctxs",   "hf_ctxs",     "rf_ctxs",
-        "qh_ctxs",       "op_ctxs",   "mf_ctxs",     "cf_ctxs",
-        "flat_except",   "ev_ctxs",   "inv_clauses", "range_sets",
-        "rec_defs",      "rec_exprs", "rec_caps",    "ps_filters",
-        "dead_ranges",
+        "code",          "spans",       "consts",    "def_keys",
+        "field_names",   "tasks",       "binds",     "patches",
+        "thunk_patches", "qf_ctxs",     "ff_ctxs",   "unroll_ctxs",
+        "beta_ctxs",     "ho_ctxs",     "hf_ctxs",   "rf_ctxs",
+        "qh_ctxs",       "op_ctxs",     "mf_ctxs",   "sfp_ctxs",
+        "cf_ctxs",       "flat_except", "ev_ctxs",   "inv_clauses",
+        "range_sets",    "rec_defs",    "rec_exprs", "rec_caps",
+        "ps_filters",    "dead_ranges",
     }) |nm| {
         @field(self, nm).deinit(self.gpa);
     }
@@ -421,16 +421,28 @@ pub fn eval_pure_const_expr(self: *Compiler, expr: ExprId) error{OutOfMemory}!?V
     return val;
 }
 
-pub fn promote_const_or_null(self: *Compiler, val: ValueId) error{OutOfMemory}!?ValueId {
+pub fn promote_const_or_null_mode(
+    self: *Compiler,
+    val: ValueId,
+    preserve_derived: bool,
+) error{OutOfMemory}!?ValueId {
     assert(val != none);
     assert(self.pool.consistent());
-    return self.pool.promote(val) catch |err| switch (err) {
+    const res = if (preserve_derived)
+        self.pool.promote_preserve_derived(val)
+    else
+        self.pool.promote(val);
+    return res catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EvalFailed => blk: {
             self.pool.err_msg.clearRetainingCapacity();
             break :blk null;
         },
     };
+}
+
+pub fn promote_const_or_null(self: *Compiler, val: ValueId) error{OutOfMemory}!?ValueId {
+    return promote_const_or_null_mode(self, val, false);
 }
 
 pub fn eval_promoted_const(self: *Compiler, expr: ExprId) error{OutOfMemory}!?ValueId {

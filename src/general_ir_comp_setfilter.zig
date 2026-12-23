@@ -9,7 +9,9 @@ const ir_types = @import("general_ir_types.zig");
 
 const Compiler = ir_comp.Compiler;
 const ExprId = core_ir.ExprId;
+const SymId = core_ir.SymId;
 const invalid = core_ir.invalid_id;
+const invalid_pc = ir_types.invalid_pc;
 
 pub fn find_choose_hoist(self: *const Compiler, body: ExprId, elem_sym: core_ir.SymId) ?ExprId {
     const ci = self.ir();
@@ -49,7 +51,7 @@ pub fn find_choose_hoist(self: *const Compiler, body: ExprId, elem_sym: core_ir.
                 };
                 if (!worthy) continue;
                 const fl = ci.meta[side].flags;
-                if (fl.may_error or fl.impure or fl.level > 1) continue;
+                if (fl.impure or fl.level > 1) continue;
                 if (self.expr_refs_sym(side, elem_sym)) continue;
                 const mi = self.analyze_mask(side, false);
                 if (mi.parallel_safe and !mi.nxt_loss and mi.write == 0 and mi.read_nxt == 0) {
@@ -69,6 +71,7 @@ pub fn compile_set_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const sf_set = ci.b[t.expr];
     const sf_pred = ci.c[t.expr];
     if (t.step == 0) {
+        if (!t.lazy and try try_compile_set_filter_pair(self, ti)) return;
         const saved = self.next_local;
         const vslot = self.alloc_locals(1) orelse return;
         self.tasks.items[ti].slot = vslot;
@@ -246,9 +249,276 @@ pub fn step_map_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     self.pop_ctx_task(&self.mf_ctxs, cidx, ctx.saved_local);
 }
 
+const PairPredMatch = struct {
+    key_expr: ExprId,
+    edge_expr: ExprId,
+};
+
+fn is_local_sym(ci: *const core_ir.CoreIr, e: ExprId, sym: SymId) bool {
+    return ci.tags[e] == .local_ref and ci.a[e] == sym;
+}
+
+fn match_pair_in_edge_set(
+    self: *const Compiler,
+    pred0: ExprId,
+    elem_sym: SymId,
+) ?PairPredMatch {
+    const ci = self.ir();
+    const pred = self.unwrap_pure_expr(pred0);
+    if (ci.tags[pred] != .op or ci.op_of(pred) != .in_set) return null;
+    const args = ci.ids_slice(ci.b[pred], ci.c[pred]);
+    if (args.len != 2) return null;
+    const tup = self.unwrap_pure_expr(args[0]);
+    if (ci.tags[tup] != .op or ci.op_of(tup) != .tuple) return null;
+    const items = ci.ids_slice(ci.b[tup], ci.c[tup]);
+    if (items.len != 2) return null;
+    if (!is_local_sym(ci, items[1], elem_sym)) return null;
+    if (self.expr_refs_sym(items[0], elem_sym)) return null;
+    if (self.expr_refs_sym(args[1], elem_sym)) return null;
+    return .{ .key_expr = items[0], .edge_expr = args[1] };
+}
+
+fn match_exists_pair_in_edge_set(
+    self: *const Compiler,
+    pred0: ExprId,
+    elem_sym: SymId,
+) ?PairPredMatch {
+    const ci = self.ir();
+    const pred = self.unwrap_pure_expr(pred0);
+    if (ci.tags[pred] != .quant_ex) return null;
+    const v_sym = ci.a[pred];
+    if (v_sym == elem_sym) return null;
+    const pm = match_pair_in_edge_set(self, ci.c[pred], elem_sym) orelse return null;
+    if (!is_local_sym(ci, pm.key_expr, v_sym)) return null;
+    const v_set = ci.b[pred];
+    if (self.expr_refs_sym(v_set, elem_sym)) return null;
+    if (self.expr_refs_sym(pm.edge_expr, v_sym)) return null;
+    return .{ .key_expr = v_set, .edge_expr = pm.edge_expr };
+}
+
+fn is_const_one(ci: *const core_ir.CoreIr, e: ExprId) bool {
+    return ci.tags[e] == .int_lit and ci.int_lit_val(e) == 1;
+}
+
+fn match_elem_first_in_set(
+    self: *const Compiler,
+    pred0: ExprId,
+    elem_sym: SymId,
+) ?ExprId {
+    const ci = self.ir();
+    const pred = self.unwrap_pure_expr(pred0);
+    if (ci.tags[pred] != .op or ci.op_of(pred) != .in_set) return null;
+    const args = ci.ids_slice(ci.b[pred], ci.c[pred]);
+    if (args.len != 2) return null;
+    const lhs = self.unwrap_pure_expr(args[0]);
+    const ok_lhs = switch (ci.tags[lhs]) {
+        .tuple_proj => is_local_sym(ci, ci.a[lhs], elem_sym) and ci.b[lhs] == 0,
+        .fcn_apply => blk: {
+            if (!is_local_sym(ci, ci.a[lhs], elem_sym) or ci.c[lhs] != 1) break :blk false;
+            const fa = ci.ids_slice(ci.b[lhs], 1);
+            break :blk is_const_one(ci, fa[0]);
+        },
+        else => false,
+    };
+    if (!ok_lhs) return null;
+    if (self.expr_refs_sym(args[1], elem_sym)) return null;
+    return args[1];
+}
+
+fn try_compile_set_filter_pair(self: *Compiler, ti: usize) error{OutOfMemory}!bool {
+    const ci = self.ir();
+    assert(ti < self.tasks.items.len);
+    const t = self.tasks.items[ti];
+    assert(ci.tags[t.expr] == .set_filter);
+    const elem_sym = ci.a[t.expr];
+    const vset_expr = ci.b[t.expr];
+    const pred = ci.c[t.expr];
+    var has_exists = false;
+    const pm_opt = match_pair_in_edge_set(self, pred, elem_sym) orelse blk: {
+        has_exists = true;
+        break :blk match_exists_pair_in_edge_set(self, pred, elem_sym);
+    };
+    const ctx: ir_comp_ctx.SetFilterPairCtx = if (pm_opt) |pm| .{
+        .has_exists = has_exists,
+        .vset_expr = vset_expr,
+        .key_or_s_expr = pm.key_expr,
+        .edge_expr = pm.edge_expr,
+        .bind_limit = t.bind_limit,
+        .primed = t.primed,
+    } else .{
+        .is_key_in_set = true,
+        .vset_expr = vset_expr,
+        .key_or_s_expr = match_elem_first_in_set(self, pred, elem_sym) orelse return false,
+        .bind_limit = t.bind_limit,
+        .primed = t.primed,
+    };
+    const cidx: u32 = @intCast(self.sfp_ctxs.items.len);
+    try self.sfp_ctxs.append(self.gpa, ctx);
+    self.tasks.items[ti] = .{
+        .kind = .set_filter_pair,
+        .expr = t.expr,
+        .primed = t.primed,
+        .aux1 = cidx,
+    };
+    return true;
+}
+
+fn emit_empty_set_guard(self: *Compiler, slot: u16, span: ExprId) error{OutOfMemory}!?u32 {
+    const emp = (try self.intern_const(self.pool.empty_set)) orelse return null;
+    try self.emit_seq(&.{
+        .{ .op = .load_local, .a = slot },
+        .{ .op = .load_const, .a = emp },
+        .{ .op = .eq },
+    }, span);
+    const jf = try self.emit(.{ .op = .jmp_false }, span);
+    _ = try self.emit(.{ .op = .load_const, .a = emp }, span);
+    const jdone = try self.emit(.{ .op = .jmp }, span);
+    self.code.items[jf].a = self.rel_pc();
+    return jdone;
+}
+
+fn finish_set_filter_pair_key(
+    self: *Compiler,
+    ctx: ir_comp_ctx.SetFilterPairCtx,
+    span: ExprId,
+) error{OutOfMemory}!void {
+    assert(ctx.is_key_in_set);
+    _ = try self.emit(.{ .op = .check_set }, span);
+    _ = try self.emit(.{ .op = .build_begin, .flags = 1 }, span);
+    const outer_ipc = try self.emit(.{ .op = .iter_push, .a = ctx.v_slot }, span);
+    const outer_body = self.rel_pc();
+    try self.emit_seq(&.{
+        .{ .op = .load_local, .a = ctx.v_slot },
+        .{ .op = .load_local, .a = ctx.vset_slot },
+    }, span);
+    const inner_ipc = try self.emit(.{ .op = .pair_iter_push, .a = ctx.c_slot }, span);
+    const inner_body = self.rel_pc();
+    try self.emit_seq(&.{
+        .{ .op = .load_local, .a = ctx.v_slot },
+        .{ .op = .load_local, .a = ctx.c_slot },
+        .{ .op = .mk_tuple, .a = 2 },
+        .{ .op = .build_push_val },
+        .{ .op = .iter_next, .a = @intCast(inner_body) },
+    }, span);
+    self.code.items[inner_ipc].b = self.rel_pc();
+    _ = try self.emit_loc(.iter_next, @intCast(outer_body), span);
+    const jmp_done = try self.emit_op(.jmp, span);
+    self.code.items[outer_ipc].b = self.rel_pc();
+    const dummy = (try self.intern_const(self.pool.mk_bool(false))) orelse return;
+    try self.emit_seq(&.{
+        .{ .op = .load_const, .a = dummy },
+        .{ .op = .load_local, .a = ctx.vset_slot },
+    }, span);
+    const chk_ipc = try self.emit_loc(.pair_iter_push, ctx.c_slot, span);
+    const chk_body = self.rel_pc();
+    _ = try self.emit_loc(.iter_next, @intCast(chk_body), span);
+    self.code.items[chk_ipc].b = self.rel_pc();
+    self.code.items[jmp_done].a = self.rel_pc();
+    _ = try self.emit_op(.build_end, span);
+}
+
+fn finish_set_filter_pair(
+    self: *Compiler,
+    ctx: ir_comp_ctx.SetFilterPairCtx,
+    span: ExprId,
+) error{OutOfMemory}!void {
+    if (ctx.is_key_in_set) return finish_set_filter_pair_key(self, ctx, span);
+    var outer_ipc: u32 = invalid_pc;
+    var outer_body: u32 = 0;
+    if (ctx.has_exists) {
+        try self.emit_seq(&.{
+            .{ .op = .check_set },
+            .{ .op = .store_local, .a = ctx.eset_slot },
+            .{ .op = .load_local, .a = ctx.v_slot },
+            .{ .op = .build_begin, .flags = 1 },
+        }, span);
+        outer_ipc = try self.emit_loc(.iter_push, ctx.v_slot, span);
+        outer_body = self.rel_pc();
+        try self.emit_seq(&.{
+            .{ .op = .load_local, .a = ctx.v_slot },
+            .{ .op = .load_local, .a = ctx.eset_slot },
+        }, span);
+    } else {
+        try self.emit_seq(&.{
+            .{ .op = .check_set },
+            .{ .op = .build_begin, .flags = 0 },
+        }, span);
+    }
+    const inner_ipc = try self.emit_loc(.pair_iter_push, ctx.c_slot, span);
+    const inner_body = self.rel_pc();
+    try self.emit_seq(&.{
+        .{ .op = .load_local, .a = ctx.c_slot },
+        .{ .op = .load_local, .a = ctx.vset_slot },
+        .{ .op = .in_set, .a = 2 },
+        .{ .op = .build_push_filter, .a = ctx.c_slot },
+        .{ .op = .iter_next, .a = @intCast(inner_body) },
+    }, span);
+    self.code.items[inner_ipc].b = self.rel_pc();
+    if (ctx.has_exists) {
+        _ = try self.emit_loc(.iter_next, @intCast(outer_body), span);
+        self.code.items[outer_ipc].b = self.rel_pc();
+    }
+    _ = try self.emit_op(.build_end, span);
+}
+
 pub fn step_set_filter_pair(self: *Compiler, ti: usize) error{OutOfMemory}!void {
-    _ = self;
-    _ = ti;
+    const t = self.task_at(ti);
+    const cidx: usize = t.aux1;
+    assert(t.kind == .set_filter_pair);
+    assert(cidx < self.sfp_ctxs.items.len);
+    const ctx = self.sfp_ctxs.items[cidx];
+    if (t.step == 0) {
+        const saved = self.next_local;
+        const nloc: u16 = if (ctx.has_exists) 4 else if (ctx.is_key_in_set) 3 else 2;
+        const base = self.alloc_locals(nloc) orelse return;
+        self.sfp_ctxs.items[cidx].saved_local = saved;
+        self.sfp_ctxs.items[cidx].vset_slot = base;
+        self.sfp_ctxs.items[cidx].c_slot = base + 1;
+        if (ctx.has_exists) {
+            self.sfp_ctxs.items[cidx].eset_slot = base + 2;
+            self.sfp_ctxs.items[cidx].v_slot = base + 3;
+        } else if (ctx.is_key_in_set) {
+            self.sfp_ctxs.items[cidx].v_slot = base + 2;
+        }
+        self.tasks.items[ti].step = 1;
+        try self.push_expr_lazy(ctx.vset_expr, ctx.primed, true, ctx.bind_limit);
+        return;
+    }
+    if (t.step == 1) {
+        _ = try self.emit(.{ .op = .check_set }, t.expr);
+        _ = try self.emit(.{ .op = .store_local, .a = ctx.vset_slot }, t.expr);
+        const j1 = (try emit_empty_set_guard(self, ctx.vset_slot, t.expr)) orelse return;
+        self.sfp_ctxs.items[cidx].empty_jmp1 = j1;
+        if (ctx.is_key_in_set) {
+            self.tasks.items[ti].step = 3;
+            try self.push_expr_lazy(ctx.key_or_s_expr, ctx.primed, true, ctx.bind_limit);
+            return;
+        }
+        if (ctx.has_exists) {
+            self.tasks.items[ti].step = 2;
+            try self.push_expr_lazy(ctx.key_or_s_expr, ctx.primed, true, ctx.bind_limit);
+            return;
+        }
+        self.tasks.items[ti].step = 3;
+        try self.push_expr_lazy(ctx.edge_expr, ctx.primed, true, ctx.bind_limit);
+        try self.push_expr_lazy(ctx.key_or_s_expr, ctx.primed, false, ctx.bind_limit);
+        return;
+    }
+    if (t.step == 2) {
+        assert(ctx.has_exists);
+        _ = try self.emit(.{ .op = .check_set }, t.expr);
+        _ = try self.emit(.{ .op = .store_local, .a = ctx.v_slot }, t.expr);
+        const j2 = (try emit_empty_set_guard(self, ctx.v_slot, t.expr)) orelse return;
+        self.sfp_ctxs.items[cidx].empty_jmp2 = j2;
+        self.tasks.items[ti].step = 3;
+        try self.push_expr_lazy(ctx.edge_expr, ctx.primed, true, ctx.bind_limit);
+        return;
+    }
+    try finish_set_filter_pair(self, ctx, t.expr);
+    const done_rel = self.rel_pc();
+    if (ctx.empty_jmp1 != invalid_pc) self.code.items[ctx.empty_jmp1].a = done_rel;
+    if (ctx.empty_jmp2 != invalid_pc) self.code.items[ctx.empty_jmp2].a = done_rel;
+    self.pop_ctx_task(&self.sfp_ctxs, cidx, ctx.saved_local);
 }
 
 comptime {

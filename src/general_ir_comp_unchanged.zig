@@ -12,9 +12,22 @@ const ExprId = core_ir.ExprId;
 const invalid = core_ir.invalid_id;
 const max_mask_vars = general_ir.max_mask_vars;
 
-pub fn unwrap_pure_expr(self: *const Compiler, expr: ExprId) ExprId {
-    assert(expr < self.ir().tags.len);
-    return expr;
+pub fn unwrap_pure_expr(self: *const Compiler, expr0: ExprId) ExprId {
+    const ci = self.ir();
+    assert(expr0 < ci.tags.len);
+    var cur = expr0;
+    var hops: u32 = 0;
+    while (hops < 8) : (hops += 1) {
+        if (ci.tags[cur] != .op_call or ci.c[cur] != 0) return cur;
+        const sym = ci.a[cur];
+        const sinfo = ci.syms[sym];
+        if (sinfo.nxt_phase_lost or sinfo.def_idx == invalid or
+            sinfo.def_idx >= self.model.defs.len) return cur;
+        const def = self.def_of(sinfo.def_idx);
+        if (def.is_recursive or def.impure or def.params.len != 0) return cur;
+        cur = def.body;
+    }
+    return cur;
 }
 
 pub fn is_empty_set_lit(self: *const Compiler, expr0: ExprId) bool {
@@ -47,7 +60,7 @@ pub fn compile_expr_enabled(
         self.aborted = true;
         return;
     }
-    if (mi.closed and mi.read_nxt == 0 and can_inline_enabled(self, args[0])) {
+    if (!mi.nxt_loss and mi.read_nxt == 0 and can_inline_enabled(self, args[0])) {
         self.tasks.items[ti] = t.child(.{
             .kind = .enabled_guard,
             .expr = args[0],
