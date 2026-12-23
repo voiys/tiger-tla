@@ -1,11 +1,11 @@
 {
-  "tag": "v0.16.0",
+  "tag": "v0.17.0",
   "repo": "voiys/tiger-tla",
   "sha256": {
-    "tiger-tla-aarch64-macos.tar.gz": "832ddcc9d5fef94b95fcbb1e4462eab767dea75cf9dffbe664c0dea0eeb4aa1f",
-    "tiger-tla-x86_64-macos.tar.gz": "50d70e45a69b8745deacf358142b3ecefac79f343933d3c5ddb4ff15b43ceaa9",
-    "tiger-tla-aarch64-linux-musl.tar.gz": "c770b7e68fcc8d13454c63daadbfee584e7ef564fa2dea578160c717cfb67374",
-    "tiger-tla-x86_64-linux-musl.tar.gz": "37dfc87f4cc655f3413c80595b76adea8e50dfe780573e3bd249ee9e87898292",
-    "tiger-tla-x86_64-windows.zip": "bdce77970acf87e12f316d42656f40934845b5ce81818c6ada52a4ea1aaecb7f"
+    "tiger-tla-aarch64-macos.tar.gz": "819d933a52fe7af36bcc5be6dabb2e032141b96e430538700b42eac09c5300d1",
+    "tiger-tla-x86_64-macos.tar.gz": "a31417b24f533d36b5bb44b28b77d47757b4f7b46fc82d772a6489284bd34f9f",
+    "tiger-tla-aarch64-linux-musl.tar.gz": "80cdb64bbd1b87d3353dd86dc34d85b87d85330812848c003e0afaa6fb7bc28b",
+    "tiger-tla-x86_64-linux-musl.tar.gz": "306e53d886a59e9e9a3b226612fd2fdeaa09ed536534ac64d85046f3d82d27d1",
+    "tiger-tla-x86_64-windows.zip": "0b0bf19bf216abf0df5dfa18e53d1f39bd262ab8506cf7599ac120f6bb6c7253"
   }
 }
