@@ -1,6 +1,6 @@
 {
   "name": "tiger-tla",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "mcpName": "io.github.voiys/tiger-tla",
   "description": "Fast, drop-in TLA+ and PlusCal model checker written in Zig (one binary, no Java)",
   "license": "SEE LICENSE IN LICENSE",
