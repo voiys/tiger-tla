@@ -514,7 +514,10 @@ fn analyze_op(
             mk.copy_mask = 0;
             fl.may_error = true;
             if (op != .not_in_set and args.len == 2 and ir.tags[args[0]] == .state_var and
-                ir.b[args[0]] == 1) mk.write_nxt |= pins.var_bit(ir.a[args[0]]);
+                ir.b[args[0]] == 1 and ir.c[args[0]] == 0)
+            {
+                mk.write_nxt |= pins.var_bit(ir.a[args[0]]);
+            }
         },
         .lt, .le, .gt, .ge => {
             dom.* = DomStore.bool_id;
@@ -578,6 +581,10 @@ fn analyze_op_rest(
         .dot_dot => try analyze_dot_dot(gpa, ir, args, fl, dom),
         .set_enum => try analyze_set_enum(gpa, ir, args, dom),
         .tuple => try analyze_tuple(gpa, ir, args, dom),
+        .check_enum_seq => {
+            dom.* = if (args.len >= 1) ir.meta[args[0]].dom else DomStore.top_id;
+            fl.may_error = true;
+        },
         .box_act, .angle_act => {
             dom.* = DomStore.bool_id;
             fl.level = 2;
@@ -634,7 +641,7 @@ fn mark_eq_write_copy(ir: *const CoreIr, lhs: ExprId, rhs: ExprId, mk: *NodeMask
     for (pairs) |pair| {
         const a = pair[0];
         const b = pair[1];
-        if (ir.tags[a] == .state_var and ir.b[a] == 1) {
+        if (ir.tags[a] == .state_var and ir.b[a] == 1 and ir.c[a] == 0) {
             const bit = pins.var_bit(ir.a[a]);
             mk.write_nxt |= bit;
             if (ir.tags[b] == .state_var and ir.b[b] == 0 and ir.a[b] == ir.a[a]) {

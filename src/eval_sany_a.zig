@@ -57,7 +57,17 @@ pub fn validate_static_semantics(self: *ModelEnv) SetupError!void {
             if (def.body != invalid) try self.validate_expr(def.body, m, self.def_params(d));
         }
         for (AstStore.get_slice(ast.AssumeDecl, &self.store.assumes, mod.assumes)) |a| {
-            if (a.body != invalid) try self.validate_expr(a.body, m, &.{});
+            if (a.body == invalid) continue;
+            try self.validate_expr(a.body, m, &.{});
+            const aenv = if (m == self.root_module) self.root_env() else invalid;
+            const li = try eval_levels.eval_level_sany(self, a.body, aenv, m);
+            if (li.level != 0) {
+                return self.parse_fail(
+                    "Level error: assumptions must be level 0 (Constant), " ++
+                        "but this one has level {d}.",
+                    .{li.level},
+                );
+            }
         }
         for (self.str_ids(mod.use_defs)) |uname| {
             if (self.lookup_sym_with_parent(m, uname) == null and

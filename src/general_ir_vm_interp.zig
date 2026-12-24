@@ -546,7 +546,16 @@ pub inline fn exec_check_set(
     const ok = switch (flags) {
         0 => pool.is_set(top),
         1 => pool.is_fcn_like(top),
-        3 => pool.is_set(top) and pool.enumerable(top),
+        3 => blk: {
+            if (!pool.is_set(top) or !pool.enumerable(top)) break :blk false;
+            if (pool.is_raw_set(top)) {
+                _ = pool.elems(top) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => break :blk false,
+                };
+            }
+            break :blk true;
+        },
         else => unreachable,
     };
     return if (ok) .ok else .eval_failed;

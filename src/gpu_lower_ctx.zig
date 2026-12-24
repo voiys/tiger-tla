@@ -414,6 +414,32 @@ pub const ExtCtx = struct {
         return error.Bail;
     }
 
+    /// Expands an assignment / UNCHANGED LHS without chasing parameterized operator calls
+    /// (`I(x)' = ...` is evaluated as a guard in TLC, not an assignment).
+    pub fn expand_lhs(self: ExtCtx, root: lower_types.Term) lower_types.Err!lower_types.Term {
+        assert(root.node < self.model.ir.tags.len);
+        assert(root.env < self.cells.items.len);
+        var cur = root;
+        for (0..64) |_| {
+            const nxt: ?lower_types.Term = switch (self.expr(cur)) {
+                .local_ref => |sym| try self.expand_call(cur, sym, &.{}),
+                .op_call => |oc| if (oc.args.len == 0)
+                    try self.expand_call(cur, oc.sym, &.{})
+                else
+                    null,
+                else => null,
+            };
+            cur = nxt orelse return cur;
+        }
+        return error.Bail;
+    }
+
+    pub fn is_assignable_var(self: ExtCtx, t: lower_types.Term) bool {
+        assert(t.node < self.model.ir.tags.len);
+        assert(t.env < self.cells.items.len);
+        return self.model.ir.tags[t.node] == .state_var and self.model.ir.c[t.node] == 0;
+    }
+
     fn step_shallow(self: ExtCtx, cur: lower_types.Term) lower_types.Err!?lower_types.Term {
         assert(cur.node < self.model.ir.tags.len);
         assert(cur.env < self.cells.items.len);

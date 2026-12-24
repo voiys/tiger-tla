@@ -27,7 +27,7 @@ const DesugarError = res_mod.ResError;
 const case_trap_msg =
     "Attempted to evaluate a CASE expression in which none of the conditions were true.";
 
-pub const BoundItem = struct { sym: SymId, set_node: NodeId, ts: u32, tc: u32 };
+pub const BoundItem = struct { sym: SymId, set_node: NodeId, set_idx: u32 = 0, ts: u32, tc: u32 };
 
 pub fn lower_case(
     self: anytype,
@@ -350,7 +350,7 @@ fn flatten_bounds(
     const bs = AstStore.get_slice(ast.Bound, &self.env.store.bounds, bounds_r);
     assert(bs.len >= 1);
     var cur = env0;
-    for (bs) |b| {
+    for (bs, 0..) |b, b_idx| {
         if (b.set_node == invalid) return error.Unsupported;
         const names = self.strs_of(b.names);
         if (!b.is_tuple and names.len > 1) {
@@ -359,6 +359,7 @@ fn flatten_bounds(
                 try out.append(self.gpa, .{
                     .sym = sym,
                     .set_node = b.set_node,
+                    .set_idx = @intCast(b_idx),
                     .ts = 0,
                     .tc = 0,
                 });
@@ -369,6 +370,7 @@ fn flatten_bounds(
             try out.append(self.gpa, .{
                 .sym = bi.sym,
                 .set_node = b.set_node,
+                .set_idx = @intCast(b_idx),
                 .ts = bi.ts,
                 .tc = bi.tc,
             });
@@ -415,6 +417,20 @@ pub fn lower_bounds(
     var flat: std.ArrayList(BoundItem) = .empty;
     defer flat.deinit(self.gpa);
     const cur_env = try flatten_bounds(self, bounds_r, req.env, &flat);
+    const bs = AstStore.get_slice(ast.Bound, &self.env.store.bounds, bounds_r);
+    if (bs.len > 1) {
+        return lower_multi_bounds(
+            self,
+            tag,
+            bs,
+            flat.items,
+            body,
+            cur_env,
+            union_wrap,
+            req,
+            loc,
+        );
+    }
     for (flat.items, 0..) |it, idx| {
         if (union_wrap and idx + 1 < flat.items.len) {
             try self.push_w(.{ .finish_op = .{
@@ -440,6 +456,75 @@ pub fn lower_bounds(
     while (m > 0) {
         m -= 1;
         try self.push_lowers(&.{flat.items[m].set_node}, req.env, req.phase);
+    }
+}
+
+/// Multi-bound `\A`/`\E`/`{e : ...}`: evaluate and validate every bound set up front
+/// left-to-right (matching TLC) before iterating the outer bound, even when earlier sets
+/// are empty. Distinct from nested single-bound quantifiers (`bs.len == 1`).
+fn lower_multi_bounds(
+    self: anytype,
+    tag: core_ir.ExprTag,
+    bs: []const ast.Bound,
+    flat: []const BoundItem,
+    body: NodeId,
+    cur_env: u32,
+    union_wrap: bool,
+    req: LowerReq,
+    loc: SrcLoc,
+) DesugarError!void {
+    assert(bs.len > 1);
+    assert(flat.len >= bs.len);
+    var set_syms: std.ArrayList(SymId) = .empty;
+    defer set_syms.deinit(self.gpa);
+    for (bs) |_| {
+        try set_syms.append(self.gpa, try self.ir.add_sym(self.gpa, .{
+            .name = invalid,
+            .kind = .binder,
+        }));
+    }
+    for (set_syms.items) |ss| try self.push_w(.{ .finish_let = .{ .sym = ss, .loc = loc } });
+    for (flat, 0..) |it, idx| {
+        if (union_wrap and idx + 1 < flat.len) {
+            try self.push_w(.{ .finish_op = .{ .kind = .big_union, .count = 1, .loc = loc } });
+        }
+        try self.push_w(.{ .finish_binder = .{ .tag = tag, .sym = it.sym, .loc = loc } });
+    }
+    for (flat) |it| {
+        if (it.tc > 0) {
+            try self.push_w(.{ .finish_tuple_binds = .{
+                .tsym = it.sym,
+                .ss = it.ts,
+                .count = it.tc,
+                .loc = loc,
+            } });
+        }
+    }
+    try self.push_lowers(&.{body}, cur_env, req.phase);
+    var idx = flat.len;
+    while (idx > 1) {
+        idx -= 1;
+        const ss = set_syms.items[flat[idx].set_idx];
+        const ref = try self.ir.emit(self.gpa, .local_ref, ss, 0, 0, loc);
+        try ana.record_origin(self, ref, self.cur_origin);
+        try self.push_w(.{ .push_expr = ref });
+    }
+    try self.push_w(.{ .finish_op = .{
+        .kind = .check_enum_seq,
+        .count = @intCast(bs.len),
+        .loc = loc,
+    } });
+    var k = bs.len;
+    while (k > 0) {
+        k -= 1;
+        const ref = try self.ir.emit(self.gpa, .local_ref, set_syms.items[k], 0, 0, loc);
+        try ana.record_origin(self, ref, self.cur_origin);
+        try self.push_w(.{ .push_expr = ref });
+    }
+    k = bs.len;
+    while (k > 0) {
+        k -= 1;
+        try self.push_lowers(&.{bs[k].set_node}, req.env, req.phase);
     }
 }
 

@@ -86,6 +86,30 @@ pub fn try_compile_expr_in_set(
     return false;
 }
 
+fn compile_check_enum_seq(
+    self: *Compiler,
+    ti: usize,
+    args: []const ExprId,
+) error{OutOfMemory}!void {
+    assert(args.len >= 1);
+    const t = self.task_at(ti);
+    assert(t.step <= args.len);
+    if (t.step == 0) {
+        self.tasks.items[ti].step = 1;
+        try self.push_child(t, .{ .kind = .expr, .expr = args[0] });
+        return;
+    }
+    _ = try self.emit(.{ .op = .check_set, .flags = 3 }, args[t.step - 1]);
+    if (t.step > 1) _ = try self.emit_op(.pop, args[t.step - 1]);
+    if (t.step < args.len) {
+        const next_arg = args[t.step];
+        self.tasks.items[ti].step = t.step + 1;
+        try self.push_child(t, .{ .kind = .expr, .expr = next_arg });
+        return;
+    }
+    _ = self.tasks.pop();
+}
+
 pub fn compile_expr_op(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
     const ci = self.ir();
@@ -116,6 +140,7 @@ pub fn compile_expr_op(self: *Compiler, ti: usize) error{OutOfMemory}!void {
             _ = try self.emit(.{ .op = .eq, .a = 2 }, t.expr);
             return;
         },
+        .check_enum_seq => if (args.len >= 1) return compile_check_enum_seq(self, ti, args),
         else => {},
     }
     if (t.step == 0) {

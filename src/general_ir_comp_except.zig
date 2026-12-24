@@ -31,7 +31,7 @@ pub fn compile_fcn_apply(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         if (try self.try_compile_beta_fcn_apply(ti, fcn, args_start, args_len)) return;
         if (try try_compile_fused_fcn_apply(self, ti, fcn, args)) return;
         self.tasks.items[ti].step = 1;
-        try self.push_child(t, .{ .kind = .expr, .expr = fcn });
+        try self.push_child(t, .{ .kind = .expr, .expr = fcn, .lazy = true });
         return;
     }
     if (t.step == 10 or t.step == 11) {
@@ -192,7 +192,7 @@ pub fn compile_field_access(self: *Compiler, ti: usize) error{OutOfMemory}!void 
             }
         }
         self.tasks.items[ti].step = 1;
-        try self.push_child(t, .{ .kind = .expr, .expr = rec, .lazy = true });
+        try self.push_child(t, .{ .kind = .expr, .expr = rec, .lazy = t.lazy });
         return;
     }
     const fi = (try self.intern_field(field)) orelse return;
@@ -228,7 +228,7 @@ pub fn compile_record_like(self: *Compiler, ti: usize, is_set: bool) error{OutOf
         }
         try self.patches.append(self.gpa, fi);
         self.tasks.items[ti].step = t.step + 1;
-        try self.push_child(t, .{ .kind = .expr, .expr = f.expr });
+        try self.push_child(t, .{ .kind = .expr, .expr = f.expr, .lazy = !is_set and t.lazy });
         return;
     }
     const fbase = t.aux1;

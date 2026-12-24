@@ -492,14 +492,29 @@ pub fn drv_unchanged(self: *ModelEnv, di: u32, g: Goal) Error!void {
         if (!try self.pool.value_eq(now, old)) return self.drv_fail(di);
         return;
     }
-    if (try self.expand_goal(g.node, g.env)) |exp| return self.drv_prepend(
-        di,
-        .unchanged,
-        exp.node,
-        exp.env,
-    );
+    if (!try is_param_apply(self, g.node, g.env)) {
+        if (try self.expand_goal(g.node, g.env)) |exp| return self.drv_prepend(
+            di,
+            .unchanged,
+            exp.node,
+            exp.env,
+        );
+    }
     self.drv_wait(di, .test_true);
     try self.push_unch(g.node, g.env, false);
+}
+
+/// True when `n` applies a non-instance operator to >= 1 user argument (`I(x)`). TLC does
+/// not expand such applications when looking for an assignment or UNCHANGED LHS.
+fn is_param_apply(self: *ModelEnv, n: NodeId, env: u32) Error!bool {
+    assert(n != invalid);
+    assert(env < self.cells.items.len);
+    const e = self.node(n);
+    if (e != .apply) return false;
+    const all = self.node_ids(e.apply.args);
+    if (all.len == 0) return false;
+    const res = try self.resolve_ref(e.apply.op_name, e.apply.module_alias, env, all);
+    return all.len > res.skip;
 }
 
 /// The variable `lhs` assigns: `x'` in an action, `x` in an initial predicate (also through
@@ -551,6 +566,7 @@ pub fn primed_var_name(self: *ModelEnv, lhs: NodeId, env0: u32, cutoff_di: u32) 
                 env = sr.env;
             },
             .ident, .apply => {
+                if (try is_param_apply(self, n, env)) return null;
                 const exp = try self.expand_goal(n, env) orelse return null;
                 n = exp.node;
                 env = exp.env;
@@ -598,6 +614,7 @@ pub fn as_var_name(self: *ModelEnv, n0: NodeId, env0: u32, cutoff_di: u32) Error
         const ref = ident_or_apply_ref(e) orelse return null;
         const args = self.node_ids(ref.args);
         const res = try self.resolve_ref_cutoff(ref.name, ref.alias, env, args, cutoff_di);
+        if (args.len > res.skip) return null;
         if (res.kind == .sym and res.sym.kind == .variable) {
             if (res.skip != args.len) return null;
             return res.name;

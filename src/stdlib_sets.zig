@@ -497,35 +497,26 @@ pub fn subseteq(p: *ValuePool, a0: ValueId, b0: ValueId) Error!ValueId {
     return p.mk_bool(true);
 }
 
-/// UNION S: lazy unless every element is a normalized enumerated set.
+/// UNION S: matches TLC `UnionValue.union` — builds eagerly when every element of `S`
+/// is an enumerated set (even raw/unnormalized), and stays lazy otherwise.
 pub fn big_union_parts(p: *ValuePool, parts: []const ValueId) Error!ValueId {
     assert(p.consistent());
     assert(parts.len <= std.math.maxInt(u32));
     var all_enum = true;
     var total: usize = 0;
-    var user_v: ValueId = none;
-    var other_v: ValueId = none;
     for (parts) |x| {
         if (!p.is_set(x)) return p.fail_value(
             "Attempted to apply UNION to a set containing the non-set value ",
             x,
             "",
         );
-        if (ValuePool.is_user_set(p.tag(x))) {
-            if (user_v == none) user_v = x;
-        } else if (other_v == none) {
-            other_v = x;
-        }
-        if (p.tag(x) != .set_enum or p.is_raw_set(x)) {
+        if (p.tag(x) != .set_enum or p.has_lazy(x)) {
             all_enum = false;
         } else {
             total += p.get(x).n;
         }
     }
-    if (user_v != none and other_v != none) {
-        return p.fail_overridden_cmp(user_v, other_v);
-    }
-    if (parts.len == 1 and all_enum) return parts[0];
+    if (parts.len == 1 and all_enum and !p.is_raw_set(parts[0])) return parts[0];
     if (!all_enum) return p.mk_union_set(parts);
     if (total <= 64) {
         var all: [64]ValueId = undefined;

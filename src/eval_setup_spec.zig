@@ -259,6 +259,9 @@ pub fn split_one(
     }
 }
 
+const split_exists_step_budget: u64 = 16_384;
+const split_exists_env_limit: usize = 4096;
+
 pub fn split_exists(
     self: *ModelEnv,
     bounds: RangeSlice,
@@ -271,9 +274,21 @@ pub fn split_exists(
     if (self.symbolic_setup and try self.symbolic_skip_exists_split(bounds, env)) return false;
     var envs: std.ArrayList(u32) = .empty;
     defer envs.deinit(self.gpa);
-    self.all_bindings(bounds, env, &envs) catch |err| switch (err) {
+    const prev_cap = self.pool.enum_cap;
+    self.pool.enum_cap = @min(prev_cap, @as(u32, @intCast(split_exists_env_limit)));
+    defer self.pool.enum_cap = prev_cap;
+    all_bindings_bounded(
+        self,
+        bounds,
+        env,
+        &envs,
+        split_exists_step_budget,
+        split_exists_env_limit,
+    ) catch |err| switch (err) {
         error.EvalFailed => {
             self.abort();
+            self.ctx.assert_failed = false;
+            self.pool.err_msg.clearRetainingCapacity();
             return false;
         },
         else => |x| return x,
@@ -286,6 +301,39 @@ pub fn split_exists(
     }
     assert(envs.items.len > 0);
     return true;
+}
+
+/// Bounded variant of `all_bindings` for speculative `Next` action splitting: bails out
+/// without evaluating huge constant bounds before `Init` has run.
+fn all_bindings_bounded(
+    self: *ModelEnv,
+    bounds: RangeSlice,
+    env: u32,
+    out: *std.ArrayList(u32),
+    step_budget: u64,
+    env_limit: usize,
+) Error!void {
+    assert(step_budget > 0);
+    assert(env_limit > 0);
+    const base: u32 = @intCast(self.aux.items.len);
+    defer self.aux.shrinkRetainingCapacity(base);
+    for (AstStore.get_slice(ast.Bound, &self.store.bounds, bounds), 0..) |b, k| {
+        if (b.set_node == invalid) return self.fail(
+            "TLC cannot handle unbounded quantification.",
+            .{},
+        );
+        const s = try self.eval_const_bounded(b.set_node, env, false, step_budget);
+        try self.add_binders(bounds.start + @as(u32, @intCast(k)), s);
+    }
+    const count: u32 = (@as(u32, @intCast(self.aux.items.len)) - base) / binder_width;
+    if (!self.binders_start(base, count)) return;
+    var guard: u64 = 0;
+    while (true) : (guard += 1) {
+        assert(guard <= env_limit);
+        if (out.items.len >= env_limit) return error.EvalFailed;
+        try out.append(self.gpa, try self.binders_env(base, count, env));
+        if (!self.binders_next(base, count, true)) break;
+    }
 }
 
 pub fn symbolic_skip_exists_split(self: *ModelEnv, bounds: RangeSlice, env: u32) SetupError!bool {

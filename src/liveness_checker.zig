@@ -300,9 +300,38 @@ pub const Checker = struct {
         }
     }
 
-    /// Evaluates every state, ENABLED, and action formula referenced by `norm` on every
-    /// reachable state and liveness-graph step up front, preserving short-circuit semantics
-    /// within compound action formulas like `<<A>>_v` and `[A]_v` (matching Java TLC).
+    fn all_tableau_preds_precomputed(self: *const Checker, tab: *const liveness.Tableau) bool {
+        assert(tab.particles.items.len > 0);
+        assert(self.live.state_count == self.csr.state_count);
+        for (tab.pred_ids.items) |pid| {
+            if (!self.precomputed_single_root(pid)) return false;
+        }
+        return true;
+    }
+
+    /// Evaluates each tableau particle's state predicates left-to-right with short-circuiting
+    /// on every reachable state, matching TLC's `TableauLiveChecker.addNextState` /
+    /// `TBGraphNode.isConsistent` order (avoiding spurious errors in pruned branches).
+    fn precheck_tableau(self: *Checker, tab: *const liveness.Tableau) Error!void {
+        assert(tab.particles.items.len > 0);
+        assert(self.live.state_count == self.csr.state_count);
+        if (tab.pred_ids.items.len == 0 or self.all_tableau_preds_precomputed(tab)) return;
+        const pc = tab.particle_count();
+        var p: u32 = 0;
+        while (p < pc) : (p += 1) {
+            const preds = tab.preds_of(p);
+            if (preds.len == 0) continue;
+            if (preds.len == 1 and self.precomputed_single_root(preds[0])) continue;
+            var s: u32 = 0;
+            while (s < self.live.state_count) : (s += 1) {
+                _ = try liveness.state_sat_particle(self, tab, s, p);
+            }
+        }
+    }
+
+    /// Evaluates every ENABLED, PEM state/action, and tableau particle formula referenced by
+    /// `norm` on every reachable state/step up front, preserving short-circuit semantics
+    /// within compound action formulas (`<<A>>_v`/`[A]_v`) and tableau particles (matching TLC).
     pub fn precheck_atoms(self: *Checker, norm: *const liveness.Normalized) Error!void {
         assert(self.state_cache.len == self.pool.atoms.items.len);
         assert(self.live.state_count == self.csr.state_count);
@@ -323,11 +352,7 @@ pub const Checker = struct {
             }
         }
         for (norm.groups.items) |*grp| {
-            for (grp.tableau.pred_ids.items) |pid| {
-                if (!(try seen.getOrPut(self.gpa, pid)).found_existing) {
-                    try self.precheck_temp_root(pid);
-                }
-            }
+            try self.precheck_tableau(&grp.tableau);
         }
     }
 

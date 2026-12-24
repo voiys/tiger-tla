@@ -423,8 +423,20 @@ fn mem_diff(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
 
 fn mem_union(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
     assert(s != none);
+    assert(v != none);
     const e = self.get(s);
     assert(e.tag == .union_set);
+    var user_v: ValueId = none;
+    var other_v: ValueId = none;
+    for (0..e.n) |k| {
+        const x = self.kid(s, @intCast(k));
+        if (ValuePool.is_user_set(self.tag(x))) {
+            if (user_v == none) user_v = x;
+        } else if (other_v == none) {
+            other_v = x;
+        }
+    }
+    if (user_v != none and other_v != none) return self.fail_overridden_cmp(user_v, other_v);
     if (e.n == 0) return false;
     if (e.n > 1) try self.mem_push(.union_alt, s, v, 1);
     try self.mem_push(.goal, self.kid(s, 0), v, 0);

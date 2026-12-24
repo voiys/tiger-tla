@@ -85,6 +85,7 @@ pub const CoreOp = enum(u8) {
     guarantee,
     sum_fold,
     tuple_check_len,
+    check_enum_seq,
 };
 
 /// CoreIR node tags (no `prime`, `label`, `case_expr`, `subexpr`, or `at_val`).

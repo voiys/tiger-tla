@@ -452,6 +452,13 @@ const Machine = struct {
                 }
                 break :blk p.mk_bool(true);
             },
+            .check_enum_seq => blk: {
+                for (xs) |xv| {
+                    if (!p.is_set(xv)) return .{ .err = .bad_type };
+                    _ = p.elems(xv) catch |e| return self.map_err(e, .other);
+                }
+                break :blk xs[0];
+            },
             .add,
             .sub,
             .mul,

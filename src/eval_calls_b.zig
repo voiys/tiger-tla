@@ -75,6 +75,15 @@ pub fn store_op_memo(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
     };
 }
 
+fn all_args_const_level(self: *ModelEnv, args: []const NodeId, env: u32) Error!bool {
+    assert(env < self.cells.items.len);
+    assert(!self.has_cur_state);
+    for (args) |a| {
+        if ((try self.node_level_in_env(a, env)) != 0) return false;
+    }
+    return true;
+}
+
 pub fn call_user_def(
     self: *ModelEnv,
     f: Frame,
@@ -94,7 +103,9 @@ pub fn call_user_def(
         .{self.name_text(self.def_of(d).name)},
     );
     if (f.step == 0 and !f.lazy and self.can_memo_const_call(d, denv, args)) {
-        return self.start_memo_call(f, d, denv, args);
+        if (self.has_cur_state or try all_args_const_level(self, args, f.env)) {
+            return self.start_memo_call(f, d, denv, args);
+        }
     }
     if (f.step > 0 or try self.can_memo_def_entry(f, d, denv, args)) {
         return self.step_memo_user_def(f, d, denv, args);

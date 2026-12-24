@@ -35,11 +35,12 @@ pub fn unchanged_tuple_eq_mask(self: *ExtCompiler, lhs: Term, rhs: Term) Err!?u6
     if (ln.op.args.len != rn.op.args.len) return null;
     var mask: u64 = 0;
     for (ln.op.args, rn.op.args) |la, ra| {
-        const le = try self.ctx.expand(lhs.with(la));
-        const re = try self.ctx.expand(rhs.with(ra));
+        const le = try self.ctx.expand_lhs(lhs.with(la));
+        const re = try self.ctx.expand_lhs(rhs.with(ra));
         const lne = self.ctx.expr(le);
         const rne = self.ctx.expr(re);
         if (lne != .state_var or rne != .state_var) return null;
+        if (!self.ctx.is_assignable_var(le) or !self.ctx.is_assignable_var(re)) return null;
         if (!lne.state_var.primed or rne.state_var.primed) return null;
         if (lne.state_var.idx != rne.state_var.idx) return null;
         mask |= @as(u64, 1) << @intCast(lne.state_var.idx);
@@ -51,11 +52,11 @@ pub fn is_assignment_term(self: *ExtCompiler, tm: Term) Err!bool {
     assert(tm.node < self.ctx.node_count());
     const n = self.ctx.expr(tm);
     if (n != .op or n.op.kind != .eq or n.op.args.len != 2) return false;
-    const l = try self.ctx.expand(tm.with(n.op.args[0]));
+    const l = try self.ctx.expand_lhs(tm.with(n.op.args[0]));
     const ln = self.ctx.expr(l);
     assert(tm.env < self.ctx.cell_count());
-    if (ln == .state_var and ln.state_var.primed) return true;
-    const r = try self.ctx.expand(tm.with(n.op.args[1]));
+    if (ln == .state_var and ln.state_var.primed and self.ctx.is_assignable_var(l)) return true;
+    const r = try self.ctx.expand_lhs(tm.with(n.op.args[1]));
     return (try unchanged_tuple_eq_mask(self, l, r)) != null;
 }
 
@@ -64,10 +65,10 @@ pub fn compile_assignment(self: *ExtCompiler, tm: Term) Err!void {
     assert(n == .op);
     assert(n.op.kind == .eq);
     assert(n.op.args.len == 2);
-    const lhs = try self.ctx.expand(tm.with(n.op.args[0]));
+    const lhs = try self.ctx.expand_lhs(tm.with(n.op.args[0]));
     const ln = self.ctx.expr(lhs);
-    if (ln != .state_var) {
-        const rhs = try self.ctx.expand(tm.with(n.op.args[1]));
+    if (ln != .state_var or !self.ctx.is_assignable_var(lhs)) {
+        const rhs = try self.ctx.expand_lhs(tm.with(n.op.args[1]));
         assert((try unchanged_tuple_eq_mask(self, lhs, rhs)) != null);
         return self.compile_unchanged_assign(rhs);
     }
@@ -84,16 +85,18 @@ pub fn compile_assignment(self: *ExtCompiler, tm: Term) Err!void {
 
 pub fn compile_unchanged_assign(self: *ExtCompiler, root: Term) Err!void {
     assert(root.node < self.ctx.node_count());
-    const t = try self.ctx.expand(root);
+    const t = try self.ctx.expand_lhs(root);
     const n = self.ctx.expr(t);
     if (n == .op and n.op.kind == .tuple) {
         for (n.op.args) |a| {
-            const elem = try self.ctx.expand(t.with(a));
+            const elem = try self.ctx.expand_lhs(t.with(a));
+            if (!self.ctx.is_assignable_var(elem)) return error.Bail;
             const vi = self.ctx.variable_of(elem) orelse return error.Bail;
             try self.emit(.{ .unchanged = self.var_mask(vi) });
         }
         return;
     }
+    if (!self.ctx.is_assignable_var(t)) return error.Bail;
     const vi = self.ctx.variable_of(t) orelse return error.Bail;
     try self.emit(.{ .unchanged = self.var_mask(vi) });
     assert(vi < self.vars.len);

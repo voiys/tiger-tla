@@ -59,6 +59,32 @@ pub fn try_compile_eq_fcn_except1(
     return true;
 }
 
+fn set_scalar_elem_kind(ci: *const core_ir.CoreIr, expr0: ExprId) ?u8 {
+    assert(expr0 < ci.tags.len);
+    assert(ci.doms.nodes.items.len >= 4);
+    var cur = expr0;
+    var hops: u8 = 0;
+    while (hops < 8 and ci.tags[cur] == .set_filter) : (hops += 1) cur = ci.b[cur];
+    const d = ci.meta[cur].dom;
+    const doms = &ci.doms;
+    const n = doms.nodes.items[d];
+    if (n.kind != .fin_set or n.a == invalid or n.a >= doms.nodes.items.len) return null;
+    return switch (doms.nodes.items[n.a].kind) {
+        .boolean => 1,
+        .int_range, .int_any => 2,
+        .str_enum => 3,
+        else => null,
+    };
+}
+
+fn cup_doms_compatible(ci: *const core_ir.CoreIr, a: ExprId, b: ExprId) bool {
+    assert(a < ci.meta.len);
+    assert(b < ci.meta.len);
+    const ka = set_scalar_elem_kind(ci, a) orelse return false;
+    const kb = set_scalar_elem_kind(ci, b) orelse return false;
+    return ka == kb;
+}
+
 pub fn try_compile_set_empty_op(
     self: *Compiler,
     ti: usize,
@@ -81,7 +107,7 @@ pub fn try_compile_set_empty_op(
         };
         return true;
     }
-    if (op == .cup) {
+    if (op == .cup and cup_doms_compatible(self.ir(), args[0], args[1])) {
         self.tasks.items[ti] = .{
             .kind = .set_empty_cup,
             .expr = t.expr,

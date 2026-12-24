@@ -129,6 +129,7 @@ pub const Work = union(enum) {
     finish_tquant: struct { sym: core_ir.SymId, is_forall: bool, loc: core_ir.SrcLoc },
     finish_tuple_binds: struct { tsym: core_ir.SymId, ss: u32, count: u32, loc: core_ir.SrcLoc },
     finish_eq_swap: core_ir.SrcLoc,
+    finish_non_assign_var,
     finish_ov_table: struct { table_start: u32, table_len: u32, count: u32, loc: core_ir.SrcLoc },
 };
 
@@ -236,6 +237,7 @@ fn dispatch_extra(d: anytype, w: Work) !void {
             try record_origin(d, e, d.cur_origin);
             try d.out.append(d.gpa, e);
         },
+        .finish_non_assign_var => try finish_non_assign_var(d),
         .finish_ov_table => |ft| try finish_ov_table(
             d,
             ft.table_start,
@@ -244,6 +246,24 @@ fn dispatch_extra(d: anytype, w: Work) !void {
             ft.loc,
         ),
         else => unreachable,
+    }
+}
+
+fn finish_non_assign_var(d: anytype) !void {
+    assert(d.out.items.len >= 1);
+    const top_e = d.out.items[d.out.items.len - 1];
+    assert(top_e < d.ir.tags.items.len);
+    if (d.ir.tags.items[top_e] == .state_var and d.ir.c.items[top_e] == 0) {
+        const clone = try d.ir.emit(
+            d.gpa,
+            .state_var,
+            d.ir.a.items[top_e],
+            d.ir.b.items[top_e],
+            1,
+            d.ir.locs.items[top_e],
+        );
+        try record_origin(d, clone, d.cur_origin);
+        d.out.items[d.out.items.len - 1] = clone;
     }
 }
 

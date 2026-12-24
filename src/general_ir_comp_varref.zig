@@ -40,6 +40,7 @@ pub fn as_var_ref(self: *const Compiler, expr0: ExprId, allow_any: bool) ?VarRef
     assert(self.model.var_count <= std.math.maxInt(u16));
     const expr = self.unwrap_pure_expr(expr0);
     if (ci.tags[expr] != .state_var) return null;
+    if (!allow_any and ci.c[expr] != 0) return null;
     const vi = ci.a[expr];
     if (vi >= self.model.var_count) return null;
     const is_nxt = ci.b[expr] == 1;

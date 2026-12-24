@@ -166,6 +166,46 @@ fn filter_diff_elems(
     return out.items;
 }
 
+fn same_bound_set(ctx: ExtCtx, a: ExprId, b: ExprId) bool {
+    assert(a < ctx.node_count());
+    assert(b < ctx.node_count());
+    if (a == b) return true;
+    const ea = ctx.expr_id(a);
+    const eb = ctx.expr_id(b);
+    return switch (ea) {
+        .local_ref => |s| eb == .local_ref and eb.local_ref == s,
+        .const_val => |c| eb == .const_val and eb.const_val == c,
+        .state_var => |sv| eb == .state_var and
+            eb.state_var.idx == sv.idx and eb.state_var.primed == sv.primed,
+        else => false,
+    };
+}
+
+fn unwrap_multi_bound0(ctx: ExtCtx, t: Term, bounds: []const CoreBound) Err!CoreBound {
+    assert(bounds.len >= 2);
+    assert(t.env < ctx.cell_count());
+    var b0 = bounds[0];
+    const n = ctx.expr(t.with(b0.set_node));
+    if (n != .op or n.op.kind != .check_enum_seq) return b0;
+    const xs = n.op.args;
+    if (xs.len < 2 or xs.len > bounds.len) return error.Bail;
+    for (xs[1..]) |x| {
+        var found = false;
+        for (bounds[1..]) |b| {
+            if (same_bound_set(ctx, x, b.set_node)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            const sv = (try ctx.eval_const(t.with(x))) orelse return error.Bail;
+            _ = try ctx.enumerate_set(sv, max_items);
+        }
+    }
+    b0.set_node = xs[0];
+    return b0;
+}
+
 pub fn compile_multi_quant(
     self: *ExtCompiler,
     work: *ExprWork,
@@ -179,11 +219,13 @@ pub fn compile_multi_quant(
     assert(bounds.len <= 8);
     assert(body_node < self.ctx.node_count());
     if (self.prime_depth > 0) return error.Bail;
+    const b0 = try unwrap_multi_bound0(self.ctx, t, bounds);
     const mq = try self.ctx.gpa.create(MultiQuantState);
     mq.* = .{ .is_forall = is_forall, .bounds = bounds, .body_node = body_node };
     var pre_sp: usize = 0;
     for (bounds, 0..) |b, bi| {
-        try self.push_quant_frame(&mq.pre_frames, &pre_sp, t, t, b, bi);
+        const eff = if (bi == 0) b0 else b;
+        try self.push_quant_frame(&mq.pre_frames, &pre_sp, t, t, eff, bi);
     }
     assert(pre_sp == bounds.len);
     mq.frames[0] = mq.pre_frames[0];

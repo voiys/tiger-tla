@@ -94,8 +94,12 @@ fn cse_hash(ctx: anytype, id: ExprId) u64 {
     h.update(&.{tag_b});
     h.update(std.mem.asBytes(&ctx.a.items[id]));
     switch (ctx.tags.items[id]) {
-        .int_lit, .state_var, .field_get, .tuple_proj => {
+        .int_lit, .field_get, .tuple_proj => {
             h.update(std.mem.asBytes(&ctx.b.items[id]));
+        },
+        .state_var => {
+            h.update(std.mem.asBytes(&ctx.b.items[id]));
+            h.update(std.mem.asBytes(&ctx.c.items[id]));
         },
         .op, .fcn_apply => {
             const args = ctx.ids_slice(ctx.b.items[id], ctx.c.items[id]);
@@ -112,7 +116,8 @@ fn cse_eql(ctx: anytype, x: ExprId, y: ExprId) bool {
     if (ctx.tags.items[x] != ctx.tags.items[y] or ctx.a.items[x] != ctx.a.items[y]) return false;
     return switch (ctx.tags.items[x]) {
         .bool_lit, .str_lit, .const_val, .local_ref => true,
-        .int_lit, .state_var, .field_get, .tuple_proj => ctx.b.items[x] == ctx.b.items[y],
+        .int_lit, .field_get, .tuple_proj => ctx.b.items[x] == ctx.b.items[y],
+        .state_var => ctx.b.items[x] == ctx.b.items[y] and ctx.c.items[x] == ctx.c.items[y],
         .op, .fcn_apply => std.mem.eql(
             ExprId,
             ctx.ids_slice(ctx.b.items[x], ctx.c.items[x]),

@@ -75,7 +75,7 @@ pub fn ev_field(self: *ModelEnv, f: Frame, rec: NodeId, field: StrId) Error!void
     assert(f.abase <= self.aux.items.len);
     if (f.step == 0) {
         self.top().step = 1;
-        return self.push_eval(rec, f.env, true);
+        return self.push_eval(rec, f.env, f.lazy);
     }
     const r = self.take();
     const p = &self.pool;

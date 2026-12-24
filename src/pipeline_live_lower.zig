@@ -243,14 +243,15 @@ pub const Lowerer = struct {
         }
     }
 
-    /// IF, CASE, LET or a bounded quantifier: an atom below temporal level; otherwise IF selects
-    /// its constant branch, LET binds its scope, quantifiers expand over constant sets, and CASE
-    /// around a temporal formula is rejected to match TLC v1.8.0 (`Liveness.astToLiveAppl`).
+    /// IF, CASE, LET or a bounded quantifier: constant-folds IF conditions and empty constant
+    /// quantifier domains below temporal level to match TLC (`Liveness.astToLiveAppl`); otherwise
+    /// IF selects its constant branch, LET binds its scope, quantifiers expand over constant sets,
+    /// and CASE around a temporal formula is rejected.
     fn enter_compound(self: *Lowerer, item: Item) LowerError!void {
         assert(item.node != invalid);
         assert(!item.exit);
         if (try self.level(item.node, item.env) < liveness.level_temporal) {
-            return self.enter_atom(item);
+            return self.enter_non_temporal_compound(item);
         }
         const env = item.env;
         switch (self.node(item.node)) {
@@ -264,6 +265,81 @@ pub const Lowerer = struct {
             .quant => |q| return self.enter_quant(item, q.bounds, q.body),
             else => unreachable,
         }
+    }
+
+    fn enter_non_temporal_compound(self: *Lowerer, item: Item) LowerError!void {
+        assert(item.node != invalid);
+        assert(!item.exit);
+        const env = item.env;
+        switch (self.node(item.node)) {
+            .if_expr => |i| {
+                if (try self.level(i.cond, env) == liveness.level_constant) {
+                    const yes = self.const_bool(i.cond, env) catch |e| switch (e) {
+                        error.EvalFailed => {
+                            self.err_text.clearRetainingCapacity();
+                            self.env.ctx.assert_failed = false;
+                            self.env.pool.msg_reset();
+                            return self.enter_atom(item);
+                        },
+                        else => return e,
+                    };
+                    return self.push_item(if (yes) i.then_br else i.else_br, env, item.depth);
+                }
+                return self.enter_atom(item);
+            },
+            .let_in => |l| {
+                const inner = self.env.bind_let_defs(env, l.defs, l.insts) catch |e|
+                    return self.eval_failed(e);
+                return self.push_item(l.body, inner, item.depth);
+            },
+            .quant => |q| {
+                if (try self.quant_const_empty(q.bounds, env)) {
+                    return self.push(try self.pool.bool_const(self.gpa, q.is_forall));
+                }
+                return self.enter_atom(item);
+            },
+            .case_expr => return self.enter_atom(item),
+            else => unreachable,
+        }
+    }
+
+    fn quant_const_empty(self: *Lowerer, bounds: ast.RangeSlice, env: u32) LowerError!bool {
+        assert(bounds.len > 0);
+        assert(env != invalid);
+        const bs = ast.AstStore.get_slice(ast.Bound, &self.env.store.bounds, bounds);
+        for (bs) |b| {
+            if (b.set_node == invalid) return false;
+            if (try self.level(b.set_node, env) != liveness.level_constant) return false;
+        }
+        var any_empty = false;
+        const prev_cap = self.env.pool.enum_cap;
+        self.env.pool.enum_cap = @min(prev_cap, quant_envs_max);
+        defer self.env.pool.enum_cap = prev_cap;
+        defer self.env.reset_scratch();
+        for (bs) |b| {
+            const s = self.env.eval_const_bounded(b.set_node, env, false, 65_536) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                self.env.ctx.assert_failed = false;
+                self.env.pool.msg_reset();
+                return false;
+            };
+            if (!self.env.pool.is_set(s) or !self.env.pool.enumerable(s)) {
+                self.env.pool.msg_reset();
+                return false;
+            }
+            const ks = self.env.pool.known_size(s);
+            const empty = if (ks >= 0 and !self.env.pool.is_raw_set(s)) ks == 0 else blk: {
+                const c = self.env.pool.elems(s) catch |e| {
+                    if (e == error.OutOfMemory) return error.OutOfMemory;
+                    self.env.ctx.assert_failed = false;
+                    self.env.pool.msg_reset();
+                    return false;
+                };
+                break :blk self.env.pool.elem_count(c) == 0;
+            };
+            if (empty) any_empty = true;
+        }
+        return any_empty;
     }
 
     fn enter_if(

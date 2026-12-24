@@ -86,7 +86,7 @@ test "wave15: packed-row record-mode liveness and CSR SafetyMonitor parity" {
         \\Init == box = <<0, 1>> /\ step = 0
         \\Next ==
         \\  \/ (step = 0 /\ step' = 1 /\ box' = <<1, 2>>)
-        \\  \/ (step = 1 /\ step' = 2 /\ box' = [a |-> 2, b |-> 3])
+        \\  \/ (step = 1 /\ step' = 2 /\ box' = [a |-> 2, b |-> 3, c |-> 4])
         \\  \/ (step = 2 /\ UNCHANGED vars)
         \\Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
         \\LiveOk == <>(step = 2)

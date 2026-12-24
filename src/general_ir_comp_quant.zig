@@ -380,70 +380,6 @@ pub fn step_quant_one_point(self: *Compiler, ti: usize) error{OutOfMemory}!void 
     }
 }
 
-fn push_child_slice(
-    stk: *[32][2]ExprId,
-    sp: *usize,
-    xs: []const ExprId,
-    ys: []const ExprId,
-) bool {
-    if (xs.len != ys.len or sp.* + xs.len > stk.len) return false;
-    for (xs, ys) |x, y| {
-        stk[sp.*] = .{ x, y };
-        sp.* += 1;
-    }
-    return true;
-}
-
-fn same_core_expr(ci: *const core_ir.CoreIr, a: ExprId, b: ExprId) bool {
-    var stk: [32][2]ExprId = undefined;
-    var sp: usize = 1;
-    stk[0] = .{ a, b };
-    var steps: u32 = 0;
-    while (sp > 0 and steps < 64) : (steps += 1) {
-        sp -= 1;
-        const x = stk[sp][0];
-        const y = stk[sp][1];
-        if (x == y) {
-            if (ci.meta[x].flags.impure) return false;
-            continue;
-        }
-        if (ci.tags[x] != ci.tags[y]) return false;
-        if (ci.meta[x].flags.impure or ci.meta[y].flags.impure) return false;
-        switch (ci.tags[x]) {
-            .bool_lit, .str_lit, .const_val, .local_ref => if (ci.a[x] != ci.a[y]) return false,
-            .int_lit, .state_var => if (ci.a[x] != ci.a[y] or ci.b[x] != ci.b[y]) return false,
-            .field_get, .tuple_proj => {
-                if (ci.b[x] != ci.b[y] or sp >= stk.len) return false;
-                stk[sp] = .{ ci.a[x], ci.a[y] };
-                sp += 1;
-            },
-            .op, .builtin_call, .op_call => {
-                if (ci.a[x] != ci.a[y]) return false;
-                const xs = ci.ids_slice(ci.b[x], ci.c[x]);
-                const ys = ci.ids_slice(ci.b[y], ci.c[y]);
-                if (!push_child_slice(&stk, &sp, xs, ys)) return false;
-            },
-            .fcn_apply => {
-                if (sp >= stk.len) return false;
-                stk[sp] = .{ ci.a[x], ci.a[y] };
-                sp += 1;
-                const xs = ci.ids_slice(ci.b[x], ci.c[x]);
-                const ys = ci.ids_slice(ci.b[y], ci.c[y]);
-                if (!push_child_slice(&stk, &sp, xs, ys)) return false;
-            },
-            .if_expr => {
-                if (sp + 3 > stk.len) return false;
-                stk[sp] = .{ ci.a[x], ci.a[y] };
-                stk[sp + 1] = .{ ci.b[x], ci.b[y] };
-                stk[sp + 2] = .{ ci.c[x], ci.c[y] };
-                sp += 3;
-            },
-            else => return false,
-        }
-    }
-    return sp == 0;
-}
-
 fn try_quant_opts(
     self: *Compiler,
     ti: usize,
@@ -472,14 +408,6 @@ pub fn compile_quant(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const set_expr = ci.b[t.expr];
     const body = ci.c[t.expr];
     if (t.step == 0) {
-        if (ci.tags[body] == ci.tags[t.expr] and !self.expr_refs_sym(ci.b[body], q_sym) and
-            ci.meta[ci.b[body]].flags.may_error and
-            !same_core_expr(ci, set_expr, ci.b[body]) and
-            !try is_safe_hoist_bound_set(self, set_expr))
-        {
-            self.aborted = true;
-            return;
-        }
         if (try try_quant_opts(self, ti, is_forall, q_sym, set_expr, body)) return;
         const is_dom = ci.tags[set_expr] == .op and ci.op_of(set_expr) == .domain and
             ci.ids_slice(ci.b[set_expr], ci.c[set_expr]).len == 1;

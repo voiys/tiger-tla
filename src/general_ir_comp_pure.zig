@@ -123,7 +123,7 @@ const MaskWalker = struct {
             return;
         }
         if (is_act and (op == .eq or op == .in_set or op == .subseteq) and args.len == 2) {
-            if (ci.tags[args[0]] == .state_var and ci.b[args[0]] == 1) {
+            if (ci.tags[args[0]] == .state_var and ci.b[args[0]] == 1 and ci.c[args[0]] == 0) {
                 self.out.write |= var_bit(ci.a[args[0]]);
                 self.push_w(.{ .kind = .expr, .expr = args[1], .is_act = false });
                 return;

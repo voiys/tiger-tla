@@ -263,7 +263,8 @@ fn eq_step(self: *ValuePool, a: ValueId, b: ValueId) Error!bool {
         if (both_lazy and ea.b == eb.b and ea.n == 0 and eb.n == 0) return true;
         return eq_fail(self, a, b);
     }
-    if (ea.tag != eb.tag or ea.n != eb.n) return false;
+    if (ea.n != eb.n) return false;
+    if (ea.tag != eb.tag) return eq_fcns_cross(self, a, b, ea.n);
     if (ea.tag == .record) {
         const an = self.kids_slice(a)[0..ea.n];
         const bn = self.kids_slice(b)[0..eb.n];
@@ -275,6 +276,32 @@ fn eq_step(self: *ValuePool, a: ValueId, b: ValueId) Error!bool {
     const bd = self.kids_slice(b)[0..eb.n];
     if (std.mem.eql(u32, ad, bd)) return eq_slice_fast(self, a, ea.n, b, eb.n, ea.n);
     try self.push_pairs_rev(&self.eq_stack, a, 0, b, 0, kid_slots(ea));
+    return true;
+}
+
+/// Cross-representation function equality (tuple/record/fcn): compare domains first so
+/// incomparable keys (e.g. `<<1>>` vs `[a |-> 1]`) fail like TLC's `FcnRcdValue.equals`.
+fn eq_fcns_cross(self: *ValuePool, a: ValueId, b: ValueId, n: u32) Error!bool {
+    assert(a != none);
+    assert(b != none);
+    assert(self.is_fcn_like(a));
+    assert(self.is_fcn_like(b));
+    if (n == 0) return true;
+    try self.eq_stack.ensureUnusedCapacity(self.gpa, @as(usize, n) * 4);
+    var k: u32 = n;
+    while (k > 0) {
+        k -= 1;
+        self.eq_stack.appendAssumeCapacity(self.fcn_val_at(a, k));
+        self.eq_stack.appendAssumeCapacity(self.fcn_val_at(b, k));
+    }
+    k = n;
+    while (k > 0) {
+        k -= 1;
+        const da = try self.fcn_dom_at(a, k);
+        const db = try self.fcn_dom_at(b, k);
+        self.eq_stack.appendAssumeCapacity(da);
+        self.eq_stack.appendAssumeCapacity(db);
+    }
     return true;
 }
 

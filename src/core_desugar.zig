@@ -717,6 +717,7 @@ const Desugar = struct {
             if (prm.arity > 0) return error.Unsupported;
             benv = try self.res.bind(benv, .thunk, prm.name, a, caller_env);
         }
+        if (args.len > 0) try self.push_w(.finish_non_assign_var);
         try self.push_lowers(&.{d.body}, benv, phase);
     }
 

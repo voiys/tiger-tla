@@ -54,6 +54,7 @@ const LevelCtx = struct {
     seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
     info: LevelInfo = .{ .level = 0, .impure = false },
     tlc_bound: bool = false,
+    sany: bool = false,
 };
 
 /// `it` re-aimed at child `node` under binder chain `lbind`.
@@ -108,6 +109,19 @@ pub fn eval_level(
     return eval_level_opts(self, root, env0, mod0, init_params, false);
 }
 
+/// SANY-level check (e.g. `ASSUME` validation): treats `TLCGet` as constant-level (0)
+/// per `TLC.tla`, unlike evaluator level analysis which marks `TLCGet` state-dependent.
+pub fn eval_level_sany(
+    self: anytype,
+    root: NodeId,
+    env0: u32,
+    mod0: ModuleId,
+) Error!LevelInfo {
+    assert(root != invalid);
+    assert(mod0 < self.mod_syms.items.len);
+    return eval_level_impl(self, root, env0, mod0, &.{}, false, true);
+}
+
 /// `tlc_bound`: TLC's conservative `Tool.getLevelBound` (SpecProcessor's constant-definition
 /// check) instead of SANY's level: LET definitions and every operator argument count, also
 /// arguments whose parameter the operator's body ignores.
@@ -121,7 +135,21 @@ pub fn eval_level_opts(
 ) Error!LevelInfo {
     assert(root != invalid);
     assert(mod0 < self.mod_syms.items.len);
-    var cx: LevelCtx = .{ .tlc_bound = tlc_bound };
+    return eval_level_impl(self, root, env0, mod0, init_params, tlc_bound, false);
+}
+
+fn eval_level_impl(
+    self: anytype,
+    root: NodeId,
+    env0: u32,
+    mod0: ModuleId,
+    init_params: []const ast.Param,
+    tlc_bound: bool,
+    sany: bool,
+) Error!LevelInfo {
+    assert(root != invalid);
+    assert(mod0 < self.mod_syms.items.len);
+    var cx: LevelCtx = .{ .tlc_bound = tlc_bound, .sany = sany };
     defer mem_util.deinit_fields(&cx, self.gpa);
     var head: u32 = invalid;
     for (init_params) |prm| head = try lvl_bind_bound(self, &cx, prm.name, head);
@@ -421,7 +449,7 @@ fn lvl_static_name(
         if (bi) |b| {
             const bid = stdlib.table[b].info.id;
             if (is_impure(bid)) cx.info.impure = true;
-            if (bid == .tlc_get) return lvl_tlc_get_level(self, args);
+            if (bid == .tlc_get) return if (cx.sany) 0 else lvl_tlc_get_level(self, args);
         }
         return 0;
     };
@@ -436,7 +464,7 @@ fn lvl_static_name(
         .builtin => blk: {
             const bid = stdlib.table[s.id].info.id;
             if (is_impure(bid)) cx.info.impure = true;
-            break :blk if (bid == .tlc_get) lvl_tlc_get_level(self, args) else 0;
+            break :blk if (bid == .tlc_get and !cx.sany) lvl_tlc_get_level(self, args) else 0;
         },
         else => 0,
     };
@@ -525,7 +553,7 @@ fn lvl_scoped_name(
             const bid = stdlib.table[res.builtin].info.id;
             if (is_impure(bid)) cx.info.impure = true;
             try lvl_push_args(self, it, rest, cx);
-            return if (bid == .tlc_get) lvl_tlc_get_level(self, rest) else 0;
+            return if (bid == .tlc_get and !cx.sany) lvl_tlc_get_level(self, rest) else 0;
         },
         .expr, .lambda => {
             try lvl_push_args(self, it, rest, cx);
