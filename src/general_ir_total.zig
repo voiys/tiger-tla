@@ -693,6 +693,7 @@ pub fn live_atom_may_error(
             .op => blk: {
                 const op = ci.op_of(e);
                 const args = ci.ids_slice(ci.b[e], ci.c[e]);
+                if (args.len > 64) break :blk false;
                 if (f.arg_idx < args.len) {
                     const child = args[f.arg_idx];
                     const nxt = if (op == .enabled) true else f.allow_nxt;

@@ -79,6 +79,45 @@ pub fn mix_state_mask_fp(
     return true;
 }
 
+const state_mask_fp_seed: value.Fp128 = .{
+    .lo = 0x517C_C1B7_2722_0A95,
+    .hi = 0x94D0_49BB_1331_11EB,
+};
+
+fn cached_packed_state_mask_fp(
+    pc: *PackedExecCtx,
+    read_mask: u64,
+) ?value.Fp128 {
+    assert(read_mask != 0);
+    assert(pc.schema.active);
+    const ptr = @intFromPtr(pc.cur_slots.ptr);
+    if (pc.state_fp_slots_ptr != ptr) {
+        pc.state_fp_len = 0;
+        pc.state_fp_slots_ptr = ptr;
+    }
+    const len: usize = pc.state_fp_len;
+    assert(len <= pc.state_fp_masks.len);
+    for (0..len) |i| {
+        if (pc.state_fp_masks[i] == read_mask) return pc.state_fp_vals[i];
+    }
+    var state_fp = state_mask_fp_seed;
+    var m = read_mask;
+    while (m != 0) {
+        const vi: usize = @intCast(@ctz(m));
+        m &= m - 1;
+        if (vi >= pc.schema.n_vars) return null;
+        const st: usize = pc.schema.var_slot_start[vi];
+        const cnt: usize = pc.schema.var_slot_count[vi];
+        if (!mix_packed_slots_fp(pc, st, cnt, &state_fp)) return null;
+    }
+    if (len < pc.state_fp_masks.len) {
+        pc.state_fp_masks[len] = read_mask;
+        pc.state_fp_vals[len] = state_fp;
+        pc.state_fp_len = @intCast(len + 1);
+    }
+    return state_fp;
+}
+
 pub fn compute_def_memo_key(
     rc: *const RunCtx,
     def_id: u16,
@@ -91,9 +130,20 @@ pub fn compute_def_memo_key(
         .lo = (@as(u64, def_id) +% 0x9E37_79B9_7F4A_7C15) *% 0xBF58_476D_1CE4_E5B9,
         .hi = (@as(u64, args.len) << 1) | @intFromBool(rc.packed_ctx != null),
     };
-    if (!try mix_state_mask_fp(rc.pool, rc.cur, rc.packed_ctx, read_mask, &h)) return null;
+    if (read_mask != 0) {
+        if (rc.packed_ctx) |pc| {
+            const sfp = cached_packed_state_mask_fp(pc, read_mask) orelse return null;
+            mix_fp_128(&h, sfp);
+        } else if (!try mix_state_mask_fp(rc.pool, rc.cur, null, read_mask, &h)) {
+            return null;
+        }
+    }
     const err_len = rc.pool.err_msg.items.len;
     for (args) |a| {
+        if (ValuePool.is_small_int(a) or ValuePool.is_bool(a)) {
+            mix_fp_u64(&h, a);
+            continue;
+        }
         if (!rc.pool.get(a).fin or rc.pool.has_lazy_above(a, 0)) return null;
         const fp = rc.pool.value_fp(a) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -182,19 +232,21 @@ pub inline fn hash_packed0_slots(def_id: u16, svals: []const packed_row.LeafId) 
     assert(svals.len > 0);
     assert(svals.len <= 4);
     assert(def_id < 64);
+    var state_fp = state_mask_fp_seed;
+    var k: usize = 0;
+    while (k < svals.len) : (k += 1) {
+        if (k + 1 < svals.len) {
+            mix_fp_u64(&state_fp, @as(u64, svals[k]) | (@as(u64, svals[k + 1]) << 32));
+            k += 1;
+        } else {
+            mix_fp_u64(&state_fp, svals[k]);
+        }
+    }
     var key_fp: value.Fp128 = .{
         .lo = (@as(u64, def_id) +% 0x9E37_79B9_7F4A_7C15) *% 0xBF58_476D_1CE4_E5B9,
         .hi = 1,
     };
-    var k: usize = 0;
-    while (k < svals.len) : (k += 1) {
-        if (k + 1 < svals.len) {
-            mix_fp_u64(&key_fp, @as(u64, svals[k]) | (@as(u64, svals[k + 1]) << 32));
-            k += 1;
-        } else {
-            mix_fp_u64(&key_fp, svals[k]);
-        }
-    }
+    mix_fp_128(&key_fp, state_fp);
     return key_fp;
 }
 
@@ -404,6 +456,7 @@ pub noinline fn try_rec_memo_hit_jit_primed(
         const ns = pc.nxt_slots orelse return null;
         pc_nxt = pc.*;
         pc_nxt.cur_slots = ns;
+        pc_nxt.state_fp_len = 0;
         rc_nxt.packed_ctx = &pc_nxt;
     } else if (rc.nxt) |nxt| {
         rc_nxt.cur = nxt;

@@ -120,7 +120,11 @@ pub fn extract_dispatch_index(
     assert(ca.index_op == .none);
     var cur = root;
     var hops: u32 = 0;
-    while (hops < 8) : (hops += 1) {
+    while (hops < 32) : (hops += 1) {
+        if (ci.tags[cur] == .let_bind) {
+            cur = ci.c[cur];
+            continue;
+        }
         if (ci.tags[cur] != .op or ci.op_of(cur) != .and_) {
             _ = try self.match_index_cmp(ca, cur);
             return;

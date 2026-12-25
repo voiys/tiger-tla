@@ -837,14 +837,15 @@ fn emit_ho_lambda_wrap(
 ) DesugarError!core_ir.ExprId {
     assert(arg_node != invalid);
     assert(arity >= 1);
-    assert(arity <= 4);
     const e = self.env.store.node(arg_node);
     if (e != .ident) return error.Unsupported;
     const id = e.ident;
     const orig = ana.frozen_origin(&self.res, arg_node, env_ref, phase);
     const r = try self.res.resolve_ref(id.name, id.module_alias, env_ref, &.{});
-    var ps: [4]SymId = undefined;
-    var refs: [4]core_ir.ExprId = undefined;
+    const ps = try self.gpa.alloc(SymId, arity);
+    defer self.gpa.free(ps);
+    const refs = try self.gpa.alloc(core_ir.ExprId, arity);
+    defer self.gpa.free(refs);
     for (0..arity) |j| {
         ps[j] = try self.ir.add_sym(self.gpa, .{ .name = invalid, .kind = .param_val });
         refs[j] = try self.ir.emit(self.gpa, .local_ref, ps[j], 0, 0, loc);
@@ -857,7 +858,7 @@ fn emit_ho_lambda_wrap(
             const bi = r.builtin;
             break :blk try self.ir.emit(self.gpa, .builtin_call, bi, ids.start, ids.len, loc);
         },
-        .sym => try emit_ho_sym_body(self, r, q, &refs, arity, env_ref, phase, loc),
+        .sym => try emit_ho_sym_body(self, r, q, refs, arity, env_ref, phase, loc),
         .sym_val => blk: {
             if (r.arity != arity) return error.Unsupported;
             const ids = try self.ir.add_ids(self.gpa, refs[0..arity]);
@@ -888,7 +889,6 @@ fn push_ho_arg(
 ) DesugarError!void {
     assert(arg_node != invalid);
     assert(arity >= 1);
-    assert(arity <= 4);
     const e = self.env.store.node(arg_node);
     if (e == .ident) {
         const id = e.ident;

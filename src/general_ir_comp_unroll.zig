@@ -97,19 +97,24 @@ fn finish_choose_step2(
 pub fn compile_choose(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
     const ci = self.ir();
+    assert(t.expr < ci.tags.len);
     assert(ci.tags[t.expr] == .choose);
     const c_sym = ci.a[t.expr];
     const set_expr = ci.b[t.expr];
     const body = ci.c[t.expr];
     if (t.step == 0) {
         if (try self.try_compile_choose_extrema(ti)) return;
+        const is_dom = ci.tags[set_expr] == .op and ci.op_of(set_expr) == .domain and
+            ci.ids_slice(ci.b[set_expr], ci.c[set_expr]).len == 1;
         const saved = self.next_local;
         const slot = self.alloc_locals(1) orelse return;
         self.tasks.items[ti].slot = slot;
         self.tasks.items[ti].aux1 = saved;
+        self.tasks.items[ti].aux2 = @intFromBool(is_dom);
         self.tasks.items[ti].lazy = false;
         self.tasks.items[ti].step = 1;
-        try self.push_expr_lazy(set_expr, t.primed, false, t.bind_limit);
+        const target = if (is_dom) ci.ids_slice(ci.b[set_expr], ci.c[set_expr])[0] else set_expr;
+        try self.push_expr_lazy(target, t.primed, is_dom, t.bind_limit);
         return;
     }
     if (t.step == 9) {
@@ -118,7 +123,8 @@ pub fn compile_choose(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         return;
     }
     if (t.step == 1) {
-        _ = try self.emit(.{ .op = .check_set }, set_expr);
+        const is_dom = t.aux2 != 0;
+        if (!is_dom) _ = try self.emit(.{ .op = .check_set }, set_expr);
         if (!t.primed and self.choose_hoist_expr == core_ir.invalid_id) {
             if (self.find_choose_hoist(body, c_sym)) |cand| {
                 if (self.alloc_locals(1)) |hslot| {
@@ -130,7 +136,8 @@ pub fn compile_choose(self: *Compiler, ti: usize) error{OutOfMemory}!void {
                 }
             }
         }
-        const ipc = try self.emit(.{ .op = .choose_init, .flags = 0, .a = t.slot }, t.expr);
+        const flags: u8 = if (is_dom) 0x80 else 0;
+        const ipc = try self.emit(.{ .op = .choose_init, .flags = flags, .a = t.slot }, t.expr);
         const body_rel = self.rel_pc();
         const bbase: u32 = @intCast(self.binds.items.len);
         const head = (try self.bind_slot(c_sym, t.bind_limit, t.slot)) orelse return;

@@ -435,7 +435,12 @@ pub inline fn cleanup_run(
     }
     ir_vm_choice.pop_all_ps_marks(self, rc.pool);
     if (rc.packed_ctx) |pctx| {
-        pctx.cur_slots = orig_cur_slots;
+        if (pctx.cur_slots.ptr != orig_cur_slots.ptr or
+            pctx.cur_slots.len != orig_cur_slots.len)
+        {
+            pctx.cur_slots = orig_cur_slots;
+            pctx.state_fp_len = 0;
+        }
     } else {
         var n_asg = n_assigned_in;
         while (n_asg > 0) {

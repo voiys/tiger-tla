@@ -417,6 +417,7 @@ pub const ValuePool = struct {
     pub const is_fcn_tuple = v_make.is_fcn_tuple;
     pub const mk_record_sorted = v_agg.mk_record_sorted;
     pub const alloc_from_kid_buf = v_agg.alloc_from_kid_buf;
+    pub const find_perm_record = v_agg.find_perm_record;
     pub const find_perm_record2 = v_agg.find_perm_record2;
     pub const mk_record = v_agg.mk_record;
     pub const mk_fcn_sorted = v_agg.mk_fcn_sorted;

@@ -246,6 +246,8 @@ const MaskWalker = struct {
 
     fn step_op_call(self: *MaskWalker, e: ExprId, is_act: bool) void {
         const ci = self.c.ir();
+        assert(e < ci.tags.len);
+        assert(ci.tags[e] == .op_call);
         const s = ci.a[e];
         const sinfo = ci.syms[s];
         if (sinfo.nxt_phase_lost) {
@@ -272,7 +274,10 @@ const MaskWalker = struct {
             self.dsp += 1;
             self.push_w(.{ .kind = .pop_def, .def_idx = did });
             const def = self.c.model.defs[did];
-            if (def.is_recursive) self.out.pure_total = false;
+            if (def.impure) {
+                self.out.parallel_safe = false;
+                self.out.pure_total = false;
+            }
             for (ci.syms_slice(def.params.start, def.params.len)) |ps| self.push_bound(ps);
             self.push_w(.{ .kind = .expr, .expr = def.body, .is_act = is_act });
         } else if (!self.is_bound(s)) {

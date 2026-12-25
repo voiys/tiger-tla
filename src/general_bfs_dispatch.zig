@@ -464,6 +464,18 @@ pub const LeafPredCache = struct {
         if (n_leaves == 0 or self.entries.len == 0) return;
         const err_len = env.pool.err_msg.items.len;
         defer env.pool.restore_err_len(err_len);
+        const saved_rec_model = vm.rec_memo_model;
+        const saved_rec_probes = vm.rec_memo_probes;
+        const saved_rec_hits = vm.rec_memo_hits;
+        defer {
+            if (vm.rec_memo_model == saved_rec_model) {
+                vm.rec_memo_probes = saved_rec_probes;
+                vm.rec_memo_hits = saved_rec_hits;
+            } else {
+                @memset(&vm.rec_memo_probes, 0);
+                @memset(&vm.rec_memo_hits, 0);
+            }
+        }
         var dummy: [packed_row.max_flat_slots]packed_row.LeafId = @splat(0);
         const slots = dummy[0..schema.total_slots];
         for (self.entries) |*e| {
@@ -535,6 +547,7 @@ pub const LeafPredCache = struct {
                 continue;
             }
             slots[st] = @intCast(lid);
+            pctx.state_fp_len = 0;
             const res = if (is_single)
                 try vm.eval_bool_packed(&env.compiled, entry, env, &pctx)
             else

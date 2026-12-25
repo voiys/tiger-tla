@@ -61,6 +61,16 @@ const DefKey = struct {
     phase: Phase,
 };
 
+const max_frozen_lets: usize = 1 << 16;
+
+const FrozenLet = struct {
+    cell_id: u32,
+    def_id: DefId,
+    env_ref: u32,
+    sym: SymId,
+    val_expr: ExprId = invalid,
+};
+
 const Desugar = struct {
     gpa: std.mem.Allocator,
     env: *const eval.ModelEnv,
@@ -81,15 +91,19 @@ const Desugar = struct {
     groups: std.ArrayList(core_ir.PinsGroup) = .empty,
     opts: DesugarOpts = .{},
     sym_consts: std.AutoHashMapUnmanaged(StrId, SymId) = .empty,
+    frozen_lets_active: bool = false,
+    frozen_let_map: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    frozen_lets: std.ArrayList(FrozenLet) = .empty,
+    frozen_let_cur_deps: ?*std.ArrayList(u32) = null,
 
     fn deinit(self: *Desugar) void {
         assert(self.env.frozen);
         self.ir.deinit(self.gpa);
         self.res.deinit();
         inline for (.{
-            "work",       "work_origins", "out",     "tmp_syms",    "tmp_names",
-            "defs",       "def_queue",    "def_map", "lifted_recs", "groups",
-            "sym_consts",
+            "work",       "work_origins", "out",            "tmp_syms",    "tmp_names",
+            "defs",       "def_queue",    "def_map",        "lifted_recs", "groups",
+            "sym_consts", "frozen_lets",  "frozen_let_map",
         }) |nm| @field(self, nm).deinit(self.gpa);
     }
 
@@ -207,6 +221,7 @@ const Desugar = struct {
         if (self.lookup_def_sym(def_id, scope, phase)) |sym| return sym;
         const d = self.env.store.defs.items[def_id];
         const params = AstStore.get_slice(ast.Param, &self.env.store.params, d.params);
+        if (params.len > std.math.maxInt(u8)) return error.Unsupported;
         const def_idx: u32 = @intCast(self.defs.items.len);
         const sym = try self.ir.add_sym(self.gpa, .{
             .name = d.name,
@@ -557,6 +572,7 @@ const Desugar = struct {
             },
             .def => {
                 if (r.scope == invalid) {
+                    if (try self.try_lower_frozen_let(r, ua, phase, loc)) return;
                     return self.lower_local_call(r.sym.id, r.env, ua, env_ref, phase);
                 }
                 const root = self.res.scope_view(r.scope).root;
@@ -780,6 +796,93 @@ const Desugar = struct {
         }
     }
 
+    fn try_lower_frozen_let(
+        self: *Desugar,
+        r: res_mod.Res,
+        ua: []const NodeId,
+        phase: Phase,
+        loc: SrcLoc,
+    ) DesugarError!bool {
+        assert(r.kind == .sym);
+        assert(r.scope == invalid);
+        if (r.frozen_cell == invalid or !self.frozen_lets_active) return false;
+        assert(r.frozen_cell < self.env.cells_frozen);
+        if (phase != .cur or ua.len != 0) return false;
+        const d = self.env.store.defs.items[r.sym.id];
+        if (d.is_recursive or d.params.len != 0 or d.body == invalid) return false;
+        if (self.env.def_impure.items[r.sym.id] or self.env.def_level.items[r.sym.id] > 1) {
+            return false;
+        }
+        const idx: u32 = if (self.frozen_let_map.get(r.frozen_cell)) |existing|
+            existing
+        else blk: {
+            if (self.frozen_lets.items.len >= max_frozen_lets) return error.Unsupported;
+            const sym = try self.ir.add_sym(self.gpa, .{ .name = d.name, .kind = .let_val });
+            const ni: u32 = @intCast(self.frozen_lets.items.len);
+            try self.frozen_lets.append(self.gpa, .{
+                .cell_id = r.frozen_cell,
+                .def_id = r.sym.id,
+                .env_ref = r.env,
+                .sym = sym,
+            });
+            errdefer _ = self.frozen_lets.pop();
+            try self.frozen_let_map.put(self.gpa, r.frozen_cell, ni);
+            break :blk ni;
+        };
+        if (self.frozen_let_cur_deps) |cur_deps| {
+            if (std.mem.indexOfScalar(u32, cur_deps.items, idx) == null) {
+                try cur_deps.append(self.gpa, idx);
+            }
+        }
+        try self.emit_push(.local_ref, self.frozen_lets.items[idx].sym, 0, 0, loc);
+        return true;
+    }
+
+    fn wrap_frozen_lets(
+        self: *Desugar,
+        root: ExprId,
+        node: NodeId,
+        env_ref: u32,
+    ) DesugarError!ExprId {
+        assert(root < self.ir.tags.items.len);
+        assert(self.frozen_lets.items.len > 0);
+        var spans: std.ArrayList(res_mod.DepSpan) = .empty;
+        defer spans.deinit(self.gpa);
+        var deps: std.ArrayList(u32) = .empty;
+        defer deps.deinit(self.gpa);
+        var item_deps: std.ArrayList(u32) = .empty;
+        defer item_deps.deinit(self.gpa);
+        self.frozen_let_cur_deps = &item_deps;
+        defer self.frozen_let_cur_deps = null;
+        var i: usize = 0;
+        while (i < self.frozen_lets.items.len) : (i += 1) {
+            if (i >= max_frozen_lets) return error.Unsupported;
+            item_deps.clearRetainingCapacity();
+            const item = self.frozen_lets.items[i];
+            const d = self.env.store.defs.items[item.def_id];
+            const val_expr = try self.run_expr(d.body, item.env_ref, .cur);
+            const ds: u32 = @intCast(deps.items.len);
+            try deps.appendSlice(self.gpa, item_deps.items);
+            try spans.append(self.gpa, .{ .start = ds, .len = @intCast(item_deps.items.len) });
+            self.frozen_lets.items[i].val_expr = val_expr;
+        }
+        const order = try self.gpa.alloc(u32, self.frozen_lets.items.len);
+        defer self.gpa.free(order);
+        try res_mod.kahn_topo_order(self.gpa, spans.items, deps.items, order);
+        const root_loc = self.loc_of(node);
+        const root_orig = ana.frozen_origin(&self.res, node, env_ref, .cur);
+        var acc = root;
+        var k = order.len;
+        while (k > 0) {
+            k -= 1;
+            const it = self.frozen_lets.items[order[k]];
+            assert(it.val_expr != invalid);
+            acc = try self.ir.emit(self.gpa, .let_bind, it.sym, it.val_expr, acc, root_loc);
+            try ana.record_origin(self, acc, root_orig);
+        }
+        return acc;
+    }
+
     pub fn add_group(
         self: *Desugar,
         kind: core_ir.PinsKind,
@@ -787,9 +890,27 @@ const Desugar = struct {
         node: NodeId,
         env_ref: u32,
     ) DesugarError!void {
-        const root = try self.run_expr(node, env_ref, .cur);
+        assert(node != invalid);
+        assert(env_ref != invalid);
+        assert(!self.frozen_lets_active);
+        self.frozen_lets_active = true;
+        defer {
+            self.frozen_lets_active = false;
+            self.frozen_let_map.clearRetainingCapacity();
+            self.frozen_lets.clearRetainingCapacity();
+        }
+        const raw = try self.run_expr(node, env_ref, .cur);
+        const root = if (self.frozen_lets.items.len > 0)
+            try self.wrap_frozen_lets(raw, node, env_ref)
+        else
+            raw;
         const gid: core_ir.GroupId = @intCast(self.groups.items.len);
-        try self.groups.append(self.gpa, .{ .id = gid, .kind = kind, .name = name, .root = root });
+        try self.groups.append(self.gpa, .{
+            .id = gid,
+            .kind = kind,
+            .name = name,
+            .root = root,
+        });
     }
 };
 

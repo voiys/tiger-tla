@@ -1,7 +1,6 @@
-//! Cross-ISA lowering of loops and quantifiers (`quant_init*`, `iter_push*`, `choose_init`,
-//! `quant_next`, `iter_next`, `choose_next`). Free functions over `self: anytype` (a backend
-//! `JitCompiler`) using only `C.mac` / `C.R`; x64-only `pair_quant_init`/`pair_iter_push` stay
-//! behind `emit_pair_loop_init` in `jit_x64`.
+//! Cross-ISA lowering of loops and quantifiers (`quant_init*`, `iter_push*`, `pair_*`,
+//! `choose_init`, `quant_next`, `iter_next`, `choose_next`). Free functions over `self: anytype`
+//! (a backend `JitCompiler`) using only `C.mac` / `C.R`.
 const std = @import("std");
 const assert = std.debug.assert;
 const arch = @import("jit_arch.zig");
@@ -490,4 +489,41 @@ fn emit_quant_next_advance(
     try emit_quant_next_tail(self, loop_target, abs_pc, rel, mode, j_intv, j_bs, j_done1);
     try self.push_cold_at(.tier_b_loop, j_ar, abs_pc, rel);
     try self.push_cold_at(.tier_b_loop, j_oth, abs_pc, rel);
+}
+
+pub fn emit_pair_loop_init(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
+    const C = @TypeOf(self.*);
+    const m = C.mac;
+    const w = C.R;
+    const ar = C.R.arg;
+    const a = &self.a;
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
+    assert(inst.op == .pair_quant_init or inst.op == .pair_iter_push);
+    if (inst.b >= self.unit_len) {
+        return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_loop), abs_pc);
+    }
+    const is_quant = inst.op == .pair_quant_init;
+    const is_fa: u32 = if (is_quant) (inst.flags & 1) else 0;
+    const yield_pair: u32 = if (!is_quant) (inst.flags & 1) else 0;
+    const slot_flags: u32 = @as(u32, inst.a) | (is_fa << 16) | (yield_pair << 17);
+    try self.flush_tos();
+    try m.ld32(a, ar[1], w.sp, -4);
+    try m.ld32(a, ar[2], w.sp, -8);
+    try m.subi64(a, w.sp, 8);
+    try m.st64(a, w.sp, w.ctx, jc.off_sp);
+    try m.mov64(a, ar[0], w.ctx);
+    try m.movi32(a, ar[3], slot_flags);
+    try m.call_abs(a, @intFromPtr(&rt.jit_op_pair_loop));
+    try self.emit_reload_perm();
+    const j_started = try m.jz32(a, w.ret);
+    try m.cmpi32(a, w.ret, 1);
+    try self.push_cold_at(.err_ret, try m.jcc(a, .ne), abs_pc, rel);
+    if (is_quant) {
+        try m.st32_imm(a, w.sp, 0, is_fa, w.w1);
+        try m.addi64(a, w.sp, 4);
+    }
+    try self.emit_jump_to_rel(rel, inst.b);
+    m.bind(a, j_started);
+    assert(self.tos_depth == 0);
 }

@@ -265,6 +265,7 @@ fn process_serial_parent(
     value.truncate_list(&ck.packed_rows, 0);
     value.truncate_list(&ck.acts, 0);
     pctx.cur_slots = cur_slots;
+    pctx.state_fp_len = 0;
     if (bp_opt) |bp| {
         bp.orig_cur_slots = cur_slots;
         bp.vm.jit_ctx.cur_ptr = @intFromPtr(cur_slots.ptr);

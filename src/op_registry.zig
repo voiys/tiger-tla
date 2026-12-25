@@ -273,6 +273,9 @@ pub const specs = builtin_specs ++ naturals_specs ++ [_]OpSpec{
 } ++ finitesets_ext_specs ++ [_]OpSpec{
     b_id("Folds", .map_then_fold_set, fl_pure(.higher_order, 0b01101, false)),
 } ++ functions_specs ++ sequences_ext_specs ++ [_]OpSpec{
+    b_id("BagsExt", .bag_add, fl_pure(.pure, 0, false)),
+    b_id("BagsExt", .bag_remove, fl_pure(.pure, 0, false)),
+    b_id("BagsExt", .bag_remove_all, fl_pure(.pure, 0, false)),
     b_id("BagsExt", .fold_bag, fl_pure(.higher_order, 0b001, false)),
     b_id("VectorClocks", .causal_order, fl_pure(.higher_order, 0b1110, false)),
     b_id("VectorClocks", .is_causal_order, fl_pure(.higher_order, 0b10, false)),

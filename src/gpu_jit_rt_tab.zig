@@ -243,7 +243,7 @@ pub fn retire_states(ctx: *ExecCtx) void {
     }
 }
 
-fn ensure_out_slot(ctx: *ExecCtx, sid: usize) c_int {
+inline fn ensure_out_slot(ctx: *ExecCtx, sid: usize) c_int {
     const w = ctx.w;
     assert(w.out_len <= w.out_cap);
     if (w.out_len < w.out_cap) return 0;
@@ -260,7 +260,7 @@ fn ensure_out_slot(ctx: *ExecCtx, sid: usize) c_int {
     return aot.status_out_full;
 }
 
-fn drain_fresh_hit(comptime L: usize, ctx: *ExecCtx, sid: usize, idx: usize) c_int {
+inline fn drain_fresh_hit(comptime L: usize, ctx: *ExecCtx, sid: usize, idx: usize) c_int {
     const w = ctx.w;
     const st: *const [L]u64 = ctx.pend_st[idx * L ..][0..L];
     w.distinct += 1;

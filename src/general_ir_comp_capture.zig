@@ -5,6 +5,8 @@ const assert = std.debug.assert;
 const core_ir = @import("core_ir.zig");
 const ir_comp = @import("general_ir_comp.zig");
 const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
+const ir_comp_infilter = @import("general_ir_comp_infilter.zig");
+const ir_comp_unchanged = @import("general_ir_comp_unchanged.zig");
 const ir_types = @import("general_ir_types.zig");
 
 const Compiler = ir_comp.Compiler;
@@ -143,6 +145,9 @@ pub fn compile_expr_op(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         .check_enum_seq => if (args.len >= 1) return compile_check_enum_seq(self, ti, args),
         else => {},
     }
+    if (op == .eq and args.len == 2 and t.step >= 10) {
+        return ir_comp_unchanged.step_compile_unch_eq(self, ti, args[0], args[1]);
+    }
     if (t.step == 0) {
         switch (op) {
             .eq, .ne => if (args.len == 2) {
@@ -178,27 +183,27 @@ pub fn compile_expr_op(self: *Compiler, ti: usize) error{OutOfMemory}!void {
 pub fn try_compile_card_filter(self: *Compiler, ti: usize, arg0: ExprId) error{OutOfMemory}!bool {
     const ci = self.ir();
     assert(ti < self.tasks.items.len);
-    const arg = self.unwrap_pure_expr(arg0);
-    if (ci.tags[arg] != .set_filter) return false;
+    assert(arg0 < ci.tags.len);
     const t = self.tasks.items[ti];
-    const outer_sym = ci.a[arg];
-    const outer_set = ci.b[arg];
-    const outer_pred = ci.c[arg];
+    const outer = ir_comp_infilter.resolve_set_filter_thunk(self, arg0, t.bind_limit, true) orelse
+        return false;
+    const outer_sym = ci.a[outer.sf];
+    const outer_set = ci.b[outer.sf];
+    const outer_pred = ci.c[outer.sf];
     const ctx_idx: u32 = @intCast(self.cf_ctxs.items.len);
-    const inner = self.unwrap_pure_expr(outer_set);
     var ctx: ir_comp_ctx.CardFilterCtx = .{
         .outer_sym = outer_sym,
         .outer_set = outer_set,
         .outer_pred = outer_pred,
-        .outer_bind = t.bind_limit,
+        .outer_bind = outer.bl,
         .has_inner = false,
     };
-    if (ci.tags[inner] == .set_filter) {
+    if (ir_comp_infilter.resolve_set_filter_thunk(self, outer_set, outer.bl, true)) |inner| {
         ctx.has_inner = true;
-        ctx.inner_sym = ci.a[inner];
-        ctx.inner_set = ci.b[inner];
-        ctx.inner_pred = ci.c[inner];
-        ctx.inner_bind = t.bind_limit;
+        ctx.inner_sym = ci.a[inner.sf];
+        ctx.inner_set = ci.b[inner.sf];
+        ctx.inner_pred = ci.c[inner.sf];
+        ctx.inner_bind = inner.bl;
     }
     try self.cf_ctxs.append(self.gpa, ctx);
     self.tasks.items[ti] = .{
@@ -210,6 +215,32 @@ pub fn try_compile_card_filter(self: *Compiler, ti: usize, arg0: ExprId) error{O
     return true;
 }
 
+fn start_card_filter(
+    self: *Compiler,
+    ti: usize,
+    cidx: usize,
+    ctx: ir_comp_ctx.CardFilterCtx,
+    t: ir_comp_ctx.Task,
+) error{OutOfMemory}!void {
+    assert(cidx < self.cf_ctxs.items.len);
+    assert(ti < self.tasks.items.len);
+    const saved = self.next_local;
+    const acc = self.alloc_locals(2) orelse return;
+    const zero_v = self.pool.mk_int(0) catch {
+        self.aborted = true;
+        return;
+    };
+    const zci = (try self.intern_const(zero_v)) orelse return;
+    _ = try self.emit(.{ .op = .load_const, .a = zci }, t.expr);
+    _ = try self.emit_loc(.store_local, acc, t.expr);
+    self.cf_ctxs.items[cidx].saved_local = saved;
+    self.cf_ctxs.items[cidx].acc_slot = acc;
+    self.tasks.items[ti].step = 1;
+    const src_set = if (ctx.has_inner) ctx.inner_set else ctx.outer_set;
+    const src_bl = if (ctx.has_inner) ctx.inner_bind else ctx.outer_bind;
+    try self.push_expr_lazy(src_set, t.primed, false, src_bl);
+}
+
 pub fn step_card_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
     const cidx: usize = t.aux1;
@@ -217,21 +248,7 @@ pub fn step_card_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     assert(cidx < self.cf_ctxs.items.len);
     const ctx = self.cf_ctxs.items[cidx];
     if (t.step == 0) {
-        const saved = self.next_local;
-        const acc = self.alloc_locals(2) orelse return;
-        const zero_v = self.pool.mk_int(0) catch {
-            self.aborted = true;
-            return;
-        };
-        const zci = (try self.intern_const(zero_v)) orelse return;
-        _ = try self.emit(.{ .op = .load_const, .a = zci }, t.expr);
-        _ = try self.emit_loc(.store_local, acc, t.expr);
-        self.cf_ctxs.items[cidx].saved_local = saved;
-        self.cf_ctxs.items[cidx].acc_slot = acc;
-        self.tasks.items[ti].step = 1;
-        const src_set = if (ctx.has_inner) ctx.inner_set else ctx.outer_set;
-        try self.push_expr_lazy(src_set, t.primed, false, ctx.outer_bind);
-        return;
+        return start_card_filter(self, ti, cidx, ctx, t);
     }
     if (t.step == 1) {
         const vslot: u16 = ctx.acc_slot + 1;
@@ -242,8 +259,9 @@ pub fn step_card_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         );
         self.cf_ctxs.items[cidx].body_rel = self.rel_pc();
         const bsym = if (ctx.has_inner) ctx.inner_sym else ctx.outer_sym;
+        const src_bl = if (ctx.has_inner) ctx.inner_bind else ctx.outer_bind;
         const bbase: u32 = @intCast(self.binds.items.len);
-        const head = (try self.bind_slot(bsym, ctx.outer_bind, vslot)) orelse return;
+        const head = (try self.bind_slot(bsym, src_bl, vslot)) orelse return;
         self.cf_ctxs.items[cidx].bind_base = bbase;
         self.tasks.items[ti].step = if (ctx.has_inner) 2 else 3;
         const pred = if (ctx.has_inner) ctx.inner_pred else ctx.outer_pred;

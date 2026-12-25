@@ -388,10 +388,13 @@ fn try_quant_opts(
     set_expr: ExprId,
     body: ExprId,
 ) error{OutOfMemory}!bool {
+    assert(ti < self.tasks.items.len);
+    assert(set_expr < self.ir().tags.len);
     const unroll = @import("general_ir_comp_unroll.zig");
     if (try self.try_compile_quant_hoisted_guard(ti, is_forall, q_sym, body)) return true;
     if (try self.try_compile_quant_one_point(ti)) return true;
     if (try self.try_compile_quant_filter(ti, is_forall, q_sym, set_expr, body)) return true;
+    if (try self.try_compile_quant_diff(ti, is_forall, q_sym, set_expr, body)) return true;
     if (try unroll.try_unroll_bitset_quant(self, ti, is_forall, false, q_sym, set_expr, body)) {
         return true;
     }

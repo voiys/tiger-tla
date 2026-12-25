@@ -10,6 +10,7 @@ const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
 const lc = @import("jit_lower_cold.zig");
 const lcl = @import("jit_lower_call.zig");
+const ll = @import("jit_lower_load.zig");
 const lt = @import("jit_lower_tos.zig");
 const rt = @import("jit_rt.zig");
 const value = @import("value.zig");
@@ -164,7 +165,8 @@ pub fn emit_inst_rest(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void
     assert(self.unit_base + rel == abs_pc);
     const misc = @intFromPtr(&rt.jit_op_stack_misc);
     switch (inst.op) {
-        .eq_cur_nxt_var, .eq_nxt_var_except1, .eq_fcn_except1 => {
+        .eq_cur_nxt_var => return ll.emit_eq_cur_nxt_var(self, inst, abs_pc, rel),
+        .eq_nxt_var_except1, .eq_fcn_except1 => {
             return self.emit_tier_a_load_var_inline(inst, abs_pc);
         },
         .field_access => return lcl.emit_field_access(self, inst, abs_pc, rel),

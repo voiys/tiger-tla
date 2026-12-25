@@ -31,11 +31,13 @@ pub fn start_pair_loop_pub(
     key: ValueId,
     val_slot: u16,
     is_forall: bool,
+    yield_pair: bool,
     lp: *usize,
 ) error{OutOfMemory}!PairLoopStart {
     assert(edges != none);
     assert(key != none);
-    return self.start_pair_loop(pool, edges, key, val_slot, is_forall, lp);
+    if (is_forall) assert(!yield_pair);
+    return self.start_pair_loop(pool, edges, key, val_slot, is_forall, yield_pair, lp);
 }
 
 pub fn start_pair_loop(
@@ -45,11 +47,13 @@ pub fn start_pair_loop(
     key: ValueId,
     val_slot: u16,
     is_forall: bool,
+    yield_pair: bool,
     lp: *usize,
 ) error{OutOfMemory}!PairLoopStart {
     assert(lp.* <= max_vm_loops);
     assert(edges != none);
     assert(key != none);
+    if (is_forall) assert(!yield_pair);
     if (!pool.is_set(edges)) return .eval_failed;
     if (lp.* >= max_vm_loops) return .fallback;
     const pr = (pool.pair_prefix_range(edges, key) catch |err| {
@@ -57,10 +61,10 @@ pub fn start_pair_loop(
     }) orelse return .fallback;
     if (pr.lo >= pr.hi) return .empty;
     const first_pair = pool.elem_at(pr.set, pr.lo);
-    self.locals[val_slot] = pool.kid(first_pair, 1);
+    self.locals[val_slot] = if (yield_pair) first_pair else pool.kid(first_pair, 1);
     self.loops[lp.*] = .{
         .is_intv = false,
-        .is_pair = true,
+        .is_pair = !yield_pair,
         .is_forall = is_forall,
         .slot = val_slot,
         .arity = 0,
@@ -72,21 +76,39 @@ pub fn start_pair_loop(
     return .started;
 }
 
-pub noinline fn exec_pair_quant_init(
+inline fn exec_pair_loop_common(
     self: *VmExec,
     inst: Inst,
     pool: *ValuePool,
     st: *VmState,
+    comptime is_quant: bool,
 ) error{OutOfMemory}!StepStatus {
     assert(st.sp >= 2);
     assert(st.lp <= max_vm_loops);
     const edges = self.stack[st.sp - 1];
     const key = self.stack[st.sp - 2];
     st.sp -= 2;
-    const is_forall = (inst.flags & 1) != 0;
-    const slot = st.local_base + inst.a;
-    const res = try self.start_pair_loop(pool, edges, key, slot, is_forall, &st.lp);
-    return self.finish_loop_start(res, pool, inst, st, true, is_forall);
+    const is_forall = if (is_quant) (inst.flags & 1) != 0 else false;
+    const yield_pair = if (!is_quant) (inst.flags & 1) != 0 else false;
+    const res = try self.start_pair_loop(
+        pool,
+        edges,
+        key,
+        st.local_base + inst.a,
+        is_forall,
+        yield_pair,
+        &st.lp,
+    );
+    return self.finish_loop_start(res, pool, inst, st, is_quant, is_forall);
+}
+
+pub noinline fn exec_pair_quant_init(
+    self: *VmExec,
+    inst: Inst,
+    pool: *ValuePool,
+    st: *VmState,
+) error{OutOfMemory}!StepStatus {
+    return exec_pair_loop_common(self, inst, pool, st, true);
 }
 
 pub noinline fn exec_pair_iter_push(
@@ -95,20 +117,7 @@ pub noinline fn exec_pair_iter_push(
     pool: *ValuePool,
     st: *VmState,
 ) error{OutOfMemory}!StepStatus {
-    assert(st.sp >= 2);
-    assert(st.lp <= max_vm_loops);
-    const edges = self.stack[st.sp - 1];
-    const key = self.stack[st.sp - 2];
-    st.sp -= 2;
-    const res = try self.start_pair_loop(
-        pool,
-        edges,
-        key,
-        st.local_base + inst.a,
-        false,
-        &st.lp,
-    );
-    return self.finish_loop_start(res, pool, inst, st, false, false);
+    return exec_pair_loop_common(self, inst, pool, st, false);
 }
 
 pub inline fn start_loop_inst(

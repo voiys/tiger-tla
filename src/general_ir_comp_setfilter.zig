@@ -383,20 +383,23 @@ fn finish_set_filter_pair_key(
     span: ExprId,
 ) error{OutOfMemory}!void {
     assert(ctx.is_key_in_set);
+    assert(span < self.ir().tags.len);
     _ = try self.emit(.{ .op = .check_set }, span);
-    _ = try self.emit(.{ .op = .build_begin, .flags = 1 }, span);
+    _ = try self.emit(.{ .op = .build_begin, .flags = 0 }, span);
     const outer_ipc = try self.emit(.{ .op = .iter_push, .a = ctx.v_slot }, span);
     const outer_body = self.rel_pc();
     try self.emit_seq(&.{
         .{ .op = .load_local, .a = ctx.v_slot },
         .{ .op = .load_local, .a = ctx.vset_slot },
     }, span);
-    const inner_ipc = try self.emit(.{ .op = .pair_iter_push, .a = ctx.c_slot }, span);
+    const inner_ipc = try self.emit(.{
+        .op = .pair_iter_push,
+        .flags = 1,
+        .a = ctx.c_slot,
+    }, span);
     const inner_body = self.rel_pc();
     try self.emit_seq(&.{
-        .{ .op = .load_local, .a = ctx.v_slot },
         .{ .op = .load_local, .a = ctx.c_slot },
-        .{ .op = .mk_tuple, .a = 2 },
         .{ .op = .build_push_val },
         .{ .op = .iter_next, .a = @intCast(inner_body) },
     }, span);
@@ -409,7 +412,11 @@ fn finish_set_filter_pair_key(
         .{ .op = .load_const, .a = dummy },
         .{ .op = .load_local, .a = ctx.vset_slot },
     }, span);
-    const chk_ipc = try self.emit_loc(.pair_iter_push, ctx.c_slot, span);
+    const chk_ipc = try self.emit(.{
+        .op = .pair_iter_push,
+        .flags = 1,
+        .a = ctx.c_slot,
+    }, span);
     const chk_body = self.rel_pc();
     _ = try self.emit_loc(.iter_next, @intCast(chk_body), span);
     self.code.items[chk_ipc].b = self.rel_pc();

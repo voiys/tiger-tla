@@ -25,7 +25,6 @@ const lm = @import("jit_lower_member.zig");
 const le = @import("jit_lower_ev.zig");
 const la = @import("jit_lower_assign.zig");
 const lch = @import("jit_lower_choice.zig");
-const llp = @import("jit_lower_loop.zig");
 const exec_mem = @import("jit_exec_mem.zig");
 const stubs = @import("jit_x64_stubs.zig");
 
@@ -183,14 +182,12 @@ pub const JitCompiler = struct {
     pub const emit_choice_disj = lch.emit_choice_disj;
     pub const emit_choice_iter_init = lch.emit_choice_iter_init;
     pub const emit_choice_iter_bitset = lch.emit_choice_iter_bitset;
-    pub const emit_loop_op = llp.emit_loop_op;
     pub const emit_resolve_entry = emit_resolve_entry_r8_ids_r9;
     pub const reg_w0: x64.Reg = .rax;
     pub const reg_w1: x64.Reg = .rcx;
     pub const reg_w2: x64.Reg = .rdx;
     pub const reg_w3: x64.Reg = .rsi;
     pub const native_bitset_nxt_upd = true;
-    pub const native_pair_loop = true;
 
     pub fn emit_copy_slots(
         self: *JitCompiler,
@@ -779,42 +776,6 @@ pub const JitCompiler = struct {
         for (j_slow[0..n_slow]) |jp| self.a.patch_rel32(jp, slow_pos);
         try self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_action), abs_pc);
         self.a.patch_rel32(j_ok, self.a.pos());
-    }
-
-    pub fn emit_pair_loop_init(
-        self: *JitCompiler,
-        inst: Inst,
-        abs_pc: u32,
-        rel: u32,
-    ) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len);
-        assert(rel < self.unit_len);
-        assert(inst.op == .pair_quant_init or inst.op == .pair_iter_push);
-        if (inst.b >= self.unit_len) {
-            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_loop), abs_pc);
-        }
-        const is_quant = inst.op == .pair_quant_init;
-        const is_fa: u32 = if (is_quant) (inst.flags & 1) else 0;
-        const slot_flags: u32 = @as(u32, inst.a) | (is_fa << 16);
-        try self.flush_tos();
-        try self.a.mov_rm32(.rsi, .r13, -4);
-        try self.a.mov_rm32(.rdx, .r13, -8);
-        try self.a.alu_ri64(.sub, .r13, 8);
-        try self.a.mov_mr64(.rbx, jc.off_sp, .r13);
-        try self.a.mov_rr64(.rdi, .rbx);
-        try self.a.mov_ri32(.rcx, slot_flags);
-        try self.a.call_abs(@intFromPtr(&rt.jit_op_pair_loop));
-        try self.a.mov_rm64(.rbp, .rbx, jc.off_pent);
-        try self.a.test_rr32(.rax, .rax);
-        const j_started = try self.a.jcc_rel32(.e);
-        try self.a.alu_ri32(.cmp, .rax, 1);
-        try self.push_cold_at(.err_ret, try self.a.jcc_rel32(.ne), abs_pc, rel);
-        if (is_quant) {
-            try self.a.mov_mi32(.r13, 0, is_fa);
-            try self.a.alu_ri64(.add, .r13, 4);
-        }
-        try self.emit_jump_to_rel(rel, inst.b);
-        self.a.patch_rel32(j_started, self.a.pos());
     }
 
     // ---------------------------------------------------------------- ISA-specific cold stubs

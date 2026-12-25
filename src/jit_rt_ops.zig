@@ -514,6 +514,7 @@ pub fn jit_op_load_var(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
 }
 
 /// Zero-sync Tier A helper for `.pair_quant_init` and `.pair_iter_push`.
+/// `slot_flags`: bits 0..15 = local slot, bit 16 = `is_forall`, bit 17 = `yield_pair`.
 /// Returns 0 = started, 1 = empty, 2 = error/fallback (`ctx.outcome_tag` populated).
 pub fn jit_op_pair_loop(
     ctx: *JitCtx,
@@ -527,11 +528,22 @@ pub fn jit_op_pair_loop(
     assert(edges != none);
     assert(key != none);
     assert(ctx.lp <= general_ir.max_vm_loops);
+    assert((slot_flags >> 18) == 0);
     var lp: usize = ctx.lp;
     const slot_a: u16 = @intCast(slot_flags & 0xFFFF);
-    const is_forall = (slot_flags >> 16) != 0;
+    const is_forall = ((slot_flags >> 16) & 1) != 0;
+    const yield_pair = ((slot_flags >> 17) & 1) != 0;
+    if (is_forall) assert(!yield_pair);
     const slot: u16 = @intCast(ctx.local_base + slot_a);
-    const res = vm.start_pair_loop_pub(pool, edges, key, slot, is_forall, &lp) catch {
+    const res = vm.start_pair_loop_pub(
+        pool,
+        edges,
+        key,
+        slot,
+        is_forall,
+        yield_pair,
+        &lp,
+    ) catch {
         ctx.outcome_tag = rt.out_oom;
         return 2;
     };

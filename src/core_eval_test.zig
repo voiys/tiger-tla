@@ -714,3 +714,109 @@ test "core_eval: lambda-lifted RECURSIVE local LET operator with captured vals" 
     const cur = [_]ValueId{try h.env.pool.mk_int(0)};
     try h.check_all_invs(&cur, null);
 }
+
+test "core_eval: higher-order operator parameters with arity > 4" {
+    const spec =
+        \\---- MODULE HoArityTest ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 1
+        \\Next == x' = x
+        \\Add5(a, b, c, d, e) == a + b + c + d + e
+        \\Apply5(Op(_, _, _, _, _), v) == Op(v, v + 1, v + 2, v + 3, v + 4)
+        \\Sum7(a, b, c, d, e, f, g) == a + b + c + d + e + f + g
+        \\Apply7(Op(_, _, _, _, _, _, _), v) ==
+        \\  Op(v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6)
+        \\InvArity5 == Apply5(Add5, x) = 5 * x + 10
+        \\InvArity7Top == Apply7(Sum7, x) = 7 * x + 21
+        \\InvArity7Let ==
+        \\  (LET Sum7(a, b, c, d, e, f, g) == (a + b + c + d + e + f + g) * 2
+        \\   IN Apply7(Sum7, x)) = 2 * (7 * x + 21)
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT InvArity5 InvArity7Top InvArity7Let\n";
+    var h: Harness = undefined;
+    try h.init_spec("HoArityTest", spec, cfg, &.{});
+    defer h.deinit();
+    const cur = [_]ValueId{try h.env.pool.mk_int(3)};
+    try h.check_all_invs(&cur, null);
+    const inv5 = try eval_inv_raw(&h, "InvArity5", &cur);
+    const inv7_top = try eval_inv_raw(&h, "InvArity7Top", &cur);
+    const inv7_let = try eval_inv_raw(&h, "InvArity7Let", &cur);
+    try testing.expect(h.core_pool.bool_of(inv5.ok));
+    try testing.expect(h.core_pool.bool_of(inv7_top.ok));
+    try testing.expect(h.core_pool.bool_of(inv7_let.ok));
+}
+
+test "core_eval: frozen let_val wrapping into let_bind in add_group" {
+    const spec =
+        \\---- MODULE FrozenLetWrap ----
+        \\EXTENDS Integers
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\Next ==
+        \\  LET a == x + 1
+        \\      b == a * 2
+        \\      unused == y + 99
+        \\  IN  \/ (x' = b /\ y' = a)
+        \\      \/ (x' = a /\ UNCHANGED y)
+        \\      \/ (a' = a + 1 /\ UNCHANGED y)
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\n";
+    var h: Harness = undefined;
+    try h.init_spec("FrozenLetWrap", spec, cfg, &.{});
+    defer h.deinit();
+    try testing.expectEqual(@as(usize, 3), h.env.actions.items.len);
+    var act_groups: [3]core_ir.PinsGroup = undefined;
+    var act_count: usize = 0;
+    for (h.model.groups) |g| {
+        if (g.kind == .action) {
+            act_groups[act_count] = g;
+            act_count += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), act_count);
+    const ir = &h.model.ir;
+    // Action 0 refs b (depends on a) and a, not unused -> let_bind(a, ..., let_bind(b, ...)).
+    const r0 = act_groups[0].root;
+    try testing.expectEqual(core_ir.ExprTag.let_bind, ir.tags[r0]);
+    try testing.expectEqualStrings("a", h.strings.get(ir.syms[ir.a[r0]].name));
+    const r0_inner = ir.c[r0];
+    try testing.expectEqual(core_ir.ExprTag.let_bind, ir.tags[r0_inner]);
+    try testing.expectEqualStrings("b", h.strings.get(ir.syms[ir.a[r0_inner]].name));
+    try testing.expect(ir.tags[ir.c[r0_inner]] != .let_bind);
+    // Action 1 references only a -> single let_bind(a, ...), preserving UNCHANGED y copy_mask.
+    const r1 = act_groups[1].root;
+    try testing.expectEqual(core_ir.ExprTag.let_bind, ir.tags[r1]);
+    try testing.expectEqualStrings("a", h.strings.get(ir.syms[ir.a[r1]].name));
+    try testing.expect(ir.tags[ir.c[r1]] != .let_bind);
+    try testing.expectEqual(@as(u64, 0b10), act_groups[1].copy_mask);
+    // Action 2 references a (cur) and a' (nxt) -> single let_bind(a, ...) with nxt phase preserved.
+    const r2 = act_groups[2].root;
+    try testing.expectEqual(core_ir.ExprTag.let_bind, ir.tags[r2]);
+    try testing.expectEqualStrings("a", h.strings.get(ir.syms[ir.a[r2]].name));
+    const cur = [_]ValueId{ try h.env.pool.mk_int(2), try h.env.pool.mk_int(5) };
+    const nxts = [_][2]ValueId{
+        .{ try h.env.pool.mk_int(6), try h.env.pool.mk_int(3) },
+        .{ try h.env.pool.mk_int(3), try h.env.pool.mk_int(5) },
+        .{ try h.env.pool.mk_int(4), try h.env.pool.mk_int(5) },
+    };
+    for (h.env.actions.items, 0..) |a, ai| {
+        const p: eval.Pred = .{ .name = a.name, .node = a.node, .env = a.env };
+        for (nxts) |nxt| {
+            const ast_v = try h.env.eval_value(p, &cur, &nxt);
+            const core_v = try core_eval.eval_expr(
+                testing.allocator,
+                &h.model,
+                &h.core_pool,
+                &h.core_ctx,
+                act_groups[ai].root,
+                &cur,
+                &nxt,
+                .{ .verify_may_error = true },
+            );
+            try testing.expectEqual(h.env.pool.bool_of(ast_v), h.core_pool.bool_of(core_v.ok));
+        }
+    }
+}

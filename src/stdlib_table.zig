@@ -163,6 +163,9 @@ pub const Fn = enum(u16) {
     seq_of,
     replace_all_subseqs,
     // BagsExt
+    bag_add,
+    bag_remove,
+    bag_remove_all,
     fold_bag,
     // VectorClocks
     causal_order,
@@ -405,6 +408,9 @@ pub const table = [_]Entry{
     e("SeqOf", .seq_of, 2, 0, .pure),
     e("ReplaceAllSubSeqs", .replace_all_subseqs, 3, 0, .pure),
     e("FoldBag", .fold_bag, 3, 0b001, .higher_order),
+    e("BagAdd", .bag_add, 2, 0, .pure),
+    e("BagRemove", .bag_remove, 2, 0, .pure),
+    e("BagRemoveAll", .bag_remove_all, 2, 0, .pure),
     e("CausalOrder", .causal_order, 4, 0b1110, .higher_order),
     e("IsCausalOrder", .is_causal_order, 2, 0b10, .higher_order),
     e("DotDiGraph", .dot_di_graph, 3, 0b110, .higher_order),

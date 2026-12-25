@@ -3,8 +3,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const core_ir = @import("core_ir.zig");
+const ir_common = @import("general_ir_common.zig");
 const ir_comp = @import("general_ir_comp.zig");
 const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
+const ir_types = @import("general_ir_types.zig");
 
 const Compiler = ir_comp.Compiler;
 const ExprId = core_ir.ExprId;
@@ -129,10 +131,90 @@ pub fn try_hoist_action_quant_guards(self: *Compiler, ti: usize) error{OutOfMemo
     return true;
 }
 
+const ActionDom = struct {
+    inner: ExprId,
+    bl: u16,
+    def_idx: u32 = core_ir.invalid_id,
+    args_start: u32 = 0,
+    args_len: u32 = 0,
+};
+
+fn resolve_action_dom(self: *const Compiler, set_expr0: ExprId, bl0: u16) ?ActionDom {
+    const ci = self.ir();
+    assert(set_expr0 < ci.tags.len);
+    assert(bl0 <= self.binds.items.len);
+    var cur = self.unwrap_pure_expr(set_expr0);
+    var bl = bl0;
+    var hops: u8 = 0;
+    while (hops < 6 and ci.tags[cur] == .local_ref) : (hops += 1) {
+        const sym = ci.a[cur];
+        if (ci.syms[sym].nxt_phase_lost) return null;
+        const lb = self.lookup_bind(sym, bl) orelse return null;
+        if (lb.kind != .thunk or lb.cache_slot != ir_types.invalid_u16) return null;
+        cur = self.unwrap_pure_expr(lb.expr);
+        bl = lb.bind_base;
+    }
+    if (ci.tags[cur] == .op and ci.op_of(cur) == .domain and ci.c[cur] == 1) {
+        return .{ .inner = ci.ids_slice(ci.b[cur], ci.c[cur])[0], .bl = bl };
+    }
+    if (ci.tags[cur] != .op_call) return null;
+    const sym = ci.a[cur];
+    const sinfo = ci.syms[sym];
+    if (sinfo.nxt_phase_lost or self.lookup_bind(sym, bl) != null) return null;
+    if (sinfo.def_idx == core_ir.invalid_id or sinfo.def_idx >= self.model.defs.len) return null;
+    const def = self.def_of(sinfo.def_idx);
+    if (def.is_recursive or def.impure or def.body == core_ir.invalid_id) return null;
+    const params = self.def_params(sinfo.def_idx);
+    const argc = ci.c[cur];
+    if (params.len != argc or self.inline_depth >= ir_common.max_inline_depth) return null;
+    const db = self.unwrap_pure_expr(def.body);
+    if (ci.tags[db] != .op or ci.op_of(db) != .domain or ci.c[db] != 1) return null;
+    return .{
+        .inner = ci.ids_slice(ci.b[db], ci.c[db])[0],
+        .bl = bl,
+        .def_idx = sinfo.def_idx,
+        .args_start = ci.b[cur],
+        .args_len = argc,
+    };
+}
+
+fn push_action_dom(self: *Compiler, dom: ActionDom) error{OutOfMemory}!void {
+    const ci = self.ir();
+    assert(dom.inner < ci.tags.len);
+    assert(dom.bl <= self.binds.items.len);
+    if (dom.def_idx == core_ir.invalid_id) {
+        try self.push_expr_lazy(dom.inner, false, true, dom.bl);
+        return;
+    }
+    const params = self.def_params(dom.def_idx);
+    const args = ci.ids_slice(dom.args_start, dom.args_len);
+    assert(params.len == args.len);
+    const pbase: u32 = @intCast(self.binds.items.len);
+    var head: u16 = 0;
+    for (params, args) |psym, arg| {
+        const kind: ir_comp_ctx.LexBindKind = if (ci.tags[arg] == .lambda)
+            .op_lambda
+        else
+            .thunk;
+        head = (try self.push_bind(.{
+            .sym = psym,
+            .kind = kind,
+            .prev = head,
+            .expr = arg,
+            .bind_base = dom.bl,
+        })) orelse return;
+    }
+    self.inline_depth += 1;
+    try self.push_task(.{ .kind = .pop_depth });
+    try self.push_task(.{ .kind = .pop_binds, .aux1 = pbase });
+    try self.push_expr_lazy(dom.inner, false, true, head);
+}
+
 pub fn start_action_quant(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
     const ci = self.ir();
     assert(ci.tags[t.expr] == .quant_ex);
+    assert(ti < self.tasks.items.len);
     const q_sym = ci.a[t.expr];
     const set_expr = ci.b[t.expr];
     const body = ci.c[t.expr];
@@ -150,8 +232,8 @@ pub fn start_action_quant(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const saved = self.next_local;
     const slot = self.alloc_locals(1) orelse return;
     const bbase: u32 = @intCast(self.binds.items.len);
-    const is_dom = ci.tags[set_expr] == .op and ci.op_of(set_expr) == .domain and
-        ci.ids_slice(ci.b[set_expr], ci.c[set_expr]).len == 1;
+    const dom_opt = resolve_action_dom(self, set_expr, t.bind_limit);
+    const is_dom = dom_opt != null;
     const ps_base = if (!is_dom) self.unwrap_powerset_base(set_expr) else null;
     const pf_idx: u32 = if (ps_base != null)
         (try self.find_ps_filter_in_body(q_sym, body)) orelse core_ir.invalid_id
@@ -163,13 +245,12 @@ pub fn start_action_quant(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     self.tasks.items[ti].aux2 = bbase;
     self.tasks.items[ti].aux3 = @intFromBool(is_dom);
     self.tasks.items[ti].aux4 = pf_idx;
-    const push_set = if (is_dom)
-        ci.ids_slice(ci.b[set_expr], ci.c[set_expr])[0]
-    else if (pf_idx != core_ir.invalid_id)
-        ps_base.?
-    else
-        set_expr;
-    try self.push_expr_lazy(push_set, false, is_dom, t.bind_limit);
+    if (dom_opt) |dom| {
+        try push_action_dom(self, dom);
+        return;
+    }
+    const push_set = if (pf_idx != core_ir.invalid_id) ps_base.? else set_expr;
+    try self.push_expr_lazy(push_set, false, false, t.bind_limit);
 }
 
 pub fn try_compile_action_quant_filter(self: *Compiler, ti: usize) error{OutOfMemory}!bool {

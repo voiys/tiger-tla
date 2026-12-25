@@ -324,6 +324,7 @@ pub const CompactParRunner = struct {
         value.truncate_list(&w.acts, 0);
         w.stutter_count = 0;
         pctx.cur_slots = cur_slots;
+        pctx.state_fp_len = 0;
         if (bp_opt) |bp| {
             bp.orig_cur_slots = cur_slots;
             bp.vm.jit_ctx.cur_ptr = @intFromPtr(cur_slots.ptr);

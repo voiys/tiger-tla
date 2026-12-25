@@ -213,6 +213,7 @@ fn emit_ev_step(
     assert(self.tos_depth == 0);
     if (inst.c >= 1 and inst.c < 4) return emit_ev_step_nested(self, sc, inst, abs_pc, rel);
     self.cur_ev_child = invalid_u16;
+    self.cur_ev_nodes = @splat(invalid_u16);
     if (inst.c != 0 or self.cur_ev == invalid_u16) {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_except), abs_pc);
     }
@@ -257,6 +258,137 @@ fn emit_ev_step(
     try self.push_cold_at(.tier_b_except, j_ev_mm, abs_pc, rel);
 }
 
+fn clear_ev_nodes_from(self: anytype, c: u16) void {
+    assert(c <= 4);
+    assert(self.cur_ev_nodes.len == 4);
+    for (c..4) |ci| self.cur_ev_nodes[ci] = invalid_u16;
+}
+
+/// Resolves a preceding `load_const` key against container node `cni` when control can only fall
+/// through into `rel` (so the constant key sits on top of the stack at `[sp - 4]`).
+fn const_step_target(
+    self: anytype,
+    sc: *const PackedSchema,
+    cni: u16,
+    abs_pc: u32,
+    rel: u32,
+) ?packed_row.ChildStep {
+    assert(cni < sc.nodes.len);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
+    assert(self.unit_base + rel == abs_pc);
+    const cnd = sc.nodes[cni];
+    if (cnd.kind == .leaf or cnd.kind == .bitset_set) return null;
+    if (rel == 0 or self.is_target.items[rel]) return null;
+    const prev = self.code[abs_pc - 1];
+    if (prev.op != .load_const) return null;
+    assert(prev.a < self.model.consts.len);
+    const kv = self.model.consts[prev.a];
+    const d = sc.lookup_key(cni, self.pool, kv) orelse return null;
+    return sc.child_at(cni, d);
+}
+
+fn emit_ev_nested_guards(
+    self: anytype,
+    evr: @TypeOf(self.*).mac.Reg,
+    cni: u16,
+    prev_off: i32,
+) Err![3]Miss {
+    const C = @TypeOf(self.*);
+    const m = C.mac;
+    const w = C.R;
+    const a = &self.a;
+    assert(prev_off >= 0);
+    assert(prev_off <= 4);
+    assert(self.tos_depth == 0);
+    const ev = ev_offs(C);
+    const j1 = try m.jz_mem8(a, evr, ev.packed_);
+    try m.ld16(a, w.w0, evr, ev.ldepth);
+    const j2 = try m.jnz32(a, w.w0);
+    try m.ld16(a, w.w0, evr, ev.nodes + prev_off);
+    try m.cmpi32(a, w.w0, cni);
+    const j3 = try m.jcc(a, .ne);
+    return .{ j1, j2, j3 };
+}
+
+fn emit_ev_nested_commit(
+    self: anytype,
+    evr: @TypeOf(self.*).mac.Reg,
+    inst: Inst,
+    next_node: u16,
+    is_leaf: bool,
+    guards: [3]Miss,
+    abs_pc: u32,
+    rel: u32,
+) Err!void {
+    const C = @TypeOf(self.*);
+    const m = C.mac;
+    const w = C.R;
+    const a = &self.a;
+    assert(inst.c >= 1);
+    assert(inst.c < 4);
+    assert(abs_pc < self.code.len);
+    assert(self.tos_depth == 0);
+    const c = inst.c;
+    const cur_off: i32 = @as(i32, c) * 2;
+    const ev = ev_offs(C);
+    self.cur_ev_nodes[c] = next_node;
+    clear_ev_nodes_from(self, c + 1);
+    try m.st16_imm(a, evr, ev.nodes + cur_off, next_node, w.w0);
+    try m.st16(a, w.w2, evr, ev.slots + cur_off);
+    try m.st32_imm(a, w.ctx, jc.off_ev_leaf, @intFromBool(is_leaf), w.w0);
+    if (inst.flags == 1) {
+        try m.ld64(a, w.entry, w.ctx, jc.off_ev_dst);
+        try m.ld32_idx(a, w.w0, w.entry, w.w2, 0);
+        try self.emit_leaf_resolve_w0(abs_pc, rel);
+        try m.st32(a, w.w0, w.loc, @as(i32, inst.a) * 4);
+    }
+    for (guards) |jp| try self.push_cold_at(.tier_b_except, jp, abs_pc, rel);
+}
+
+fn emit_ev_step_nested_const(
+    self: anytype,
+    sc: *const PackedSchema,
+    inst: Inst,
+    cni: u16,
+    step: packed_row.ChildStep,
+    abs_pc: u32,
+    rel: u32,
+) Err!void {
+    const C = @TypeOf(self.*);
+    const m = C.mac;
+    const w = C.R;
+    const a = &self.a;
+    assert(abs_pc < self.code.len);
+    assert(inst.c >= 1);
+    assert(inst.c < 4);
+    assert(step.child_node < sc.nodes.len);
+    assert(self.tos_depth == 0);
+    const c = inst.c;
+    const gnd = sc.nodes[step.child_node];
+    if (inst.flags == 1 and gnd.kind != .leaf) {
+        clear_ev_nodes_from(self, c);
+        return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_except), abs_pc);
+    }
+    const prev_off: i32 = @as(i32, c - 1) * 2;
+    const ev = ev_offs(C);
+    const evr = try load_ev_meta(self);
+    const guards = try emit_ev_nested_guards(self, evr, cni, prev_off);
+    try m.subi64(a, w.sp, 4);
+    try m.ld16(a, w.w2, evr, ev.slots + prev_off);
+    if (step.rel_slot != 0) try m.addi32(a, w.w2, step.rel_slot);
+    try emit_ev_nested_commit(
+        self,
+        evr,
+        inst,
+        step.child_node,
+        gnd.kind == .leaf,
+        guards,
+        abs_pc,
+        rel,
+    );
+}
+
 fn emit_ev_step_nested(
     self: anytype,
     sc: *const PackedSchema,
@@ -274,11 +406,18 @@ fn emit_ev_step_nested(
     assert(self.tos_depth == 0);
     const c = inst.c;
     const cni = self.cur_ev_nodes[c - 1];
+    clear_ev_nodes_from(self, c);
     if (cni == invalid_u16) {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_except), abs_pc);
     }
     const cnd = sc.nodes[cni];
-    if (cnd.kind == .leaf or !cnd.uniform) {
+    if (cnd.kind == .leaf or cnd.kind == .bitset_set) {
+        return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_except), abs_pc);
+    }
+    if (const_step_target(self, sc, cni, abs_pc, rel)) |step| {
+        return emit_ev_step_nested_const(self, sc, inst, cni, step, abs_pc, rel);
+    }
+    if (!cnd.uniform) {
         return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_except), abs_pc);
     }
     const gnd = sc.nodes[cnd.child_node];
@@ -288,15 +427,9 @@ fn emit_ev_step_nested(
     const saved = a.pos();
     const saved_c = self.colds.items.len;
     const prev_off: i32 = @as(i32, c - 1) * 2;
-    const cur_off: i32 = @as(i32, c) * 2;
     const ev = ev_offs(C);
     const evr = try load_ev_meta(self);
-    const j1 = try m.jz_mem8(a, evr, ev.packed_);
-    try m.ld16(a, w.w0, evr, ev.ldepth);
-    const j2 = try m.jnz32(a, w.w0);
-    try m.ld16(a, w.w0, evr, ev.nodes + prev_off);
-    try m.cmpi32(a, w.w0, cni);
-    const j3 = try m.jcc(a, .ne);
+    const guards = try emit_ev_nested_guards(self, evr, cni, prev_off);
     try m.ld32(a, w.w0, w.sp, -4);
     if (!try ld.emit_key_to_dom_idx(self, sc, cni, w.w0, w.w2, .tier_b_except, abs_pc, rel)) {
         a.buf.items.len = saved;
@@ -307,18 +440,16 @@ fn emit_ev_step_nested(
     if (gnd.slot_count != 1) try m.muli32(a, w.w2, gnd.slot_count);
     try m.ld16(a, w.w3, evr, ev.slots + prev_off);
     try m.add32(a, w.w2, w.w3);
-    self.cur_ev_nodes[c] = cnd.child_node;
-    for (c + 1..4) |ci| self.cur_ev_nodes[ci] = invalid_u16;
-    try m.st16_imm(a, evr, ev.nodes + cur_off, cnd.child_node, w.w0);
-    try m.st16(a, w.w2, evr, ev.slots + cur_off);
-    try m.st32_imm(a, w.ctx, jc.off_ev_leaf, @intFromBool(gnd.kind == .leaf), w.w0);
-    if (inst.flags == 1) {
-        try m.ld64(a, w.entry, w.ctx, jc.off_ev_dst);
-        try m.ld32_idx(a, w.w0, w.entry, w.w2, 0);
-        try self.emit_leaf_resolve_w0(abs_pc, rel);
-        try m.st32(a, w.w0, w.loc, @as(i32, inst.a) * 4);
-    }
-    for ([_]Miss{ j1, j2, j3 }) |jp| try self.push_cold_at(.tier_b_except, jp, abs_pc, rel);
+    try emit_ev_nested_commit(
+        self,
+        evr,
+        inst,
+        cnd.child_node,
+        gnd.kind == .leaf,
+        guards,
+        abs_pc,
+        rel,
+    );
 }
 
 /// Interns `rel_slots.len` ValueIds from the stack top into `[entry + rel_slots[k] * 4]`.

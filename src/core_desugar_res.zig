@@ -67,6 +67,7 @@ pub const CellView = struct {
     a: u32,
     b: u32,
     val: ValueId = value.none,
+    is_frozen_let: bool = false,
 };
 
 pub const ResKind = enum(u8) {
@@ -94,6 +95,7 @@ pub const Res = struct {
     node: NodeId = invalid,
     env: u32 = invalid,
     sym_id: u32 = invalid,
+    frozen_cell: u32 = invalid,
     arity: u8 = 0,
     skip: u32 = 0,
     followed: bool = false,
@@ -190,6 +192,7 @@ pub const ResCtx = struct {
             .a = fc.a,
             .b = fc.b,
             .val = if (fc.kind == .val) fc.a else value.none,
+            .is_frozen_let = fc.kind == .let_val,
         };
     }
 
@@ -547,6 +550,7 @@ pub const ResCtx = struct {
                 .name = name,
                 .sym = .{ .kind = .def, .id = cv.a },
                 .env = cv.b,
+                .frozen_cell = if (cv.is_frozen_let) c else invalid,
             },
             .lifted_rec => .{ .kind = .lifted_rec, .name = name, .sym_id = cv.a },
             .op_lambda => .{ .kind = .lambda, .name = name, .node = cv.a, .env = cv.b },
@@ -747,3 +751,63 @@ pub const ResCtx = struct {
         };
     }
 };
+
+pub const DepSpan = struct {
+    start: u32 = 0,
+    len: u32 = 0,
+};
+
+pub fn kahn_topo_order(
+    gpa: std.mem.Allocator,
+    spans: []const DepSpan,
+    deps: []const u32,
+    order: []u32,
+) ResError!void {
+    const m = spans.len;
+    assert(m > 0);
+    assert(order.len == m);
+    const indeg = try gpa.alloc(u32, m);
+    defer gpa.free(indeg);
+    @memset(indeg, 0);
+    const head = try gpa.alloc(u32, m + 1);
+    defer gpa.free(head);
+    @memset(head, 0);
+    for (spans, 0..) |sp, i| {
+        for (deps[sp.start..][0..sp.len]) |u| {
+            if (u == i) return error.Cycle;
+            indeg[i] += 1;
+            head[u + 1] += 1;
+        }
+    }
+    for (1..m + 1) |k| head[k] += head[k - 1];
+    assert(head[m] == deps.len);
+    const edges = try gpa.alloc(u32, deps.len);
+    defer gpa.free(edges);
+    const cur = try gpa.dupe(u32, head[0..m]);
+    defer gpa.free(cur);
+    for (spans, 0..) |sp, i| {
+        for (deps[sp.start..][0..sp.len]) |u| {
+            edges[cur[u]] = @intCast(i);
+            cur[u] += 1;
+        }
+    }
+    var tail: usize = 0;
+    for (indeg, 0..) |dg, i| {
+        if (dg == 0) {
+            order[tail] = @intCast(i);
+            tail += 1;
+        }
+    }
+    var qi: usize = 0;
+    while (qi < tail) : (qi += 1) {
+        const u = order[qi];
+        for (edges[head[u]..head[u + 1]]) |v| {
+            indeg[v] -= 1;
+            if (indeg[v] == 0) {
+                order[tail] = v;
+                tail += 1;
+            }
+        }
+    }
+    if (tail != m) return error.Cycle;
+}

@@ -370,7 +370,7 @@ pub fn seed_lanes(
     return seed_parallel(L, &ctx, states, n, stride_u64);
 }
 
-fn check_init_preds(comptime L: usize, ctx: *ExecCtx, st: [*]const u64) c_int {
+inline fn check_init_preds(comptime L: usize, ctx: *ExecCtx, st: [*]const u64) c_int {
     const jp = ctx.jp;
     var vi: i32 = -1;
     if (check_invs_mask(ctx, st, gpu_ir.all_invariants, &vi) != 0) return aot.status_bail;

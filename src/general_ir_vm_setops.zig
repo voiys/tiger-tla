@@ -599,12 +599,8 @@ pub noinline fn exec_ctor_op(
         .mk_set => pool.mk_set_raw(slice),
         .mk_record => blk: {
             const names = model.field_names[inst.b .. inst.b + n];
-            const p2 = n == 2 and !ValuePool.is_scratch(slice[0]) and
-                !ValuePool.is_scratch(slice[1]);
-            if (p2) {
-                if (pool.find_perm_record2(names[0], names[1], slice[0], slice[1])) |hit| {
-                    break :blk hit;
-                }
+            if (n >= 1 and n <= 8) {
+                if (pool.find_perm_record(names, slice)) |hit| break :blk hit;
             }
             break :blk pool.mk_record(names, slice);
         },

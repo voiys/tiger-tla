@@ -465,3 +465,293 @@ pub fn def_level_in(self: *ModelEnv, d: DefId, env: u32) Error!u8 {
     }
     return @max(self.def_level.items[d], try self.level_of(body, env));
 }
+
+// ---------------------------------------------------------------- host env canonicalization
+
+const host_env_hops_max: u32 = 256;
+const host_ast_walk_max: u32 = 8192;
+
+pub const HostEnvBinding = struct {
+    name: StrId,
+    val: value.ValueId,
+};
+
+const FreeWorkItem = struct {
+    node: NodeId,
+    active: u256,
+};
+
+const FreeWalkCtx = struct {
+    env: *const ModelEnv,
+    gpa: std.mem.Allocator,
+    cands: []const HostEnvBinding,
+    used: u256 = 0,
+    work: std.ArrayList(FreeWorkItem) = .empty,
+    kids: std.ArrayList(NodeId) = .empty,
+
+    fn bounds(cx: *const FreeWalkCtx, r: ast.RangeSlice) []const ast.Bound {
+        assert(cx.cands.len <= host_env_hops_max);
+        assert(@as(usize, r.start) + r.len <= cx.env.store.bounds.items.len);
+        return AstStore.get_slice(ast.Bound, &cx.env.store.bounds, r);
+    }
+};
+
+/// Walks frozen `.val` cells from `base_env` up to the scope root (or first non-`.val` cell),
+/// appends to `out` (outer-to-inner) only cells whose `name` is free in `node` and not in
+/// `shadowed`, and returns the canonical `base_env` (or `base_env` unchanged on walk bail).
+pub fn canonicalize_host_env(
+    self: *const ModelEnv,
+    gpa: std.mem.Allocator,
+    node: NodeId,
+    base_env: u32,
+    shadowed: []const StrId,
+    out: *std.ArrayList(HostEnvBinding),
+) std.mem.Allocator.Error!u32 {
+    assert(self.frozen);
+    assert(node < self.store.nodes.items.len);
+    assert(base_env < self.cells_frozen);
+    var cands: [host_env_hops_max]HostEnvBinding = undefined;
+    var cand_len: u32 = 0;
+    var cur: u32 = base_env;
+    var hops: u32 = 0;
+    while (hops < host_env_hops_max) : (hops += 1) {
+        const cell = self.cells.items[cur];
+        if (cell.kind != .val) break;
+        if (std.mem.indexOfScalar(StrId, shadowed, cell.name) == null and
+            mask_for_name(cands[0..cand_len], ~@as(u256, 0), cell.name) == 0)
+        {
+            assert(cell.a != value.none);
+            cands[cand_len] = .{ .name = cell.name, .val = cell.a };
+            cand_len += 1;
+        }
+        assert(cell.next < cur);
+        cur = cell.next;
+    }
+    if (hops == host_env_hops_max and self.cells.items[cur].kind == .val) return base_env;
+    if (cand_len == 0) return cur;
+    const used = (try collect_free_host_mask(self, gpa, node, cands[0..cand_len])) orelse
+        return base_env;
+    var idx: u32 = cand_len;
+    while (idx > 0) {
+        idx -= 1;
+        if ((used & (@as(u256, 1) << @intCast(idx))) != 0) try out.append(gpa, cands[idx]);
+    }
+    assert(cur <= base_env);
+    return cur;
+}
+
+fn mask_for_name(cands: []const HostEnvBinding, active: u256, name: StrId) u256 {
+    assert(cands.len <= host_env_hops_max);
+    assert(name != invalid);
+    for (cands, 0..) |b, i| {
+        if (b.name == name) return active & (@as(u256, 1) << @intCast(i));
+    }
+    return 0;
+}
+
+fn mask_without_strs(
+    cands: []const HostEnvBinding,
+    active: u256,
+    names: []const StrId,
+) u256 {
+    assert(cands.len <= host_env_hops_max);
+    assert(active != 0);
+    var res = active;
+    for (names) |nm| res &= ~mask_for_name(cands, res, nm);
+    return res;
+}
+
+fn mask_without_params(
+    env: *const ModelEnv,
+    cands: []const HostEnvBinding,
+    active: u256,
+    range: ast.RangeSlice,
+) u256 {
+    assert(cands.len <= host_env_hops_max);
+    assert(active != 0);
+    var res = active;
+    for (AstStore.get_slice(ast.Param, &env.store.params, range)) |prm| {
+        res &= ~mask_for_name(cands, res, prm.name);
+    }
+    return res;
+}
+
+fn mark_ref_name(cx: *FreeWalkCtx, active: u256, name: StrId, alias: StrId) void {
+    assert(name != invalid);
+    assert(active != 0);
+    if (alias == invalid) {
+        cx.used |= mask_for_name(cx.cands, active, name);
+        return;
+    }
+    const text = cx.env.name_text(alias);
+    const head = if (std.mem.indexOfScalar(u8, text, '!')) |i| text[0..i] else text;
+    if (cx.env.strings.lookup(head)) |hid| {
+        cx.used |= mask_for_name(cx.cands, active, hid);
+    }
+}
+
+fn push_free_ast_kids(
+    cx: *FreeWalkCtx,
+    nid: NodeId,
+    active: u256,
+) std.mem.Allocator.Error!void {
+    assert(nid < cx.env.store.nodes.items.len);
+    assert(active != 0);
+    cx.kids.clearRetainingCapacity();
+    try ast_kids.push_children_list(cx.env.store, cx.gpa, &cx.kids, nid, .{});
+    for (cx.kids.items) |k| try cx.work.append(cx.gpa, .{ .node = k, .active = active });
+}
+
+fn push_free_bounds(
+    cx: *FreeWalkCtx,
+    active: u256,
+    bounds: []const ast.Bound,
+    rec_name: StrId,
+    body: NodeId,
+) std.mem.Allocator.Error!void {
+    assert(active != 0);
+    assert(body != invalid);
+    var inner = if (rec_name != invalid)
+        active & ~mask_for_name(cx.cands, active, rec_name)
+    else
+        active;
+    for (bounds) |b| {
+        if (b.set_node != invalid) {
+            try cx.work.append(cx.gpa, .{ .node = b.set_node, .active = active });
+        }
+        if (inner != 0) inner = mask_without_strs(cx.cands, inner, cx.env.str_ids(b.names));
+    }
+    if (inner != 0) try cx.work.append(cx.gpa, .{ .node = body, .active = inner });
+}
+
+fn push_free_inst_substs(
+    cx: *FreeWalkCtx,
+    active: u256,
+    iid: InstId,
+) std.mem.Allocator.Error!void {
+    assert(iid < cx.env.store.insts.items.len);
+    assert(active != 0);
+    const in = cx.env.store.insts.items[iid];
+    const i_act = mask_without_params(cx.env, cx.cands, active, in.params);
+    if (i_act == 0) return;
+    for (AstStore.get_slice(ast.Subst, &cx.env.store.substs, in.substs)) |sub| {
+        if (sub.expr != invalid) try cx.work.append(cx.gpa, .{ .node = sub.expr, .active = i_act });
+    }
+}
+
+fn push_free_let(
+    cx: *FreeWalkCtx,
+    active: u256,
+    defs: ast.RangeSlice,
+    insts: ast.RangeSlice,
+    body: NodeId,
+) std.mem.Allocator.Error!void {
+    assert(active != 0);
+    assert(body != invalid);
+    const def_slice = AstStore.get_slice(DefId, &cx.env.store.def_ids, defs);
+    const inst_slice = AstStore.get_slice(InstId, &cx.env.store.inst_ids, insts);
+    var let_active = active;
+    for (def_slice) |d| {
+        let_active &= ~mask_for_name(cx.cands, let_active, cx.env.def_of(d).name);
+    }
+    for (inst_slice) |iid| {
+        const in = cx.env.store.insts.items[iid];
+        if (in.alias != invalid) let_active &= ~mask_for_name(cx.cands, let_active, in.alias);
+    }
+    if (let_active == 0) return;
+    for (def_slice) |d| {
+        const def = cx.env.def_of(d);
+        const d_act = mask_without_params(cx.env, cx.cands, let_active, def.params);
+        if (d_act == 0) continue;
+        if (def.inst_id != invalid) {
+            try push_free_inst_substs(cx, d_act, def.inst_id);
+        } else if (def.body != invalid) {
+            try cx.work.append(cx.gpa, .{ .node = def.body, .active = d_act });
+        }
+    }
+    for (inst_slice) |iid| try push_free_inst_substs(cx, let_active, iid);
+    try cx.work.append(cx.gpa, .{ .node = body, .active = let_active });
+}
+
+fn push_free_scoped(
+    cx: *FreeWalkCtx,
+    active: u256,
+    names: ast.RangeSlice,
+    body: NodeId,
+) std.mem.Allocator.Error!void {
+    assert(active != 0);
+    assert(cx.cands.len <= host_env_hops_max);
+    if (body == invalid) return;
+    const inner = mask_without_strs(cx.cands, active, cx.env.str_ids(names));
+    if (inner != 0) try cx.work.append(cx.gpa, .{ .node = body, .active = inner });
+}
+
+fn step_free_host_node(
+    cx: *FreeWalkCtx,
+    nid: NodeId,
+    active: u256,
+) std.mem.Allocator.Error!bool {
+    assert(nid < cx.env.store.nodes.items.len);
+    assert(active != 0);
+    switch (cx.env.node(nid)) {
+        .ident => |id| mark_ref_name(cx, active, id.name, id.module_alias),
+        .apply => |ap| {
+            mark_ref_name(cx, active, ap.op_name, ap.module_alias);
+            try push_free_ast_kids(cx, nid, active);
+        },
+        .at_val => cx.used |= mask_for_name(cx.cands, active, et.at_name),
+        .subexpr => return false,
+        .quant => |q| try push_free_bounds(cx, active, cx.bounds(q.bounds), invalid, q.body),
+        .set_map => |sm| try push_free_bounds(cx, active, cx.bounds(sm.bounds), invalid, sm.elem),
+        .fcn_def => |fd| try push_free_bounds(
+            cx,
+            active,
+            cx.bounds(fd.bounds),
+            fd.rec_name,
+            fd.body,
+        ),
+        .choose => |ch| try push_free_bounds(cx, active, &.{ch.bound}, invalid, ch.body),
+        .set_filter => |sf| try push_free_bounds(cx, active, &.{sf.bound}, invalid, sf.pred),
+        .lambda => |lam| {
+            const inner = mask_without_params(cx.env, cx.cands, active, lam.params);
+            if (inner != 0 and lam.body != invalid) {
+                try cx.work.append(cx.gpa, .{ .node = lam.body, .active = inner });
+            }
+        },
+        .temporal_quant => |tq| try push_free_scoped(cx, active, tq.names, tq.body),
+        .label => |lb| try push_free_scoped(cx, active, lb.params, lb.body),
+        .let_in => |lt| try push_free_let(cx, active, lt.defs, lt.insts, lt.body),
+        else => try push_free_ast_kids(cx, nid, active),
+    }
+    return true;
+}
+
+fn collect_free_host_mask(
+    self: *const ModelEnv,
+    gpa: std.mem.Allocator,
+    root: NodeId,
+    cands: []const HostEnvBinding,
+) std.mem.Allocator.Error!?u256 {
+    assert(root < self.store.nodes.items.len);
+    assert(cands.len > 0);
+    assert(cands.len <= host_env_hops_max);
+    const all_mask: u256 = if (cands.len == 256)
+        ~@as(u256, 0)
+    else
+        (@as(u256, 1) << @intCast(cands.len)) - 1;
+    var cx: FreeWalkCtx = .{ .env = self, .gpa = gpa, .cands = cands };
+    defer cx.work.deinit(gpa);
+    defer cx.kids.deinit(gpa);
+    try cx.work.append(gpa, .{ .node = root, .active = all_mask });
+    var steps: u32 = 0;
+    while (cx.work.pop()) |item| {
+        steps += 1;
+        if (steps > host_ast_walk_max) return null;
+        const rem = item.active & ~cx.used;
+        if (rem == 0) continue;
+        if (!try step_free_host_node(&cx, item.node, rem)) return null;
+        if (cx.used == all_mask) break;
+    }
+    assert((cx.used & ~all_mask) == 0);
+    return cx.used;
+}

@@ -288,35 +288,85 @@ fn inline_params_body(
     return true;
 }
 
+fn tuple_is_always_eager(self: *const Compiler, root: ExprId) bool {
+    const ci = self.ir();
+    assert(root < ci.tags.len);
+    assert(ci.tags[root] == .op);
+    assert(ci.op_of(root) == .tuple);
+    var stk: [16]ExprId = undefined;
+    const init_args = ci.ids_slice(ci.b[root], ci.c[root]);
+    if (init_args.len > stk.len) return false;
+    var sp: usize = init_args.len;
+    @memcpy(stk[0..sp], init_args);
+    var steps: u8 = 0;
+    while (sp > 0 and steps < 16) : (steps += 1) {
+        sp -= 1;
+        const e = self.unwrap_pure_expr(stk[sp]);
+        switch (ci.tags[e]) {
+            .bool_lit, .int_lit, .str_lit, .const_val, .state_var, .local_ref => {},
+            .fcn_apply, .tuple_proj, .quant_all, .quant_ex, .choose => {},
+            .op => switch (ci.op_of(e)) {
+                .powerset, .fcn_set, .big_union, .cross, .domain => return false,
+                else => {
+                    const args = ci.ids_slice(ci.b[e], ci.c[e]);
+                    if (sp + args.len > stk.len) return false;
+                    @memcpy(stk[sp..][0..args.len], args);
+                    sp += args.len;
+                },
+            },
+            else => return false,
+        }
+    }
+    return sp == 0;
+}
+
 pub fn is_always_eager_let(self: *const Compiler, expr0: ExprId) bool {
     const ci = self.ir();
-    const expr = self.unwrap_pure_expr(expr0);
-    return switch (ci.tags[expr]) {
-        .set_filter, .set_map, .choose, .quant_all, .quant_ex, .let_bind => true,
-        .if_expr, .int_lit, .bool_lit, .str_lit, .const_val => true,
-        .builtin_call => blk: {
-            const bi = ci.a[expr];
-            if (bi >= stdlib.table.len) break :blk false;
-            break :blk switch (stdlib.table[bi].info.id) {
-                .fold_set, .fold_function, .fold_function_on_set, .sort_seq => true,
+    assert(expr0 < ci.tags.len);
+    assert(ci.tags.len == ci.meta.len);
+    var expr = self.unwrap_pure_expr(expr0);
+    var hops: u8 = 0;
+    while (hops < 8) : (hops += 1) {
+        switch (ci.tags[expr]) {
+            .set_filter, .set_map, .choose, .quant_all, .quant_ex => return true,
+            .if_expr, .int_lit, .bool_lit, .str_lit, .const_val => return true,
+            .fcn_apply, .state_var, .tuple_proj => return true,
+            .let_bind => expr = self.unwrap_pure_expr(ci.c[expr]),
+            .op_call => {
+                const sinfo = ci.syms[ci.a[expr]];
+                if (sinfo.def_idx == invalid or sinfo.def_idx >= self.model.defs.len) return false;
+                const def = self.def_of(sinfo.def_idx);
+                if (def.is_recursive) return true;
+                if (def.body == invalid) return false;
+                expr = self.unwrap_pure_expr(def.body);
+            },
+            .builtin_call => {
+                const bi = ci.a[expr];
+                if (bi >= stdlib.table.len) return false;
+                return switch (stdlib.table[bi].info.id) {
+                    .fold_set, .fold_function, .fold_function_on_set, .sort_seq => true,
+                    else => false,
+                };
+            },
+            .op => return switch (ci.op_of(expr)) {
+                .cup, .cap, .set_diff, .big_union, .seq_cat, .fcn_combine, .set_enum => true,
+                .tuple => tuple_is_always_eager(self, expr),
                 else => false,
-            };
-        },
-        .op => switch (ci.op_of(expr)) {
-            .cup, .cap, .set_diff, .big_union, .seq_cat => true,
-            .fcn_combine, .tuple, .set_enum => true,
-            else => false,
-        },
-        else => false,
-    };
+            },
+            else => return false,
+        }
+    }
+    return false;
 }
 
 pub fn is_let_cache_worthy(self: *const Compiler, expr0: ExprId, is_let: bool) bool {
     const ci = self.ir();
+    assert(expr0 < ci.tags.len);
+    assert(ci.tags.len == ci.meta.len);
     const expr = self.unwrap_pure_expr(expr0);
     return switch (ci.tags[expr]) {
         .set_filter, .set_map, .choose, .quant_all, .quant_ex, .let_bind, .if_expr => true,
-        .fcn_apply, .fcn_def, .record_set => is_let,
+        .fcn_apply, .fcn_def, .record, .record_set => is_let,
         .op_call => blk: {
             if (is_let) break :blk true;
             const sinfo = ci.syms[ci.a[expr]];

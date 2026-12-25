@@ -23,7 +23,6 @@ const lm = @import("jit_lower_member.zig");
 const le = @import("jit_lower_ev.zig");
 const la = @import("jit_lower_assign.zig");
 const lch = @import("jit_lower_choice.zig");
-const llp = @import("jit_lower_loop.zig");
 
 const PackedSchema = packed_row.PackedSchema;
 const Inst = general_ir.Inst;
@@ -184,7 +183,6 @@ const JitCompiler = struct {
     pub const emit_choice_disj = lch.emit_choice_disj;
     pub const emit_choice_iter_init = lch.emit_choice_iter_init;
     pub const emit_choice_iter_bitset = lch.emit_choice_iter_bitset;
-    pub const emit_loop_op = llp.emit_loop_op;
     pub const emit_resolve_entry = emit_resolve_entry_x8_ids_x9;
     pub const emit_copy_slots = emit_copy_slots_u32;
     pub const reg_w0: a64.Reg = .x0;
@@ -192,7 +190,6 @@ const JitCompiler = struct {
     pub const reg_w2: a64.Reg = .x2;
     pub const reg_w3: a64.Reg = .x3;
     pub const native_bitset_nxt_upd = false;
-    pub const native_pair_loop = false;
 
     /// The pinned callee-saved pointer for `which`; `tmp` is unused (no load needed on a64).
     pub fn pin_reg(

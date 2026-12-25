@@ -191,6 +191,16 @@ test "wave2a: fcn_set non-function, thunk arith barrier, and asymmetric cap_empt
         \\INVARIANT InvCapAsymOk
         \\INVARIANT InvCapAsymErr
     ;
+    try expect_invs_err_or_true(gpa, tla, cfg_src, &.{ true, true, true, false, true }, false);
+}
+
+fn expect_invs_err_or_true(
+    gpa: std.mem.Allocator,
+    tla: []const u8,
+    cfg_src: []const u8,
+    expect_err: []const bool,
+    allow_fallback_err: bool,
+) !void {
     var tm: TestModel = undefined;
     try tm.init_loaded_in_place(gpa, tla, cfg_src);
     defer tm.deinit(gpa);
@@ -203,18 +213,25 @@ test "wave2a: fcn_set non-function, thunk arith barrier, and asymmetric cap_empt
     defer vm_int.deinit(gpa);
     var vm_jit: VmExec = .{};
     defer vm_jit.deinit(gpa);
-    const expect_err = [_]bool{ true, true, true, false, true };
     for (expect_err, 0..) |want_err, i| {
         const entry = env.compiled.invariants[i].entry;
+        const pred = env.invariants.items[i];
         if (want_err) {
-            const pred = env.invariants.items[i];
             try testing.expectError(error.EvalFailed, env.eval_pred(pred, row, null));
             if (entry != invalid_pc) {
-                try expect_bool(&vm_int, env, entry, row, EvalBoolResult.eval_failed);
-                try expect_bool(&vm_jit, env, entry, row, EvalBoolResult.eval_failed);
+                if (allow_fallback_err) {
+                    const ri = try vm_int.eval_bool(&env.compiled, entry, env, row, null);
+                    try testing.expect(ri == .eval_failed or ri == .fallback);
+                    const rj = try vm_jit.eval_bool(&env.compiled, entry, env, row, null);
+                    try testing.expect(rj == .eval_failed or rj == .fallback);
+                } else {
+                    try expect_bool(&vm_int, env, entry, row, EvalBoolResult.eval_failed);
+                    try expect_bool(&vm_jit, env, entry, row, EvalBoolResult.eval_failed);
+                }
             }
         } else {
-            try testing.expect(try env.eval_pred(env.invariants.items[i], row, null));
+            try testing.expect(entry != invalid_pc);
+            try testing.expect(try env.eval_pred(pred, row, null));
             try expect_bool(&vm_int, env, entry, row, EvalBoolResult{ .ok = true });
             try expect_bool(&vm_jit, env, entry, row, EvalBoolResult{ .ok = true });
         }
@@ -737,4 +754,106 @@ test "general_ir: EWD998 action purity prevents false rec_def caching" {
             try testing.expectEqual(general_ir.EvalBoolResult{ .ok = true }, r);
         }
     }
+}
+
+test "general_ir: higher-order arity 5 and 7 compile and evaluate" {
+    const tla =
+        \\---- MODULE HoArity57 ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Add5(a, b, c, d, e) == a + b + c + d + e
+        \\Add7(a, b, c, d, e, f, g) == a + b + c + d + e + f + g
+        \\Apply5(F(_, _, _, _, _), v) == F(v, v + 1, v + 2, v + 3, v + 4)
+        \\Apply7(G(_, _, _, _, _, _, _), v) ==
+        \\  G(v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6)
+        \\Init == x = 1
+        \\Next == UNCHANGED x
+        \\Inv5 == Apply5(Add5, x) = 15
+        \\Inv7 == Apply7(Add7, x) = 28
+        \\====
+    ;
+    try expect_invs_err_or_true(
+        testing.allocator,
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv5\nINVARIANT Inv7\n",
+        &.{ false, false },
+        false,
+    );
+}
+
+test "general_ir: record set > 32 fields falls back cleanly and evaluates TRUE" {
+    const gpa = testing.allocator;
+    var tla: std.ArrayList(u8) = .empty;
+    defer tla.deinit(gpa);
+    try tla.appendSlice(
+        gpa,
+        "---- MODULE RecSet33 ----\nVARIABLE x\nInit == x = 1\nNext == UNCHANGED x\nInv == [",
+    );
+    for (1..34) |k| {
+        if (k > 1) try tla.appendSlice(gpa, ", ");
+        try tla.print(gpa, "f{d} : {{x}}", .{k});
+    }
+    try tla.appendSlice(gpa, "] /= {}\n====\n");
+
+    var tm: TestModel = undefined;
+    try tm.init_in_place(gpa, tla.items, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+
+    var inits = try load_init_rows(gpa, env);
+    defer inits.deinit(gpa);
+    const row = inits.items[0..env.var_count()];
+    try testing.expect(try env.eval_pred(env.invariants.items[0], row, null));
+
+    const entry = env.compiled.invariants[0].entry;
+    if (entry != invalid_pc) {
+        var vm_int: VmExec = .{ .disable_jit = true };
+        defer vm_int.deinit(gpa);
+        var vm_jit: VmExec = .{};
+        defer vm_jit.deinit(gpa);
+        const ri = try vm_int.eval_bool(&env.compiled, entry, env, row, null);
+        const rj = try vm_jit.eval_bool(&env.compiled, entry, env, row, null);
+        try testing.expect(ri == .fallback or std.meta.eql(ri, EvalBoolResult{ .ok = true }));
+        try testing.expect(rj == .fallback or std.meta.eql(rj, EvalBoolResult{ .ok = true }));
+    }
+}
+
+test "general_ir: live_atom_may_error handles > 64 op args conservatively" {
+    const gpa = testing.allocator;
+    var tla: std.ArrayList(u8) = .empty;
+    defer tla.deinit(gpa);
+    try tla.appendSlice(
+        gpa,
+        "---- MODULE LiveArgs65 ----\nEXTENDS Integers\nVARIABLE x\n" ++
+            "Init == x = 0\nNext == x' = (x + 1) % 3\nTypeOK == x \\in 0..2\n" ++
+            "PropTuple == []<>(<<x",
+    );
+    for (1..65) |k| try tla.print(gpa, ", {d}", .{k});
+    try tla.appendSlice(gpa, ">> /= <<>>)\nPropConj == []<>(\n");
+    for (10..75) |k| try tla.print(gpa, "  /\\ x < {d}\n", .{k});
+    try tla.appendSlice(gpa, ")\n====\n");
+
+    const cfg =
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY PropTuple\nPROPERTY PropConj\n";
+    var tm: TestModel = undefined;
+    try tm.init_loaded_in_place(gpa, tla.items, cfg);
+    defer tm.deinit(gpa);
+    const env = &tm.env;
+
+    try testing.expectEqual(@as(usize, 2), env.live_props.items.len);
+    var specs: [2]general_ir.LiveAtomSpec = undefined;
+    for (env.live_props.items, 0..) |p, k| {
+        const outer = env.node(p.node);
+        try testing.expect(outer == .op and outer.op.kind == .always);
+        const ev_node = env.node_ids(outer.op.args)[0];
+        const ev = env.node(ev_node);
+        try testing.expect(ev == .op and ev.op.kind == .eventually);
+        const atom_node = env.node_ids(ev.op.args)[0];
+        specs[k] = .{ .kind = .state_pred, .node = atom_node, .env = p.env };
+    }
+    var lc = try general_ir.LiveCompiled.build(gpa, env, &specs);
+    defer lc.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), lc.atoms.len);
+    try testing.expect(lc.atoms[0].may_error);
+    try testing.expect(lc.atoms[1].may_error);
 }

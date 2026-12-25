@@ -122,8 +122,58 @@ pub fn alloc_from_kid_buf(self: *ValuePool, where: Where, e: Entry) Error!ValueI
     return id;
 }
 
+/// Lock-free lookup of a 1..8-field permanent record in the master hash-cons table.
+pub fn find_perm_record(
+    self: *const ValuePool,
+    names: []const StrId,
+    vals: []const ValueId,
+) ?ValueId {
+    const n = names.len;
+    assert(n == vals.len);
+    assert(n >= 1);
+    assert(n <= 8);
+    const p = self.shared_perm_pool orelse self;
+    if (p.buckets.items.len == 0) return null;
+    for (vals) |v| {
+        assert(v != none);
+        if (is_scratch(v)) return null;
+        if (!p.get(v).deep) return null;
+    }
+    var kids: [16]u32 = undefined;
+    var sorted = true;
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        if (names[i - 1] >= names[i]) {
+            sorted = false;
+            break;
+        }
+    }
+    if (sorted) {
+        @memcpy(kids[0..n], names);
+        @memcpy(kids[n .. n * 2], vals);
+    } else {
+        var k: usize = 0;
+        while (k < n) : (k += 1) {
+            const nm = names[k];
+            const vl = vals[k];
+            var j = k;
+            while (j > 0 and kids[j - 1] > nm) : (j -= 1) {
+                kids[j] = kids[j - 1];
+                kids[n + j] = kids[n + j - 1];
+            }
+            kids[j] = nm;
+            kids[n + j] = vl;
+        }
+        var c: usize = 1;
+        while (c < n) : (c += 1) assert(kids[c - 1] < kids[c]);
+    }
+    const e: Entry = .{ .tag = .record, .n = @intCast(n), .deep = true, .prep = true };
+    const h = p.struct_hash(e, kids[0 .. n * 2]);
+    return p.intern_find(h, e, kids[0 .. n * 2]);
+}
+
 /// Lock-free lookup of a 2-field permanent record in the master hash-cons table.
-pub fn find_perm_record2(
+pub inline fn find_perm_record2(
     self: *const ValuePool,
     f0: StrId,
     f1: StrId,
@@ -131,17 +181,9 @@ pub fn find_perm_record2(
     v1: ValueId,
 ) ?ValueId {
     assert(f0 != f1);
-    assert(v0 != none);
-    assert(v1 != none);
     assert(!is_scratch(v0));
     assert(!is_scratch(v1));
-    const p = self.shared_perm_pool orelse self;
-    if (p.buckets.items.len == 0) return null;
-    if (!p.get(v0).deep or !p.get(v1).deep) return null;
-    const kids: [4]u32 = if (f0 < f1) .{ f0, f1, v0, v1 } else .{ f1, f0, v1, v0 };
-    const e: Entry = .{ .tag = .record, .n = 2, .deep = true, .prep = true };
-    const h = p.struct_hash(e, &kids);
-    return p.intern_find(h, e, &kids);
+    return find_perm_record(self, &.{ f0, f1 }, &.{ v0, v1 });
 }
 
 /// A record from fields in any order (names must be distinct).

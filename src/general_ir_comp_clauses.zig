@@ -142,6 +142,15 @@ pub fn match_clause_var_bin(
     return .{ .vi = @intCast(vi), .op = op, .rhs = args[1] };
 }
 
+fn eval_promoted_range_set(self: *Compiler, expr: ExprId) error{OutOfMemory}!?ValueId {
+    assert(expr < self.ir().tags.len);
+    assert(self.pool.consistent());
+    const raw = (try self.eval_pure_const_expr(expr)) orelse return null;
+    if (!self.pool.is_set(raw)) return null;
+    if (!self.safe_to_promote_const(raw, true)) return null;
+    return self.promote_const_or_null_mode(raw, true);
+}
+
 pub fn match_fcn_set_clause(
     self: *Compiler,
     cl: *CompiledInvClause,
@@ -149,6 +158,7 @@ pub fn match_fcn_set_clause(
 ) error{OutOfMemory}!bool {
     const ci = self.ir();
     assert(cl.entry != invalid_pc);
+    assert(it.expr < ci.tags.len);
     const m = self.match_clause_var_bin(it, false) orelse return false;
     const rhs = self.unwrap_pure_expr(m.rhs);
     if (ci.tags[rhs] != .op or ci.op_of(rhs) != .fcn_set) return false;
@@ -160,7 +170,7 @@ pub fn match_fcn_set_clause(
         const f2 = ci.ids_slice(ci.b[inner], ci.c[inner]);
         if (f2.len == 2) {
             if (try self.eval_promoted_const(f2[0])) |dom2| {
-                if (try self.eval_promoted_const(f2[1])) |rset| {
+                if (try eval_promoted_range_set(self, f2[1])) |rset| {
                     cl.kind = .fcn_set2;
                     cl.target_var = m.vi;
                     cl.dom1 = dom1;
@@ -172,7 +182,7 @@ pub fn match_fcn_set_clause(
             }
         }
     }
-    const rset = (try self.eval_promoted_const(fargs[1])) orelse return false;
+    const rset = (try eval_promoted_range_set(self, fargs[1])) orelse return false;
     cl.kind = .fcn_set1;
     cl.target_var = m.vi;
     cl.dom1 = dom1;

@@ -694,6 +694,10 @@ pub const PackedExecCtx = struct {
     type_cache: ?*const packed_row.LeafRangeCache = null,
     dense_bits_ptr: usize = 0,
     dense_table_ptr: usize = 0,
+    state_fp_slots_ptr: usize = 0,
+    state_fp_len: u8 = 0,
+    state_fp_masks: [4]u64 = @splat(0),
+    state_fp_vals: [4]value.Fp128 = undefined,
     shape_mismatch: bool = false,
     mismatch_var_mask: u64 = 0,
 

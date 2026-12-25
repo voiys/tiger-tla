@@ -86,6 +86,68 @@ fn is_safe_in_filter(self: *const Compiler, sf: ExprId, sf_bind: u16) bool {
     return is_lazy_set_expr(self, sf_set, sf_bind);
 }
 
+pub const ThunkFilter = struct {
+    sf: ExprId,
+    bl: u16,
+};
+
+fn step_local_thunk(
+    self: *const Compiler,
+    cur: ExprId,
+    bl: u16,
+    allow_cached: bool,
+    unwrap_pure: bool,
+) ?ThunkFilter {
+    const ci = self.ir();
+    assert(cur < ci.tags.len);
+    assert(ci.tags[cur] == .local_ref);
+    const sym = ci.a[cur];
+    if (ci.syms[sym].nxt_phase_lost) return null;
+    const lb = self.lookup_bind(sym, bl) orelse return null;
+    if (lb.kind != .thunk) return null;
+    if (!allow_cached and lb.cache_slot != ir_types.invalid_u16) return null;
+    const next_e = if (unwrap_pure) self.unwrap_pure_expr(lb.expr) else lb.expr;
+    return .{ .sf = next_e, .bl = lb.bind_base };
+}
+
+pub fn resolve_set_filter_thunk(
+    self: *const Compiler,
+    expr0: ExprId,
+    bl0: u16,
+    allow_cached: bool,
+) ?ThunkFilter {
+    const ci = self.ir();
+    assert(expr0 < ci.tags.len);
+    assert(bl0 <= self.binds.items.len);
+    var cur = expr0;
+    var bl = bl0;
+    var hops: u8 = 0;
+    while (hops < 8) : (hops += 1) {
+        switch (ci.tags[cur]) {
+            .set_filter => return .{ .sf = cur, .bl = bl },
+            .local_ref => {
+                const nxt = step_local_thunk(self, cur, bl, allow_cached, false) orelse return null;
+                cur = nxt.sf;
+                bl = nxt.bl;
+            },
+            .op_call => {
+                const sym = ci.a[cur];
+                const sinfo = ci.syms[sym];
+                if (sinfo.nxt_phase_lost or ci.c[cur] != 0) return null;
+                if (sinfo.def_idx == invalid or sinfo.def_idx >= self.model.defs.len) return null;
+                const def = self.def_of(sinfo.def_idx);
+                if (def.is_recursive or def.impure or def.params.len != 0 or def.body == invalid) {
+                    return null;
+                }
+                cur = def.body;
+                bl = 0;
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
 const InFilterTarget = struct {
     sf: ExprId,
     sf_bind: u16,
@@ -109,12 +171,9 @@ fn resolve_in_filter_target(
         switch (ci.tags[cur]) {
             .set_filter => return .{ .sf = cur, .sf_bind = bl },
             .local_ref => {
-                const sym = ci.a[cur];
-                if (ci.syms[sym].nxt_phase_lost) return null;
-                const lb = self.lookup_bind(sym, bl) orelse return null;
-                if (lb.kind != .thunk) return null;
-                cur = self.unwrap_pure_expr(lb.expr);
-                bl = lb.bind_base;
+                const nxt = step_local_thunk(self, cur, bl, true, true) orelse return null;
+                cur = nxt.sf;
+                bl = nxt.bl;
             },
             .op_call => {
                 const sinfo = ci.syms[ci.a[cur]];
@@ -258,11 +317,15 @@ pub fn try_compile_eq_struct(
 ) error{OutOfMemory}!bool {
     const ci = self.ir();
     assert(ti < self.tasks.items.len);
+    assert(lhs0 < ci.tags.len);
+    assert(rhs0 < ci.tags.len);
     const lhs = self.unwrap_pure_expr(lhs0);
     const rhs = self.unwrap_pure_expr(rhs0);
     const lit_first = ci.tags[lhs] == .record and ci.tags[rhs] != .record;
     const rec_e = if (lit_first) lhs else if (ci.tags[rhs] == .record) rhs else return false;
-    const other_e = if (lit_first) rhs else lhs;
+    const rec_src = if (lit_first) lhs0 else rhs0;
+    if (self.const_fold_candidate(rec_e) or self.const_fold_candidate(rec_src)) return false;
+    const other_e = if (lit_first) rhs0 else lhs0;
     const fs = ci.fields_slice(ci.a[rec_e], ci.b[rec_e]);
     if (fs.len == 0 or fs.len > 16) return false;
     const t = self.tasks.items[ti];

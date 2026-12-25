@@ -106,6 +106,9 @@ pub fn definition_start(self: *Parser) !void {
         if (self.eat("(")) {
             if (!self.eat(")")) {
                 while (true) {
+                    if (params.items.len >= std.math.maxInt(u8)) {
+                        return error.OperatorArityOverflow;
+                    }
                     try params.append(self.scratch, try self.parameter(false));
                     if (!self.eat(",")) break;
                 }

@@ -262,6 +262,7 @@ pub fn safe_to_promote_const(self: *const Compiler, v: ValueId, allow_set_enum: 
 pub fn const_fold_candidate(self: *const Compiler, expr: ExprId) bool {
     const ci = self.ir();
     assert(expr < ci.tags.len);
+    assert(ci.tags.len == ci.meta.len);
     if (!self.allow_const_fold) return false;
     const fl = ci.meta[expr].flags;
     if (fl.level != 0 or !fl.closed or fl.impure) return false;
@@ -285,10 +286,26 @@ pub fn const_fold_candidate(self: *const Compiler, expr: ExprId) bool {
             .pow_op,
             .neg,
             .domain,
+            .tuple,
+            .seq_cat,
+            .fcn_single,
+            .fcn_combine,
             => true,
             else => false,
         },
-        .set_filter, .set_map, .fcn_def, .record_set, .builtin_call, .op_call => true,
+        .set_filter,
+        .set_map,
+        .fcn_def,
+        .record,
+        .record_set,
+        .fcn_apply,
+        .field_get,
+        .tuple_proj,
+        .let_bind,
+        .choose,
+        .builtin_call,
+        .op_call,
+        => true,
         else => false,
     };
 }

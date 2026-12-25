@@ -140,6 +140,9 @@ pub fn call_bags(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
             _ = try bag_int_val(p, v, "CopiesIn");
             break :blk v;
         },
+        .bag_add => bag_add(p, args[0], args[1]),
+        .bag_remove => bag_remove(p, args[0], args[1]),
+        .bag_remove_all => bag_remove_all(p, args[0], args[1]),
         else => call_ext(ctx, id, args),
     };
 }
@@ -301,4 +304,340 @@ pub fn bag_cardinality(p: *ValuePool, b: ValueId) Error!ValueId {
     }
     assert(total >= value.tlc_int_min);
     return p.mk_int(total);
+}
+
+// ==================================================================== BagsExt
+
+const BagDomPos = struct { pos: u32, found: bool };
+
+fn bag_dom_lower_bound(p: *ValuePool, b: ValueId, x: ValueId) Error!BagDomPos {
+    assert(p.consistent());
+    assert(p.is_fcn_like(b));
+    const n = p.fcn_len(b);
+    assert(n > 0);
+    if (!p.task_done(.deep, x)) try p.ensure(.deep, x);
+    switch (p.get(b).tag) {
+        .tuple => {
+            const ex = p.get(x);
+            if (ex.tag == .int_v) {
+                if (ex.i >= 1 and ex.i <= n) {
+                    return .{ .pos = @intCast(ex.i - 1), .found = true };
+                }
+                return .{ .pos = if (ex.i < 1) 0 else n, .found = false };
+            }
+            const ord = try p.core_cmp(x, try p.mk_int(1));
+            assert(ord == .lt);
+            return .{ .pos = 0, .found = false };
+        },
+        .record => {
+            const ex = p.get(x);
+            if (ex.tag == .str_v) {
+                const names = p.kids_slice(b)[0..n];
+                var lo: u32 = 0;
+                var hi: u32 = n;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (names[mid] == ex.a) return .{ .pos = mid, .found = true };
+                    if (names[mid] < ex.a) lo = mid + 1 else hi = mid;
+                }
+                return .{ .pos = lo, .found = false };
+            }
+            const ord = try p.core_cmp(x, try p.fcn_dom_at(b, 0));
+            assert(ord == .lt);
+            return .{ .pos = 0, .found = false };
+        },
+        .fcn => {
+            if (!p.task_done(.deep, b)) {
+                var k: u32 = 0;
+                while (k < n) : (k += 1) {
+                    const dk = p.kid(b, k);
+                    if (!p.task_done(.deep, dk)) try p.ensure(.deep, dk);
+                }
+            }
+            const dom = p.kids_slice(b)[0..n];
+            const r = try p.bsearch_slice_pos(dom, (b & value.scratch_bit) == 0, x);
+            return .{ .pos = r.pos, .found = r.found };
+        },
+        else => unreachable,
+    }
+}
+
+fn copy_fcn_insert(
+    p: *ValuePool,
+    b: ValueId,
+    pos: u32,
+    key: ValueId,
+    val: ValueId,
+    out_dom: []ValueId,
+    out_val: []ValueId,
+) Error!void {
+    const n = p.fcn_len(b);
+    assert(pos <= n);
+    assert(out_dom.len == @as(usize, n) + 1);
+    assert(out_val.len == @as(usize, n) + 1);
+    if (p.tag(b) == .fcn) {
+        const kids = p.kids_slice(b);
+        const dom = kids[0..n];
+        const vals = kids[n .. n * 2];
+        @memcpy(out_dom[0..pos], dom[0..pos]);
+        out_dom[pos] = key;
+        @memcpy(out_dom[pos + 1 ..], dom[pos..n]);
+        @memcpy(out_val[0..pos], vals[0..pos]);
+        out_val[pos] = val;
+        @memcpy(out_val[pos + 1 ..], vals[pos..n]);
+        return;
+    }
+    var k: u32 = 0;
+    while (k < pos) : (k += 1) {
+        out_dom[k] = try p.fcn_dom_at(b, k);
+        out_val[k] = p.fcn_val_at(b, k);
+    }
+    out_dom[pos] = key;
+    out_val[pos] = val;
+    while (k < n) : (k += 1) {
+        out_dom[k + 1] = try p.fcn_dom_at(b, k);
+        out_val[k + 1] = p.fcn_val_at(b, k);
+    }
+}
+
+fn bag_rebuild_fcn(
+    p: *ValuePool,
+    b: ValueId,
+    pos: u32,
+    ins_key: ValueId,
+    ins_val: ValueId,
+    is_insert: bool,
+) Error!ValueId {
+    assert(p.consistent());
+    const n = p.fcn_len(b);
+    assert(if (is_insert) pos <= n else pos < n);
+    if (!is_insert and n == 1) return p.empty_tuple;
+    const total: usize = if (is_insert) @as(usize, n) + 1 else n - 1;
+    if (total <= 64) {
+        var ndom: [64]ValueId = undefined;
+        var nval: [64]ValueId = undefined;
+        if (is_insert) {
+            try copy_fcn_insert(p, b, pos, ins_key, ins_val, ndom[0..total], nval[0..total]);
+        } else {
+            try copy_fcn_remove(p, b, pos, ndom[0..total], nval[0..total]);
+        }
+        return p.mk_fcn_sorted(.scratch, ndom[0..total], nval[0..total]);
+    }
+    var ndom: std.ArrayList(ValueId) = .empty;
+    defer ndom.deinit(p.gpa);
+    var nval: std.ArrayList(ValueId) = .empty;
+    defer nval.deinit(p.gpa);
+    try ndom.resize(p.gpa, total);
+    try nval.resize(p.gpa, total);
+    if (is_insert) {
+        try copy_fcn_insert(p, b, pos, ins_key, ins_val, ndom.items, nval.items);
+    } else {
+        try copy_fcn_remove(p, b, pos, ndom.items, nval.items);
+    }
+    return p.mk_fcn_sorted(.scratch, ndom.items, nval.items);
+}
+
+fn bag_insert_at(
+    p: *ValuePool,
+    b: ValueId,
+    pos: u32,
+    key: ValueId,
+    val: ValueId,
+) Error!ValueId {
+    return bag_rebuild_fcn(p, b, pos, key, val, true);
+}
+
+fn copy_fcn_remove(
+    p: *ValuePool,
+    b: ValueId,
+    pos: u32,
+    out_dom: []ValueId,
+    out_val: []ValueId,
+) Error!void {
+    const n = p.fcn_len(b);
+    assert(pos < n);
+    assert(out_dom.len == n - 1);
+    assert(out_val.len == n - 1);
+    if (p.tag(b) == .fcn) {
+        const kids = p.kids_slice(b);
+        const dom = kids[0..n];
+        const vals = kids[n .. n * 2];
+        @memcpy(out_dom[0..pos], dom[0..pos]);
+        @memcpy(out_dom[pos..], dom[pos + 1 .. n]);
+        @memcpy(out_val[0..pos], vals[0..pos]);
+        @memcpy(out_val[pos..], vals[pos + 1 .. n]);
+        return;
+    }
+    var k: u32 = 0;
+    while (k < pos) : (k += 1) {
+        out_dom[k] = try p.fcn_dom_at(b, k);
+        out_val[k] = p.fcn_val_at(b, k);
+    }
+    k = pos + 1;
+    while (k < n) : (k += 1) {
+        out_dom[k - 1] = try p.fcn_dom_at(b, k);
+        out_val[k - 1] = p.fcn_val_at(b, k);
+    }
+}
+
+fn bag_remove_at(p: *ValuePool, b: ValueId, pos: u32) Error!ValueId {
+    return bag_rebuild_fcn(p, b, pos, none, none, false);
+}
+
+pub fn bag_add(p: *ValuePool, b: ValueId, x: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(x != none);
+    try bag_arg(p, b, "BagAdd");
+    const n = p.fcn_len(b);
+    if (n == 0) {
+        if (!p.task_done(.deep, x)) try p.ensure(.deep, x);
+        const one = try p.mk_int(1);
+        return p.mk_fcn_sorted(.scratch, &.{x}, &.{one});
+    }
+    const lb = try bag_dom_lower_bound(p, b, x);
+    if (lb.found) {
+        const c = try bag_int_val(p, p.fcn_val_at(b, lb.pos), "BagAdd");
+        const next = try p.check_int(c + 1, "{d}+1", .{c});
+        return p.fcn_replace(b, lb.pos, next);
+    }
+    const one = try p.mk_int(1);
+    return bag_insert_at(p, b, lb.pos, x, one);
+}
+
+pub fn bag_remove(p: *ValuePool, b: ValueId, x: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(x != none);
+    try bag_arg(p, b, "BagRemove");
+    if (p.fcn_len(b) == 0) return b;
+    const lb = try bag_dom_lower_bound(p, b, x);
+    if (!lb.found) return b;
+    const c = try bag_int_val(p, p.fcn_val_at(b, lb.pos), "BagRemove");
+    if (c == 1) return bag_remove_at(p, b, lb.pos);
+    const next = try p.check_int(c - 1, "{d}-1", .{c});
+    return p.fcn_replace(b, lb.pos, next);
+}
+
+pub fn bag_remove_all(p: *ValuePool, b: ValueId, x: ValueId) Error!ValueId {
+    assert(p.consistent());
+    assert(x != none);
+    try bag_arg(p, b, "BagRemoveAll");
+    if (p.fcn_len(b) == 0) return p.empty_tuple;
+    const lb = try bag_dom_lower_bound(p, b, x);
+    if (!lb.found) return b;
+    return bag_remove_at(p, b, lb.pos);
+}
+
+// ==================================================================== tests
+
+const testing = std.testing;
+const TestPools = @import("test_support.zig").TestPools;
+
+test "BagsExt!BagAdd, BagRemove, BagRemoveAll match BagsExt.tla on tuple, record, and fcn bags" {
+    var tp: TestPools = undefined;
+    try tp.init();
+    defer tp.deinit();
+    const p = &tp.pool;
+    const v1 = try p.mk_int(1);
+    const v2 = try p.mk_int(2);
+    const v3 = try p.mk_int(3);
+
+    // Examples from BagsExt.tla: B = (1 :> 2) @@ (2 :> 1) == <<2, 1>>
+    const b12 = try p.mk_fcn_pairs(&.{ v1, v2 }, &.{ v2, v1 });
+    try tp.expect(try stdlib.call(&tp.ctx, .bag_add, &.{ b12, v1 }), "<<3, 1>>");
+    try tp.expect(try stdlib.call(&tp.ctx, .bag_add, &.{ b12, v3 }), "<<2, 1, 1>>");
+    try tp.expect(try stdlib.call(&tp.ctx, .bag_remove, &.{ b12, v1 }), "<<1, 1>>");
+    try tp.expect(try stdlib.call(&tp.ctx, .bag_remove, &.{ b12, v3 }), "<<2, 1>>");
+    const b11 = try p.mk_fcn_pairs(&.{ v1, v2 }, &.{ v1, v1 });
+    const rem_1 = try stdlib.call(&tp.ctx, .bag_remove, &.{ b11, v1 });
+    const want_2_1 = try p.mk_fcn_pairs(&.{v2}, &.{v1});
+    try testing.expect(try p.value_eq(rem_1, want_2_1));
+    const rem_all = try stdlib.call(&tp.ctx, .bag_remove_all, &.{ b12, v1 });
+    try testing.expect(try p.value_eq(rem_all, want_2_1));
+    try tp.expect(try stdlib.call(&tp.ctx, .bag_remove_all, &.{ b12, v3 }), "<<2, 1>>");
+
+    // EmptyBag transitions and non-1..n -> 1..n canonicalization
+    const from_empty = try bag_add(p, p.empty_tuple, v2);
+    try testing.expect(try p.value_eq(from_empty, want_2_1));
+    const canon_tup = try bag_add(p, from_empty, v1);
+    try tp.expect(canon_tup, "<<1, 1>>");
+    try testing.expectEqual(p.empty_tuple, try bag_remove(p, p.empty_tuple, v1));
+    try testing.expectEqual(p.empty_tuple, try bag_remove_all(p, p.empty_tuple, v1));
+    try testing.expectEqual(p.empty_tuple, try bag_remove(p, from_empty, v2));
+    try testing.expectEqual(p.empty_tuple, try bag_remove_all(p, from_empty, v2));
+
+    // String-keyed record bags
+    const sa = try p.mk_str_text("a");
+    const sb = try p.mk_str_text("b");
+    const sc = try p.mk_str_text("c");
+    const ra = try bag_add(p, p.empty_tuple, sa);
+    const rab = try bag_add(p, try bag_add(p, ra, sb), sa);
+    const want_ab = try p.mk_fcn_pairs(&.{ sa, sb }, &.{ v2, v1 });
+    try testing.expect(try p.value_eq(rab, want_ab));
+    const rabc = try bag_add(p, rab, sc);
+    const want_abc = try p.mk_fcn_pairs(&.{ sa, sb, sc }, &.{ v2, v1, v1 });
+    try testing.expect(try p.value_eq(rabc, want_abc));
+    const want_ac = try p.mk_fcn_pairs(&.{ sa, sc }, &.{ v2, v1 });
+    try testing.expect(try p.value_eq(try bag_remove(p, rabc, sb), want_ac));
+    const want_b = try p.mk_fcn_pairs(&.{sb}, &.{v1});
+    try testing.expect(try p.value_eq(try bag_remove_all(p, rab, sa), want_b));
+
+    // Untyped model value in heterogeneous domain + raw set key normalization
+    const mv = try p.mk_model(try tp.strings.intern(testing.allocator, "m0"));
+    const with_mv = try bag_add(p, b12, mv);
+    const want_mv = try p.mk_fcn_pairs(&.{ mv, v1, v2 }, &.{ v1, v2, v1 });
+    try testing.expect(try p.value_eq(with_mv, want_mv));
+    try testing.expect(try p.value_eq(try bag_remove(p, b12, mv), b12));
+    try testing.expect(try p.value_eq(try bag_remove_all(p, b12, mv), b12));
+    const raw_s = try p.mk_set_raw(&.{ v2, v1 });
+    const norm_s = try p.mk_set(&.{ v1, v2 });
+    const sb1 = try bag_add(p, p.empty_tuple, raw_s);
+    const sb2 = try bag_add(p, sb1, norm_s);
+    try testing.expect(try p.value_eq(sb2, try p.mk_fcn_pairs(&.{norm_s}, &.{v2})));
+}
+
+test "BagsExt!BagAdd, BagRemove, BagRemoveAll errors and >64 heap fallback" {
+    var tp: TestPools = undefined;
+    try tp.init();
+    defer tp.deinit();
+    const p = &tp.pool;
+    const v1 = try p.mk_int(1);
+    const v2 = try p.mk_int(2);
+    const v3 = try p.mk_int(3);
+    const sa = try p.mk_str_text("a");
+
+    // Non-bag first argument
+    try testing.expectError(error.EvalFailed, bag_add(p, v1, v1));
+    try testing.expectError(error.EvalFailed, bag_remove(p, v1, v1));
+    try testing.expectError(error.EvalFailed, bag_remove_all(p, v1, v1));
+
+    // Non-integer count at target key vs untouched non-integer count at other key
+    const bad = try p.mk_fcn_pairs(&.{ v1, v2 }, &.{ sa, v2 });
+    try testing.expectError(error.EvalFailed, bag_add(p, bad, v1));
+    try testing.expectError(error.EvalFailed, bag_remove(p, bad, v1));
+    const want_bad_add = try p.mk_fcn_pairs(&.{ v1, v2 }, &.{ sa, v3 });
+    try testing.expect(try p.value_eq(try bag_add(p, bad, v2), want_bad_add));
+    const want_bad_rem = try p.mk_fcn_pairs(&.{v2}, &.{v2});
+    try testing.expect(try p.value_eq(try bag_remove_all(p, bad, v1), want_bad_rem));
+
+    // 32-bit overflow/underflow and incomparable key type
+    const max_b = try p.mk_fcn_pairs(&.{v1}, &.{try p.mk_int(value.tlc_int_max)});
+    const min_b = try p.mk_fcn_pairs(&.{v1}, &.{try p.mk_int(value.tlc_int_min)});
+    try testing.expectError(error.EvalFailed, bag_add(p, max_b, v1));
+    try testing.expectError(error.EvalFailed, bag_remove(p, min_b, v1));
+    try testing.expectError(error.EvalFailed, bag_add(p, max_b, sa));
+    try testing.expectError(error.EvalFailed, bag_remove(p, max_b, sa));
+    try testing.expectError(error.EvalFailed, bag_remove_all(p, max_b, sa));
+
+    // Heap fallback (>64 entries) for insert, remove, and remove_all (zero leaks)
+    var big = p.empty_tuple;
+    var k: i64 = 10;
+    while (k < 80) : (k += 1) big = try bag_add(p, big, try p.mk_int(k));
+    try testing.expectEqual(@as(u32, 70), p.fcn_len(big));
+    big = try bag_add(p, big, try p.mk_int(42));
+    try testing.expectEqual(@as(i64, 2), p.int_of(try p.fcn_apply(big, try p.mk_int(42))));
+    big = try bag_remove(p, big, try p.mk_int(10));
+    try testing.expectEqual(@as(u32, 69), p.fcn_len(big));
+    big = try bag_remove_all(p, big, try p.mk_int(42));
+    try testing.expectEqual(@as(u32, 68), p.fcn_len(big));
+    try testing.expectEqual(@as(?u32, null), try p.fcn_find(big, try p.mk_int(42)));
 }

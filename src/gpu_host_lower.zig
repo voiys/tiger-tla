@@ -60,31 +60,23 @@ pub fn register_region(
 
     const snap = try snapshot_bindings(ctx, req.term, origin.env);
     const word_mask = build_word_mask(vars, word_kind, info.read_vars);
-    const group = try find_or_assign_group(
-        ctx,
-        regions.items,
-        req,
-        origin.node,
-        snap.base_env,
-        snap.bindings,
-        info.read_vars,
-        info.reads_primed,
-    );
-    const rid: u16 = @intCast(regions.items.len);
-    try regions.append(ctx.gpa, .{
+    var reg: HostRegion = .{
         .node = origin.node,
         .base_env = snap.base_env,
         .bindings = snap.bindings,
         .kind = req.kind,
         .read_vars_mask = info.read_vars,
         .read_word_mask = word_mask,
-        .memo_group = group,
+        .memo_group = 0,
         .reads_primed = info.reads_primed,
         .target_dom = req.target_dom,
         .target_off = req.target_off,
         .target_bits = req.target_bits,
         .target_patch = req.target_patch,
-    });
+    };
+    reg.memo_group = try find_or_assign_group(ctx.pool, regions.items, reg);
+    const rid: u16 = @intCast(regions.items.len);
+    try regions.append(ctx.gpa, reg);
     assert(regions.items.len == @as(usize, rid) + 1);
     return rid;
 }
@@ -114,22 +106,19 @@ fn build_word_mask(
 }
 
 fn find_or_assign_group(
-    ctx: lower.ExtCtx,
+    pool: *value.ValuePool,
     existing: []const HostRegion,
-    req: RegionReq,
-    origin_node: u32,
-    base_env: u32,
-    bindings: []const HostBinding,
-    read_vars: u64,
-    reads_primed: bool,
+    cand: HostRegion,
 ) lower.Err!u16 {
     assert(existing.len < max_regions);
+    assert(cand.bindings.len <= 256);
     var max_g: u16 = 0;
     for (existing) |r| {
         if (r.memo_group >= max_g) max_g = r.memo_group + 1;
-        if (r.node == origin_node and r.base_env == base_env and r.kind == req.kind and
-            r.read_vars_mask == read_vars and r.reads_primed == reads_primed and
-            r.target_dom == req.target_dom and try bindings_eql(ctx, r.bindings, bindings))
+        if (r.node == cand.node and r.base_env == cand.base_env and r.kind == cand.kind and
+            r.read_vars_mask == cand.read_vars_mask and r.reads_primed == cand.reads_primed and
+            r.target_dom == cand.target_dom and
+            try bindings_eql(pool, r.bindings, cand.bindings))
         {
             return r.memo_group;
         }
@@ -138,13 +127,18 @@ fn find_or_assign_group(
     return max_g;
 }
 
-fn bindings_eql(ctx: lower.ExtCtx, a: []const HostBinding, b: []const HostBinding) lower.Err!bool {
+fn bindings_eql(
+    pool: *value.ValuePool,
+    a: []const HostBinding,
+    b: []const HostBinding,
+) lower.Err!bool {
     assert(a.len <= 256);
     assert(b.len <= 256);
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
         if (x.name != y.name) return false;
-        const eq = ctx.pool.value_eq(x.val, y.val) catch |err| return lower.map_eval_err(err);
+        if (x.val == y.val) continue;
+        const eq = pool.value_eq(x.val, y.val) catch |err| return lower.map_eval_err(err);
         if (!eq) return false;
     }
     return true;
@@ -318,6 +312,51 @@ pub const BuiltHostDoms = struct {
     var_doms: []const HostVarDom = &.{},
 };
 
+fn canonicalize_host_regions(
+    scratch: std.mem.Allocator,
+    ctx: lower.ExtCtx,
+    env: *eval.ModelEnv,
+    regions: []HostRegion,
+) lower.Err!void {
+    assert(env.frozen);
+    assert(regions.len <= max_regions);
+    var promoted: std.ArrayList(eval.ModelEnv.HostEnvBinding) = .empty;
+    defer promoted.deinit(ctx.gpa);
+    var shadowed_buf: [256]intern.StrId = undefined;
+    for (regions, 0..) |*r, ri| {
+        assert(r.node != none);
+        assert(r.base_env < env.cells_frozen);
+        assert(r.bindings.len <= shadowed_buf.len);
+        for (r.bindings, 0..) |b, bi| shadowed_buf[bi] = b.name;
+        promoted.clearRetainingCapacity();
+        r.base_env = try env.canonicalize_host_env(
+            ctx.gpa,
+            r.node,
+            r.base_env,
+            shadowed_buf[0..r.bindings.len],
+            &promoted,
+        );
+        const total_b = promoted.items.len + r.bindings.len;
+        if (total_b > 256) return error.Bail;
+        const exp_b = try scratch.alloc(HostBinding, total_b);
+        for (promoted.items, 0..) |pb, pi| {
+            const pv = if (value.ValuePool.is_scratch(pb.val))
+                env.pool.promote(pb.val) catch |err| return lower.map_eval_err(err)
+            else
+                pb.val;
+            exp_b[pi] = .{ .name = pb.name, .val = pv };
+        }
+        for (r.bindings, 0..) |b, bi| {
+            exp_b[promoted.items.len + bi] = .{
+                .name = b.name,
+                .val = try export_perm(ctx, &env.pool, b.val),
+            };
+        }
+        r.bindings = exp_b;
+        r.memo_group = try find_or_assign_group(&env.pool, regions[0..ri], r.*);
+    }
+}
+
 pub fn build_host_doms(
     scratch: std.mem.Allocator,
     ctx: lower.ExtCtx,
@@ -328,13 +367,7 @@ pub fn build_host_doms(
 ) lower.Err!BuiltHostDoms {
     assert(pool.nodes.items.len > 0);
     assert(vars.len == env.var_count());
-    for (regions) |*r| {
-        const exp_b = try scratch.alloc(HostBinding, r.bindings.len);
-        for (r.bindings, exp_b) |b, *db| {
-            db.* = .{ .name = b.name, .val = try export_perm(ctx, &env.pool, b.val) };
-        }
-        r.bindings = exp_b;
-    }
+    try canonicalize_host_regions(scratch, ctx, env, regions);
     const doms = try scratch.alloc(HostDom, pool.nodes.items.len);
     for (pool.nodes.items, doms) |src, *dst| {
         dst.* = .{

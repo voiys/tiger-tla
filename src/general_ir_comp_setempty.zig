@@ -4,6 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const core_ir = @import("core_ir.zig");
 const ir_comp = @import("general_ir_comp.zig");
+const ir_comp_infilter = @import("general_ir_comp_infilter.zig");
 const ir_types = @import("general_ir_types.zig");
 
 const Compiler = ir_comp.Compiler;
@@ -169,25 +170,27 @@ pub fn try_compile_set_empty_cmp(
 ) error{OutOfMemory}!bool {
     const ci = self.ir();
     assert(ti < self.tasks.items.len);
+    assert(lhs < ci.tags.len);
+    assert(rhs < ci.tags.len);
     const set_arg0 = if (self.is_empty_set_lit(rhs))
         lhs
     else if (self.is_empty_set_lit(lhs))
         rhs
     else
         return false;
-    const set_arg = unwrap_nonrec_def0(self, set_arg0);
     const t = self.tasks.items[ti];
-    if (ci.tags[set_arg] == .set_filter) {
+    if (ir_comp_infilter.resolve_set_filter_thunk(self, set_arg0, t.bind_limit, false)) |tf| {
         self.tasks.items[ti] = .{
             .kind = .set_empty_cmp,
-            .expr = set_arg,
+            .expr = tf.sf,
             .primed = t.primed,
-            .bind_limit = t.bind_limit,
+            .bind_limit = tf.bl,
             .aux1 = @intFromBool(want_eq),
             .aux4 = invalid,
         };
         return true;
     }
+    const set_arg = unwrap_nonrec_def0(self, set_arg0);
     if (try_match_set_empty_fcn_apply(self, ti, set_arg, want_eq)) return true;
     if (ci.tags[set_arg] == .op) {
         return self.try_compile_set_empty_op(

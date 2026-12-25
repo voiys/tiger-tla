@@ -127,6 +127,22 @@
       "expect": "ok",
       "min_distinct": 135,
       "max_distinct": 135
+    },
+    {
+      "name": "ImpliedPeerRecBag",
+      "spec": "ImpliedPeerRecBag.tla",
+      "config": "ImpliedPeerRecBag.cfg",
+      "expect": "ok",
+      "min_distinct": 4040,
+      "max_distinct": 4040
+    },
+    {
+      "name": "DeepExceptThunkMemo",
+      "spec": "DeepExceptThunkMemo.tla",
+      "config": "DeepExceptThunkMemo.cfg",
+      "expect": "ok",
+      "min_distinct": 379,
+      "max_distinct": 379
     }
   ]
 }

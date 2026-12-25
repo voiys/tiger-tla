@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const arch = @import("jit_arch.zig");
 const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
+const llp = @import("jit_lower_loop.zig");
 const lt = @import("jit_lower_tos.zig");
 const packed_row = @import("packed_row.zig");
 const rt = @import("jit_rt.zig");
@@ -380,17 +381,15 @@ pub fn emit_inst_tier_b(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!vo
         .quant_next,
         .iter_next,
         .choose_next,
-        => return self.emit_loop_op(inst, abs_pc, rel),
+        => return llp.emit_loop_op(self, inst, abs_pc, rel),
         .choose_init => if ((inst.flags & 0x40) != 0) {
             const stack_misc = @intFromPtr(&rt.jit_op_stack_misc);
             return self.emit_tier_a_inst_stack(stack_misc, inst, abs_pc);
         } else {
-            return self.emit_loop_op(inst, abs_pc, rel);
+            return llp.emit_loop_op(self, inst, abs_pc, rel);
         },
-        .pair_quant_init, .pair_iter_push => if (C.native_pair_loop) {
-            return self.emit_pair_loop_init(inst, abs_pc, rel);
-        } else {
-            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_loop), abs_pc);
+        .pair_quant_init, .pair_iter_push => {
+            return llp.emit_pair_loop_init(self, inst, abs_pc, rel);
         },
         .seq_iter_push, .select_idx_next, .sort_begin, .sort_step => {
             return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_loop), abs_pc);

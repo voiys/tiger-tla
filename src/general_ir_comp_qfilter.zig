@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const core_ir = @import("core_ir.zig");
 const ir_comp = @import("general_ir_comp.zig");
 const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
+const ir_comp_infilter = @import("general_ir_comp_infilter.zig");
 
 const Compiler = ir_comp.Compiler;
 const ExprId = core_ir.ExprId;
@@ -26,9 +27,14 @@ pub fn try_compile_quant_filter(
 ) error{OutOfMemory}!bool {
     const ci = self.ir();
     assert(ti < self.tasks.items.len);
-    const set_expr = self.unwrap_pure_expr(set_expr0);
-    if (ci.tags[set_expr] != .set_filter) return false;
+    assert(set_expr0 < ci.tags.len);
     const t = self.tasks.items[ti];
+    const tf = ir_comp_infilter.resolve_set_filter_thunk(
+        self,
+        set_expr0,
+        t.bind_limit,
+        false,
+    ) orelse return false;
     const cidx: u32 = @intCast(self.qf_ctxs.items.len);
     try self.qf_ctxs.append(self.gpa, .{
         .is_forall = is_forall,
@@ -36,10 +42,10 @@ pub fn try_compile_quant_filter(
         .outer_sym = q_sym,
         .outer_body = body,
         .outer_bind = t.bind_limit,
-        .sf_sym = ci.a[set_expr],
-        .sf_set = ci.b[set_expr],
-        .sf_pred = ci.c[set_expr],
-        .sf_bind = t.bind_limit,
+        .sf_sym = ci.a[tf.sf],
+        .sf_set = ci.b[tf.sf],
+        .sf_pred = ci.c[tf.sf],
+        .sf_bind = tf.bl,
     });
     self.tasks.items[ti] = .{
         .kind = .quant_filter,
@@ -122,6 +128,32 @@ fn start_qf_step(
     try self.push_expr_lazy(ctx.sf_set, primed, false, ctx.sf_bind);
 }
 
+fn step_qf_diff_init(
+    self: *Compiler,
+    ti: usize,
+    cidx: usize,
+    ctx: ir_comp_ctx.QuantFilterCtx,
+    primed: bool,
+    expr: ExprId,
+) error{OutOfMemory}!void {
+    assert(cidx < self.qf_ctxs.items.len);
+    assert(ctx.is_diff);
+    const qflag: u8 = @intFromBool(ctx.is_forall);
+    const is_single = self.singleton_elem(ctx.sf_pred) != null;
+    if (!is_single) _ = try self.emit(.{ .op = .check_set }, ctx.sf_pred);
+    _ = try self.emit_loc(.store_local, ctx.set_slot, ctx.sf_pred);
+    _ = try self.emit_loc(.load_local, ctx.val_slot, ctx.sf_set);
+    self.qf_ctxs.items[cidx].init_pc = try self.emit(
+        .{ .op = .quant_init, .flags = qflag, .a = ctx.val_slot },
+        expr,
+    );
+    self.qf_ctxs.items[cidx].body_rel = self.rel_pc();
+    _ = try self.emit_loc(.load_local, ctx.val_slot, expr);
+    _ = try self.emit_loc(.load_local, ctx.set_slot, expr);
+    _ = try self.emit(.{ .op = if (is_single) .ne else .not_in_set, .a = 2 }, expr);
+    try emit_qf_body_step(self, ti, cidx, ctx, primed, expr);
+}
+
 pub fn step_quant_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
     const cidx: usize = t.aux1;
@@ -136,8 +168,9 @@ pub fn step_quant_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         if (ctx.is_diff) {
             self.tasks.items[ti].step = 2;
             _ = try self.emit(.{ .op = .check_set }, ctx.sf_set);
-            _ = try self.emit_loc(.store_local, ctx.set_slot, ctx.sf_set);
-            try self.push_expr_lazy(ctx.sf_pred, t.primed, false, ctx.sf_bind);
+            _ = try self.emit_loc(.store_local, ctx.val_slot, ctx.sf_set);
+            const rhs_e = self.singleton_elem(ctx.sf_pred) orelse ctx.sf_pred;
+            try self.push_expr_lazy(rhs_e, t.primed, false, ctx.sf_bind);
             return;
         }
         _ = try self.emit(.{ .op = .check_set }, ctx.sf_set);
@@ -154,19 +187,7 @@ pub fn step_quant_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         return;
     }
     if (t.step == 2) {
-        _ = try self.emit(.{ .op = .check_set }, ctx.sf_pred);
-        _ = try self.emit_loc(.store_local, ctx.set_slot, ctx.sf_pred);
-        _ = try self.emit_loc(.load_local, ctx.val_slot, ctx.sf_set);
-        self.qf_ctxs.items[cidx].init_pc = try self.emit(
-            .{ .op = .quant_init, .flags = qflag, .a = ctx.val_slot },
-            t.expr,
-        );
-        self.qf_ctxs.items[cidx].body_rel = self.rel_pc();
-        _ = try self.emit_loc(.load_local, ctx.val_slot, t.expr);
-        _ = try self.emit_loc(.load_local, ctx.set_slot, t.expr);
-        _ = try self.emit(.{ .op = .not_in_set, .a = 2 }, t.expr);
-        try emit_qf_body_step(self, ti, cidx, ctx, t.primed, t.expr);
-        return;
+        return step_qf_diff_init(self, ti, cidx, ctx, t.primed, t.expr);
     }
     if (t.step == 3) {
         self.binds.shrinkRetainingCapacity(ctx.bind_base);

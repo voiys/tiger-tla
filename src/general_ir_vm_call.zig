@@ -217,9 +217,18 @@ pub fn eval_imp_packed_memo(
     assert(proj.active);
     assert(entry < pcode.code.len);
     assert(pctx.cur_slots.len == t_slots.len);
+    const site: usize = @as(usize, imp_idx) & (imp_memo_sites - 1);
+    const perm_ptr: *const value.Arena = env.pool.shared_perm orelse &env.pool.arenas[0];
+    if (self.inv_memo_model == model and self.inv_memo_pcode == pcode and
+        self.inv_memo_perm == perm_ptr)
+    {
+        const fast_probes = self.imp_memo_probes[site];
+        if (fast_probes >= 256 and @as(u32, self.imp_memo_hits[site]) * 8 < fast_probes) {
+            return self.eval_bool_packed(model, entry, env, pctx);
+        }
+    }
     const items = pcode.imp_proj_items[proj.item_start..][0..proj.item_len];
     try self.ensure_imp_memo(model, pcode, &env.pool);
-    const site: usize = @as(usize, imp_idx) & (imp_memo_sites - 1);
     decay_memo_site(&self.imp_memo_probes[site], &self.imp_memo_hits[site], 1024);
     const probes = self.imp_memo_probes[site];
     if (probes >= 256 and @as(u32, self.imp_memo_hits[site]) * 8 < probes) {
@@ -339,10 +348,12 @@ pub inline fn apply_primed_swap(
     if (rc.packed_ctx) |pc| {
         if (pc.nxt_slots) |ns| {
             pc.cur_slots = ns;
+            pc.state_fp_len = 0;
             return true;
         }
         if (!def.is_pure or (def.read_cur_mask & ~st.nxt_packed_mask) != 0) return false;
         pc.cur_slots = self.nxt_packed[0..pc.schema.total_slots];
+        pc.state_fp_len = 0;
         return true;
     }
     if (rc.nxt) |nxt| {
@@ -404,7 +415,10 @@ pub noinline fn exec_call_def(
         )) |hit| {
             if (primed_swap) {
                 rc.cur = frame.prev_cur;
-                if (rc.packed_ctx) |pc| pc.cur_slots = frame.prev_cur_slots;
+                if (rc.packed_ctx) |pc| {
+                    pc.cur_slots = frame.prev_cur_slots;
+                    pc.state_fp_len = 0;
+                }
             }
             self.store_call0(rc, inst.a, primed_swap, hit, st);
             st.sp -= arity;
@@ -524,7 +538,10 @@ pub noinline fn exec_ret_def(
         assert(st.primed_swap_depth > 0);
         st.primed_swap_depth -= 1;
         rc.cur = fr.prev_cur;
-        if (rc.packed_ctx) |pc| pc.cur_slots = fr.prev_cur_slots;
+        if (rc.packed_ctx) |pc| {
+            pc.cur_slots = fr.prev_cur_slots;
+            pc.state_fp_len = 0;
+        }
     }
     self.store_call0(rc, fr.def_id, fr.primed_swap, self.stack[st.sp - 1], st);
     st.pc = fr.ret_pc;

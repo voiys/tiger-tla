@@ -265,6 +265,7 @@ pub inline fn expand_one_in_batch(
         return self.expand_actions_packed_master(sid, cur_slots, interner, stutters, null, true);
     };
     pctx.cur_slots = cur_slots;
+    pctx.state_fp_len = 0;
     bp.orig_cur_slots = cur_slots;
     bp.vm.jit_ctx.cur_ptr = @intFromPtr(cur_slots.ptr);
     var active = self.packed_dispatch.compute_active_mask(cur_slots, n_acts);

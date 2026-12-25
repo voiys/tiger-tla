@@ -3,7 +3,9 @@
 //! behind the compiler's `emit_*` hooks and `C.R`/`C.mac`, so each backend's bytes are unchanged.
 const std = @import("std");
 const assert = std.debug.assert;
+const arch = @import("jit_arch.zig");
 const general_ir = @import("general_ir.zig");
+const jc = @import("jit_common.zig");
 const packed_row = @import("packed_row.zig");
 
 const PackedSchema = packed_row.PackedSchema;
@@ -490,6 +492,79 @@ pub fn emit_load_nxt_var(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error
     try self.emit_stack_push_w0();
     try self.push_load_colds(&.{j_none}, inst, abs_pc, rel, self.a.pos());
     self.patch_load_colds(saved_c, self.a.pos(), 0, 0);
+}
+
+/// `v = v'` over a packed variable with `1..4` flat slots: compares `cur_slots` vs `nxt_slots`
+/// inline, pushing `1` on all-equal and `0` on any raw or shared-permanent mismatch; falls back
+/// to `jit_op_load_var` only when `nxt_slots == null` or a mismatched non-raw slot has bit 31 set.
+pub fn emit_eq_cur_nxt_var(
+    self: anytype,
+    inst: Inst,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    const m = C.mac;
+    const w = C.R;
+    const a = &self.a;
+    assert(inst.op == .eq_cur_nxt_var);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
+    assert(self.unit_base + rel == abs_pc);
+    const sc = self.schema orelse return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    const vi = inst.a;
+    if (vi >= sc.n_vars) return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    const start: usize = sc.var_slot_start[vi];
+    const cnt: usize = sc.var_slot_count[vi];
+    if (cnt == 0 or cnt > 4) return self.emit_tier_a_load_var_inline(inst, abs_pc);
+    assert(start + cnt <= sc.total_slots);
+    try self.flush_to_max(1);
+    const tos_in = self.tos_depth;
+    try m.ld64(a, w.entry, w.ctx, jc.off_nxts);
+    var colds: [2]arch.Miss = undefined;
+    var n_cold: usize = 0;
+    colds[n_cold] = try m.jz64(a, w.entry);
+    n_cold += 1;
+
+    var j_diff: [4]arch.Miss = undefined;
+    var n_diff: usize = 0;
+    var j_false: [4]arch.Miss = undefined;
+    var n_false: usize = 0;
+    for (0..cnt) |k| {
+        const si = start + k;
+        const off: i32 = @as(i32, @intCast(si)) * 4;
+        try m.ld32(a, w.w0, w.cur, off);
+        try m.ld32(a, w.w1, w.entry, off);
+        try m.cmp32(a, w.w0, w.w1);
+        if (sc.slot_is_raw[si]) {
+            j_false[n_false] = try m.jcc(a, .ne);
+            n_false += 1;
+        } else {
+            j_diff[n_diff] = try m.jcc(a, .ne);
+            n_diff += 1;
+        }
+    }
+    try m.movi32(a, w.w0, 1);
+    const j_done = try m.jmp(a);
+    if (n_diff > 0) {
+        for (j_diff[0..n_diff]) |jp| m.bind(a, jp);
+        try m.or32(a, w.w0, w.w1);
+        colds[n_cold] = try m.jneg32(a, w.w0);
+        n_cold += 1;
+    }
+    for (j_false[0..n_false]) |jp| m.bind(a, jp);
+    try m.movi32(a, w.w0, 0);
+    m.bind(a, j_done);
+    try self.tos_push_reg(w.w0);
+    const res_pos = a.pos();
+    for (colds[0..n_cold]) |jp| {
+        try self.cold(.tier_a_load_var, jp, abs_pc, rel, .{
+            .resume_pos = res_pos,
+            .aux = @bitCast(inst),
+            .tos_in = tos_in,
+            .tos_out = self.tos_depth,
+        });
+    }
 }
 
 /// Cur/nxt variable load family (one dispatch for slot, var, bit-test, idx and packed-type ops).

@@ -8,6 +8,7 @@ const ir_comp = @import("general_ir_comp.zig");
 const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
 const ir_types = @import("general_ir_types.zig");
 const stdlib = @import("stdlib.zig");
+const value = @import("value.zig");
 
 const Compiler = ir_comp.Compiler;
 const ExprId = core_ir.ExprId;
@@ -50,7 +51,17 @@ fn push_expr_small(stk: *[32]ExprId, sp: *usize, items: []const ExprId) void {
     }
 }
 
-fn has_memo_worthy_body(self: *const Compiler, root: ExprId) bool {
+fn is_fold_builtin(bi: u32) bool {
+    assert(stdlib.table.len > 0);
+    assert(bi < invalid);
+    if (bi >= stdlib.table.len) return false;
+    return switch (stdlib.table[bi].info.id) {
+        .fold_set, .fold_function, .fold_function_on_set, .map_then_fold_set => true,
+        else => false,
+    };
+}
+
+fn has_memo_worthy_body(self: *const Compiler, root: ExprId, choose_only: bool) bool {
     const ci = self.ir();
     assert(root < ci.tags.len);
     assert(self.model.var_names.len == self.model.var_count);
@@ -63,34 +74,29 @@ fn has_memo_worthy_body(self: *const Compiler, root: ExprId) bool {
         sp -= 1;
         const e = stk[sp];
         switch (ci.tags[e]) {
-            .fcn_def,
-            .let_bind,
-            .set_filter,
-            .set_map,
-            .record_set,
-            .quant_all,
-            .quant_ex,
-            .choose,
-            => return true,
+            .choose => {
+                if (self.match_choose_extrema(ci.a[e], ci.b[e], ci.c[e]) == null) return true;
+                push_expr_small(&stk, &sp, &.{ci.b[e]});
+            },
+            .let_bind, .set_filter, .set_map, .quant_all, .quant_ex => {
+                if (!choose_only) return true;
+                push_expr_small(&stk, &sp, &.{ ci.b[e], ci.c[e] });
+            },
+            .fcn_def => {
+                if (!choose_only) return true;
+                const fd = ci.fcn_defs[ci.a[e]];
+                push_expr_small(&stk, &sp, &.{ fd.set_expr, fd.body });
+            },
+            .record, .record_set => {
+                if (!choose_only and ci.tags[e] == .record_set) return true;
+                for (ci.fields_slice(ci.a[e], ci.b[e])) |f| push_expr_small(&stk, &sp, &.{f.expr});
+            },
             .if_expr => push_expr_small(&stk, &sp, &.{ ci.a[e], ci.b[e], ci.c[e] }),
             .op, .builtin_call => {
-                if (ci.tags[e] == .builtin_call) {
-                    const bi = ci.a[e];
-                    if (bi < stdlib.table.len) switch (stdlib.table[bi].info.id) {
-                        .fold_set,
-                        .fold_function,
-                        .fold_function_on_set,
-                        .map_then_fold_set,
-                        => return true,
-                        else => {},
-                    };
+                if (!choose_only and ci.tags[e] == .builtin_call and is_fold_builtin(ci.a[e])) {
+                    return true;
                 }
                 push_expr_small(&stk, &sp, ci.ids_slice(ci.b[e], ci.c[e]));
-            },
-            .record => {
-                for (ci.fields_slice(ci.a[e], ci.b[e])) |f| {
-                    push_expr_small(&stk, &sp, &.{f.expr});
-                }
             },
             .apply_expr, .fcn_apply => {
                 push_expr_small(&stk, &sp, &.{ci.a[e]});
@@ -99,7 +105,7 @@ fn has_memo_worthy_body(self: *const Compiler, root: ExprId) bool {
             .field_get, .tuple_proj => push_expr_small(&stk, &sp, &.{ci.a[e]}),
             .op_call => {
                 const sinfo = ci.syms[ci.a[e]];
-                if (def_hops < 4 and sinfo.def_idx != invalid and
+                if (!choose_only and def_hops < 4 and sinfo.def_idx != invalid and
                     sinfo.def_idx < self.model.defs.len)
                 {
                     const callee = self.def_of(sinfo.def_idx);
@@ -146,10 +152,12 @@ fn emit_call_def_with_args(
 }
 
 fn is_zero_arg_memo_worthy(self: *const Compiler, body: ExprId) bool {
+    assert(body < self.ir().tags.len);
+    assert(self.model.var_names.len == self.model.var_count);
     const btag = self.tag_of(body);
     return btag == .fcn_def or btag == .let_bind or
         ((btag == .if_expr or btag == .op_call or btag == .record) and
-            has_memo_worthy_body(self, body));
+            has_memo_worthy_body(self, body, false));
 }
 
 fn try_compile_primed_peer_call(
@@ -178,6 +186,8 @@ fn rec_args_ok(
     args: []const ExprId,
     bl0: u16,
 ) bool {
+    assert(params.len == args.len);
+    assert(bl0 <= self.binds.items.len);
     var unsafe_count: usize = 0;
     var unsafe_idx: usize = 0;
     for (args, 0..) |a, k| {
@@ -191,15 +201,31 @@ fn rec_args_ok(
     return param_is_strict(self, def.body, params[unsafe_idx]);
 }
 
+fn params_all_val(self: *const Compiler, params: []const SymId) bool {
+    const syms = self.ir().syms;
+    assert(params.len <= 8);
+    assert(syms.len < invalid);
+    for (params) |ps| {
+        assert(ps < syms.len);
+        if (syms[ps].arity != 0) return false;
+    }
+    return true;
+}
+
 fn is_param_memo_worthy(self: *const Compiler, def: core_ir.CoreDef) bool {
+    assert(def.body < self.ir().tags.len);
+    assert(def.params.len >= 1);
     if (def.level == 1) {
-        // Keep set-valued aliases inlined so quantifier-filter fusion and tuple-proj folding fire.
+        // Level-1 memo keys hash both read state vars and args: keep high-arity ops, set
+        // aliases, and non-CHOOSE predicates inlined so guard splitting and filter fusion fire.
+        if (def.params.len > 2) return false;
         switch (self.tag_of(def.body)) {
             .set_filter, .set_map, .fcn_def, .op => return false,
             else => {},
         }
+        return has_memo_worthy_body(self, def.body, true);
     }
-    return has_memo_worthy_body(self, def.body);
+    return has_memo_worthy_body(self, def.body, false);
 }
 
 pub fn try_compile_def_special(
@@ -209,10 +235,12 @@ pub fn try_compile_def_special(
     t: Task,
 ) error{OutOfMemory}!bool {
     assert(def_idx < self.model.defs.len);
+    assert(t.expr < self.ir().tags.len);
     const def = self.def_of(def_idx);
     const params = self.def_params(def_idx);
     if (params.len != args.len or params.len > 8 or def.impure) return false;
     if (def.is_recursive) {
+        if (!params_all_val(self, params)) return false;
         if (!t.primed and def.level == 0 and params.len >= 1 and params.len <= 4 and
             rec_args_ok(self, def, params, args, t.bind_limit))
         {
@@ -247,7 +275,7 @@ pub fn try_compile_def_special(
         _ = try self.emit(.{ .op = .call_def, .flags = 1, .a = rd_idx, .b = 0 }, t.expr);
         return true;
     }
-    if (params.len >= 1 and !t.primed and def.level == 0 and
+    if (params.len >= 1 and !t.primed and def.level <= 1 and params_all_val(self, params) and
         is_param_memo_worthy(self, def) and rec_args_ok(self, def, params, args, t.bind_limit))
     {
         return emit_call_def_with_args(self, def_idx, args, false, t);
@@ -255,18 +283,31 @@ pub fn try_compile_def_special(
     return false;
 }
 
-fn arg_safe_cbv(self: *const Compiler, arg: ExprId, bl0: u16) bool {
+fn arg_safe_cbv(self: *const Compiler, arg0: ExprId, bl0: u16) bool {
     const ci = self.ir();
-    assert(arg < ci.tags.len);
-    if (ci.meta[arg].flags.may_error) return false;
-    var cur_b = bl0;
-    var hops: u16 = 0;
-    while (cur_b != 0 and hops < 128) : (hops += 1) {
-        const b = self.binds.items[cur_b - 1];
-        cur_b = b.prev;
-        if (b.kind == .thunk and self.expr_refs_sym(arg, b.sym)) return false;
+    assert(arg0 < ci.tags.len);
+    assert(bl0 <= self.binds.items.len);
+    const Work = struct { expr: ExprId, bl: u16 };
+    var stk: [16]Work = undefined;
+    var sp: usize = 1;
+    stk[0] = .{ .expr = arg0, .bl = bl0 };
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 32) : (steps += 1) {
+        sp -= 1;
+        const w = stk[sp];
+        if (ci.meta[w.expr].flags.may_error) return false;
+        var cur_b = w.bl;
+        var hops: u16 = 0;
+        while (cur_b != 0 and hops < 128) : (hops += 1) {
+            const b = self.binds.items[cur_b - 1];
+            cur_b = b.prev;
+            if (b.kind != .thunk or !self.expr_refs_sym(w.expr, b.sym)) continue;
+            if (sp >= stk.len) return false;
+            stk[sp] = .{ .expr = b.expr, .bl = b.bind_base };
+            sp += 1;
+        }
     }
-    return true;
+    return sp == 0;
 }
 
 fn is_eager_strict_op(op: core_ir.CoreOp) bool {
@@ -278,77 +319,221 @@ fn is_eager_strict_op(op: core_ir.CoreOp) bool {
     };
 }
 
-fn push_strict_args(
-    ci: *const core_ir.CoreIr,
-    args: []const ExprId,
-    stk: *[64]ExprId,
-    sp: *usize,
-) void {
-    for (args) |a| {
-        if (sp.* < stk.len) {
-            stk[sp.*] = a;
-            sp.* += 1;
-        }
-        if (ci.meta[a].flags.may_error) break;
+fn strict_may_error(self: *const Compiler, expr: ExprId, err_syms: []const SymId) bool {
+    const ci = self.ir();
+    assert(expr < ci.tags.len);
+    assert(err_syms.len <= 8);
+    if (ci.meta[expr].flags.may_error) return true;
+    if (err_syms.len == 0) return false;
+    return self.expr_refs_any_sym(expr, err_syms);
+}
+
+fn const_int_of(self: *const Compiler, expr: ExprId) ?i64 {
+    const ci = self.ir();
+    assert(expr < ci.tags.len);
+    assert(self.pool.consistent());
+    switch (ci.tags[expr]) {
+        .int_lit => {
+            const iv = ci.int_lit_val(expr);
+            return if (iv >= value.tlc_int_min and iv <= value.tlc_int_max) iv else null;
+        },
+        .const_val => {
+            const cp = ci.const_pool orelse self.pool;
+            const cv = ci.consts[ci.a[expr]];
+            const iv: i64 = if (value.ValuePool.is_small_int(cv))
+                value.ValuePool.small_int_of(cv)
+            else if (value.ValuePool.is_bool(cv) or cp.get(cv).tag != .int_v)
+                return null
+            else
+                cp.get(cv).i;
+            return if (iv >= value.tlc_int_min and iv <= value.tlc_int_max) iv else null;
+        },
+        else => return null,
     }
 }
 
-fn push_strict_one(stk: *[64]ExprId, sp: *usize, id: ExprId) void {
+fn is_nonempty_const_set(self: *const Compiler, expr: ExprId, err_syms: []const SymId) bool {
+    const ci = self.ir();
+    assert(expr < ci.tags.len);
+    assert(err_syms.len <= 8);
+    const s = self.unwrap_pure_expr(expr);
+    switch (ci.tags[s]) {
+        .const_val => {
+            const cp = ci.const_pool orelse self.pool;
+            const cv = ci.consts[ci.a[s]];
+            return cp.is_set(cv) and cp.known_size(cv) > 0;
+        },
+        .op => {
+            const op = ci.op_of(s);
+            if (op == .set_enum) return ci.c[s] > 0 and !strict_may_error(self, s, err_syms);
+            if (op == .dot_dot and ci.c[s] == 2) {
+                const args = ci.ids_slice(ci.b[s], ci.c[s]);
+                const lo = const_int_of(self, args[0]) orelse return false;
+                const hi = const_int_of(self, args[1]) orelse return false;
+                if (lo > hi) return false;
+                const span: i128 = @as(i128, hi) - @as(i128, lo) + 1;
+                return span <= value.interval_enum_max;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+fn push_strict_one(stk: []ExprId, sp: *usize, id: ExprId) void {
     assert(sp.* <= stk.len);
+    assert(id != invalid);
     if (sp.* < stk.len) {
         stk[sp.*] = id;
         sp.* += 1;
     }
 }
 
-fn push_strict_children(
-    ci: *const core_ir.CoreIr,
-    e: ExprId,
-    sym: SymId,
-    stk: *[64]ExprId,
+fn push_strict_args(
+    self: *const Compiler,
+    args: []const ExprId,
+    err_syms: []const SymId,
+    stk: []ExprId,
     sp: *usize,
 ) void {
+    assert(sp.* <= stk.len);
+    assert(err_syms.len <= 8);
+    for (args) |a| {
+        push_strict_one(stk, sp, a);
+        if (strict_may_error(self, a, err_syms)) break;
+    }
+}
+
+fn push_strict_children_core(
+    self: *const Compiler,
+    e: ExprId,
+    sym: SymId,
+    stk: []ExprId,
+    sp: *usize,
+    err_buf: *[8]SymId,
+    err_len: *usize,
+) void {
+    const ci = self.ir();
     assert(e < ci.tags.len);
+    assert(err_len.* <= err_buf.len);
+    const err_syms = err_buf[0..err_len.*];
     switch (ci.tags[e]) {
         .field_get, .tuple_proj => push_strict_one(stk, sp, ci.a[e]),
         .fcn_apply => {
             push_strict_one(stk, sp, ci.a[e]);
-            if (!ci.meta[ci.a[e]].flags.may_error) {
-                push_strict_args(ci, ci.ids_slice(ci.b[e], ci.c[e]), stk, sp);
+            if (!strict_may_error(self, ci.a[e], err_syms)) {
+                push_strict_args(self, ci.ids_slice(ci.b[e], ci.c[e]), err_syms, stk, sp);
             }
         },
-        .quant_all, .quant_ex, .set_filter, .set_map, .choose => push_strict_one(stk, sp, ci.b[e]),
+        .quant_all, .quant_ex, .choose => {
+            push_strict_one(stk, sp, ci.b[e]);
+            if (ci.a[e] != sym and is_nonempty_const_set(self, ci.b[e], err_syms)) {
+                push_strict_one(stk, sp, ci.c[e]);
+            }
+        },
+        .set_filter, .set_map => push_strict_one(stk, sp, ci.b[e]),
         .if_expr => push_strict_one(stk, sp, ci.a[e]),
         .fcn_def => push_strict_one(stk, sp, ci.fcn_defs[ci.a[e]].set_expr),
         .record, .record_set => {
             for (ci.fields_slice(ci.a[e], ci.b[e])) |f| {
                 push_strict_one(stk, sp, f.expr);
-                if (ci.meta[f.expr].flags.may_error) break;
+                if (strict_may_error(self, f.expr, err_syms)) break;
             }
         },
         .builtin_call => {
             const bi = ci.a[e];
             if (bi < stdlib.table.len and stdlib.table[bi].info.kind == .pure) {
-                push_strict_args(ci, ci.ids_slice(ci.b[e], ci.c[e]), stk, sp);
+                push_strict_args(self, ci.ids_slice(ci.b[e], ci.c[e]), err_syms, stk, sp);
             }
         },
-        .let_bind => if (ci.a[e] != sym and !ci.meta[ci.b[e]].flags.may_error) {
-            push_strict_one(stk, sp, ci.c[e]);
+        .let_bind => if (ci.a[e] != sym) {
+            if (!strict_may_error(self, ci.b[e], err_syms)) {
+                push_strict_one(stk, sp, ci.c[e]);
+            } else if (err_len.* < err_buf.len) {
+                err_buf[err_len.*] = ci.a[e];
+                err_len.* += 1;
+                push_strict_one(stk, sp, ci.c[e]);
+            }
         },
         .op => {
             const op = ci.op_of(e);
             const oa = ci.ids_slice(ci.b[e], ci.c[e]);
             if (op == .and_ or op == .or_ or op == .imp) {
                 if (oa.len > 0) push_strict_one(stk, sp, oa[0]);
-            } else if (is_eager_strict_op(op)) push_strict_args(ci, oa, stk, sp);
+            } else if (is_eager_strict_op(op)) {
+                push_strict_args(self, oa, err_syms, stk, sp);
+            }
         },
         else => {},
+    }
+}
+
+fn param_is_strict_shallow(
+    self: *const Compiler,
+    root: ExprId,
+    sym: SymId,
+    init_err: []const SymId,
+) bool {
+    const ci = self.ir();
+    assert(root < ci.tags.len);
+    assert(init_err.len <= 8);
+    var err_buf: [8]SymId = undefined;
+    @memcpy(err_buf[0..init_err.len], init_err);
+    var err_len: usize = init_err.len;
+    var stk: [32]ExprId = undefined;
+    var sp: usize = 1;
+    stk[0] = root;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 32) : (steps += 1) {
+        sp -= 1;
+        const e = stk[sp];
+        if (ci.tags[e] == .local_ref) {
+            if (ci.a[e] == sym) return true;
+        } else push_strict_children_core(self, e, sym, &stk, &sp, &err_buf, &err_len);
+    }
+    return false;
+}
+
+fn push_strict_op_call(
+    self: *const Compiler,
+    e: ExprId,
+    err_syms: []const SymId,
+    stk: []ExprId,
+    sp: *usize,
+) void {
+    const ci = self.ir();
+    assert(e < ci.tags.len);
+    assert(ci.tags[e] == .op_call);
+    const sinfo = ci.syms[ci.a[e]];
+    if (sinfo.def_idx == invalid or sinfo.def_idx >= self.model.defs.len) return;
+    const callee = self.def_of(sinfo.def_idx);
+    const cparams = self.def_params(sinfo.def_idx);
+    const args = ci.ids_slice(ci.b[e], ci.c[e]);
+    if (callee.impure or cparams.len != args.len or cparams.len > 8) return;
+    var arg_err: [8]bool = @splat(false);
+    for (args, 0..) |a, j| arg_err[j] = strict_may_error(self, a, err_syms);
+    for (args, 0..) |a, k| {
+        if (ci.syms[cparams[k]].arity != 0) continue;
+        var other_err: [8]SymId = undefined;
+        var other_n: usize = 0;
+        for (cparams, 0..) |cp, j| {
+            if (j != k and arg_err[j]) {
+                other_err[other_n] = cp;
+                other_n += 1;
+            }
+        }
+        if (param_is_strict_shallow(self, callee.body, cparams[k], other_err[0..other_n])) {
+            push_strict_one(stk, sp, a);
+        }
     }
 }
 
 fn param_is_strict(self: *const Compiler, root: ExprId, sym: SymId) bool {
     const ci = self.ir();
     assert(root < ci.tags.len);
+    assert(sym < ci.syms.len);
+    var err_buf: [8]SymId = undefined;
+    var err_len: usize = 0;
     var stk: [64]ExprId = undefined;
     var sp: usize = 1;
     stk[0] = root;
@@ -356,9 +541,17 @@ fn param_is_strict(self: *const Compiler, root: ExprId, sym: SymId) bool {
     while (sp > 0 and steps < 64) : (steps += 1) {
         sp -= 1;
         const e = stk[sp];
-        if (ci.tags[e] == .local_ref) {
-            if (ci.a[e] == sym) return true;
-        } else push_strict_children(ci, e, sym, &stk, &sp);
+        switch (ci.tags[e]) {
+            .local_ref => if (ci.a[e] == sym) return true,
+            .let_bind => {
+                if (param_is_strict_shallow(self, ci.c[e], ci.a[e], err_buf[0..err_len])) {
+                    push_strict_one(&stk, &sp, ci.b[e]);
+                }
+                push_strict_children_core(self, e, sym, &stk, &sp, &err_buf, &err_len);
+            },
+            .op_call => push_strict_op_call(self, e, err_buf[0..err_len], &stk, &sp),
+            else => push_strict_children_core(self, e, sym, &stk, &sp, &err_buf, &err_len),
+        }
     }
     return false;
 }

@@ -172,13 +172,24 @@ pub fn compute_one_imp_proj(
     }
     const start = items_out.items.len;
     if (start + schema.total_slots > std.math.maxInt(u16)) return .{};
+    var any_dropped = false;
     for (0..schema.total_slots) |si| {
-        if (wm[si] == 0) continue;
+        if (wm[si] == 0) {
+            any_dropped = true;
+            continue;
+        }
+        if (schema.slot_is_raw[si] and wm[si] != std.math.maxInt(packed_row.LeafId)) {
+            any_dropped = true;
+        }
         try items_out.append(gpa, .{
             .slot = @intCast(si),
             .is_raw = schema.slot_is_raw[si],
             .word_mask = wm[si],
         });
+    }
+    if (!any_dropped) {
+        items_out.shrinkRetainingCapacity(start);
+        return .{};
     }
     return .{
         .active = true,
