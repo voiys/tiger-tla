@@ -1,8 +1,8 @@
 # Third-Party Notices for `examples/`
 
-All specifications under `examples/` originate from open-source TLA+ repositories and benchmark suites released under permissive licenses (`MIT`, `Apache-2.0`, or `BSD-2-Clause`) compatible with `tiger-tla`'s `MITNC-1.0` license.
+All specifications under `examples/` originate from open-source TLA+ repositories and benchmark suites released under permissive licenses (`MIT`, `Apache-2.0`, or `BSD-2-Clause`) compatible with `tiger-tla`'s `MITNC-1.1` license.
 
-> **Explicit exclusion:** [`zoratu/tlaplusplus`](https://github.com/zoratu/tlaplusplus) (`GPL-3.0`) and closed-source [`alabsystems/ty`](https://github.com/alabsystems/ty) (`PolyForm Noncommercial`) were intentionally **excluded** from `examples/` to preserve strict `MITNC-1.0` license compatibility.
+> **Explicit exclusion:** [`zoratu/tlaplusplus`](https://github.com/zoratu/tlaplusplus) (`GPL-3.0`) and closed-source [`alabsystems/ty`](https://github.com/alabsystems/ty) (`PolyForm Noncommercial`) were intentionally **excluded** from `examples/` to preserve strict `MITNC-1.1` license compatibility.
 
 | Source | License | Commit SHA | Unique Specs Kept | Deduplicated | Notes |
 |---|---|---|---:|---:|---|

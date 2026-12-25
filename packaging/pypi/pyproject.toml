@@ -7,7 +7,7 @@ name = "tiger-tla"
 version = "0.17.0"
 description = "Fast, drop-in TLA+ and PlusCal model checker written in Zig (one binary, no Java)"
 readme = "README.md"
-license = "LicenseRef-MITNC-1.0"
+license = "LicenseRef-MITNC-1.1"
 license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [{ name = "voiys" }]

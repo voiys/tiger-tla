@@ -361,7 +361,7 @@ describe("facts match the product's own sources", () => {
 
   test("license: ../LICENSE", () => {
     const license = repoFile("LICENSE");
-    expect(license).toContain(`MIT + NO CLAUDE License (${FACTS.license})`);
+    expect(license).toContain(`MIT + No Capture License (${FACTS.license})`);
     expect(license).toContain(`SPDX-License-Identifier: LicenseRef-${FACTS.license}`);
   });
 

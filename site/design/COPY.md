@@ -89,7 +89,7 @@ Strings: `src/components/shell/nav.ts` and its neighbours.
 - The skip link says "Skip to content". A route change announces the new page's `<title>` in the
   polite live region. An external link carries a visually hidden " (external)".
 - The footer has three groups (the site's pages, the files for agents, the project's links) and one
-  line: `tiger-tla {version} · MITNC-1.0`.
+  line: `tiger-tla {version} · MITNC-1.1`.
 
 ### Copy buttons
 
@@ -108,7 +108,7 @@ src/facts.ts, because the Worker's summaries (/llms.txt, /index.md) say the same
 The page leads with the bug everyone gets (one item left, two shoppers, both charged), then a harder
 one, then the search that finds it, then the log check. Nine cells:
 
-1. **Hero.** A label (`TLA+ model checker · {version} · MITNC-1.0`); the H1 is the headline claim, its
+1. **Hero.** A label (`TLA+ model checker · {version} · MITNC-1.1`); the H1 is the headline claim, its
    second line "One binary, no Java." at the same size, muted. The lead names the bug, then what you
    write, then what ttla does with it. The primary button opens the playground on that bug; a link
    under it sends doubters to the benchmarks. Then the command, the two files it needs, and a small
