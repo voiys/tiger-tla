@@ -212,7 +212,7 @@ describe("one skill, one description", () => {
 describe("skill.md agrees with the binary's source", () => {
   test("explain takes a slug (error_codes.zig `lookup_code` matches code or slug); 22 is the conform candidate limit; 1 is a usage or typecheck error", () => {
     expect(SKILL_MD).toContain("ttla explain <CODE|EXIT|SLUG|--list> [-json]");
-    expect(SKILL_MD).toContain("| 22 | `conform` candidate state limit exceeded (`-limit N`) |");
+    expect(SKILL_MD).toContain("| 22 | `conform` candidate state limit (`E5012`) or `observe` ambiguous log schema (`E5015`) |");
     expect(SKILL_MD).not.toMatch(/depth limit/);
     expect(SKILL_MD).toContain("| 1 | command-line usage error (or `typecheck` type error) |");
     expect(EXIT_STATUS.find((entry) => entry.code === 1)?.meaning).toContain("`typecheck` type error");

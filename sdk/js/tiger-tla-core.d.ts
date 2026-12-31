@@ -31,6 +31,57 @@ export interface TraceOptions {
   checkConstraints?: boolean;
 }
 
+export interface ObserveOptions {
+  schema?: readonly string[];
+  baseSchema?: readonly string[];
+  loggableFields?: readonly string[] | null;
+  badTraces: readonly string[];
+  badLabels?: readonly string[];
+  legalTraces?: readonly string[];
+  onChange?: string | null;
+  maxAdd?: number;
+  keepActions?: boolean;
+  maxHiddenSteps?: number;
+  checkInvariants?: boolean;
+  checkConstraints?: boolean;
+  maxBytes?: number;
+}
+
+export type ObserveStatus =
+  | "sufficient"
+  | "ambiguous_fixable"
+  | "ambiguous_unfixable"
+  | "legal_trace_rejected"
+  | "parse_error"
+  | "spec_error"
+  | "config_error"
+  | "runtime_error"
+  | "memory_limit";
+
+export interface MasqueradeWitness {
+  bad_index: number;
+  label: string;
+  lines_processed: number;
+  states_matched: number;
+  hidden_steps_used: number;
+  matched_prefix: string | null;
+}
+
+export interface ObserveResult {
+  schema_version: 1;
+  kind: "observe";
+  status: ObserveStatus;
+  exit_code: number;
+  ambiguous: boolean;
+  base_schema: string[];
+  loggable_fields: string[];
+  candidate_fields: string[];
+  masquerading_traces: MasqueradeWitness[];
+  minimal_field_sets: string[][];
+  recommended_schemas: string[][];
+  message: string | null;
+}
+
 export interface DiagnosticDetail {
   code: string;
   module: string | null;
@@ -210,6 +261,7 @@ export declare class Model {
   check(options?: CheckOptions): CheckResult;
   metadata(): ModelMetadata;
   validateTrace(ndjson: string, options?: TraceOptions): TraceResult;
+  observe(options: ObserveOptions): ObserveResult;
   startTraceSession(options?: TraceOptions | null): TraceSession;
   close(): void;
   [Symbol.dispose](): void;
@@ -224,6 +276,7 @@ export declare class TigerTla {
   check(workspace: Workspace, options?: CheckOptions): CheckResult;
   metadata(workspace: Workspace): ModelMetadata | PrepareDiagnostic;
   validateTrace(workspace: Workspace, ndjson: string, options?: TraceOptions): TraceResult;
+  observe(workspace: Workspace, options: ObserveOptions): ObserveResult;
   tryPrepare(workspace: Workspace): PrepareOutcome;
   prepare(workspace: Workspace): Model;
 }

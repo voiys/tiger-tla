@@ -6,8 +6,194 @@ const std = @import("std");
 const assert = std.debug.assert;
 const eval = @import("eval.zig");
 const itf = @import("itf.zig");
+const trace_mod = @import("trace.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const BudgetAllocator = struct {
+    child: Allocator,
+    live: std.atomic.Value(usize) = .init(0),
+    limit: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    exceeded: std.atomic.Value(bool) = .init(false),
+
+    pub fn allocator(self: *BudgetAllocator) Allocator {
+        assert(self.child.vtable != &vtable);
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    pub fn cap_abs(self: *const BudgetAllocator, max_bytes: ?u64) usize {
+        if (max_bytes) |cap_u64| {
+            assert(cap_u64 >= 1);
+            const cap: usize = std.math.cast(usize, cap_u64) orelse std.math.maxInt(usize);
+            const base = self.live.load(.acquire);
+            return base +| cap;
+        }
+        return std.math.maxInt(usize);
+    }
+
+    pub fn begin_cap(self: *BudgetAllocator, max_bytes: ?u64) void {
+        self.exceeded.store(false, .release);
+        self.limit.store(self.cap_abs(max_bytes), .release);
+    }
+
+    pub fn set_abs_limit(self: *BudgetAllocator, abs_limit: usize) void {
+        self.exceeded.store(false, .release);
+        self.limit.store(abs_limit, .release);
+        assert(self.limit.load(.acquire) == abs_limit);
+    }
+
+    pub fn end_cap(self: *BudgetAllocator) void {
+        self.limit.store(std.math.maxInt(usize), .release);
+        assert(self.limit.load(.acquire) == std.math.maxInt(usize));
+    }
+
+    pub fn was_exceeded(self: *const BudgetAllocator) bool {
+        return self.exceeded.load(.acquire);
+    }
+
+    fn try_reserve(self: *BudgetAllocator, delta: usize) bool {
+        if (delta == 0) return true;
+        const lim = self.limit.load(.acquire);
+        var cur = self.live.load(.monotonic);
+        while (true) {
+            const next = std.math.add(usize, cur, delta) catch {
+                self.exceeded.store(true, .release);
+                return false;
+            };
+            if (next > lim) {
+                self.exceeded.store(true, .release);
+                return false;
+            }
+            if (self.live.cmpxchgWeak(cur, next, .acq_rel, .monotonic)) |actual| {
+                cur = actual;
+            } else {
+                assert(next <= lim);
+                return true;
+            }
+        }
+    }
+
+    fn release_bytes(self: *BudgetAllocator, delta: usize) void {
+        if (delta == 0) return;
+        const prev = self.live.fetchSub(delta, .acq_rel);
+        assert(prev >= delta);
+    }
+
+    const vtable: Allocator.VTable = .{
+        .alloc = alloc_fn,
+        .resize = resize_fn,
+        .remap = remap_fn,
+        .free = free_fn,
+    };
+
+    fn alloc_fn(
+        ctx: *anyopaque,
+        len: usize,
+        alignment: std.mem.Alignment,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.try_reserve(len)) return null;
+        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse {
+            self.release_bytes(len);
+            return null;
+        };
+        assert(std.mem.isAligned(@intFromPtr(ptr), alignment.toByteUnits()));
+        return ptr;
+    }
+
+    fn resize_fn(
+        ctx: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) bool {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len) {
+            const grow = new_len - memory.len;
+            if (!self.try_reserve(grow)) return false;
+            if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) {
+                self.release_bytes(grow);
+                return false;
+            }
+            assert(new_len > memory.len);
+            return true;
+        }
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.release_bytes(memory.len - new_len);
+        assert(new_len <= memory.len);
+        return true;
+    }
+
+    fn remap_fn(
+        ctx: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len) {
+            const grow = new_len - memory.len;
+            if (!self.try_reserve(grow)) return null;
+            const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse {
+                self.release_bytes(grow);
+                return null;
+            };
+            assert(std.mem.isAligned(@intFromPtr(ptr), alignment.toByteUnits()));
+            return ptr;
+        }
+        const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.release_bytes(memory.len - new_len);
+        assert(std.mem.isAligned(@intFromPtr(ptr), alignment.toByteUnits()));
+        return ptr;
+    }
+
+    fn free_fn(
+        ctx: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        ret_addr: usize,
+    ) void {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        assert(self.live.load(.acquire) >= memory.len);
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.release_bytes(memory.len);
+    }
+};
+
+pub const VarDiff = struct {
+    variable: []u8,
+    expected: []u8,
+    observed: []u8,
+};
+
+pub fn dupe_diffs(gpa: Allocator, src: []const trace_mod.VarDiff) error{OutOfMemory}![]VarDiff {
+    assert(src.len <= std.math.maxInt(u32));
+    if (src.len == 0) return &.{};
+    const out = try gpa.alloc(VarDiff, src.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |d| {
+            gpa.free(d.variable);
+            gpa.free(d.expected);
+            gpa.free(d.observed);
+        }
+        gpa.free(out);
+    }
+    for (src) |d| {
+        const v = try gpa.dupe(u8, d.variable);
+        errdefer gpa.free(v);
+        const e = try gpa.dupe(u8, d.expected);
+        errdefer gpa.free(e);
+        const o = try gpa.dupe(u8, d.observed);
+        out[filled] = .{ .variable = v, .expected = e, .observed = o };
+        filled += 1;
+    }
+    assert(filled == src.len);
+    return out;
+}
 
 /// Static specification metadata extracted from a prepared `ModelEnv`.
 pub const ModelMetadata = struct {

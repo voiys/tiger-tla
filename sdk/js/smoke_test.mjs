@@ -83,6 +83,34 @@ model.close();
 model.close();
 assert.equal(model.closed, true);
 
+const obs = ttla.observe(
+  {
+    root: {
+      name: "ObsSmoke",
+      source: [
+        "---- MODULE ObsSmoke ----",
+        "EXTENDS Naturals",
+        "VARIABLES x, y, ghost",
+        "Init == x = 0 /\\ y = 0 /\\ ghost = 0",
+        "Next == x < 2 /\\ x' = x + 1 /\\ y' = x' /\\ ghost' = x'",
+        "====",
+      ].join("\n"),
+    },
+    config: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+  },
+  {
+    schema: ["x"],
+    loggableFields: ["x", "y"],
+    badTraces: ['{"x":0,"y":0,"ghost":0}\n{"x":1,"y":9,"ghost":9}\n'],
+    legalTraces: ['{"x":0,"y":0,"ghost":0}\n{"x":1,"y":1,"ghost":1}\n'],
+  },
+);
+assert.equal(obs.kind, "observe");
+assert.equal(obs.status, "ambiguous_fixable");
+assert.equal(obs.ambiguous, true);
+assert.deepEqual(obs.minimal_field_sets, [["y"]]);
+assert.deepEqual(obs.recommended_schemas, [["x", "y"]]);
+
 // Raw ABI callers must get the same protection even without the JS lease.
 const raw = new WebAssembly.Instance(mod).exports;
 const request = new TextEncoder().encode(JSON.stringify({

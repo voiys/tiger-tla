@@ -61,7 +61,7 @@ export const EXIT_STATUS: ReadonlyArray<{ readonly code: number; readonly status
   { code: 14, status: "assertion", meaning: "An Assert(...) failed" },
   { code: 20, status: "-", meaning: "conform / --trace: trace diverges from the spec" },
   { code: 21, status: "-", meaning: "conform / --trace: NDJSON trace parse or input error" },
-  { code: 22, status: "-", meaning: "conform: candidate state limit exceeded (-limit N)" },
+  { code: 22, status: "-", meaning: "conform: candidate state limit exceeded (-limit N); observe: log schema is ambiguous" },
   { code: 23, status: "-", meaning: "--trace coverage gate failed (--require-all-actions, --require-all-fields, --max-stutters)" },
   { code: 24, status: "-", meaning: "quality, mutation, vacuity, observation, or suite gate failed" },
   { code: 75, status: "runtime_error", meaning: "Evaluation error in the spec, Init, Next, a property or constraint, or a nested expression (TLC EC 2100)" },

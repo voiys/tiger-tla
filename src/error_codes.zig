@@ -343,6 +343,12 @@ const catalog_rows = [_][]const u8{
         "ttla quality --observation Done -json Spec.tla",
     "Run `ttla quality -json Spec.tla` or `ttla mutate -json Spec.tla` for gate details.\n" ++
         "Run `ttla suite -json suite.json` to inspect failing suite cases and expectations.",
+    "E5015|observe-ambiguous|conform|22|Log schema is observationally ambiguous for bad traces",
+    "One or more buggy execution traces masqueraded as legal under the base log schema.",
+    "Logged fields omit state needed to distinguish a faulty execution from legal behavior.",
+    "Add one of `minimal_field_sets` from `ttla observe -json` to the log schema.",
+    "ttla observe --schema x --bad-trace bad.ndjson Spec.tla\tAdd synthesized minimal fields.",
+    "Inspect `masquerading_traces` and `recommended_schemas` in `ttla observe -json`.",
     "E5020|cli-usage-error|usage|1|Command-line usage error",
     "Invalid CLI option, missing argument value, or wrong argument count.",
     "Unknown flag, non-numeric argument, or missing input `.tla` path.",

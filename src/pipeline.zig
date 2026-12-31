@@ -493,6 +493,29 @@ pub const PreparedModel = struct {
         return trace_mod.validate_model_ndjson(gpa, &self.model.env, ndjson, opts);
     }
 
+    pub fn observe_prepared(
+        self: *PreparedModel,
+        gpa: Allocator,
+        bad_traces: []const []const u8,
+        bad_labels: []const []const u8,
+        legal_traces: []const []const u8,
+        opts: trace_observe.ObserveOptions,
+    ) OomError!trace_observe.ObserveResult {
+        assert(self.model.env_ready);
+        assert(self.model.env.frozen);
+        assert(bad_traces.len == bad_labels.len);
+        self.model.env.restore_reuse_snapshot(&self.snapshot);
+        defer self.model.env.restore_reuse_snapshot(&self.snapshot);
+        return trace_observe.analyze_model(
+            gpa,
+            &self.model.env,
+            bad_traces,
+            bad_labels,
+            legal_traces,
+            opts,
+        );
+    }
+
     /// Resets the prepared evaluator to its clean frozen snapshot and exposes it to an exclusive
     /// incremental `trace.Session`. Caller must hold an exclusive lease on `PreparedModel`.
     pub fn begin_trace_session(self: *PreparedModel) *eval.ModelEnv {

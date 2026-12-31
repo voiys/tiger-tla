@@ -43,20 +43,6 @@ pub const WasmPrepareReqV1 = struct {
     config: ?[]const u8 = null,
 };
 
-pub const WasmModelRunReqV1 = struct {
-    version: u32 = 1,
-    op: []const u8,
-    ndjson: ?[]const u8 = null,
-    check_deadlock: bool = true,
-    max_states: u64 = 0,
-    max_bytes: u64 = 0,
-    max_hidden_steps: u32 = 0,
-    require_all_actions: bool = false,
-    require_all_fields: bool = false,
-    check_invariants: bool = true,
-    check_constraints: bool = true,
-};
-
 pub const WasmSessionCreateReqV1 = struct {
     version: u32 = 1,
     max_states: u64 = 0,
@@ -71,10 +57,18 @@ pub const WasmSessionCreateReqV1 = struct {
 pub const WasmRequestV1 = struct {
     version: u32 = 1,
     op: []const u8,
-    root: WasmModuleReq,
+    root: ?WasmModuleReq = null,
     modules: []const WasmModuleReq = &.{},
     config: ?[]const u8 = null,
     ndjson: ?[]const u8 = null,
+    schema: []const []const u8 = &.{},
+    loggable_fields: ?[]const []const u8 = null,
+    bad_traces: []const []const u8 = &.{},
+    bad_labels: []const []const u8 = &.{},
+    legal_traces: []const []const u8 = &.{},
+    on_change: ?[]const u8 = null,
+    max_add: u32 = 3,
+    keep_actions: bool = false,
     check_deadlock: bool = true,
     max_states: u64 = 0,
     max_bytes: u64 = 0,
@@ -84,6 +78,8 @@ pub const WasmRequestV1 = struct {
     check_invariants: bool = true,
     check_constraints: bool = true,
 };
+
+pub const WasmModelRunReqV1 = WasmRequestV1;
 
 export fn wasm_abi_version() u32 {
     comptime assert(api.abi_version == 1);
@@ -160,8 +156,12 @@ fn alloc_sources(modules: []const WasmModuleReq) ParseError![]api.Source {
 fn workspace_of(req: anytype, mods: []const api.Source) api.Workspace {
     assert(mods.len == req.modules.len);
     assert(mods.len <= api.max_workspace_modules);
+    const root: WasmModuleReq = if (@typeInfo(@TypeOf(req.root)) == .optional)
+        req.root.?
+    else
+        req.root;
     return .{
-        .root = .{ .name = req.root.name, .bytes = req.root.source },
+        .root = .{ .name = root.name, .bytes = root.source },
         .modules = mods,
         .config = req.config,
     };
@@ -207,7 +207,7 @@ export fn wasm_run_v1(
 fn run_request(req: *const WasmRequestV1, out_desc: [*]u32) i32 {
     assert(out_desc[0] == 0);
     assert(out_desc[1] == 0);
-    if (req.version != 1) return rc_invalid;
+    if (req.version != 1 or req.root == null) return rc_invalid;
     const mods = alloc_sources(req.modules) catch |err| return parse_rc(err);
     defer allocator.free(mods);
     return run_op(req, .{ .ws = workspace_of(req, mods) }, out_desc);
@@ -222,6 +222,8 @@ fn run_op(req: anytype, target: Target, out_desc: [*]u32) i32 {
         run_check(req, target)
     else if (std.mem.eql(u8, req.op, "trace"))
         run_trace(req, target)
+    else if (std.mem.eql(u8, req.op, "observe"))
+        run_observe(req, target)
     else if (std.mem.eql(u8, req.op, "metadata"))
         run_metadata(req, target)
     else
@@ -279,6 +281,47 @@ fn run_trace(req: anytype, target: Target) api.Error![]u8 {
     };
     defer res.deinit();
     return try api.formatTraceJson(allocator, &res);
+}
+
+fn observe_options(req: anytype) api.ObserveOptions {
+    assert(req.version == 1);
+    assert(std.mem.eql(u8, req.op, "observe"));
+    return .{
+        .base_schema = req.schema,
+        .loggable_fields = req.loggable_fields,
+        .on_change = req.on_change,
+        .max_add = req.max_add,
+        .keep_actions = req.keep_actions,
+        .max_hidden_steps = req.max_hidden_steps,
+        .check_invariants = req.check_invariants,
+        .check_constraints = req.check_constraints,
+        .max_bytes = if (req.max_bytes == 0) null else req.max_bytes,
+    };
+}
+
+fn run_observe(req: anytype, target: Target) api.Error![]u8 {
+    assert(req.version == 1);
+    assert(std.mem.eql(u8, req.op, "observe"));
+    if (req.max_states != 0) return error.Unsupported;
+    const opts = observe_options(req);
+    var res = switch (target) {
+        .ws => |ws| try api.observe(
+            allocator,
+            ws,
+            req.bad_traces,
+            req.bad_labels,
+            req.legal_traces,
+            opts,
+        ),
+        .model => |model| try model.observe(
+            req.bad_traces,
+            req.bad_labels,
+            req.legal_traces,
+            opts,
+        ),
+    };
+    defer res.deinit();
+    return try api.formatObserveJson(allocator, &res);
 }
 
 /// Prepares a reusable model handle inside WASM linear memory.
@@ -343,6 +386,9 @@ export fn wasm_model_run_v1(
     if (handle_u32 == 0) return rc_invalid;
     var parsed = parse_req(WasmModelRunReqV1, req_ptr, req_len) catch |err| return parse_rc(err);
     defer parsed.deinit();
+    if (parsed.value.root != null or parsed.value.modules.len != 0 or parsed.value.config != null) {
+        return rc_invalid;
+    }
     const model: *api.Model = @ptrFromInt(@as(usize, handle_u32));
     return run_op(&parsed.value, .{ .model = model }, out_desc);
 }
@@ -662,4 +708,39 @@ test "wasm_core: online session helpers parse options, step, diverge, finish, an
     defer allocator.free(bad);
     try testing.expect(std.mem.indexOf(u8, bad, "\"status\":\"diverged\"") != null);
     try testing.expect(std.mem.indexOf(u8, bad, "\"diffs\":[{") != null);
+}
+
+test "wasm_core: observe op detects ambiguity and synthesizes minimal loggable field" {
+    const tla =
+        \\---- MODULE WObs ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y, ghost
+        \\Init == x = 0 /\ y = 0 /\ ghost = 0
+        \\Next == x < 2 /\ x' = x + 1 /\ y' = x' /\ ghost' = x'
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    const bad_tr = [_][]const u8{
+        "{\"x\":0,\"y\":0,\"ghost\":0}\n{\"x\":1,\"y\":9,\"ghost\":9}\n",
+    };
+    const legal_tr = [_][]const u8{
+        "{\"x\":0,\"y\":0,\"ghost\":0}\n{\"x\":1,\"y\":1,\"ghost\":1}\n",
+    };
+    const base = [_][]const u8{"x"};
+    const allow = [_][]const u8{ "x", "y" };
+    const req: WasmRequestV1 = .{
+        .op = "observe",
+        .root = .{ .name = "WObs", .source = tla },
+        .config = cfg,
+        .schema = &base,
+        .loggable_fields = &allow,
+        .bad_traces = &bad_tr,
+        .legal_traces = &legal_tr,
+    };
+    const ws: api.Workspace = .{ .root = .{ .name = "WObs", .bytes = tla }, .config = cfg };
+    const out_json = try run_observe(&req, .{ .ws = ws });
+    defer allocator.free(out_json);
+    try testing.expect(std.mem.indexOf(u8, out_json, "\"kind\":\"observe\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out_json, "\"status\":\"ambiguous_fixable\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out_json, "\"minimal_field_sets\":[[\"y\"]]") != null);
 }

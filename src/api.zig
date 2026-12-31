@@ -7,6 +7,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const api_meta = @import("api_meta.zig");
+const api_observe = @import("api_observe.zig");
 const module_loader = @import("module_loader.zig");
 const pipeline = @import("pipeline.zig");
 const trace_mod = @import("trace.zig");
@@ -17,6 +18,11 @@ const dupe_strs = api_meta.dupe_strs;
 const free_owned_strs = api_meta.free_owned_strs;
 
 pub const ModelMetadata = api_meta.ModelMetadata;
+pub const VarDiff = api_meta.VarDiff;
+pub const ObserveOptions = api_observe.ObserveOptions;
+pub const ObserveStatus = api_observe.ObserveStatus;
+pub const MasqueradeWitness = api_observe.MasqueradeWitness;
+pub const ObserveResult = api_observe.ObserveResult;
 
 pub const abi_version: u32 = 1;
 pub const max_workspace_modules: usize = 4096;
@@ -199,12 +205,6 @@ pub const CheckResult = struct {
     }
 };
 
-pub const VarDiff = struct {
-    variable: []u8,
-    expected: []u8,
-    observed: []u8,
-};
-
 pub const TraceResult = struct {
     gpa: Allocator,
     status: TraceStatus,
@@ -276,158 +276,7 @@ pub const MetadataResult = union(enum) {
     rejected: Diagnostic,
 };
 
-const BudgetAllocator = struct {
-    child: Allocator,
-    live: std.atomic.Value(usize) = .init(0),
-    limit: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
-    exceeded: std.atomic.Value(bool) = .init(false),
-
-    fn allocator(self: *BudgetAllocator) Allocator {
-        assert(self.child.vtable != &vtable);
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    fn cap_abs(self: *const BudgetAllocator, max_bytes: ?u64) usize {
-        if (max_bytes) |cap_u64| {
-            assert(cap_u64 >= 1);
-            const cap: usize = std.math.cast(usize, cap_u64) orelse std.math.maxInt(usize);
-            const base = self.live.load(.acquire);
-            return base +| cap;
-        }
-        return std.math.maxInt(usize);
-    }
-
-    fn begin_cap(self: *BudgetAllocator, max_bytes: ?u64) void {
-        self.exceeded.store(false, .release);
-        self.limit.store(self.cap_abs(max_bytes), .release);
-    }
-
-    fn set_abs_limit(self: *BudgetAllocator, abs_limit: usize) void {
-        self.exceeded.store(false, .release);
-        self.limit.store(abs_limit, .release);
-        assert(self.limit.load(.acquire) == abs_limit);
-    }
-
-    fn end_cap(self: *BudgetAllocator) void {
-        self.limit.store(std.math.maxInt(usize), .release);
-        assert(self.limit.load(.acquire) == std.math.maxInt(usize));
-    }
-
-    fn was_exceeded(self: *const BudgetAllocator) bool {
-        return self.exceeded.load(.acquire);
-    }
-
-    fn try_reserve(self: *BudgetAllocator, delta: usize) bool {
-        if (delta == 0) return true;
-        const lim = self.limit.load(.acquire);
-        var cur = self.live.load(.monotonic);
-        while (true) {
-            const next = std.math.add(usize, cur, delta) catch {
-                self.exceeded.store(true, .release);
-                return false;
-            };
-            if (next > lim) {
-                self.exceeded.store(true, .release);
-                return false;
-            }
-            if (self.live.cmpxchgWeak(cur, next, .acq_rel, .monotonic)) |actual| {
-                cur = actual;
-            } else {
-                assert(next <= lim);
-                return true;
-            }
-        }
-    }
-
-    fn release_bytes(self: *BudgetAllocator, delta: usize) void {
-        if (delta == 0) return;
-        const prev = self.live.fetchSub(delta, .acq_rel);
-        assert(prev >= delta);
-    }
-
-    const vtable: Allocator.VTable = .{
-        .alloc = alloc_fn,
-        .resize = resize_fn,
-        .remap = remap_fn,
-        .free = free_fn,
-    };
-
-    fn alloc_fn(
-        ctx: *anyopaque,
-        len: usize,
-        alignment: std.mem.Alignment,
-        ret_addr: usize,
-    ) ?[*]u8 {
-        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
-        if (!self.try_reserve(len)) return null;
-        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse {
-            self.release_bytes(len);
-            return null;
-        };
-        assert(std.mem.isAligned(@intFromPtr(ptr), alignment.toByteUnits()));
-        return ptr;
-    }
-
-    fn resize_fn(
-        ctx: *anyopaque,
-        memory: []u8,
-        alignment: std.mem.Alignment,
-        new_len: usize,
-        ret_addr: usize,
-    ) bool {
-        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
-        if (new_len > memory.len) {
-            const grow = new_len - memory.len;
-            if (!self.try_reserve(grow)) return false;
-            if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) {
-                self.release_bytes(grow);
-                return false;
-            }
-            assert(new_len > memory.len);
-            return true;
-        }
-        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
-        self.release_bytes(memory.len - new_len);
-        assert(new_len <= memory.len);
-        return true;
-    }
-
-    fn remap_fn(
-        ctx: *anyopaque,
-        memory: []u8,
-        alignment: std.mem.Alignment,
-        new_len: usize,
-        ret_addr: usize,
-    ) ?[*]u8 {
-        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
-        if (new_len > memory.len) {
-            const grow = new_len - memory.len;
-            if (!self.try_reserve(grow)) return null;
-            const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse {
-                self.release_bytes(grow);
-                return null;
-            };
-            assert(std.mem.isAligned(@intFromPtr(ptr), alignment.toByteUnits()));
-            return ptr;
-        }
-        const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
-        self.release_bytes(memory.len - new_len);
-        assert(std.mem.isAligned(@intFromPtr(ptr), alignment.toByteUnits()));
-        return ptr;
-    }
-
-    fn free_fn(
-        ctx: *anyopaque,
-        memory: []u8,
-        alignment: std.mem.Alignment,
-        ret_addr: usize,
-    ) void {
-        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
-        assert(self.live.load(.acquire) >= memory.len);
-        self.child.rawFree(memory, alignment, ret_addr);
-        self.release_bytes(memory.len);
-    }
-};
+const BudgetAllocator = api_meta.BudgetAllocator;
 
 const ModelHandle = struct {
     gpa: Allocator,
@@ -660,6 +509,34 @@ pub const Model = opaque {
         return api_meta.extract_metadata(h.gpa, &h.prepared.model.env);
     }
 
+    pub fn observe(
+        self: *Model,
+        bad_traces: []const []const u8,
+        bad_labels: []const []const u8,
+        legal_traces: []const []const u8,
+        opts: ObserveOptions,
+    ) Error!ObserveResult {
+        const h = self.impl();
+        if (h.active.swap(true, .acq_rel)) return error.Busy;
+        defer h.active.store(false, .release);
+        h.budget.begin_cap(opts.max_bytes);
+        defer h.budget.end_cap();
+        return api_observe.run_prepared(
+            h.gpa,
+            h.budget.allocator(),
+            h.prepared,
+            bad_traces,
+            bad_labels,
+            legal_traces,
+            opts,
+        ) catch |err| {
+            if (err == error.OutOfMemory and h.budget.was_exceeded()) {
+                return try api_observe.memory_limit_result(h.gpa);
+            }
+            return err;
+        };
+    }
+
     pub fn deinit(self: *Model) void {
         self.tryDeinit() catch return;
     }
@@ -751,6 +628,34 @@ pub fn validateTrace(
             break :blk try model.validateTrace(ndjson, opts);
         },
         .rejected => |diag| try trace_result_from_diag(gpa, diag),
+    };
+}
+
+/// One-shot convenience wrapper over `prepare` + `Model.observe`.
+pub fn observe(
+    gpa: Allocator,
+    ws: Workspace,
+    bad_traces: []const []const u8,
+    bad_labels: []const []const u8,
+    legal_traces: []const []const u8,
+    opts: ObserveOptions,
+) Error!ObserveResult {
+    try api_observe.validate_options(opts);
+    return switch (try prepare(gpa, ws)) {
+        .ready => |model| blk: {
+            defer model.deinit();
+            break :blk try model.observe(bad_traces, bad_labels, legal_traces, opts);
+        },
+        .rejected => |diag_in| blk: {
+            var diag = diag_in;
+            defer diag.deinit();
+            const st: ObserveStatus = switch (diag.status) {
+                .parse_error => .spec_error,
+                .config_error => .config_error,
+                else => .runtime_error,
+            };
+            break :blk try api_observe.error_result(gpa, st, diag.exit_code, diag.message);
+        },
     };
 }
 
@@ -959,7 +864,7 @@ fn adopt_trace_result(gpa: Allocator, raw: *const trace_mod.TraceResult) Error!T
     if (raw.message) |s| out.message = try gpa.dupe(u8, s);
     if (raw.violated_invariant) |s| out.violated_invariant = try gpa.dupe(u8, s);
     if (raw.matched_prefix) |s| out.matched_prefix = try gpa.dupe(u8, s);
-    out.diffs = try dupe_diffs(gpa, raw.diffs);
+    out.diffs = try api_meta.dupe_diffs(gpa, raw.diffs);
     out.candidate_actions = try dupe_strs(gpa, raw.candidate_actions);
     out.covered_actions = try dupe_strs(gpa, raw.covered_actions);
     out.missing_actions = try dupe_strs(gpa, raw.missing_actions);
@@ -968,33 +873,8 @@ fn adopt_trace_result(gpa: Allocator, raw: *const trace_mod.TraceResult) Error!T
     return out;
 }
 
-fn dupe_diffs(gpa: Allocator, src: []const trace_mod.VarDiff) Error![]VarDiff {
-    assert(src.len <= std.math.maxInt(u32));
-    if (src.len == 0) return &.{};
-    const out = try gpa.alloc(VarDiff, src.len);
-    var filled: usize = 0;
-    errdefer {
-        for (out[0..filled]) |d| {
-            gpa.free(d.variable);
-            gpa.free(d.expected);
-            gpa.free(d.observed);
-        }
-        gpa.free(out);
-    }
-    for (src) |d| {
-        const v = try gpa.dupe(u8, d.variable);
-        errdefer gpa.free(v);
-        const e = try gpa.dupe(u8, d.expected);
-        errdefer gpa.free(e);
-        const o = try gpa.dupe(u8, d.observed);
-        out[filled] = .{ .variable = v, .expected = e, .observed = o };
-        filled += 1;
-    }
-    assert(filled == src.len);
-    return out;
-}
-
 test {
     _ = @import("api_tests.zig");
     _ = @import("api_meta.zig");
+    _ = @import("api_observe.zig");
 }

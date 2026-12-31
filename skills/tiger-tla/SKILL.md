@@ -32,7 +32,7 @@ Load one focused guide on demand (`ttla skill --guide <slug>`, MCP `ttla://skill
 | Exploding distinct states | `--auto-symmetry`, `VIEW`, `--por`, quotients, refinement | [references/reduce.md](references/reduce.md) |
 | Unbounded proof / infinite ints | `ttla --prove`, `--symbolic`, `--symbolic=ic3`, `--export-btor2` | [references/prove.md](references/prove.md) |
 | Stability / liveness / leads-to | Shape menu (`[]P`, `<>P`, `[]<>P`, `<>[]P`, `[](P => []Q)`, `P ~> Q`, `[][A]_vars`) | [references/progress.md](references/progress.md) |
-| Real NDJSON or ITF log replay | `ttla --trace run.ndjson --require-all-fields` or `ttla conform` | [references/trace.md](references/trace.md) |
+| Real NDJSON or ITF log replay | `ttla --trace run.ndjson --require-all-fields` or `ttla observe` | [references/trace.md](references/trace.md) |
 | Deep bug hunt / release audit | `modeling-brief.md` + `MC_hunt_*.cfg` + `ttla conform` + repro | [references/hunt.md](references/hunt.md) |
 
 ## 3. Commands
@@ -44,11 +44,12 @@ ttla typecheck [-json] SPEC[.tla]                          Snowcat TS 1.2 typech
 ttla quality [options] SPEC[.tla]                          vacuity, dead-action & witnesses
 ttla mutate [options] SPEC[.tla]                           spec mutation (--oracle-only --min-score P)
 ttla conform [options] SPEC[.tla] TRACE                    trace conformance (NDJSON / ITF)
+ttla observe [options] SPEC[.tla]                          log-schema observability sufficiency
 ttla suite [options] SUITE.(json|toml|cfg)                 multi-spec manifest runner
 ttla explain <CODE|EXIT|SLUG|--list> [-json]               explain RFC #15 code, exit or slug
 ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]  translate PlusCal
 ttla debug [--stdio | --port 4712] [SPEC[.tla]]            time-travel DAP debugger
-ttla mcp                                                   stdio MCP server (7 tools)
+ttla mcp                                                   stdio MCP server (8 tools)
 ttla lsp                                                   LSP 3.17 on stdio
 ttla skill [--list | --guide <slug>] [--json]              emit root skill or guide
 ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]      Java TLC CLI, unchanged
@@ -76,7 +77,7 @@ ttla java [jvm options] tlc2.TLC [options] SPEC[.tla]      Java TLC CLI, unchang
 | 14 | `assertion`: an `Assert(...)` failed (`E5006`) |
 | 20 | trace diverges from spec (`conform`, `--trace`; `E5010`) |
 | 21 | trace file parse or input error (`E5011`) |
-| 22 | `conform` candidate state limit exceeded (`-limit N`) |
+| 22 | `conform` candidate state limit (`E5012`) or `observe` ambiguous log schema (`E5015`) |
 | 23 | trace coverage gate failed (`E5013`) |
 | 24 | `quality`, `mutate`, `--vacuity`, `--observation`, or `suite` gate failed (`E5014`) |
 | 75 | `runtime_error` evaluating spec or nested expression (`E3001`) |
@@ -94,7 +95,7 @@ SANY codes: `E4200` undefined symbol, `E4201` arity, `E4202` level (`f[k]' = v`)
 { "mcpServers": { "tiger-tla": { "command": "ttla", "args": ["mcp"] } } }
 ```
 
-Tools: `sany_parse`, `sany_symbol`, `tlc_smoke`, `tlc_explore`, `tlc_check`, `ttla_conform`, `ttla_explain`.
+Tools: `sany_parse`, `sany_symbol`, `tlc_smoke`, `tlc_explore`, `tlc_check`, `ttla_conform`, `ttla_observe`, `ttla_explain`.
 Resources: `ttla://skill` and `ttla://skill/references/<slug>.md` (`model`, `evidence`, `diagnose`, `rewrite`, `reduce`, `prove`, `progress`, `trace`, `hunt`).
 
 ## 7. Install (cold start)

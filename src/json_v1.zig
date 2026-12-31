@@ -7,6 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const api = @import("api.zig");
 const api_meta = @import("api_meta.zig");
+const api_observe = @import("api_observe.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -80,6 +81,21 @@ const DiagPayloadJson = struct {
     exit_code: u8,
     message: []const u8,
     diagnostic: DiagJson,
+};
+
+const ObservePayloadJson = struct {
+    schema_version: u32,
+    kind: []const u8,
+    status: []const u8,
+    exit_code: u8,
+    ambiguous: bool,
+    base_schema: []const []u8,
+    loggable_fields: []const []u8,
+    candidate_fields: []const []u8,
+    masquerading_traces: []const api_observe.MasqueradeWitness,
+    minimal_field_sets: []const []const []u8,
+    recommended_schemas: []const []const []u8,
+    message: ?[]const u8,
 };
 
 const StepPayloadJson = struct {
@@ -257,6 +273,30 @@ pub fn format_step_json(gpa: Allocator, res: *const api.StepResult) error{OutOfM
         .matched_prefix = if (fail) |f| f.matched_prefix else null,
         .diffs = if (fail) |f| f.diffs else &.{},
         .candidate_actions = if (fail) |f| f.candidate_actions else &.{},
+    };
+    return std.json.Stringify.valueAlloc(gpa, payload, .{});
+}
+
+/// Serializes an `api.ObserveResult` into canonical v1 JSON owned by `gpa`.
+pub fn format_observe_json(
+    gpa: Allocator,
+    res: *const api_observe.ObserveResult,
+) error{OutOfMemory}![]u8 {
+    assert((res.exit_code == 0) == (res.status == .sufficient));
+    assert(!res.ambiguous or res.masquerading.len > 0);
+    const payload: ObservePayloadJson = .{
+        .schema_version = schema_version,
+        .kind = "observe",
+        .status = res.status.label(),
+        .exit_code = res.exit_code,
+        .ambiguous = res.ambiguous,
+        .base_schema = res.base_schema,
+        .loggable_fields = res.loggable_fields,
+        .candidate_fields = res.candidate_fields,
+        .masquerading_traces = res.masquerading,
+        .minimal_field_sets = res.minimal_field_sets,
+        .recommended_schemas = res.recommended_schemas,
+        .message = res.message,
     };
     return std.json.Stringify.valueAlloc(gpa, payload, .{});
 }

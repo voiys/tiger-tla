@@ -132,6 +132,25 @@ function normalizeTraceOpts(opts = {}) {
   };
 }
 
+function normalizeObserveOpts(opts = {}) {
+  const schema = opts.schema ?? opts.baseSchema ?? opts.base_schema ?? [];
+  const loggable = opts.loggableFields ?? opts.loggable_fields ?? null;
+  return {
+    schema,
+    loggable_fields: loggable,
+    bad_traces: opts.badTraces ?? opts.bad_traces ?? [],
+    bad_labels: opts.badLabels ?? opts.bad_labels ?? [],
+    legal_traces: opts.legalTraces ?? opts.legal_traces ?? [],
+    on_change: opts.onChange ?? opts.on_change ?? null,
+    max_add: opts.maxAdd ?? opts.max_add ?? 3,
+    keep_actions: opts.keepActions ?? opts.keep_actions ?? false,
+    max_bytes: opts.maxBytes ?? opts.max_bytes ?? 0,
+    max_hidden_steps: opts.maxHiddenSteps ?? opts.max_hidden_steps ?? 0,
+    check_invariants: opts.checkInvariants ?? opts.check_invariants ?? true,
+    check_constraints: opts.checkConstraints ?? opts.check_constraints ?? true,
+  };
+}
+
 function normalizeWorkspace(ws) {
   return {
     root: { name: ws.root.name, source: ws.root.source },
@@ -344,6 +363,13 @@ export class Model {
     );
   }
 
+  observe(options = {}) {
+    return this.#run(
+      { version: 1, op: "observe", ...normalizeObserveOpts(options) },
+      "Model.observe",
+    );
+  }
+
   startTraceSession(options = null) {
     const handle = this.#requireOpen("Model.startTraceSession");
     if (this.#session) throw errorForCode(RC_BUSY, "Model.startTraceSession");
@@ -481,6 +507,18 @@ export class TigerTla {
         ...normalizeTraceOpts(options),
       },
       "TigerTla.validateTrace",
+    );
+  }
+
+  observe(workspace, options = {}) {
+    return this.#runOneShot(
+      {
+        version: 1,
+        op: "observe",
+        ...normalizeWorkspace(workspace),
+        ...normalizeObserveOpts(options),
+      },
+      "TigerTla.observe",
     );
   }
 

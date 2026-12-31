@@ -14,6 +14,7 @@ const skill = @import("skill.zig");
 const test_support = eng.test_support;
 const mcp_check = @import("mcp_check.zig");
 const mcp_conform = @import("mcp_conform.zig");
+const mcp_observe = @import("mcp_observe.zig");
 const mcp_parse = @import("mcp_parse.zig");
 const mcp_tools = @import("mcp_tools.zig");
 
@@ -221,11 +222,11 @@ pub const Server = struct {
         try self.push_tool_result(id, res.payload, res.is_error, out_msgs);
     }
 
-    const Tool = enum { parse, symbol, smoke, explore, check, conform, explain };
+    const Tool = enum { parse, symbol, smoke, explore, check, conform, observe, explain };
     const tool_map = std.StaticStringMap(Tool).initComptime(.{
-        .{ "sany_parse", .parse },     .{ "sany_symbol", .symbol }, .{ "tlc_smoke", .smoke },
-        .{ "tlc_explore", .explore },  .{ "tlc_check", .check },    .{ "ttla_conform", .conform },
-        .{ "ttla_explain", .explain },
+        .{ "sany_parse", .parse },     .{ "sany_symbol", .symbol },   .{ "tlc_smoke", .smoke },
+        .{ "tlc_explore", .explore },  .{ "tlc_check", .check },      .{ "ttla_conform", .conform },
+        .{ "ttla_observe", .observe }, .{ "ttla_explain", .explain },
     });
 
     fn dispatch_tool(self: *Server, name: []const u8, args: ?std.json.Value) !?ToolOutcome {
@@ -239,6 +240,7 @@ pub const Server = struct {
             .explore => try mcp_check.run_tlc_explore(self.gpa, self.io, args),
             .check => try mcp_check.run_tlc_check(self.gpa, self.io, args),
             .conform => try mcp_conform.run_ttla_conform(self.gpa, self.io, args),
+            .observe => try mcp_observe.run_ttla_observe(self.gpa, self.io, args),
             .explain => try mcp_conform.run_ttla_explain(self.gpa, args),
         };
     }
@@ -326,6 +328,22 @@ const tools_list_json =
     "\"max_stutters\":{\"type\":\"integer\"}," ++
     "\"strict\":{\"type\":\"boolean\"},\"stutter\":{\"type\":\"boolean\"}," ++
     "\"limit\":{\"type\":\"integer\"},\"unicode\":{\"type\":\"boolean\"}}}}," ++
+    "{\"name\":\"ttla_observe\"," ++
+    "\"description\":\"Analyze log schema observability sufficiency and synthesize minimal " ++
+    "loggable fields that expose bad execution traces while keeping legal traces accepted.\"," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "\"file\":{\"type\":\"string\"},\"tla\":{\"type\":\"string\"}," ++
+    "\"cfg\":{\"type\":\"string\"}," ++
+    "\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"loggable_fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"bad_traces\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"bad_trace_files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"fault_cfgs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"legal_traces\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"legal_trace_files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"on_change\":{\"type\":\"string\"},\"max_add\":{\"type\":\"integer\"}," ++
+    "\"max_hidden_steps\":{\"type\":\"integer\"},\"keep_actions\":{\"type\":\"boolean\"}," ++
+    "\"state_limit\":{\"type\":\"integer\"},\"unicode\":{\"type\":\"boolean\"}}}}," ++
     "{\"name\":\"ttla_explain\"," ++
     "\"description\":\"Explain any tiger-tla RFC #15 error code (E4200), slug, or exit code.\"," ++
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
@@ -498,6 +516,7 @@ test "mcp: handshake, ping, tools/list, resources/list, resources/read, both fra
     try testing.expect(std.mem.indexOf(u8, out, "\"tlc_explore\"") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"tlc_check\"") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"ttla_conform\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"ttla_observe\"") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"ttla_explain\"") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"ttla://skill\"") != null);
     try testing.expect(std.mem.indexOf(u8, out, "name: tiger-tla") != null);
@@ -814,4 +833,24 @@ test "mcp P1: sibling cfg keeps file pipeline for local EXTENDS and prove report
     );
     defer gpa.free(r_miss);
     try testing.expect(std.mem.indexOf(u8, r_miss, "-32002") != null);
+
+    // ttla_observe detects masquerading bad trace and synthesizes minimal loggable field.
+    const r_obs = try call_rpc(
+        &srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{" ++
+            "\"name\":\"ttla_observe\",\"arguments\":{\"tla\":" ++
+            "\"---- MODULE ObsMcp ----\\nEXTENDS Naturals\\nVARIABLES x, y, ghost\\n" ++
+            "Init == x = 0 /\\\\ y = 0 /\\\\ ghost = 0\\n" ++
+            "Next == x < 2 /\\\\ x' = x + 1 /\\\\ y' = x' /\\\\ ghost' = x'\\n====\\n\"," ++
+            "\"cfg\":\"INIT Init\\nNEXT Next\\nCHECK_DEADLOCK FALSE\\n\"," ++
+            "\"schema\":[\"x\"],\"loggable_fields\":[\"x\",\"y\"]," ++
+            "\"bad_traces\":[\"{\\\"x\\\":0,\\\"y\\\":0,\\\"ghost\\\":0}\\n" ++
+            "{\\\"x\\\":1,\\\"y\\\":9,\\\"ghost\\\":9}\\n\"]," ++
+            "\"legal_traces\":[\"{\\\"x\\\":0,\\\"y\\\":0,\\\"ghost\\\":0}\\n" ++
+            "{\\\"x\\\":1,\\\"y\\\":1,\\\"ghost\\\":1}\\n\"]}}}",
+    );
+    defer gpa.free(r_obs);
+    try testing.expect(std.mem.indexOf(u8, r_obs, "\"status\":\"ambiguous_fixable\"") != null);
+    try testing.expect(std.mem.indexOf(u8, r_obs, "\"minimal_field_sets\":[[\"y\"]]") != null);
+    try testing.expect(std.mem.indexOf(u8, r_obs, "\"error_code\":\"E5015\"") != null);
 }

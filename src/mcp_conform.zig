@@ -13,7 +13,6 @@ const max_file_bytes = tools.max_file_bytes;
 const ToolOutcome = tools.ToolOutcome;
 const LoadedSpec = tools.LoadedSpec;
 const InlineEnv = tools.InlineEnv;
-const InlineEnvErr = tools.InlineEnvErr;
 const load_spec_inputs = tools.load_spec_inputs;
 const make_tool_error = tools.make_tool_error;
 const read_disk_file = tools.read_disk_file;
@@ -132,24 +131,11 @@ fn conform_inline_buffers(
 ) !conform.ConformResult {
     assert(spec.tla_src.len > 0);
     assert(opts.limit >= 1);
-    const cfg_src = spec.cfg_src orelse return .{
-        .kind = .runtime_error,
-        .message = try gpa.dupe(u8, "Missing configuration (.cfg) for conform."),
-    };
     var ie: InlineEnv = undefined;
-    var err_buf: std.ArrayList(u8) = .empty;
-    defer err_buf.deinit(gpa);
-    var ie_err: InlineEnvErr = undefined;
-    ie.init(gpa, io, spec, cfg_src, &err_buf, &ie_err) catch |e| switch (e) {
+    var fail: tools.InlineEnvFail = undefined;
+    tools.init_inline_spec(&ie, gpa, io, spec, "conform", &fail) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InitFailed => return .{
-            .kind = .runtime_error,
-            .message = switch (ie_err) {
-                .parse => |p| try std.fmt.allocPrint(gpa, "Parse failed: {s}", .{p.name}),
-                .cfg => |name| try std.fmt.allocPrint(gpa, "Config error: {s}", .{name}),
-                .setup => |msg| try gpa.dupe(u8, msg),
-            },
-        },
+        error.InitFailed => return .{ .kind = .runtime_error, .message = fail.msg },
     };
     defer ie.deinit(gpa);
     return conform.check_trace(gpa, &ie.env, trace_bytes, opts);
@@ -202,31 +188,7 @@ pub fn format_conform_json(gpa: std.mem.Allocator, res: *const conform.ConformRe
     return .{ .payload = try aw.toOwnedSlice(), .is_error = false };
 }
 
-fn enrich_json_object(
-    gpa: std.mem.Allocator,
-    base_json: []const u8,
-    info_opt: ?*const error_codes.ErrorInfo,
-) !ToolOutcome {
-    assert(base_json.len >= 2);
-    const trimmed = std.mem.trimEnd(u8, base_json, " \t\r\n");
-    const info = info_opt orelse {
-        return .{ .payload = try gpa.dupe(u8, trimmed), .is_error = false };
-    };
-    assert(trimmed[trimmed.len - 1] == '}');
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-    try w.writeAll(trimmed[0 .. trimmed.len - 1]);
-    try w.writeAll(",\"error_code\":");
-    try error_codes.write_json_string(w, info.code);
-    try w.writeAll(",\"hints\":[");
-    for (info.hints, 0..) |h, i| {
-        if (i > 0) try w.writeByte(',');
-        try error_codes.write_json_string(w, h);
-    }
-    try w.writeAll("]}");
-    return .{ .payload = try aw.toOwnedSlice(), .is_error = false };
-}
+const enrich_json_object = tools.enrich_json_object;
 
 // ---- Tool 7: ttla_explain ----
 

@@ -573,6 +573,7 @@ pub const pipeline_jit_tests = @import("pipeline_jit_tests.zig");
 pub const pipeline_check_tests = @import("pipeline_check_tests.zig");
 pub const api = @import("api.zig");
 pub const api_meta = @import("api_meta.zig");
+pub const api_observe = @import("api_observe.zig");
 pub const api_tests = @import("api_tests.zig");
 pub const json_v1 = @import("json_v1.zig");
 pub const lsp_text = @import("lsp_text.zig");

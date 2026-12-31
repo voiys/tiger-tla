@@ -297,6 +297,88 @@ pub const InlineEnv = struct {
     }
 };
 
+pub const InlineEnvFail = struct {
+    kind: enum { missing_cfg, parse, cfg, setup },
+    msg: []u8,
+};
+
+pub fn init_inline_spec(
+    self: *InlineEnv,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    spec: *const LoadedSpec,
+    tool_name: []const u8,
+    fail: *InlineEnvFail,
+) error{ OutOfMemory, InitFailed }!void {
+    assert(spec.tla_src.len > 0);
+    assert(tool_name.len > 0);
+    const cfg_src = spec.cfg_src orelse {
+        fail.* = .{
+            .kind = .missing_cfg,
+            .msg = try std.fmt.allocPrint(
+                gpa,
+                "Missing configuration (.cfg) for {s}.",
+                .{tool_name},
+            ),
+        };
+        return error.InitFailed;
+    };
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(gpa);
+    var ie_err: InlineEnvErr = undefined;
+    self.init(gpa, io, spec, cfg_src, &err_buf, &ie_err) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InitFailed => {
+            fail.* = .{
+                .kind = switch (ie_err) {
+                    .parse => .parse,
+                    .cfg => .cfg,
+                    .setup => .setup,
+                },
+                .msg = try format_inline_env_err(gpa, ie_err),
+            };
+            return error.InitFailed;
+        },
+    };
+}
+
+pub fn format_inline_env_err(gpa: std.mem.Allocator, ie_err: InlineEnvErr) ![]u8 {
+    assert(@backingInt(ie_err) <= 2);
+    const out = switch (ie_err) {
+        .parse => |p| try std.fmt.allocPrint(gpa, "Parse failed: {s}", .{p.name}),
+        .cfg => |name| try std.fmt.allocPrint(gpa, "Config error: {s}", .{name}),
+        .setup => |msg| try gpa.dupe(u8, msg),
+    };
+    assert(out.len > 0);
+    return out;
+}
+
+pub fn enrich_json_object(
+    gpa: std.mem.Allocator,
+    base_json: []const u8,
+    info_opt: ?*const error_codes.ErrorInfo,
+) !ToolOutcome {
+    assert(base_json.len >= 2);
+    const trimmed = std.mem.trimEnd(u8, base_json, " \t\r\n");
+    const info = info_opt orelse {
+        return .{ .payload = try gpa.dupe(u8, trimmed), .is_error = false };
+    };
+    assert(trimmed[trimmed.len - 1] == '}');
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll(trimmed[0 .. trimmed.len - 1]);
+    try w.writeAll(",\"error_code\":");
+    try error_codes.write_json_string(w, info.code);
+    try w.writeAll(",\"hints\":[");
+    for (info.hints, 0..) |h, i| {
+        if (i > 0) try w.writeByte(',');
+        try error_codes.write_json_string(w, h);
+    }
+    try w.writeAll("]}");
+    return .{ .payload = try aw.toOwnedSlice(), .is_error = false };
+}
+
 // ---- JSON helpers ----
 
 pub fn clamp_u32(val: ?i64, default_val: u32, min_val: u32, max_val: u32) u32 {

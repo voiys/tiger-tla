@@ -36,7 +36,7 @@ JSON exit codes & keys:
 - **12 / 13:** trace matches transitions, but an `INVARIANT` or `PROPERTY` failed along the matched path.
 - **20 (`E5010`):** trace diverges at a concrete 1-based `diverged_line` with variable `diffs` and `candidate_actions`.
 - **21 (`E5011`):** malformed JSON or unknown state variable name.
-- **22 (`E5012`):** `conform` candidate state limit exceeded (`-limit N`).
+- **22 (`E5012` / `E5015`):** `conform` candidate state limit exceeded (`-limit N`), or `observe` log schema is observationally ambiguous.
 - **23 (`E5013`):** coverage gate failed (`missing_actions`, `missing_fields`, or `stutter_count > max_stutters`).
 
 ## 3. Observation formats & typed JSON values
@@ -63,7 +63,27 @@ A permissive trace check can silently pass even when logs omit fields or skip br
 3. **Explicit stutter policy (`--max-stutters 0`):** disallow unlogged or no-op stutter lines unless your logger intentionally emits unchanged heartbeats.
 4. **Action coverage (`--require-all-actions`):** ensures the trace (or suite of traces) actually exercises every `Next` action disjunct rather than only a trivial happy path.
 
-## 5. Epistemic limits of finite traces
+## 5. Observability sufficiency (`ttla observe`)
+
+Before trusting a production log schema to catch protocol bugs, check whether buggy executions can masquerade as legal behaviors under the logged fields and synthesize the smallest loggable field additions:
+
+```sh
+ttla observe \
+  --schema dbWrites,dbOwner \
+  --loggable-fields dbWrites,dbOwner,dbEpoch,owner,leasePhase \
+  --bad-trace stale.ndjson \
+  --fault-cfg no_fence.cfg \
+  --legal-trace retry.ndjson \
+  --on-change dbWrites \
+  --max-hidden-steps 4 \
+  -json Spec.tla
+```
+
+- Exits **0** (`status: "sufficient"`) if every bad trace is rejected under `--schema` while all `--legal-trace` histories remain accepted.
+- Exits **22** (`E5015`, `ambiguous_fixable` or `ambiguous_unfixable`) if a bad trace masquerades as legal, returning the matched legal explanation plus all minimum-cardinality `minimal_field_sets` drawn strictly from `--loggable-fields` (`recommended_schemas`).
+- Also available via MCP (`ttla_observe`) and WASM/JS SDK (`ttla.observe(...)` / `model.observe(...)`).
+
+## 6. Epistemic limits of finite traces
 
 Passing `ttla --trace` proves ONLY that the **recorded execution paths** are legal behaviors of the TLA+ model and satisfied invariants along those paths.
 - A failing trace **refutes** implementation conformance (or exposes a spec bug).

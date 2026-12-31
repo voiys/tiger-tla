@@ -96,9 +96,11 @@ describe("finding 4: skill.md, the facts and the CLI reference agree with the bi
     expect(CLI_SUBCOMMANDS.find((entry) => entry.usage.startsWith("ttla explain"))?.usage).toBe("ttla explain <CODE|EXIT|SLUG|--list> [-json]");
   });
 
-  test("4b: exit 22 is the conform candidate-state limit, not a depth limit (conform.zig:55, :1761)", () => {
-    expect(SKILL_MD).toContain("| 22 | `conform` candidate state limit exceeded (`-limit N`) |");
-    expect(EXIT_STATUS.find((entry) => entry.code === 22)?.meaning).toBe("conform: candidate state limit exceeded (-limit N)");
+  test("4b: exit 22 is the conform candidate-state limit or observe ambiguity, not a depth limit (conform.zig:55, :1761; cli_observe.zig)", () => {
+    expect(SKILL_MD).toContain("| 22 | `conform` candidate state limit (`E5012`) or `observe` ambiguous log schema (`E5015`) |");
+    expect(EXIT_STATUS.find((entry) => entry.code === 22)?.meaning).toBe(
+      "conform: candidate state limit exceeded (-limit N); observe: log schema is ambiguous",
+    );
     for (const text of [SKILL_MD, EXIT_STATUS.map((entry) => entry.meaning).join("\n"), exitRow(22)]) expect(text).not.toMatch(/depth limit/i);
     expect(exitRow(22)).toMatch(/limit/);
   });

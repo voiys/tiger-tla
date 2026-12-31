@@ -559,6 +559,7 @@ const tools_mods = [_][]const u8{
     "typecheck_tests",
     "api",
     "api_meta",
+    "api_observe",
     "api_tests",
     "json_v1",
     "json_doc",

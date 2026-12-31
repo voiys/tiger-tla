@@ -490,10 +490,10 @@ export const FACTS = {
     coreFunctionExports: 12,
     imports: 0,
   },
-  /** ../src/mcp.zig:311-372 `tools_list_json`; live `tools/list` (checked 2026-12-15). */
+  /** ../src/mcp.zig `tools_list_json`; live `tools/list`. */
   mcp: {
-    tools: 7,
-    toolNames: ["sany_parse", "sany_symbol", "tlc_smoke", "tlc_explore", "tlc_check", "ttla_conform", "ttla_explain"],
+    tools: 8,
+    toolNames: ["sany_parse", "sany_symbol", "tlc_smoke", "tlc_explore", "tlc_check", "ttla_conform", "ttla_observe", "ttla_explain"],
   },
   /** ../src/dap.zig:42,63,2414-2426: `ttla debug` listens on TCP 127.0.0.1:4712 unless `--stdio` (checked 2026-12-15). */
   debugger: { host: "127.0.0.1", port: 4712 },
