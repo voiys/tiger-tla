@@ -188,7 +188,12 @@ pub inline fn check_prod_membership(
     const s_dom = if (is_rec) sk[es.n .. es.n * 2] else sk[0..es.n];
     for (vals) |v| {
         const ev = self.get(v);
-        if (ev.tag != want_tag or ev.n != es.n) return false;
+        if (ev.tag != want_tag) {
+            if (ev.tag == .model_v and ev.b == 0) return false;
+            if (is_rec and ev.tag == .tuple and ev.n == 0) return false;
+            return null;
+        }
+        if (ev.n != es.n) return false;
         const vk = self.kids_slice(v);
         if (is_rec and !std.mem.eql(u32, sk[0..es.n], vk[0..ev.n])) return false;
         const v_dom = if (is_rec) vk[ev.n .. ev.n * 2] else vk[0..ev.n];

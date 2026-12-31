@@ -53,13 +53,23 @@ test "wave25: FuzzTLA lazy EXCEPT, DOMAIN, empty fcn-set, CASE, AntiFunction" {
         \\CaseMulti == (CASE TRUE -> 1 [] TRUE -> 2) \in {1, 2}
         \\RecInj == IsInjective([a |-> 1, b |-> 2]) /\ ~IsInjective([a |-> 1, b |-> 1])
         \\RecAnti == AntiFunction([a |-> 1, b |-> 2])[2] = "b"
-        \\UserEq == ({} = Seq({}) \cap {1}) /\ (0 \in Nat) /\ (Nat = Nat)
+        \\UserEq == ({} = Seq({}) \cap {<<1>>}) /\ ({<<>>} = Seq({}) \cap {<<>>}) /\
+        \\          (0 \in Nat) /\ (Nat = Nat)
         \\Init == x = 0 /\ LazyDom /\ TupleDom /\ EmptyFcn /\ CaseMulti /\
         \\        RecInj /\ RecAnti /\ UserEq
         \\Next == x' = x
         \\====
     ;
     try expect_text(spec, "INIT Init\nNEXT Next\n", .{ .tier_mode = .force_general }, .{});
+    // Non-sequence element checked against Seq({}) raises TLC TypeError (exit 75).
+    try expect_text_exit(
+        "---- MODULE SeqEmptyNonSeq ----\nEXTENDS Integers, Sequences\nVARIABLE x\n" ++
+            "Init == x = 0 /\\ ({} = Seq({}) \\cap {1})\nNext == x' = x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        .{ .tier_mode = .force_general },
+        .runtime_error,
+        75,
+    );
 
     try expect_text(
         "---- MODULE ZP ----\nEXTENDS Naturals\nVARIABLE x\n" ++

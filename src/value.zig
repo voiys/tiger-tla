@@ -56,6 +56,7 @@ pub const ValueId = u32;
 pub const none: ValueId = intern.invalid_id;
 pub const scratch_bit: u32 = 1 << 31;
 pub const arena_entries_max: u32 = scratch_bit - 2;
+pub const scratch_ids_default_max: u32 = 1 << 28;
 pub const tlc_int_min: i64 = -2147483648;
 pub const tlc_int_max: i64 = 2147483647;
 pub const small_int_min: i64 = -1024;
@@ -227,10 +228,8 @@ pub const Arena = struct {
         const need_n = self.entries.items.len + 1;
         const need_k = self.ids.items.len + kids_len;
         if (need_k > self.ids.capacity) {
-            try self.ids.ensureTotalCapacityPrecise(
-                gpa,
-                grow_arena_cap(self.ids.capacity, need_k),
-            );
+            const cap_k = @min(grow_arena_cap(self.ids.capacity, need_k), std.math.maxInt(u32));
+            try self.ids.ensureTotalCapacityPrecise(gpa, cap_k);
         }
         if (need_n > self.entries.capacity) {
             const cap = grow_arena_cap(self.entries.capacity, need_n);
@@ -320,6 +319,7 @@ pub const ValuePool = struct {
     /// full"). `arena_entries_max` except while a caller bounds an attempt it can redo
     /// another way (`eval.ModelEnv.assumption_holds_vm`).
     scratch_entries_max: u32 = arena_entries_max,
+    scratch_ids_max: u32 = scratch_ids_default_max,
     /// Read-only view of master's `small_ints` for worker pools.
     small_ints_ro: []const ValueId = &.{},
     /// Worker-local caches avoiding any writes into read-only `shared_perm` / `shared_curr`.

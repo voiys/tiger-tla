@@ -776,22 +776,35 @@ test "INSTANCE constants retain distinct permanent values while a sibling follow
     }
 }
 
-test "INSTANCE constants exclude effects even when all substitutions are literals" {
+test "INSTANCE constants match TLC caching polarity for effects when substitutions are literals" {
     var m: th.Model = undefined;
     const b = try m.init();
     defer m.deinit();
     try th.parse_test_model(&m, scoped_spec, test_support.cfg_init_next_inv);
     const env = &m.env;
-    for ([_][]const u8{ "Shown", "Printed", "Level", "Pick" }) |name| {
-        const ref = try env.resolve_ref(b.s(name), b.s("One"), env.root_env(), &.{});
+    // TLCGet depends on checker state (not const_cacheable) and must never be cached.
+    {
+        const ref = try env.resolve_ref(b.s("Level"), b.s("One"), env.root_env(), &.{});
         const key = (@as(u64, ref.sym.id) << 32) | ref.scope;
         try testing.expect(!env.is_scope_constant(ref.sym.id, ref.scope));
+        _ = try env.eval_value(.{
+            .name = ref.name,
+            .node = b.qid("One", "Level"),
+            .env = env.root_env(),
+        }, null, null);
+        try testing.expect(!env.def_cache.contains(key));
+    }
+    // Print/PrintT/RandomElement are const_cacheable in 0-arity INSTANCE defs (matching Java TLC).
+    for ([_][]const u8{ "Shown", "Printed", "Pick" }) |name| {
+        const ref = try env.resolve_ref(b.s(name), b.s("One"), env.root_env(), &.{});
+        const key = (@as(u64, ref.sym.id) << 32) | ref.scope;
+        try testing.expect(env.is_scope_constant(ref.sym.id, ref.scope));
         _ = try env.eval_value(.{
             .name = ref.name,
             .node = b.qid("One", name),
             .env = env.root_env(),
         }, null, null);
-        try testing.expect(!env.def_cache.contains(key));
+        try testing.expect(env.def_cache.contains(key));
     }
 }
 
@@ -860,13 +873,18 @@ const sequence_spec =
 ;
 
 test "packed sequence rejects bad prefixes, tails, non-tuples and invalid initial states" {
-    const Case = struct { config: []const u8, initial: bool = false, excluded: bool = false };
+    const Case = struct {
+        config: []const u8,
+        initial: bool = false,
+        excluded: bool = false,
+        runtime_error: bool = false,
+    };
     const good = "\nINVARIANT Good\n";
     for ([_]Case{
         .{ .config = "INIT Init\nNEXT TailBad" ++ good },
         .{ .config = "INIT Init\nNEXT PrefixBad" ++ good },
         .{ .config = "INIT Init\nNEXT ShortBad" ++ good },
-        .{ .config = "INIT Init\nNEXT Scalar" ++ good },
+        .{ .config = "INIT Init\nNEXT Scalar" ++ good, .runtime_error = true },
         .{ .config = "INIT BadInit\nNEXT Extend" ++ good, .initial = true },
         .{ .config = "INIT BadInit\nNEXT Extend\nINVARIANT Guard\n" },
         .{ .config = "INIT Init\nNEXT TailBad\nCONSTRAINT Good\n", .excluded = true },
@@ -881,6 +899,9 @@ test "packed sequence rejects bad prefixes, tails, non-tuples and invalid initia
                 try testing.expectEqual(types.CheckStatus.ok, result.status);
                 try testing.expectEqual(1, result.distinct);
                 try testing.expectEqual(2, result.generated);
+            } else if (case.runtime_error) {
+                try testing.expectEqual(types.CheckStatus.runtime_error, result.status);
+                try testing.expectEqual(@as(u8, 76), result.exit_code());
             } else {
                 try testing.expectEqual(types.CheckStatus.invariant, result.status);
                 try testing.expectEqual(case.initial, result.initial_violation);

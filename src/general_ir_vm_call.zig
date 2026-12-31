@@ -460,6 +460,8 @@ pub inline fn exec_call_enter(
     else
         def.entry;
     if (arity > 0 and self.is_tail_call(rc, inst.a, st)) {
+        if (st.tail_calls >= 16_384) return .fallback;
+        st.tail_calls += 1;
         @memcpy(self.locals[st.local_base..][0..arity], args);
         st.sp -= arity;
         if (def.num_locals > arity) {

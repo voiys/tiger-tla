@@ -586,7 +586,12 @@ pub fn try_inline_contains_mid(pool: *const ValuePool, s: ValueId, v: ValueId) ?
     }
     if (es.tag == .rec_set and es.n <= 4) {
         const ev = pool.get(v);
-        if (ev.tag != .record or ev.n != es.n) return false;
+        if (ev.tag != .record) {
+            if (ev.tag == .model_v and ev.b == 0) return false;
+            if (ev.tag == .tuple and ev.n == 0) return false;
+            return null;
+        }
+        if (ev.n != es.n) return false;
         const sk = pool.kids_slice(s);
         const vk = pool.kids_slice(v);
         if (!std.mem.eql(u32, sk[0..es.n], vk[0..ev.n])) return false;

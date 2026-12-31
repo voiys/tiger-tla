@@ -197,6 +197,18 @@ pub inline fn entries_used(self: *ValuePool, where: Where) Error!usize {
     return used;
 }
 
+pub inline fn ids_cap_check(self: *ValuePool, where: Where, kids_len: usize) Error!void {
+    assert(self.shared_perm == null or where == .scratch);
+    const ar = &self.arenas[@backingInt(where)];
+    const cap: usize = if (where == .scratch)
+        self.scratch_ids_max
+    else
+        std.math.maxInt(u32) - 1;
+    if (kids_len >= cap or ar.ids.items.len >= cap - kids_len) {
+        return self.fail("The value arena child buffer is full ({d} slots).", .{ar.ids.items.len});
+    }
+}
+
 pub fn alloc(self: *ValuePool, where: Where, e: Entry, kids: []const u32) Error!ValueId {
     assert(self.shared_perm == null or where == .scratch);
     const ar = &self.arenas[@backingInt(where)];
@@ -205,6 +217,7 @@ pub fn alloc(self: *ValuePool, where: Where, e: Entry, kids: []const u32) Error!
     }
     assert(ar.entries.items.len == ar.fps.items.len);
     const total_entries = try self.entries_used(where);
+    if (kids.len > 0) try ids_cap_check(self, where, kids.len);
     var entry = e;
     // reserve everything first: the parallel arrays never disagree, even on OutOfMemory
     try ar.reserve_one(self.gpa, kids.len);
@@ -446,6 +459,7 @@ pub fn mk_tuple_append(self: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
     const total = @as(usize, n) + 1;
     const ar = &self.arenas[1];
     const total_entries = try self.entries_used(.scratch);
+    try ids_cap_check(self, .scratch, total);
     try ar.reserve_one(self.gpa, total);
     assert(ar.ids.items.len + total < std.math.maxInt(u32));
     const dst_start: u32 = @intCast(ar.ids.items.len);
@@ -485,6 +499,7 @@ pub fn mk_sub_tuple(self: *ValuePool, s: ValueId, lo: usize, hi: usize) Error!Va
     const rem: usize = hi - lo;
     const ar = &self.arenas[1];
     const total_entries = try self.entries_used(.scratch);
+    try ids_cap_check(self, .scratch, rem);
     try ar.reserve_one(self.gpa, rem);
     assert(ar.ids.items.len + rem < std.math.maxInt(u32));
     const dst_start: u32 = @intCast(ar.ids.items.len);
@@ -517,7 +532,9 @@ pub fn mk_tuple2_scratch(self: *ValuePool, a: ValueId, b: ValueId) Error!ValueId
     const ar = &self.arenas[1];
     assert(ar.entries.items.len == ar.fps.items.len);
     const total = try self.entries_used(.scratch);
+    try ids_cap_check(self, .scratch, 2);
     try ar.reserve_one(self.gpa, 2);
+    assert(ar.ids.items.len + 2 < std.math.maxInt(u32));
     const off: u32 = @intCast(ar.ids.items.len);
     ar.ids.appendAssumeCapacity(a);
     ar.ids.appendAssumeCapacity(b);

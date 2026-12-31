@@ -87,10 +87,11 @@ pub fn same_domain_fast(self: *const ValuePool, f: ValueId, dom: ValueId) ?bool 
         if (size != ef.n) return false;
         if (size == 0) return true;
         if (ef.tag == .tuple) return lo == 1;
-        if (ef.tag != .fcn) return false;
+        if (ef.tag != .fcn) return null;
         for (self.kids_slice(f)[0..ef.n], 0..) |d, j| {
             const e = self.get(d);
-            if (e.tag != .int_v or e.i != lo + @as(i64, @intCast(j))) return false;
+            if (e.tag != .int_v) return null;
+            if (e.i != lo + @as(i64, @intCast(j))) return false;
         }
         return true;
     }
@@ -415,14 +416,24 @@ fn same_domain(self: *ValuePool, f: ValueId, dom: ValueId) Error!bool {
         if (size != ef.n) return false;
         if (size == 0) return true;
         if (ef.tag == .tuple) return lo == 1;
-        if (ef.tag != .fcn) return false;
-        // A function over lo..hi (lo /= 1) keeps its sorted integer domain explicitly.
-        var j: u32 = 0;
-        while (j < ef.n) : (j += 1) {
-            const d = self.get(self.kid(f, j));
-            if (d.tag != .int_v or d.i != lo + j) return false;
+        if (ef.tag == .fcn) {
+            // A function over lo..hi (lo /= 1) keeps its sorted integer domain explicitly.
+            // Non-integer keys fall back to core_eq so TLC raises TypeError (except untyped MV).
+            var j: u32 = 0;
+            while (j < ef.n) : (j += 1) {
+                const kid_id = self.kid(f, j);
+                const d = self.get(kid_id);
+                if (d.tag != .int_v) {
+                    const expected = try self.mk_int(lo + j);
+                    if (!try self.core_eq(kid_id, expected)) return false;
+                    continue;
+                }
+                if (d.i != lo + j) return false;
+            }
+            return true;
         }
-        return true;
+        const expected = try self.mk_int(lo);
+        return self.core_eq(try self.fcn_dom_at(f, 0), expected);
     }
     const c = try self.enum_for_core(dom);
     if (self.get(c).n != ef.n) return false;
@@ -438,7 +449,17 @@ pub fn mem_rec_set(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
     assert(v != none);
     const e = self.get(s);
     const ev = self.get(v);
-    if (ev.tag != .record or ev.n != e.n) return false;
+    if (ev.tag != .record) {
+        if (ev.tag == .model_v and ev.b == 0) return false;
+        if (ev.tag == .tuple and ev.n == 0) return false;
+        self.msg_reset();
+        try self.msg_text("Attempted to check if non-record\n");
+        try self.msg_val(v);
+        try self.msg_text("\nis in the set of records:\n");
+        try self.msg_val(s);
+        return error.EvalFailed;
+    }
+    if (ev.n != e.n) return false;
     var k: u32 = 0;
     while (k < e.n) : (k += 1) {
         if (self.kid(s, k) != self.kid(v, k)) return false;
@@ -455,7 +476,16 @@ pub fn mem_cross(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
     assert(s != none);
     const e = self.get(s);
     const ev = self.get(v);
-    if (ev.tag != .tuple or ev.n != e.n) return false;
+    if (ev.tag != .tuple) {
+        if (ev.tag == .model_v and ev.b == 0) return false;
+        self.msg_reset();
+        try self.msg_text("Attempted to check if non-tuple\n");
+        try self.msg_val(v);
+        try self.msg_text("\nis in the set of tuples:\n");
+        try self.msg_val(s);
+        return error.EvalFailed;
+    }
+    if (ev.n != e.n) return false;
     assert(e.n > 0);
     var k: u32 = e.n;
     while (k > 0) {
@@ -470,7 +500,16 @@ pub fn mem_seq(self: *ValuePool, s: ValueId, v: ValueId) Error!bool {
     const e = self.get(s);
     const ev = self.get(v);
     assert(e.tag == .seq_set);
-    if (ev.tag != .tuple) return false;
+    if (ev.tag != .tuple) {
+        if (ev.tag == .model_v and ev.b == 0) return false;
+        self.msg_reset();
+        try self.msg_text("Attempted to check if the value:\n");
+        try self.msg_val(v);
+        try self.msg_text("\nis an element of ");
+        try self.msg_val(s);
+        try self.msg_text(".");
+        return error.EvalFailed;
+    }
     const vals = self.kids_slice(v)[0..ev.n];
     if (mem_check_slice_simple(self, e.a, vals)) |res| return res;
     var k: u32 = ev.n;

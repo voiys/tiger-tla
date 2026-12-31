@@ -604,6 +604,7 @@ const tools_mods = [_][]const u8{
     "dap_vars",
     "conformance_tlaps_tests",
     "bitpack_bijection_tests",
+    "hunt_regression_tests",
 };
 
 const all_mods = core_mods ++ tools_mods;

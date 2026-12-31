@@ -178,8 +178,9 @@ test "wave2a: fcn_set non-function, thunk arith barrier, and asymmetric cap_empt
         \\InvNonFcnIn == 1 \in [1..2 -> {1, 2}]
         \\InvNonFcnNotIn == 1 \notin [1..2 -> {1, 2}]
         \\InvThunkOverflow == Op(x + 1)
-        \\InvCapAsymOk == ((1..5) \cap [a : {1}]) = {}
+        \\InvCapAsymOk == ({<<>>} \cap [a : {1}]) = {}
         \\InvCapAsymErr == ([a : 1..6] \cap (1..2)) = {}
+        \\InvCapIntRecErr == ((1..5) \cap [a : {1}]) = {}
         \\====
     ;
     const cfg_src =
@@ -190,8 +191,10 @@ test "wave2a: fcn_set non-function, thunk arith barrier, and asymmetric cap_empt
         \\INVARIANT InvThunkOverflow
         \\INVARIANT InvCapAsymOk
         \\INVARIANT InvCapAsymErr
+        \\INVARIANT InvCapIntRecErr
     ;
-    try expect_invs_err_or_true(gpa, tla, cfg_src, &.{ true, true, true, false, true }, false);
+    const expect_err = [_]bool{ true, true, true, false, true, true };
+    try expect_invs_err_or_true(gpa, tla, cfg_src, &expect_err, false);
 }
 
 fn expect_invs_err_or_true(

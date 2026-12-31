@@ -301,6 +301,7 @@ pub const VmExec = struct {
         cp: usize = 0,
         tp: usize = 0,
         call_depth: usize = 0,
+        tail_calls: u32 = 0,
         local_base: u16 = 0,
         n_assigned: u32 = 0,
         mat_cur_mask: u64 = 0,

@@ -645,7 +645,10 @@ pub inline fn finish_atomic_succ_packed(
         else
             self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, cl.slot, key),
         .inserted => |slot| self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, slot, key),
-        .table_full => self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, no_parent, key),
+        .table_full => if (record and self.parent_has_staged_fp(succ_start, key.fp))
+            true
+        else
+            self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, no_parent, key),
     };
 }
 

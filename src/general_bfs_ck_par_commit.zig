@@ -102,7 +102,7 @@ pub fn commit_chunks_packed_record(
             assert(pp.sid == self.head);
             self.head += 1;
             self.generated += pp.gen_count;
-            const fast_edges = pp.old_len <= 64 and pp.succ_len <= 64;
+            const fast_edges = !w.had_table_full and pp.old_len <= 64 and pp.succ_len <= 64;
             const olds = w.packed_old_edges.items[pp.old_start..][0..pp.old_len];
             if (fast_edges) {
                 self.last_edge_from = pp.sid;
