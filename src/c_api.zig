@@ -18,6 +18,9 @@ pub const std_options: std.Options = .{
     .signal_stack_size = null,
 };
 
+/// Embedded C static libraries must not pull `std.Io.Threaded` (or libc network symbols).
+pub const std_options_debug_io: std.Io = .failing;
+
 /// Mirrors `tiger_tla_c_result_t`.
 pub const TigerTlaCResult = extern struct {
     status: u8,
@@ -208,7 +211,6 @@ pub fn fill_result(out: *TigerTlaCResult, res: *const types.CheckResult) void {
 fn run_engine(request: *const Request, out: *TigerTlaCResult) c_int {
     assert(request.tla.len > 0);
     assert(request.workers >= 1);
-    var io_threaded: std.Io.Threaded = .init_single_threaded;
     const gpa = std.heap.smp_allocator;
     const opts: types.CheckOptions = .{
         .workers = request.workers,
@@ -216,7 +218,7 @@ fn run_engine(request: *const Request, out: *TigerTlaCResult) c_int {
         .tier_mode = request.mode,
     };
     const cfg: ?[]const u8 = if (request.cfg.len == 0) null else request.cfg;
-    var outcome = pipeline.check_buffers_outcome(gpa, io_threaded.io(), request.tla, cfg, opts);
+    var outcome = pipeline.check_buffers_outcome(gpa, .failing, request.tla, cfg, opts);
     defer outcome.result.deinit(gpa);
     fill_result(out, &outcome.result);
     out.tier_mismatch = @intFromBool(outcome.tier_mismatch);
@@ -322,10 +324,9 @@ pub fn fill_trace_result(out: *TigerTlaTraceResult, res: *const trace.TraceResul
 fn run_trace_engine(req: *const TraceRequest, out: *TigerTlaTraceResult) c_int {
     assert(req.tla.len > 0);
     assert(req.opts.max_hidden_steps <= trace_hidden_steps_max);
-    var io_threaded: std.Io.Threaded = .init_single_threaded;
     const gpa = std.heap.smp_allocator;
     const cfg: ?[]const u8 = if (req.cfg.len == 0) null else req.cfg;
-    var res = trace.validate_ndjson(gpa, io_threaded.io(), req.tla, cfg, req.ndjson, req.opts);
+    var res = trace.validate_ndjson(gpa, .failing, req.tla, cfg, req.ndjson, req.opts);
     defer res.deinit(gpa);
     fill_trace_result(out, &res);
     return rc_ok;

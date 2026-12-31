@@ -3,6 +3,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const build_options = @import("build_options");
 const intern = @import("intern.zig");
 const value = @import("value.zig");
 const ValuePool = value.ValuePool;
@@ -68,7 +69,11 @@ fn log_values(ctx: *Ctx, a: ValueId, b: ValueId) Error!void {
     }
     try ctx.print_log.append(ctx.gpa, '\n');
     assert(ctx.print_log.items.len > start);
-    if (comptime builtin.target.os.tag == .freestanding or builtin.target.cpu.arch.isWasm()) return;
+    if (comptime builtin.target.os.tag == .freestanding or builtin.target.cpu.arch.isWasm() or
+        !build_options.enable_hosted_io)
+    {
+        return;
+    }
     if (!ctx.echo) return;
     const io = ctx.io orelse std.Io.Threaded.global_single_threaded.io();
     var wbuf: [1024]u8 = undefined;

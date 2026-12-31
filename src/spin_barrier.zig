@@ -4,10 +4,11 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const build_options = @import("build_options");
 const dst_yield = @import("dst_yield.zig");
 
-const is_wasm = builtin.target.cpu.arch == .wasm32;
-const is_freestanding = builtin.target.os.tag == .freestanding;
+const is_single_thread = builtin.target.cpu.arch == .wasm32 or
+    builtin.target.os.tag == .freestanding or !build_options.enable_threads;
 
 pub const ThreadGate = enum(u32) { pending, running, cancelled };
 
@@ -28,7 +29,7 @@ pub const SpinBarrier = struct {
     pub fn wait(self: *SpinBarrier) void {
         assert(self.total > 0);
         assert(self.total <= 256);
-        if (comptime is_wasm or is_freestanding) return;
+        if (comptime is_single_thread) return;
         const gen = self.generation.load(.acquire);
         dst_yield.yield_point(.barrier_after_load_gen);
         const prev = self.arrived.fetchAdd(1, .acq_rel);
@@ -64,6 +65,7 @@ pub const SpinBarrier = struct {
     fn park(self: *SpinBarrier, gen: u32) void {
         assert(self.total > 1);
         assert(self.total <= 256);
+        if (comptime is_single_thread) return;
         _ = self.waiters.fetchAdd(1, .seq_cst);
         dst_yield.yield_point(.barrier_park_after_inc);
         defer {
@@ -127,7 +129,7 @@ fn run_barrier_case(spin_limit: u32, rounds: u32) !void {
 }
 
 test "SpinBarrier: spin and forced-futex multi-generation sync" {
-    if (comptime is_wasm or is_freestanding) return;
+    if (comptime is_single_thread) return;
     try run_barrier_case(256, 32);
     try run_barrier_case(0, 32);
 }

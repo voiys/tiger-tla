@@ -177,34 +177,37 @@ fn add_sdk_steps(
     return .{ .static = c_lib, .shared = c_shared };
 }
 
+const EngineOpts = struct {
+    metal: bool = false,
+    hip: bool = false,
+    threads: bool = false,
+    jit: bool = false,
+    hosted_io: bool = false,
+    dst_yield: bool = false,
+};
+
 pub fn build(b: *std.Build) void {
     const cfg = parse_build_cfg(b);
-    const sdk_engine_mod = make_engine_mod(
-        b,
-        cfg.target,
-        cfg.optimize,
-        cfg.sdk_metal,
-        false,
-        cfg.sdk_threads and !cfg.is_free,
-        cfg.sdk_jit and !cfg.is_free,
-        cfg.dst_yield,
-    );
+    const sdk_engine_mod = make_engine_mod(b, cfg.target, cfg.optimize, .{
+        .metal = cfg.sdk_metal,
+        .threads = cfg.sdk_threads and !cfg.is_free,
+        .jit = cfg.sdk_jit and !cfg.is_free,
+        .dst_yield = cfg.dst_yield,
+    });
     const pub_mod = b.addModule("tiger_tla", .{
         .root_source_file = b.path("src/root.zig"),
         .target = cfg.target,
         .optimize = cfg.optimize,
         .imports = &.{.{ .name = "tiger_tla_internal", .module = sdk_engine_mod }},
     });
-    const cli_engine_mod = make_engine_mod(
-        b,
-        cfg.target,
-        cfg.optimize,
-        cfg.cli_metal,
-        cfg.cli_hip,
-        !cfg.is_free,
-        !cfg.is_free,
-        cfg.dst_yield,
-    );
+    const cli_engine_mod = make_engine_mod(b, cfg.target, cfg.optimize, .{
+        .metal = cfg.cli_metal,
+        .hip = cfg.cli_hip,
+        .threads = !cfg.is_free,
+        .jit = !cfg.is_free,
+        .hosted_io = !cfg.is_free,
+        .dst_yield = cfg.dst_yield,
+    });
     const cli_pub_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = cfg.target,
@@ -241,23 +244,17 @@ pub fn build(b: *std.Build) void {
     add_lint_steps(b);
 }
 
-fn make_engine_opts(
-    b: *std.Build,
-    enable_metal: bool,
-    enable_hip: bool,
-    enable_threads: bool,
-    enable_jit: bool,
-    dst_yield: bool,
-) *std.Build.Step.Options {
+fn make_engine_opts(b: *std.Build, eo: EngineOpts) *std.Build.Step.Options {
     std.debug.assert(b.graph.host.result.os.tag != .freestanding);
     std.debug.assert(pkg_version.len > 0);
     const opts = b.addOptions();
     opts.addOption([]const u8, "version", pkg_version);
-    opts.addOption(bool, "enable_metal", enable_metal);
-    opts.addOption(bool, "enable_hip", enable_hip);
-    opts.addOption(bool, "enable_threads", enable_threads);
-    opts.addOption(bool, "enable_jit", enable_jit);
-    opts.addOption(bool, "dst_yield", dst_yield);
+    opts.addOption(bool, "enable_metal", eo.metal);
+    opts.addOption(bool, "enable_hip", eo.hip);
+    opts.addOption(bool, "enable_threads", eo.threads);
+    opts.addOption(bool, "enable_jit", eo.jit);
+    opts.addOption(bool, "enable_hosted_io", eo.hosted_io);
+    opts.addOption(bool, "dst_yield", eo.dst_yield);
     return opts;
 }
 
@@ -265,29 +262,18 @@ fn make_engine_mod(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
-    enable_metal: bool,
-    enable_hip: bool,
-    enable_threads: bool,
-    enable_jit: bool,
-    dst_yield: bool,
+    eo: EngineOpts,
 ) *std.Build.Module {
     std.debug.assert(b.graph.host.result.os.tag != .freestanding);
-    const opts = make_engine_opts(
-        b,
-        enable_metal,
-        enable_hip,
-        enable_threads,
-        enable_jit,
-        dst_yield,
-    );
+    const opts = make_engine_opts(b, eo);
     const mod = b.createModule(.{
         .root_source_file = b.path("src/internal.zig"),
         .target = target,
         .optimize = optimize,
     });
     mod.addOptions("build_options", opts);
-    if (enable_metal) attach_metal_bridge(b, mod, target);
-    if (enable_hip) mod.link_libc = true;
+    if (eo.metal) attach_metal_bridge(b, mod, target);
+    if (eo.hip) mod.link_libc = true;
     return mod;
 }
 
@@ -374,10 +360,14 @@ fn add_suite_test(
         .target = cfg.target,
         .optimize = cfg.optimize,
     });
-    mod.addOptions(
-        "build_options",
-        make_engine_opts(b, use_metal, use_hip, !cfg.is_free, !cfg.is_free, cfg.dst_yield),
-    );
+    mod.addOptions("build_options", make_engine_opts(b, .{
+        .metal = use_metal,
+        .hip = use_hip,
+        .threads = !cfg.is_free,
+        .jit = !cfg.is_free,
+        .hosted_io = !cfg.is_free,
+        .dst_yield = cfg.dst_yield,
+    }));
     mod.addOptions("test_options", test_opts);
     if (use_metal) attach_metal_bridge(b, mod, cfg.target);
     if (use_hip) mod.link_libc = true;
@@ -478,7 +468,12 @@ fn add_dst_concurrency_test(b: *std.Build, cfg: BuildCfg) void {
         .target = cfg.target,
         .optimize = cfg.optimize,
     });
-    const opts = make_engine_opts(b, false, false, !cfg.is_free, !cfg.is_free, true);
+    const opts = make_engine_opts(b, .{
+        .threads = !cfg.is_free,
+        .jit = !cfg.is_free,
+        .hosted_io = !cfg.is_free,
+        .dst_yield = true,
+    });
     dst_conc_mod.addOptions("build_options", opts);
     const run_dst_conc = add_filtered_test(b, cfg, dst_conc_mod);
     b.step(
@@ -726,8 +721,7 @@ fn add_wasm_targets(b: *std.Build, wasm_optimize: std.lang.Optimize) void {
         .os_tag = .freestanding,
         .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
     });
-    const off = false;
-    const wasm_eng = make_engine_mod(b, wasm_target, wasm_optimize, off, off, off, off, off);
+    const wasm_eng = make_engine_mod(b, wasm_target, wasm_optimize, .{});
     const wasm_pub_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = wasm_target,

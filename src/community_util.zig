@@ -3,6 +3,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const build_options = @import("build_options");
 const intern = @import("intern.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
@@ -12,9 +13,10 @@ const Error = value.Error;
 const StrId = intern.StrId;
 const none = value.none;
 
-/// Files, processes and the environment exist only on a hosted target (not wasm/freestanding);
+/// Files, processes and the environment exist only on a hosted CLI/test build (not SDK/WASM);
 /// elsewhere the IO operators are compiled out and fail when called.
-pub const hosted = builtin.target.os.tag != .freestanding and !builtin.target.cpu.arch.isWasm();
+pub const hosted = builtin.target.os.tag != .freestanding and !builtin.target.cpu.arch.isWasm() and
+    build_options.enable_hosted_io;
 
 /// Bytes an IO operator reads from one file or one process stream.
 pub const io_bytes_max: usize = 64 << 20;
