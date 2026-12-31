@@ -264,10 +264,23 @@ pub fn direct_scope(env: *const eval.ModelEnv, denv: u32) bool {
         return false;
     const inst = env.store.insts.items[scope.inst];
     if (inst.params.len != 0 or inst.substs.len != 0) return false;
-    const module = env.store.modules.items[scope.module];
-    for (env.str_ids(module.variables)) |name| {
-        const sym = env.scope_sym(env.root_scope, name) orelse return false;
-        if (sym.kind != .variable or !env.var_index.contains(name)) return false;
+    var mods: [64]u32 = undefined;
+    mods[0] = scope.module;
+    var len: usize = 1;
+    var k: usize = 0;
+    while (k < len) : (k += 1) {
+        const module = env.store.modules.items[mods[k]];
+        for (env.str_ids(module.variables)) |name| {
+            const sym = env.scope_sym(env.root_scope, name) orelse return false;
+            if (sym.kind != .variable or !env.var_index.contains(name)) return false;
+        }
+        for (env.str_ids(module.extends)) |ext| {
+            const em = env.module_by_name(ext) orelse continue;
+            if (std.mem.indexOfScalar(u32, mods[0..len], em) != null) continue;
+            if (len >= mods.len) return false;
+            mods[len] = em;
+            len += 1;
+        }
     }
     return true;
 }

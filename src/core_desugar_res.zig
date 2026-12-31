@@ -395,8 +395,33 @@ pub const ResCtx = struct {
         };
     }
 
+    fn has_implicit_nonvar_sub(self: *const ResCtx, mid: ast.ModuleId, parent_sc: u32) bool {
+        assert(mid < self.env.store.modules.items.len);
+        assert(parent_sc < self.env.scopes.items.len);
+        var mods: [64]ast.ModuleId = undefined;
+        mods[0] = mid;
+        var len: usize = 1;
+        var k: usize = 0;
+        while (k < len) : (k += 1) {
+            const mod = self.env.store.modules.items[mods[k]];
+            for (self.env.str_ids(mod.variables)) |name| {
+                const sym = self.env.scope_sym(parent_sc, name) orelse return true;
+                if (sym.kind != .variable) return true;
+            }
+            for (self.env.str_ids(mod.extends)) |ext| {
+                const em = self.env.module_by_name(ext) orelse continue;
+                if (std.mem.indexOfScalar(ast.ModuleId, mods[0..len], em) != null) continue;
+                if (len >= mods.len) return true;
+                mods[len] = em;
+                len += 1;
+            }
+        }
+        return false;
+    }
+
     /// Follow the same enclosing instance scopes as the ENABLED driver. Constant
-    /// and operator substitutions alone cannot identify two primed variables.
+    /// and operator substitutions alone cannot identify two primed variables, but
+    /// implicit variable substitutions (e.g. `x == z; y == z; INSTANCE Sub`) can.
     pub fn crosses_variable_substitution(self: *const ResCtx, env_ref: u32) bool {
         assert(env_ref != invalid);
         assert(self.env.frozen);
@@ -411,7 +436,10 @@ pub const ResCtx = struct {
                     return true;
                 if (sym.kind == .variable) return true;
             }
-            sc = self.scope_of(scope.subst_env);
+            const parent_sc = self.scope_of(scope.subst_env);
+            if (scope.subst_env != self.scope_view(parent_sc).root) return true;
+            if (self.has_implicit_nonvar_sub(scope.module, parent_sc)) return true;
+            sc = parent_sc;
         }
         return true;
     }
