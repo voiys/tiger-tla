@@ -59,6 +59,7 @@ pub const usage =
     \\       ttla fix [--write] [--auto-cfg] [-json] SPEC[.tla]
     \\       ttla pcal [-nocfg] [-fair] [-noFair] [-stdout] FILE[.tla]
     \\       ttla conform [options] SPEC[.tla] TRACE
+    \\       ttla observe [options] SPEC[.tla]
     \\       ttla mutate [options] SPEC[.tla]
     \\       ttla quality [options] SPEC[.tla]
     \\       ttla suite [options] SUITE.(json|toml|cfg)
@@ -268,4 +269,5 @@ test {
     _ = @import("cli_tests_parse.zig");
     _ = @import("cli_tests_run.zig");
     _ = @import("cli_tests_modes.zig");
+    _ = @import("cli_observe.zig");
 }

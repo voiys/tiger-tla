@@ -401,6 +401,49 @@
       "config": "MetalTraceRerun_BugCorruptParentCompact.cfg",
       "expect": "invariant",
       "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "TraceObservability",
+      "spec": "TraceObservability.tla",
+      "config": "TraceObservability.cfg",
+      "expect": "ok",
+      "min_distinct": 50,
+      "max_distinct": 50,
+      "vacuity": true,
+      "observations": [
+        "ObsDoneK1",
+        "ObsDoneK2",
+        "ObsDoneAlreadyOk",
+        "ObsDoneUnfixable"
+      ]
+    },
+    {
+      "name": "TraceObservabilityBugAllowGhostField",
+      "spec": "TraceObservability.tla",
+      "config": "TraceObservability_BugAllowGhostField.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "TraceObservabilityBugNonMinimal",
+      "spec": "TraceObservability.tla",
+      "config": "TraceObservability_BugNonMinimal.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "TraceObservabilityBugSkipLegalCheck",
+      "spec": "TraceObservability.tla",
+      "config": "TraceObservability_BugSkipLegalCheck.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "TraceObservabilityBugMissAmbiguity",
+      "spec": "TraceObservability.tla",
+      "config": "TraceObservability_BugMissAmbiguity.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
     }
   ]
 }

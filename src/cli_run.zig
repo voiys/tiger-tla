@@ -13,6 +13,7 @@ const cli_conform = @import("cli_conform.zig");
 const cli_env = @import("cli_env.zig");
 const cli_gpu = @import("cli_gpu.zig");
 const cli_json = @import("cli_json.zig");
+const cli_observe = @import("cli_observe.zig");
 const cli_opts = @import("cli_opts.zig");
 const cli_parse = @import("cli_parse.zig");
 const cli_prove = @import("cli_prove.zig");
@@ -116,6 +117,9 @@ fn dispatch_subcommand(
         return try tiger_tla.error_codes.run_explain_cli(argv[1..], w);
     }
     if (std.mem.eql(u8, cmd, "fix")) return try run_fix_cli(gpa, env.io, argv[1..], w);
+    if (std.mem.eql(u8, cmd, "observe")) {
+        return try cli_observe.run_observe_cli(gpa, env, argv[1..], w);
+    }
     if (std.mem.eql(u8, cmd, "debug")) return try run_debug_cli(gpa, env, argv[1..], w);
     return dispatch_quality_subcommand(gpa, env, argv, w);
 }

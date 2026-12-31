@@ -30,7 +30,9 @@ const simulate = @import("simulate.zig");
 const types = @import("types.zig");
 const symbolic = @import("symbolic.zig");
 const cache = @import("cache.zig");
+const general_bfs = @import("general_bfs.zig");
 const trace_mod = @import("trace.zig");
+const trace_observe = @import("trace_observe.zig");
 const live_lower = @import("pipeline_live_lower.zig");
 const pipe_base = @import("pipeline_base.zig");
 const pipe_lowered = @import("pipeline_lowered.zig");
@@ -197,6 +199,117 @@ pub fn validate_trace_file(
     }
     apply_tlc_config_with_time(io, &m.env, load_opts);
     return trace_mod.validate_model_ndjson(gpa, &m.env, ndjson_buf, opts);
+}
+
+/// Runs observability sufficiency analysis (`ttla observe`, Issue #28) on `spec_path`.
+pub fn observe_file(
+    gpa: Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+    cfg_path_opt: ?[]const u8,
+    library_dirs: []const []const u8,
+    bad_traces: []const []const u8,
+    bad_labels: []const []const u8,
+    legal_traces: []const []const u8,
+    opts: trace_observe.ObserveOptions,
+) OomError!trace_observe.ObserveResult {
+    assert(spec_path.len > 0);
+    assert(bad_traces.len == bad_labels.len);
+    const m = try Model.create(gpa);
+    defer m.destroy(gpa);
+    const load_opts: types.CheckOptions = .{ .library_dirs = library_dirs };
+    if (try prepare_file_env(gpa, io, m, spec_path, cfg_path_opt, load_opts, false)) |r| {
+        return observe_from_setup(gpa, r);
+    }
+    apply_tlc_config_with_time(io, &m.env, load_opts);
+    return trace_observe.analyze_model(
+        gpa,
+        &m.env,
+        bad_traces,
+        bad_labels,
+        legal_traces,
+        opts,
+    );
+}
+
+pub const GenViolationRes = union(enum) {
+    ok: []u8,
+    err: struct { exit_code: u8, message: []const u8 },
+};
+
+/// Runs 1w general BFS on `spec_path` + `fault_cfg_path` with structured CE capture enabled and
+/// returns the shortest violating trace as canonical NDJSON (for `ttla observe --fault-cfg`).
+pub fn generate_violation_ndjson_file(
+    gpa: Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+    fault_cfg_path: []const u8,
+    library_dirs: []const []const u8,
+) OomError!GenViolationRes {
+    assert(spec_path.len > 0);
+    assert(fault_cfg_path.len > 0);
+    const m = try Model.create(gpa);
+    defer m.destroy(gpa);
+    const load_opts: types.CheckOptions = .{
+        .library_dirs = library_dirs,
+        .workers = 1,
+        .tier_mode = .force_general,
+    };
+    if (try prepare_file_env(gpa, io, m, spec_path, fault_cfg_path, load_opts, false)) |r| {
+        var res = r;
+        const code = res.exit_code();
+        const msg = res.message orelse try gpa.dupe(u8, "Failed loading fault config.");
+        res.message = null;
+        res.deinit(gpa);
+        return .{ .err = .{ .exit_code = code, .message = msg } };
+    }
+    apply_tlc_config_with_time(io, &m.env, load_opts);
+    m.env.ce_capture = true;
+    defer {
+        m.env.ce_capture = false;
+        m.env.ce_clear();
+    }
+    var bfs_res = try general_bfs.run_general_bfs_packed(
+        gpa,
+        &m.env,
+        load_opts,
+        null,
+        null,
+        null,
+        null,
+    );
+    defer bfs_res.deinit(gpa);
+    if (m.env.ce_acts.items.len == 0) {
+        const msg = try std.fmt.allocPrint(
+            gpa,
+            "Fault config produced no counterexample trace (status={s}).",
+            .{@tagName(bfs_res.status)},
+        );
+        return .{ .err = .{ .exit_code = trace_observe.exit_cfg_error, .message = msg } };
+    }
+    const nd = trace_observe.ce_to_ndjson(gpa, &m.env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return .{ .err = .{
+            .exit_code = 255,
+            .message = try gpa.dupe(u8, "Failed encoding counterexample states to NDJSON."),
+        } },
+    };
+    return .{ .ok = nd };
+}
+
+fn observe_from_setup(gpa: Allocator, r: types.CheckResult) OomError!trace_observe.ObserveResult {
+    assert(r.status != .ok);
+    assert(r.exit_code() != 0);
+    var res = r;
+    const st: trace_observe.ObserveStatus = switch (res.status) {
+        .parse_error => .spec_error,
+        .config_error => .config_error,
+        else => .runtime_error,
+    };
+    const msg = res.message orelse try gpa.dupe(u8, "Spec setup failed.");
+    res.message = null;
+    res.deinit(gpa);
+    return .{ .status = st, .exit_code = st.exit_code(), .message = msg };
 }
 
 fn prove_from_setup(gpa: Allocator, r: types.CheckResult) OomError!symbolic.ProveResult {

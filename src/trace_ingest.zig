@@ -17,7 +17,7 @@ const Engine = trace_engine.Engine;
 const parse_opts = trace_parse.parse_opts;
 const failure_message = trace_parse.failure_message;
 
-fn is_envelope_key(key: []const u8) bool {
+pub fn is_envelope_key(key: []const u8) bool {
     assert(key.len <= std.math.maxInt(u32));
     const ok = std.mem.eql(u8, key, "action") or
         std.mem.eql(u8, key, "args") or
