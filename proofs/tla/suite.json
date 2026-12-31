@@ -73,6 +73,22 @@
       "expect": "ok",
       "min_distinct": 163666,
       "max_distinct": 163666
+    },
+    {
+      "name": "ParallelPackedRollback",
+      "spec": "ParallelPackedRollback.tla",
+      "config": "ParallelPackedRollback.cfg",
+      "expect": "ok",
+      "min_distinct": 17164,
+      "max_distinct": 17164
+    },
+    {
+      "name": "ParallelPackedRollbackFail",
+      "spec": "ParallelPackedRollback.tla",
+      "config": "ParallelPackedRollbackFail.cfg",
+      "expect": "ok",
+      "min_distinct": 4632,
+      "max_distinct": 4632
     }
   ]
 }
