@@ -1,0 +1,78 @@
+{
+  "name": "tiger-tla-design-proofs",
+  "workers": 1,
+  "cases": [
+    {
+      "name": "CompactTableGuard",
+      "spec": "CompactTableGuard.tla",
+      "config": "CompactTableGuard.cfg",
+      "expect": "ok",
+      "min_distinct": 992,
+      "max_distinct": 992
+    },
+    {
+      "name": "CompactTableGuardCompact",
+      "spec": "CompactTableGuard.tla",
+      "config": "CompactTableGuardCompact.cfg",
+      "expect": "ok",
+      "min_distinct": 784,
+      "max_distinct": 784
+    },
+    {
+      "name": "SpinBarrier",
+      "spec": "SpinBarrier.tla",
+      "config": "SpinBarrier.cfg",
+      "expect": "ok",
+      "min_distinct": 34500,
+      "max_distinct": 34500
+    },
+    {
+      "name": "WorkerPoolChaseLev",
+      "spec": "WorkerPoolChaseLev.tla",
+      "config": "WorkerPoolChaseLev.cfg",
+      "expect": "ok",
+      "min_distinct": 1874,
+      "max_distinct": 1874
+    },
+    {
+      "name": "PortfolioCoord",
+      "spec": "PortfolioCoord.tla",
+      "config": "PortfolioCoord.cfg",
+      "expect": "ok",
+      "min_distinct": 499,
+      "max_distinct": 499
+    },
+    {
+      "name": "FastFpSet128",
+      "spec": "FastFpSet128.tla",
+      "config": "FastFpSet128.cfg",
+      "expect": "ok",
+      "min_distinct": 182278,
+      "max_distinct": 182278
+    },
+    {
+      "name": "ShardedLeafPool",
+      "spec": "ShardedLeafPool.tla",
+      "config": "ShardedLeafPool.cfg",
+      "expect": "ok",
+      "min_distinct": 23288,
+      "max_distinct": 23288
+    },
+    {
+      "name": "Ufscc",
+      "spec": "Ufscc.tla",
+      "config": "Ufscc.cfg",
+      "expect": "ok",
+      "min_distinct": 33032,
+      "max_distinct": 33032
+    },
+    {
+      "name": "UfsccStack",
+      "spec": "UfsccStack.tla",
+      "config": "UfsccStack.cfg",
+      "expect": "ok",
+      "min_distinct": 163666,
+      "max_distinct": 163666
+    }
+  ]
+}

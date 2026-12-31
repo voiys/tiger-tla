@@ -15,6 +15,14 @@ All Zig code follows **TigerStyle** (`.agents/skills/tigerstyle/SKILL.md`), mech
 - New files are capped at `<= 1,000` lines (split warning at `750`); legacy monoliths may only shrink — extract new logic into focused `<= 1,000`-line sibling modules.
 - **Zero memory leaks** (`std.testing.allocator` + ASan on C-ABI) and **zero spec-name hacks** (general Java TLC semantics only).
 
+## Design Specs (`proofs/tla/`)
+
+Before implementing nontrivial concurrent, recovery, persistence, symmetry, or stateful protocol changes, model the protocol first in `proofs/tla/` (`<Name>.tla` + `<Name>.cfg`), verify invariants are non-vacuous (`ttla quality` / negative mutant or `ttla mutate --oracle-only`), and register it in [`proofs/tla/suite.json`](proofs/tla/suite.json) with exact `min_distinct` / `max_distinct` bounds:
+
+```sh
+mise run verify-specs    # runs ./zig-out/bin/ttla suite proofs/tla/suite.json (~0.6s)
+```
+
 ## Verification Gates
 
 Fast inner loop:

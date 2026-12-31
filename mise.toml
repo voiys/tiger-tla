@@ -76,9 +76,14 @@ run = "bash tools/hygiene/install_hooks.sh"
 description = "Format all Zig sources"
 run = "zig fmt --exclude tools/lint/zig-pkg src/ tools/ build.zig"
 
+[tasks.verify-specs]
+description = "Model-check all tiger-tla internal design specs in proofs/tla/suite.json"
+depends = ["build"]
+run = "./zig-out/bin/ttla suite proofs/tla/suite.json"
+
 [tasks.check]
-description = "Run full local verification (style-check + tests + build)"
-depends = ["style", "test", "build"]
+description = "Run full local verification (style-check + tests + build + design specs)"
+depends = ["style", "test", "build", "verify-specs"]
 
 [tasks.perf-canary]
 description = "Run Ring 2 fast anti-regression canary (holdout + structural locks)"

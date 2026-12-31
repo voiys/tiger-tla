@@ -37,10 +37,11 @@ jobs:
         run: zig build style-check
       - name: Build ReleaseSafe
         run: zig build -Doptimize=safe
-      - name: Run 0%-jitter structural anti-regression holdout canary
+      - name: Run 0%-jitter structural anti-regression holdout canary & design proofs
         if: matrix.os != 'windows-latest'
         run: |
           ./zig-out/bin/ttla suite bench/holdout/holdout.json
+          ./zig-out/bin/ttla suite proofs/tla/suite.json
           zig build perf-gate -- --tier canary --holdout-only --structural-only
       - name: Run unit tests
         run: zig build test --summary all
