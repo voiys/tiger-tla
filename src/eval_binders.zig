@@ -413,7 +413,7 @@ pub fn ev_set_filter_init(
         t.b = 0;
         t.x = 0;
         t.d = self.filter_skip_arity(s, bound);
-        t.filter_epoch = self.impure_calls;
+        t.filter_epoch = self.nonpure_calls;
     }
     if (self.can_rewind_eval() and (t.x != 0 or self.pool.elem_count(t.a) >= 256)) {
         try self.push_eval_mark(@intCast(self.frames.items.len - 1));

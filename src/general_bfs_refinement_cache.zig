@@ -329,7 +329,7 @@ pub const AstCache = struct {
     pub fn finish(self: *AstCache, env: *eval.ModelEnv, f: Frame, v: ValueId) void {
         assert(f.step == 104);
         assert(v != value.none);
-        if (f.c != @as(u32, @truncate(env.impure_calls)) or env.pool.has_lazy(v)) return;
+        if (f.c != @as(u32, @truncate(env.nonpure_calls)) or env.pool.has_lazy(v)) return;
         if (if (env.prime_depth == 0) f.x != env.reads_nxt else f.y != env.reads_cur) return;
         var k = key(env, f.a, f.b) orelse return;
         k.epoch = env.pool.scratch_epoch;

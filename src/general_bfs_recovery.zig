@@ -133,6 +133,8 @@ pub fn invariant(ck: *Checker, at: Checker.Succ) error{OutOfMemory}!types.Recove
     if (env.implied_actions.items.len > 0 or env.action_constraints.items.len > 0) {
         return .unavailable;
     }
+    if (ck.disk_fp != null) return .unavailable;
+    if (!ck.fast_fps_active and ck.fps.groups.len == 0) return .unavailable;
     const saved = env.step_budget;
     env.step_budget = limit;
     defer env.step_budget = saved;
@@ -160,7 +162,11 @@ pub fn invariant(ck: *Checker, at: Checker.Succ) error{OutOfMemory}!types.Recove
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 return .fingerprint;
             };
-            if (ck.fps.get(key.fp) == null) return .unavailable;
+            const seen = if (ck.fast_fps_active)
+                ck.fast_fps.contains(key.fp)
+            else
+                ck.fps.get(key.fp) != null;
+            if (!seen) return .unavailable;
         }
     }
     return .returned;

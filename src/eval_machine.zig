@@ -73,6 +73,21 @@ pub fn push_eval(self: *ModelEnv, n: NodeId, env: u32, lazy: bool) Error!void {
     return self.push_eval_mode(n, env, lazy, false);
 }
 
+pub fn step_unary_lazy(self: *ModelEnv, f: Frame, arg: NodeId) Error!?ValueId {
+    assert(f.vbase <= self.vstack.items.len);
+    assert(f.abase <= self.aux.items.len);
+    if (f.step == 0) {
+        self.top().step = 1;
+        try self.push_eval(arg, f.env, f.lazy);
+        return null;
+    }
+    if (f.step == 2) {
+        try self.finish(self.take());
+        return null;
+    }
+    return self.take();
+}
+
 pub fn push_op(self: *ModelEnv, op: Op, lazy: bool, a: u32, b: u32) Error!void {
     assert(op != .eval);
     assert(self.frames.items.len <= frames_max);

@@ -66,6 +66,7 @@ const LevelCtx = struct {
     sany: bool = false,
     check_caps: bool = false,
     cache_check: bool = false,
+    allow_const_cacheable: bool = false,
 };
 
 /// `it` re-aimed at child `node` under binder chain `lbind`.
@@ -137,7 +138,7 @@ pub fn setup_scope_constants(self: anytype) Error!void {
             if (def.body == invalid or self.def_params(d).len != 0) continue;
             if (self.def_impure.items[d] or self.def_level.items[d] > 1) continue;
             if (!self.in_instance(sc) and self.def_level.items[d] == 0) continue;
-            if (try cacheable_body(self, def.body, scope.root, &.{})) {
+            if (try cacheable_const_def(self, def.body, scope.root)) {
                 try self.scope_constants.put(self.gpa, (@as(u64, d) << 32) | sc, {});
             }
         }
@@ -161,11 +162,28 @@ pub fn cacheable_body(
     env: u32,
     slots: []const StrId,
 ) Error!bool {
+    return cacheable_body_opts(self, body, env, slots, false);
+}
+
+pub fn cacheable_const_def(self: anytype, body: NodeId, env: u32) Error!bool {
+    return cacheable_body_opts(self, body, env, &.{}, true);
+}
+
+fn cacheable_body_opts(
+    self: anytype,
+    body: NodeId,
+    env: u32,
+    slots: []const StrId,
+    allow_const_cacheable: bool,
+) Error!bool {
     assert(body != invalid);
     if (self.cells.items[env].kind != .root) return false;
     const module = self.scopes.items[self.scope_of(env)].module;
     assert(module < self.mod_syms.items.len);
-    var cx: LevelCtx = .{ .cache_check = true };
+    var cx: LevelCtx = .{
+        .cache_check = true,
+        .allow_const_cacheable = allow_const_cacheable,
+    };
     defer mem_util.deinit_fields(&cx, self.gpa);
     var lb: u32 = invalid;
     for (slots) |name| lb = try lvl_bind_bound(self, &cx, name, lb);
@@ -597,8 +615,11 @@ fn lvl_builtin(
     assert(!cx.sany or !cx.cache_check);
     if (cx.cache_check) {
         const flags = op_registry.spec_of(bid).flags;
-        if (!flags.pure or !flags.parallel_safe or bid == .tlc_defer or
-            bid == .tlc_model_value) return 1;
+        const ok_pure = if (cx.allow_const_cacheable)
+            flags.const_cacheable
+        else
+            flags.pure and flags.parallel_safe;
+        if (!ok_pure or bid == .tlc_defer or bid == .tlc_model_value) return 1;
     }
     if (is_impure(bid)) cx.info.impure = true;
     // In TLC.tla, Print(out, val) == val and PrintT(out) == TRUE. SANY assigns

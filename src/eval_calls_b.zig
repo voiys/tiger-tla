@@ -34,7 +34,7 @@ pub fn store_op_memo(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
     const p = self.op_memo_pending.items[f.a];
     value.truncate_list(&self.op_memo_pending, f.a);
     const impure = self.reads_cur != f.y or self.reads_nxt != f.x or
-        @as(u32, @truncate(self.impure_calls)) != f.c;
+        @as(u32, @truncate(self.nonpure_calls)) != f.c;
     if (impure) {
         if (p.def_id < self.def_strict_mask.items.len) {
             self.def_strict_mask.items[p.def_id] |= 0x40;
@@ -431,7 +431,7 @@ pub fn step_memo_call(self: *ModelEnv, f: Frame) Error!void {
     if (f.step == 1) {
         const res = self.take();
         const xs = self.vstack.items[f.vbase .. f.vbase + f.d];
-        if (self.impure_calls == f.x) {
+        if (self.nonpure_calls == f.x) {
             const key: OpMemoKey = .{
                 .def = f.a,
                 .denv = f.b,
@@ -470,7 +470,7 @@ pub fn step_memo_call(self: *ModelEnv, f: Frame) Error!void {
     const t = self.top();
     if (h_opt) |h| {
         t.step = 1;
-        t.x = self.impure_calls;
+        t.x = self.nonpure_calls;
         t.c = @intCast(self.cells.items.len);
         t.filter_epoch = self.pool.scratch_count();
         t.y = h;
@@ -506,24 +506,6 @@ pub fn cache_usable(self: *const ModelEnv, c: Cell, lazy: bool) bool {
     if (!self.cache_valid(c)) return false;
     const tag = self.pool.tag(c.cache);
     return lazy or (tag != .lazy_fcn and tag != .filter_set);
-}
-
-pub fn is_small_const_interval_fcn(
-    self: *ModelEnv,
-    body: NodeId,
-    env: u32,
-) error{OutOfMemory}!bool {
-    assert(body != invalid);
-    assert(env < self.cells.items.len);
-    const e = self.node(body);
-    if (e != .fcn_def) return false;
-    if (e.fcn_def.rec_name != invalid or e.fcn_def.bounds.len != 1) return false;
-    const b = self.bound_at(e.fcn_def.bounds.start);
-    if (b.is_tuple or b.names.len != 1 or b.set_node == invalid) return false;
-    const sv = (try self.eval_const_simple(b.set_node, env)) orelse return false;
-    if (self.pool.tag(sv) != .interval) return false;
-    const sz = self.pool.known_size(sv);
-    return sz >= 0 and sz <= 4096;
 }
 
 pub fn ev_def_call(
@@ -603,11 +585,7 @@ pub fn ev_def_call_no_over(
     if (!self.is_worker and !f.lazy and self.frozen and self.step_budget == null) {
         if (try self.ev_def_call_const_ir(key, def.body, denv)) return;
     }
-    var call_f = f;
-    if (!self.is_worker and f.lazy) {
-        if (try self.is_small_const_interval_fcn(def.body, denv)) call_f.lazy = false;
-    }
-    return self.push_body(call_f, def.body, denv, 102, d, scope);
+    return self.push_body(f, def.body, denv, 102, d, scope);
 }
 
 /// A use of `name` that the configuration overrides with a value, table, builtin, or operator.

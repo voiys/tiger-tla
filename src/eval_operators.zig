@@ -140,6 +140,10 @@ pub fn ev_membership(self: *ModelEnv, f: Frame, in: bool, args: []const NodeId) 
             _ = try self.pool.set_size(dom);
         }
     }
+    if ((forced_bits & 1) == 0 and self.pool.tag(s) == .fcn_set and self.pool.has_lazy(x)) {
+        self.top().step = 5;
+        return self.push_op(.force, false, x, 0);
+    }
     if (try self.pool.try_fast_contains(s, x)) |yes| {
         return self.finish(self.pool.mk_bool(yes == in));
     }
@@ -454,14 +458,7 @@ pub fn step_cdot_eval(self: *ModelEnv, f: Frame) Error!void {
 }
 
 pub fn ev_domain(self: *ModelEnv, f: Frame, arg: NodeId) Error!void {
-    assert(f.vbase <= self.vstack.items.len);
-    assert(f.abase <= self.aux.items.len);
-    if (f.step == 0) {
-        self.top().step = 1;
-        return self.push_eval(arg, f.env, f.lazy);
-    }
-    if (f.step == 2) return self.finish(self.take());
-    const v = self.take();
+    const v = (try self.step_unary_lazy(f, arg)) orelse return;
     if (self.pool.tag(v) != .lazy_fcn) return self.finish(try self.pool.domain(v));
     self.top().step = 2;
     try self.push_op(.force, true, v, 1);

@@ -534,7 +534,14 @@ pub fn lazy_apply_enter(
     assert(f.abase < self.aux.items.len);
     assert(f.op == .apply_lazy);
     var env = parts.lfn.env;
-    if (parts.rec != invalid) env = try self.bind_val(env, parts.rec, f.a);
+    if (parts.rec != invalid) {
+        const e = self.pool.get(f.a);
+        const rec_fn = if (e.n == 0)
+            f.a
+        else
+            try self.pool.mk_lazy_fcn_dom(e.b, @intCast(e.i), &.{}, &.{});
+        env = try self.bind_val(env, parts.rec, rec_fn);
+    }
     env = try self.lazy_bind(env, parts.bounds, @intCast(self.aux.items.len - f.abase), f.b);
     self.aux.shrinkRetainingCapacity(f.abase);
     if (f.d == 1) {

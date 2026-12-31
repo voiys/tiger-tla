@@ -10,6 +10,7 @@ const eval_levels = @import("eval_levels.zig");
 const intern = @import("intern.zig");
 const m_machine = @import("eval_machine.zig");
 const m_setup = @import("eval_setup.zig");
+const op_registry = @import("op_registry.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 const ValueId = value.ValueId;
@@ -52,6 +53,7 @@ pub fn ev_builtin(self: *ModelEnv, f: Frame, bi: u32, args: []const NodeId) Erro
     if (info.kind == .constant) {
         if (args.len > 0) return self.fail("{s} takes no arguments.", .{stdlib.table[bi].name});
         if (is_impure(info.id)) self.impure_calls +%= 1;
+        if (!op_registry.spec_of(info.id).flags.pure) self.nonpure_calls +%= 1;
         return self.finish(try stdlib.call(&self.ctx, info.id, &.{}));
     }
     if (args.len != info.arity) {
@@ -145,6 +147,7 @@ pub fn ev_assert_error(self: *ModelEnv, f: Frame, args: []const NodeId) Error!vo
     t.op = .assert_error;
     t.a = exp;
     self.impure_calls +%= 1;
+    self.nonpure_calls +%= 1;
     t.b = @intCast(self.hos.items.len);
     t.c = @intCast(self.drivers.items.len);
     t.d = @intCast(self.pool.mem_stack.items.len);
@@ -162,6 +165,7 @@ pub fn call_builtin(self: *ModelEnv, id: stdlib.Fn, args: []const ValueId) Error
     var copy: [5]ValueId = undefined;
     @memcpy(copy[0..args.len], args);
     if (is_impure(id)) self.impure_calls +%= 1;
+    if (!op_registry.spec_of(id).flags.pure) self.nonpure_calls +%= 1;
     self.ctx.assert_failed = false;
     self.ctx.prime_depth = self.prime_depth;
     const v = try stdlib.call(&self.ctx, id, copy[0..args.len]);
@@ -174,6 +178,7 @@ pub fn call_builtin(self: *ModelEnv, id: stdlib.Fn, args: []const ValueId) Error
 pub fn start_ho(self: *ModelEnv, f: Frame, info: stdlib.Info, args: []const NodeId) Error!void {
     assert(f.vbase <= self.vstack.items.len);
     if (is_impure(info.id)) self.impure_calls +%= 1;
+    if (!op_registry.spec_of(info.id).flags.pure) self.nonpure_calls +%= 1;
     var k: u32 = f.step;
     while (k < args.len and (info.ops >> @intCast(k)) & 1 == 1) : (k += 1) {
         const cell = try self.bind_op_arg(f.env, param_name, args[k], f.env);

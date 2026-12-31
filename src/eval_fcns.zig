@@ -71,13 +71,7 @@ pub fn push_apply_lazy(self: *ModelEnv, fv: ValueId, arg: ValueId, lazy: bool) E
 }
 
 pub fn ev_field(self: *ModelEnv, f: Frame, rec: NodeId, field: StrId) Error!void {
-    assert(f.vbase <= self.vstack.items.len);
-    assert(f.abase <= self.aux.items.len);
-    if (f.step == 0) {
-        self.top().step = 1;
-        return self.push_eval(rec, f.env, f.lazy);
-    }
-    const r = self.take();
+    const r = (try self.step_unary_lazy(f, rec)) orelse return;
     const p = &self.pool;
     if (p.tag(r) == .record) {
         var k: u32 = 0;
@@ -91,6 +85,13 @@ pub fn ev_field(self: *ModelEnv, f: Frame, rec: NodeId, field: StrId) Error!void
         );
         try p.msg_val(r);
         return error.EvalFailed;
+    }
+    if (p.tag(r) == .lazy_fcn) {
+        self.top().step = 2;
+        return self.push_apply_lazy(r, try p.mk_str(field), f.lazy);
+    }
+    if (p.tag(r) == .fcn) {
+        return self.finish(try p.fcn_apply(r, try p.mk_str(field)));
     }
     p.msg_reset();
     try p.msg_print(

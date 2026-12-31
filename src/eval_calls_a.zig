@@ -9,6 +9,7 @@ const ev_core = @import("eval.zig");
 const intern = @import("intern.zig");
 const m_resolve = @import("eval_resolve.zig");
 const m_resolve_bind = @import("eval_resolve_bind.zig");
+const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
 const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
@@ -152,7 +153,7 @@ pub fn store_frozen_cell_cache(self: *ModelEnv, f: Frame, v: ValueId) Error!void
     assert(v != none);
     if (self.is_worker or !self.frozen or self.prime_depth != 0) return;
     if (self.reads_nxt != f.x or self.reads_cur != f.y) return;
-    if (@as(u32, @truncate(self.impure_calls)) != f.c) return;
+    if (@as(u32, @truncate(self.nonpure_calls)) != f.c) return;
     if (self.cells.items[f.a].kind != .let_val) return;
     if (self.lazy_fns.items.len > self.lazy_frozen and
         self.pool.has_lazy_above(v, self.lazy_frozen)) return;
@@ -198,7 +199,7 @@ pub fn push_body(
     t.step = mode;
     t.a = a;
     t.b = b;
-    t.c = @truncate(self.impure_calls);
+    t.c = @truncate(if (mode == 102) self.impure_calls else self.nonpure_calls);
     t.x = self.reads_nxt;
     t.y = self.reads_cur;
     try self.push_eval_mode(n, env, f.lazy, f.set_lazy);
@@ -288,7 +289,13 @@ pub fn strict_step_apply(
     if (cargs.len == 0 or cargs.len > 4 or cur.depth >= 5) return;
     const res = self.resolve_ref_cutoff(op_name, alias, cur.env, cargs, invalid) catch return;
     if (res.kind == .builtin) {
-        for (cargs) |a| strict_push_node(stk, sp, cur, a);
+        const info = stdlib.table[res.builtin].info;
+        const eager_deep = info.kind == .pure and switch (info.id) {
+            .head, .tail, .len, .sub_seq, .append, .is_finite_set, .cardinality => false,
+            .tlc_cache, .assert_error => false,
+            else => true,
+        };
+        if (eager_deep) strict_push_node(stk, sp, cur, cargs[0]);
         return;
     }
     if (res.kind != .sym or res.sym.kind != .def or res.skip != 0) return;
@@ -363,21 +370,14 @@ pub fn strict_step_node(
         .label => |lb| strict_push_node(stk, sp, cur, lb.body),
         .if_expr => |ie| strict_push_node(stk, sp, cur, ie.cond),
         .field_access => {},
-        .fcn_apply => |fa| if (!self.is_let_fcn_node(cur, fa.fcn)) {
-            for (self.node_ids(fa.args)) |a| strict_push_node(stk, sp, cur, a);
-        },
+        .fcn_apply => {},
         .op => |o| {
             const oargs = self.node_ids(o.args);
-            if (oargs.len == 0) return;
-            const sc_op = o.kind == .and_op or o.kind == .conj_list or
-                o.kind == .or_op or o.kind == .disj_list or o.kind == .imp;
-            if (o.kind == .domain) {
-                // DOMAIN only inspects a lazy function's domain, not its body values.
-            } else if (sc_op) {
-                strict_push_node(stk, sp, cur, oargs[0]);
-            } else {
-                for (oargs) |a| strict_push_node(stk, sp, cur, a);
-            }
+            if (oargs.len == 0 or o.kind == .domain) return;
+            // Trace only the true leftmost-first eager (lazy=false, set_lazy=false) operand
+            // so eager collection never violates call-by-name evaluation/error order or
+            // forces a set_lazy RHS of \in / \notin.
+            strict_push_node(stk, sp, cur, oargs[0]);
         },
         .quant => |q| if (q.bounds.len > 0) {
             strict_push_node(stk, sp, cur, self.bound_at(q.bounds.start).set_node);
@@ -416,11 +416,13 @@ pub fn get_def_strict_mask(self: *ModelEnv, d: DefId, denv: u32) Error!u16 {
         try self.def_strict_mask.resize(self.gpa, self.store.defs.items.len);
         @memset(self.def_strict_mask.items[old_len..], 0);
     }
+    const in_inst = self.in_instance(self.scope_of(denv));
     const cur_v = self.def_strict_mask.items[d];
-    if ((cur_v & 0x80) != 0) return cur_v;
+    if (!in_inst and (cur_v & 0x80) != 0) return cur_v;
+    if ((cur_v & 0x40) != 0) return cur_v;
     const prms = self.def_params(d);
     if (prms.len == 0 or prms.len > 4) {
-        self.def_strict_mask.items[d] = 0x80;
+        if (!in_inst) self.def_strict_mask.items[d] = 0x80;
         return 0x80;
     }
     var root: StrictFrame = .{
@@ -445,7 +447,7 @@ pub fn get_def_strict_mask(self: *ModelEnv, d: DefId, denv: u32) Error!u16 {
         self.strict_step_node(&stk, &sp, stk[sp], &mask);
     }
     const out: u16 = 0x80 | (mask & 0x0F);
-    self.def_strict_mask.items[d] = out;
+    if (!in_inst) self.def_strict_mask.items[d] = out;
     return out;
 }
 
@@ -458,13 +460,15 @@ pub fn arg_is_eager_safe(self: *const ModelEnv, arg: NodeId, caller: u32) bool {
     if (self.cells.items[caller].kind != .root) {
         if (self.lookup_local(caller, e.ident.name)) |c| {
             const cell = self.cells.items[c];
-            return cell.kind == .val or (cell.kind == .thunk and self.cache_valid(cell));
+            if (cell.kind == .val) return !self.pool.has_lazy(cell.a);
+            return cell.kind == .thunk and self.cache_valid(cell) and
+                !self.pool.has_lazy(cell.cache);
         }
     }
     if (arg >= self.node_cache.items.len) return false;
     const hit = self.node_cache.items[arg];
     if (hit.scope != self.cells.items[caller].scope) return false;
-    if (hit.kind == .value) return true;
+    if (hit.kind == .value) return !self.pool.has_lazy(hit.a);
     return hit.kind == .variable and self.cur != invalid and
         self.state_mem.items[self.cur + hit.a] != none;
 }

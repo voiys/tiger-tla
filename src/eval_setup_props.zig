@@ -492,6 +492,7 @@ pub fn restore_reuse_snapshot(self: *ModelEnv, snap: *const ReuseSnapshot) void 
     self.reads_cur = 0;
     self.reads_nxt = 0;
     self.impure_calls = 0;
+    self.nonpure_calls = 0;
     self.err_node = invalid;
     self.err_nested = false;
     self.step_budget = null;

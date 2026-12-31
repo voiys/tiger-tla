@@ -100,7 +100,7 @@ pub fn clear(m: *Env) void {
 pub fn record(m: *Env, f: et.Frame, bound: et.Bound, pred: u32) value.Error!void {
     assert(f.x == 0);
     assert(f.b == m.pool.elem_count(f.a));
-    if (!m.record_filters or f.env >= m.cells_frozen or f.filter_epoch != m.impure_calls or
+    if (!m.record_filters or f.env >= m.cells_frozen or f.filter_epoch != m.nonpure_calls or
         m.step_budget != null or
         bound.is_tuple or bound.names.len != 1 or m.selections.items.len >= 64 or
         value.ValuePool.is_scratch(f.a) or !m.pool.is_sorted_set(f.a) or
@@ -134,6 +134,76 @@ pub fn record(m: *Env, f: et.Frame, bound: et.Bound, pred: u32) value.Error!void
     });
 }
 
+const GoalItem = struct { node: u32, env: u32 };
+
+fn push_goal_item(work: *[64]GoalItem, sp: *usize, node: u32, env: u32) bool {
+    assert(node != invalid);
+    if (sp.* >= work.len) return false;
+    work[sp.*] = .{ .node = node, .env = env };
+    sp.* += 1;
+    return true;
+}
+
+/// Rejects goals that can split into multiple relational choice points (`\/`, `\E`,
+/// or definitions expanding to them) when later `Init` variables remain unassigned.
+fn is_single_branch_goal(m: *Env, root: u32, env0: u32) value.Error!bool {
+    assert(root != invalid);
+    assert(env0 < m.cells.items.len);
+    const mark = m.mark_scratch();
+    defer m.restore_scratch_env(mark);
+    var work: [64]GoalItem = undefined;
+    var sp: usize = 1;
+    work[0] = .{ .node = root, .env = env0 };
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 64) : (steps += 1) {
+        sp -= 1;
+        const cur = work[sp];
+        switch (m.node(cur.node)) {
+            .op => |o| switch (o.kind) {
+                .and_op, .conj_list => {
+                    for (m.node_ids(o.args)) |a| {
+                        if (!push_goal_item(&work, &sp, a, cur.env)) return false;
+                    }
+                },
+                .or_op, .disj_list => return false,
+                .imp => {
+                    const args = m.node_ids(o.args);
+                    if (args.len != 2) return false;
+                    if (!push_goal_item(&work, &sp, args[1], cur.env)) return false;
+                },
+                else => {},
+            },
+            .if_expr => |ie| {
+                if (!push_goal_item(&work, &sp, ie.then_br, cur.env) or
+                    !push_goal_item(&work, &sp, ie.else_br, cur.env)) return false;
+            },
+            .case_expr => |ce| {
+                const arms = m.store.case_arms.items[ce.arms.start..][0..ce.arms.len];
+                for (arms) |arm| {
+                    if (!push_goal_item(&work, &sp, arm.body, cur.env)) return false;
+                }
+                if (ce.other != invalid and !push_goal_item(&work, &sp, ce.other, cur.env)) {
+                    return false;
+                }
+            },
+            .label => |lb| if (!push_goal_item(&work, &sp, lb.body, cur.env)) return false,
+            .quant => |q| {
+                if (!q.is_forall or !push_goal_item(&work, &sp, q.body, cur.env)) return false;
+            },
+            .ident, .apply => {
+                const exp = (m.expand_goal(cur.node, cur.env) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EvalFailed => return false,
+                }) orelse continue;
+                if (!push_goal_item(&work, &sp, exp.node, exp.env)) return false;
+            },
+            .let_in, .subexpr, .apply_expr, .fcn_apply => return false,
+            else => {},
+        }
+    }
+    return sp == 0;
+}
+
 pub fn lookup(m: *Env, di: u32, variable: u32, domain: u32) value.Error!u32 {
     assert(di < m.drivers.items.len);
     const d = m.drv(di);
@@ -141,6 +211,8 @@ pub fn lookup(m: *Env, di: u32, variable: u32, domain: u32) value.Error!u32 {
         m.step_budget != null) return invalid;
     const g = m.goals.items[d.goals];
     if (g.kind != .expr or g.env != d.pg_env or g.env >= m.cells_frozen) return invalid;
+    if (d.n_assigned + 1 < m.var_count() and
+        !try is_single_branch_goal(m, g.node, g.env)) return invalid;
     const slot = m.vars.items[variable];
     const res = try m.resolve_ref(slot, invalid, g.env, &.{});
     if (res.kind != .sym or res.sym.kind != .variable or res.name != slot) return invalid;
