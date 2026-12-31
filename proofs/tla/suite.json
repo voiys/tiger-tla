@@ -89,6 +89,230 @@
       "expect": "ok",
       "min_distinct": 4632,
       "max_distinct": 4632
+    },
+    {
+      "name": "PackedSymView",
+      "spec": "PackedSymView.tla",
+      "config": "PackedSymView.cfg",
+      "expect": "ok",
+      "min_distinct": 68,
+      "max_distinct": 68,
+      "vacuity": true,
+      "observations": [
+        "ReachedDone",
+        "ReachedRecoveredExact",
+        "ReachedEmptyBitsetAdmit",
+        "ReachedTieBreakV3"
+      ],
+      "oracle_only": true,
+      "min_mutation_score": 80,
+      "max_mutants": 200
+    },
+    {
+      "name": "PackedSymViewBugZeroRaw",
+      "spec": "PackedSymView.tla",
+      "config": "PackedSymViewBugZeroRaw.cfg",
+      "expect": "invariant",
+      "expect_violated": "NonZeroTermFp"
+    },
+    {
+      "name": "PackedSymViewBugCkptExact",
+      "spec": "PackedSymView.tla",
+      "config": "PackedSymViewBugCkptExact.cfg",
+      "expect": "invariant",
+      "expect_violated": "ExactKeysRestored"
+    },
+    {
+      "name": "PackedSymViewBugVarOrder",
+      "spec": "PackedSymView.tla",
+      "config": "PackedSymViewBugVarOrder.cfg",
+      "expect": "invariant",
+      "expect_violated": "ExactViewEquivalence"
+    },
+    {
+      "name": "PackedSymViewBugStaleInv",
+      "spec": "PackedSymView.tla",
+      "config": "PackedSymViewBugStaleInv.cfg",
+      "expect": "invariant",
+      "expect_violated": "InverseMapSound"
+    },
+    {
+      "name": "PackedSymViewBugWinnerBound",
+      "spec": "PackedSymView.tla",
+      "config": "PackedSymViewBugWinnerBound.cfg",
+      "expect": "invariant",
+      "expect_violated": "WinnerRangeValid"
+    },
+    {
+      "name": "LivenessCacheProtocol",
+      "spec": "LivenessCacheProtocol.tla",
+      "config": "LivenessCacheProtocol.cfg",
+      "expect": "ok",
+      "deadlock": true,
+      "min_distinct": 6833,
+      "max_distinct": 6833,
+      "observations": [
+        "ObsEvidencePublished",
+        "ObsEvidenceFallback",
+        "ObsPartialFallback",
+        "ObsSingletonRefined",
+        "ObsImpCacheHit",
+        "ObsProjCacheHit",
+        "ObsPartialErrObserved"
+      ]
+    },
+    {
+      "name": "LivenessCacheProtocolNoErr",
+      "spec": "LivenessCacheProtocol.tla",
+      "config": "LivenessCacheProtocol_no_err.cfg",
+      "expect": "ok",
+      "deadlock": true,
+      "min_distinct": 6833,
+      "max_distinct": 6833,
+      "observations": [
+        "ObsEvidencePublished",
+        "ObsSingletonRefined",
+        "ObsImpCacheHit",
+        "ObsProjCacheHit"
+      ]
+    },
+    {
+      "name": "LivenessCacheNegStaleProj",
+      "spec": "LivenessCacheProtocol.tla",
+      "config": "LivenessCacheProtocol_neg_stale_proj.cfg",
+      "expect": "invariant",
+      "expect_violated": "EnabledOracleAgreement",
+      "deadlock": true
+    },
+    {
+      "name": "LivenessCacheNegImpMissingEqVar",
+      "spec": "LivenessCacheProtocol.tla",
+      "config": "LivenessCacheProtocol_neg_imp_missing_eqvar.cfg",
+      "expect": "invariant",
+      "expect_violated": "ImpliedActionOracleAgreement",
+      "deadlock": true
+    },
+    {
+      "name": "LivenessCacheNegWrongSingletonWf",
+      "spec": "LivenessCacheProtocol.tla",
+      "config": "LivenessCacheProtocol_neg_wrong_singleton_wf.cfg",
+      "expect": "invariant",
+      "expect_violated": "LivenessOracleAgreement",
+      "deadlock": true
+    },
+    {
+      "name": "LivenessCacheNegMissedError",
+      "spec": "LivenessCacheProtocol.tla",
+      "config": "LivenessCacheProtocol_neg_missed_error.cfg",
+      "expect": "invariant",
+      "expect_violated": "NoErrorCached",
+      "deadlock": true
+    },
+    {
+      "name": "ScopeMemoAndFilterReuse",
+      "spec": "ScopeMemoAndFilterReuse.tla",
+      "config": "ScopeMemoAndFilterReuse.cfg",
+      "expect": "ok",
+      "deadlock": true,
+      "min_distinct": 164,
+      "max_distinct": 164,
+      "vacuity": true,
+      "observations": [
+        "ObsOpMemoHit",
+        "ObsScratchRewound",
+        "ObsFilterReused",
+        "ObsAssumeFailedCleared",
+        "ObsRecExceptDone",
+        "ObsCompleted"
+      ],
+      "min_mutation_score": 80,
+      "oracle_only": true,
+      "max_mutants": 300
+    },
+    {
+      "name": "ScopeMemoHuntScopeAlias",
+      "spec": "ScopeMemoAndFilterReuse.tla",
+      "config": "ScopeMemoAndFilterReuse_HuntScopeAlias.cfg",
+      "expect": "invariant",
+      "expect_violated": "LastCallMatchesOracle",
+      "deadlock": true
+    },
+    {
+      "name": "ScopeMemoHuntImpureSuppress",
+      "spec": "ScopeMemoAndFilterReuse.tla",
+      "config": "ScopeMemoAndFilterReuse_HuntImpureSuppress.cfg",
+      "expect": "invariant",
+      "expect_violated": "OpMemoPureAndSound",
+      "deadlock": true
+    },
+    {
+      "name": "ScopeMemoHuntErrorCache",
+      "spec": "ScopeMemoAndFilterReuse.tla",
+      "config": "ScopeMemoAndFilterReuse_HuntErrorCache.cfg",
+      "expect": "invariant",
+      "expect_violated": "OpMemoPureAndSound",
+      "deadlock": true
+    },
+    {
+      "name": "ScopeMemoHuntFilterDisjDrop",
+      "spec": "ScopeMemoAndFilterReuse.tla",
+      "config": "ScopeMemoAndFilterReuse_HuntFilterDisjDrop.cfg",
+      "expect": "invariant",
+      "expect_violated": "InitBranchEquivalence",
+      "deadlock": true
+    },
+    {
+      "name": "ScopeMemoHuntRecExceptPoison",
+      "spec": "ScopeMemoAndFilterReuse.tla",
+      "config": "ScopeMemoAndFilterReuse_HuntRecExceptPoison.cfg",
+      "expect": "invariant",
+      "expect_violated": "RecExceptSoundness",
+      "deadlock": true
+    },
+    {
+      "name": "RecordParCommitAndPreserve",
+      "spec": "RecordParCommitAndPreserve.tla",
+      "config": "RecordParCommitAndPreserve.cfg",
+      "expect": "ok",
+      "min_distinct": 2732,
+      "max_distinct": 2732,
+      "observations": [
+        "ReachedCommitCount",
+        "ReachedScatterStates",
+        "ReachedScatterEdges",
+        "ReachedCommitSer",
+        "ReachedReplay",
+        "ReachedDone",
+        "ReachedPreserveSkip"
+      ]
+    },
+    {
+      "name": "RecordParCommitAndPreserveBadDst",
+      "spec": "RecordParCommitAndPreserve.tla",
+      "config": "RecordParCommitAndPreserveBadDst.cfg",
+      "expect": "invariant",
+      "expect_violated": "ValidDstIds"
+    },
+    {
+      "name": "RecordParCommitAndPreserveDropEdge",
+      "spec": "RecordParCommitAndPreserve.tla",
+      "config": "RecordParCommitAndPreserveDropEdge.cfg",
+      "expect": "invariant",
+      "expect_violated": "ExactRecordGraphAndOracleEquiv"
+    },
+    {
+      "name": "RecordParCommitAndPreserveBadPreserve",
+      "spec": "RecordParCommitAndPreserve.tla",
+      "config": "RecordParCommitAndPreserveBadPreserve.cfg",
+      "expect": "invariant",
+      "expect_violated": "ExactRecordGraphAndOracleEquiv"
+    },
+    {
+      "name": "RecordParCommitAndPreserveHuntDup",
+      "spec": "RecordParCommitAndPreserve.tla",
+      "config": "RecordParCommitAndPreserveHuntDup.cfg",
+      "expect": "invariant",
+      "expect_violated": "NoDuplicateEdgesAnywhere"
     }
   ]
 }

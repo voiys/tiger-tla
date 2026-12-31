@@ -19,6 +19,11 @@ Commands run from the repo root using `/Users/voiys/Desktop/code/tigerstyle-tla/
 | `ShardedLeafPool.tla` | `ShardedLeafPool.cfg` (`Workers = {1,2}, Keys = {1,2,3,4}, IdxCap = 4, BatchSz = 2, Guard = 6, Limit = 13, InitSize = 6`) | `./zig-out/bin/ttla -json -config proofs/tla/ShardedLeafPool.cfg proofs/tla/ShardedLeafPool.tla` | 44,680 | 23,288 | 35 | 0 |
 | `Ufscc.tla` | `Ufscc.cfg` (`Workers = {1,2}, Nodes = {1,2,3,4}, Accepting = {2,4}`) | `./zig-out/bin/ttla -json -config proofs/tla/Ufscc.cfg proofs/tla/Ufscc.tla` | 95,985 | 33,032 | 29 | 0 |
 | `UfsccStack.tla` | `UfsccStack.cfg` (`Workers = {1,2}, Nodes = {1,2,3,4}, Accepting = {1}`) | `./zig-out/bin/ttla -json -config proofs/tla/UfsccStack.cfg proofs/tla/UfsccStack.tla` | 344,518 | 163,666 | 39 | 0 |
+| `ParallelPackedRollback.tla` | `ParallelPackedRollback.cfg` / `ParallelPackedRollbackFail.cfg` | `./zig-out/bin/ttla suite proofs/tla/suite.json` | 48,159 / 12,175 | 17,164 / 4,632 | 16 / 15 | 0 |
+| `PackedSymView.tla` | `PackedSymView.cfg` (+ 5 negative controls, vacuity + 87.2% oracle-only mutation) | `./zig-out/bin/ttla suite proofs/tla/suite.json` | 83 | 68 | 12 | 0 |
+| `LivenessCacheProtocol.tla` | `LivenessCacheProtocol.cfg` (+ 4 negative controls, 7 observations) | `./zig-out/bin/ttla suite proofs/tla/suite.json` | 14,912 | 6,833 | 22 | 0 |
+| `ScopeMemoAndFilterReuse.tla` | `ScopeMemoAndFilterReuse.cfg` (+ 5 negative controls, vacuity + 81.3% oracle-only mutation) | `./zig-out/bin/ttla suite proofs/tla/suite.json` | 256 | 164 | 20 | 0 |
+| `RecordParCommitAndPreserve.tla` | `RecordParCommitAndPreserve.cfg` (+ 4 negative controls, 7 observations) | `./zig-out/bin/ttla suite proofs/tla/suite.json` | 5,966 | 2,732 | 19 | 0 |
 
 ## Verified Invariants
 
@@ -102,6 +107,22 @@ Models per-worker DFS stacks (`s_stack`, `r_stack`, `disc`, `local_done`, `unwin
 - `NoFakeUnion` (never unites across a DAG edge: `SameScc(n, parent[n])`)
 - `CompleteAtDone` (when all workers finish, `found_acc` is `TRUE` and every node is `"dead"`)
 - `CHECK_DEADLOCK TRUE`
+
+### 9. `ParallelPackedRollback.tla`
+Models Gate 0B deterministic parallel packed BFS (`src/general_bfs_ck_par_packed.zig`, `src/general_bfs_ck_par_commit.zig`, `src/general_bfs_worker_packed_succ.zig`, `src/general_bfs_frontier.zig`) with `AtomicLevelSet` minimum-parent ownership, `leaf_grow` retry epochs, `table_full` serial commit fallback, and full-batch discard + serial FIFO replay on competing failures.
+- `NoDuplicateWinner`, `CleanCacheAtBatchStart`, `ExactFifoEquivalence`, `CHECK_DEADLOCK TRUE`
+
+### 10. `PackedSymView.tla`
+Models packed `SYMMETRY + VIEW` canonicalization (`src/general_bfs_psym_view.zig`, `src/general_bfs_dsym_*.zig`, `src/general_bfs_ck_ckpt_load.zig`), raw bitset word hashing (including zero words), exact-keys checkpoint/recover, variable ordering under `VIEW`, and inverse slot maps against a brute-force reference oracle. Verified with `vacuity: true`, 4 reachability observations, `oracle_only: true` mutation gate (`>= 80%`), and 5 negative controls (`PackedSymViewBug*.cfg`).
+
+### 11. `LivenessCacheProtocol.tla`
+Models projected/certified `ENABLED` caching, implied-action `[][A]_v` folding, borrowed CSR refinement, and singleton-SCC WF/SF fairness (`src/general_ir_packed_fold.zig`, `src/pipeline_live_enabled_opt.zig`, `src/liveness_checker.zig`) against an uncached reference oracle. Verified with 7 reachability observations and 4 negative controls (`LivenessCacheProtocol_neg_*.cfg`).
+
+### 12. `ScopeMemoAndFilterReuse.tla`
+Models evaluator scope-aware `def_cache`, `op_memo` purity gating, scratch rewind, `Init` filter bitmap reuse, and recursive lazy function `EXCEPT` self-binding (`src/eval_calls_a.zig`, `src/eval_calls_b.zig`, `src/eval_filter_cache.zig`, `src/eval_except_lazy.zig`). Verified with `vacuity: true`, 6 reachability observations, `oracle_only: true` mutation gate (`>= 80%`), and 5 negative controls (`ScopeMemoAndFilterReuse_Hunt*.cfg`).
+
+### 13. `RecordParCommitAndPreserve.tla`
+Models packed `record`-mode 3-phase parallel commit (`commit_count_packed_record` -> `scatter_record_chunk` -> `run_commit_scatter_record_edges`), `table_full` serial fallback, failure rollback, and SMT action-preservation gating (`src/general_bfs_ck_par_packed.zig`, `src/general_bfs_ck_par_commit.zig`, `src/general_bfs_smt_preserve.zig`) against a 1-worker FIFO graph+predicate oracle. Verified with 7 reachability observations and 4 negative controls (`RecordParCommitAndPreserve{BadDst,DropEdge,BadPreserve,HuntDup}.cfg`).
 
 ## Negative Mutants (All Run in `/tmp/t432-mut`, `/tmp/t434-mut`, `/tmp/t436-1b-fix-mut`, and `/tmp/t437-mut`, Then Deleted)
 
