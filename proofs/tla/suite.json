@@ -313,6 +313,94 @@
       "config": "RecordParCommitAndPreserveHuntDup.cfg",
       "expect": "invariant",
       "expect_violated": "NoDuplicateEdgesAnywhere"
+    },
+    {
+      "name": "MetalQuotientTable",
+      "spec": "MetalQuotientTable.tla",
+      "config": "MetalQuotientTable.cfg",
+      "expect": "ok",
+      "min_distinct": 37053,
+      "max_distinct": 37053,
+      "vacuity": true,
+      "observations": [
+        "ObsReachedDone",
+        "ObsReachedTabFull",
+        "ObsReachedRehash",
+        "ObsReachedWrapSlot",
+        "ObsReachedDupHit"
+      ]
+    },
+    {
+      "name": "MetalQuotientTableBugZeroSentinel",
+      "spec": "MetalQuotientTable.tla",
+      "config": "MetalQuotientTable_BugZeroSentinel.cfg",
+      "expect": "invariant",
+      "expect_violated": "ExactKeySetAgreement"
+    },
+    {
+      "name": "MetalQuotientTableBugSkipCompareAfterCas",
+      "spec": "MetalQuotientTable.tla",
+      "config": "MetalQuotientTable_BugSkipCompareAfterCas.cfg",
+      "expect": "invariant",
+      "expect_violated": "ExactKeySetAgreement"
+    },
+    {
+      "name": "MetalQuotientTableBugWrapDisp",
+      "spec": "MetalQuotientTable.tla",
+      "config": "MetalQuotientTable_BugWrapDisp.cfg",
+      "expect": "invariant",
+      "expect_violated": "ExactKeySetAgreement"
+    },
+    {
+      "name": "MetalQuotientTableBugBadRehashHome",
+      "spec": "MetalQuotientTable.tla",
+      "config": "MetalQuotientTable_BugBadRehashHome.cfg",
+      "expect": "invariant",
+      "expect_violated": "ExactKeySetAgreement"
+    },
+    {
+      "name": "MetalTraceRerun",
+      "spec": "MetalTraceRerun.tla",
+      "config": "MetalTraceRerun.cfg",
+      "expect": "ok",
+      "min_distinct": 29,
+      "max_distinct": 29,
+      "vacuity": true,
+      "observations": [
+        "ObsCleanDone",
+        "ObsInitViolDone",
+        "ObsInvDone",
+        "ObsInvAltDiamond",
+        "ObsDeadlockDone"
+      ]
+    },
+    {
+      "name": "MetalTraceRerunBugAllocParentOnPass",
+      "spec": "MetalTraceRerun.tla",
+      "config": "MetalTraceRerun_BugAllocParentOnPass.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "MetalTraceRerunBugOffByOneDepth",
+      "spec": "MetalTraceRerun.tla",
+      "config": "MetalTraceRerun_BugOffByOneDepth.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "MetalTraceRerunBugWrongTargetForInv",
+      "spec": "MetalTraceRerun.tla",
+      "config": "MetalTraceRerun_BugWrongTargetForInv.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "MetalTraceRerunBugCorruptParentCompact",
+      "spec": "MetalTraceRerun.tla",
+      "config": "MetalTraceRerun_BugCorruptParentCompact.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
     }
   ]
 }

@@ -26,24 +26,56 @@ const DirectActPlan = types.DirectActPlan;
 pub const Target = types.Target;
 
 /// Emits a complete, self-contained MSL 3.1 or CUDA C++ compute kernel for `prog`, using the
-/// dense visited bitmap whenever `gpu_ir.dense_visited_eligible(prog)`.
+/// dense visited bitmap (or single-pass 4B quotient table on Metal) whenever eligible.
 pub fn emit_kernel(gpa: Allocator, prog: *const GpuProgram, target: Target) Allocator.Error![]u8 {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     assert(prog.vars.len > 0);
-    return emit_kernel_mode(gpa, prog, target, gpu_ir.select_visited_mode(prog, false));
+    const mode = if (target == .msl)
+        gpu_ir.select_visited_mode_msl(prog, false, true, 27)
+    else
+        gpu_ir.select_visited_mode(prog, false);
+    return emit_kernel_mode(gpa, prog, target, mode);
 }
 
 /// Emits the kernel with an explicit visited-set representation (`.dense_bitmap` requires
-/// `gpu_ir.dense_visited_eligible(prog)`).
+/// `gpu_ir.dense_visited_eligible(prog)`, `.quotient_u32` requires MSL + `w64` eligible).
 pub fn emit_kernel_mode(
     gpa: Allocator,
     prog: *const GpuProgram,
     target: Target,
     mode: gpu_ir.VisitedMode,
 ) Allocator.Error![]u8 {
+    return emit_kernel_full(gpa, prog, target, mode, false);
+}
+
+/// Emits the parent-recording rerun kernel used strictly after a violation (0% pass overhead).
+pub fn emit_kernel_trace_mode(
+    gpa: Allocator,
+    prog: *const GpuProgram,
+    target: Target,
+    mode: gpu_ir.VisitedMode,
+) Allocator.Error![]u8 {
+    assert(target == .msl);
+    return emit_kernel_full(gpa, prog, target, mode, true);
+}
+
+fn emit_kernel_full(
+    gpa: Allocator,
+    prog: *const GpuProgram,
+    target: Target,
+    mode: gpu_ir.VisitedMode,
+    trace_parents: bool,
+) Allocator.Error![]u8 {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    assert(mode == .hash or gpu_ir.dense_visited_eligible(prog));
-    var em: Emitter = .{ .gpa = gpa, .prog = prog, .target = target, .visited_mode = mode };
+    assert(mode != .dense_bitmap or gpu_ir.dense_visited_eligible(prog));
+    assert(mode != .quotient_u32 or (target == .msl and prog.word_kind == .w64));
+    var em: Emitter = .{
+        .gpa = gpa,
+        .prog = prog,
+        .target = target,
+        .visited_mode = mode,
+        .trace_parents = trace_parents,
+    };
     errdefer em.deinit();
     em.direct_plans = try gpa.alloc(?DirectActPlan, prog.actions.len);
     defer {

@@ -30,7 +30,11 @@ pub const k_msl_wide_commit =
     \\) {
     \\    if (gid >= active_len) return;
     \\    u32 idx = (use_active != 0u) ? active_in[gid] : gid;
+    \\#ifdef TTLA_TRACE_PARENTS
+    \\    StateWord st = cand[idx * 2u];
+    \\#else
     \\    StateWord st = cand[idx];
+    \\#endif
     \\    StateWord key = canonicalize_key(st);
     \\    u64 mix = mix_word(key);
     \\    u32 ready = fp30_tag(mix) | 2u;
@@ -90,7 +94,11 @@ pub const k_msl_wide_commit =
     \\        idx = (use_active != 0u) ? active_in[gid] : gid;
     \\        u32 slot = cand_slot[idx];
     \\        if (slot != 0xFFFFFFFFu) {
+    \\#ifdef TTLA_TRACE_PARENTS
+    \\            st = cand[idx * 2u];
+    \\#else
     \\            st = cand[idx];
+    \\#endif
     \\            StateWord key = canonicalize_key(st);
     \\            u32 claim = (idx << 1u) | 1u;
     \\            u32 cur = atomic_load_explicit(&tags[slot], memory_order_relaxed);
@@ -117,7 +125,12 @@ pub const k_msl_wide_commit =
     \\        if (is_winner) {
     \\            u32 dst = w_base + w_rank;
     \\            if (dst < params.frontier_out_cap) {
+    \\#ifdef TTLA_TRACE_PARENTS
+    \\                frontier_out[dst * 2u] = st;
+    \\                frontier_out[dst * 2u + 1u] = cand[idx * 2u + 1u];
+    \\#else
     \\                frontier_out[dst] = st;
+    \\#endif
     \\            } else {
     \\                record_violation(violation_flag, violation_out, TTLA_VIOL_FRONT_OVF,
     \\                    st, word_zero(), 0xFFFFFFFFu);
@@ -270,7 +283,7 @@ pub const k_msl_bfs_indirect =
     \\        return;
     \\    }
     \\    u64 tgrow = ((u64)st->table_grow_hi << 32u) | (u64)st->table_grow_lo;
-    \\    if (next_len >= st->grow_thresh || dist >= tgrow) {
+    \\    if (next_len >= st->grow_thresh || dist + (u64)next_len * 2ULL >= tgrow) {
     \\        st->tg_x = 0u;
     \\        return;
     \\    }
@@ -349,7 +362,7 @@ pub const k_msl_rehash_counters =
     \\
 ;
 
-pub const k_msl_rehash_wide =
+pub const k_msl_rehash_head_word =
     \\kernel void rehash_table(
     \\    constant RehashParams& params [[buffer(0)]],
     \\    const device u32* old_primary [[buffer(1)]],
@@ -361,6 +374,46 @@ pub const k_msl_rehash_wide =
     \\) {
     \\    bool moved = false;
     \\    bool failed = false;
+    \\
+;
+
+pub const k_msl_rehash_quotient = k_msl_rehash_head_word ++
+    \\    (void)old_slots; (void)new_slots;
+    \\    if (gid < params.old_cap) {
+    \\        u32 entry = old_primary[gid];
+    \\        if (entry != 0u) {
+    \\            u32 old_mask = params.old_cap - 1u;
+    \\            u32 old_pow2 = (u32)popcount(old_mask);
+    \\            u32 new_pow2 = (u32)popcount(params.new_mask);
+    \\            u32 d_old = (entry & 127u) - 1u;
+    \\            u32 q_old = entry >> 7u;
+    \\            u32 h_old = (gid - d_old) & old_mask;
+    \\            u64 y = ((u64)q_old << old_pow2) | (u64)h_old;
+    \\            u32 h_new = (u32)y & params.new_mask;
+    \\            u32 q_shifted = ((u32)(y >> new_pow2)) << 7u;
+    \\            u32 limit = (params.max_probe <= 127u) ? params.max_probe : 127u;
+    \\            if (limit > params.new_mask + 1u) limit = params.new_mask + 1u;
+    \\            for (u32 d = 0u; d < limit; ++d) {
+    \\                u32 slot = (h_new + d) & params.new_mask;
+    \\                u32 want = q_shifted | (d + 1u);
+    \\                u32 exp = 0u; u32 tries = 0u;
+    \\                while (exp == 0u && tries < 65536u) {
+    \\                    if (atomic_compare_exchange_weak_explicit(&new_primary[slot], &exp, want,
+    \\                            memory_order_relaxed, memory_order_relaxed)) {
+    \\                        moved = true;
+    \\                        break;
+    \\                    }
+    \\                    ++tries;
+    \\                }
+    \\                if (moved || exp == 0u) break;
+    \\            }
+    \\            if (!moved) failed = true;
+    \\        }
+    \\    }
+    \\
+++ k_msl_rehash_counters;
+
+pub const k_msl_rehash_wide = k_msl_rehash_head_word ++
     \\    if (gid < params.old_cap) {
     \\        u32 tag = old_primary[gid];
     \\        if (tag != 0u) {

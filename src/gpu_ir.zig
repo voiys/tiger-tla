@@ -616,7 +616,68 @@ pub const VisitedMode = enum(u8) {
     hash,
     /// Exact `atomic_fetch_or` bitmap indexed directly by the canonical key.
     dense_bitmap,
+    /// Single-pass 32-bit-atomic bijective quotiented hash table (`4 B/slot` for `w64` keys
+    /// with `total_bits <= table_pow2 + quot_q_bits`).
+    quotient_u32,
 };
+
+/// Quotiented 32-bit slot layout: `0 = empty`, `(q << quot_d_bits) | (d + 1)` with
+/// `d in 0..quot_max_disp` (`127` linear probes) and `quot_q_bits = 25` quotient bits.
+pub const quot_d_bits: u5 = 7;
+pub const quot_q_bits: u5 = 25;
+pub const quot_max_disp: u32 = (@as(u32, 1) << quot_d_bits) - 2;
+pub const quot_disp_mask: u32 = (@as(u32, 1) << quot_d_bits) - 1;
+pub const quot_mul1: u64 = 0xbf58476d1ce4e5b9;
+pub const quot_mul2: u64 = 0x94d049bb133111eb;
+
+/// True iff `prog` fits in the single-pass 32-bit bijective quotiented table at `<= 2^max_pow2`.
+pub fn quotient_u32_eligible(prog: *const GpuProgram, max_pow2: u6) bool {
+    assert(prog.total_bits < kind_bits(prog.word_kind));
+    assert(prog.hash_layout.word_kind == prog.word_kind);
+    assert(max_pow2 >= 8);
+    if (prog.word_kind != .w64) return false;
+    if (prog.total_bits < 2 or prog.total_bits > 63) return false;
+    if (prog.total_bits > @as(u32, max_pow2) + quot_q_bits) return false;
+    if (prog.view) |v| {
+        if (std.meta.activeTag(v) != .mask) return false;
+    }
+    return true;
+}
+
+/// Minimum `table_pow2` required so `total_bits <= table_pow2 + quot_q_bits` (zero truncation).
+pub fn quotient_min_pow2(total_bits: u32) u6 {
+    assert(total_bits >= 2);
+    assert(total_bits <= 63);
+    const need: u32 = if (total_bits > quot_q_bits) total_bits - quot_q_bits else 8;
+    const clamped: u6 = @intCast(@max(need, 8));
+    assert(@as(u32, clamped) + quot_q_bits >= total_bits);
+    return clamped;
+}
+
+/// Shift schedule for the exact B-bit bijection `quotient_mix` (`1 <= sh < total_bits`).
+pub fn quotient_shifts(total_bits: u32) [3]u6 {
+    assert(total_bits >= 2);
+    assert(total_bits <= 63);
+    const s1: u6 = @intCast(@max(total_bits / 2, 1));
+    const s2: u6 = @intCast(@max((total_bits + 1) / 3, 1));
+    const s3: u6 = @intCast(@max(total_bits / 2, 1));
+    return .{ s1, s2, s3 };
+}
+
+/// Exact mathematical bijection on `[0, 2^total_bits)`: every xorshift-right and odd multiply
+/// modulo `2^total_bits` is invertible, so distinct keys produce distinct mixed values.
+pub fn quotient_mix(total_bits: u32, x: u64) u64 {
+    assert(total_bits >= 2);
+    assert(total_bits <= 63);
+    const mask: u64 = (@as(u64, 1) << @intCast(total_bits)) - 1;
+    assert((x & ~mask) == 0);
+    const sh = quotient_shifts(total_bits);
+    var v = (x ^ (x >> sh[0])) & mask;
+    v = (v *% quot_mul1) & mask;
+    v = (v ^ (v >> sh[1])) & mask;
+    v = (v *% quot_mul2) & mask;
+    return (v ^ (v >> sh[2])) & mask;
+}
 
 /// True iff every canonical visited key of `prog` is an exact u32 in `0 .. 2^total_bits`.
 /// View `parts` re-pack keys into a different layout, so only identity/mask views qualify.
@@ -637,6 +698,20 @@ pub fn select_visited_mode(prog: *const GpuProgram, force_hash: bool) VisitedMod
     assert(prog.vars.len > 0);
     if (force_hash or !dense_visited_eligible(prog)) return .hash;
     return .dense_bitmap;
+}
+
+/// Metal visited-set selection: dense (<=28b) -> single-pass 4B quotient (w64, <=54b) -> hash.
+pub fn select_visited_mode_msl(
+    prog: *const GpuProgram,
+    force_hash: bool,
+    allow_quotient: bool,
+    max_pow2: u6,
+) VisitedMode {
+    assert(prog.total_bits < kind_bits(prog.word_kind));
+    assert(prog.vars.len > 0);
+    if (!force_hash and dense_visited_eligible(prog)) return .dense_bitmap;
+    if (allow_quotient and quotient_u32_eligible(prog, max_pow2)) return .quotient_u32;
+    return .hash;
 }
 
 /// Number of u32 words backing a dense bitmap over `2^total_bits` keys (min 1 word).

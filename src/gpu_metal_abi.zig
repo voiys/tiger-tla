@@ -110,6 +110,30 @@ pub const RehashArgsC = extern struct {
     empty_byte: u32,
 };
 
+pub const HwProfileC = extern struct {
+    apple_family: u32 = 0,
+    has_unified_memory: u32 = 0,
+    max_table_pow2_4b: u32 = 27,
+    max_table_pow2_wide: u32 = 27,
+    recommended_working_set: u64 = 0,
+    max_buffer_length: u64 = 0,
+};
+
+pub const MetalProfileC = extern struct {
+    compile_ns: u64 = 0,
+    fill_gpu_ns: u64 = 0,
+    bfs_gpu_ns: u64 = 0,
+    commit_gpu_ns: u64 = 0,
+    rehash_gpu_ns: u64 = 0,
+    trace_gpu_ns: u64 = 0,
+    fill_calls: u32 = 0,
+    bfs_calls: u32 = 0,
+    commit_calls: u32 = 0,
+    rehash_calls: u32 = 0,
+    trace_calls: u32 = 0,
+    _pad0: u32 = 0,
+};
+
 /// Mirrors `ttla_metal_cache_status_t` in `include/ttla_metal.h`.
 pub const CacheStatus = enum(c_int) {
     disabled = 0,
@@ -123,6 +147,9 @@ pub const CacheStatus = enum(c_int) {
 pub const MetalBridge = if (is_supported_platform) struct {
     pub extern fn ttla_metal_is_available() c_int;
     pub extern fn ttla_metal_device_name(buf: [*]u8, cap: usize) c_int;
+    pub extern fn ttla_metal_hw_profile(out: *HwProfileC) c_int;
+    pub extern fn ttla_metal_get_profile(ctx: *const MetalCtx, out: *MetalProfileC) void;
+    pub extern fn ttla_metal_reset_profile(ctx: *MetalCtx) void;
     pub extern fn ttla_metal_create(
         msl_source: [*]const u8,
         msl_len: usize,
@@ -166,6 +193,18 @@ pub const MetalBridge = if (is_supported_platform) struct {
         assert(!is_supported_platform);
         assert(!build_options.enable_metal or builtin.target.os.tag != .macos);
         return 1;
+    }
+    pub fn ttla_metal_hw_profile(out: *HwProfileC) c_int {
+        assert(!is_supported_platform);
+        out.* = .{};
+        return 1;
+    }
+    pub fn ttla_metal_get_profile(_: *const MetalCtx, out: *MetalProfileC) void {
+        assert(!is_supported_platform);
+        out.* = .{};
+    }
+    pub fn ttla_metal_reset_profile(_: *MetalCtx) void {
+        assert(!is_supported_platform);
     }
     pub fn ttla_metal_create(
         _: [*]const u8,
@@ -260,4 +299,13 @@ pub fn device_name(buf: []u8) ?[]const u8 {
     if (MetalBridge.ttla_metal_device_name(buf.ptr, buf.len) != 0) return null;
     const len = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
     return buf[0..len];
+}
+
+pub fn hw_profile() HwProfileC {
+    var prof: HwProfileC = .{};
+    if (comptime !is_supported_platform) return prof;
+    if (MetalBridge.ttla_metal_hw_profile(&prof) != 0) return .{};
+    assert(prof.max_table_pow2_4b >= 27);
+    assert(prof.max_table_pow2_4b <= 29);
+    return prof;
 }

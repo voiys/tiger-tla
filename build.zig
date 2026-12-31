@@ -406,9 +406,8 @@ fn add_layer_test_steps(
             .metal = false,
         },
     };
-    for (specs) |s| {
-        _ = add_suite_test(b, cfg, s.suite, s.step, s.desc, s.metal);
-    }
+    for (specs) |s| _ = add_suite_test(b, cfg, s.suite, s.step, s.desc, s.metal);
+    add_gpu_validate_step(b, cfg);
     const run_core = add_suite_test(
         b,
         cfg,
@@ -434,6 +433,19 @@ fn add_layer_test_steps(
     cli_step.dependOn(&run_exe_tests.step);
     std.debug.assert(pkg_version.len > 0);
     return .{ .all = run_all, .core = run_core, .tools = run_tools };
+}
+
+fn add_gpu_validate_step(b: *std.Build, cfg: BuildCfg) void {
+    std.debug.assert(pkg_version.len > 0);
+    const val_run = add_suite_test(
+        b,
+        cfg,
+        "gpu",
+        "test-gpu-validate",
+        "Run GPU lowering/MSL/sim/Metal tests under MTL_SHADER_VALIDATION=1",
+        true,
+    );
+    val_run.setEnvironmentVariable("MTL_SHADER_VALIDATION", "1");
 }
 
 fn add_dst_concurrency_test(b: *std.Build, cfg: BuildCfg) void {

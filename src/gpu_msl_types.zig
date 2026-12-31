@@ -31,7 +31,7 @@ pub const Target = enum {
     }
 };
 
-pub const max_direct_ops: usize = 384;
+pub const max_direct_ops: usize = 512;
 
 pub const max_pat_opt: usize = 512;
 

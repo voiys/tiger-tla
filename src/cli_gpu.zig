@@ -198,7 +198,7 @@ pub fn run_gpu_cli(
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer if (!env.skip_teardown) prog.deinit(gpa);
-    return execute_gpu_prog(gpa, env, opts, paths, library_dirs, &prog, runner, w);
+    return execute_gpu_prog(gpa, env, opts, paths, library_dirs, &loaded.env, &prog, runner, w);
 }
 
 fn execute_gpu_prog(
@@ -207,6 +207,7 @@ fn execute_gpu_prog(
     opts: *const CliOptions,
     paths: *const SpecPaths,
     library_dirs: []const []const u8,
+    model_env: *tiger_tla.eval.ModelEnv,
     prog: *const tiger_tla.gpu_ir.GpuProgram,
     runner: EngineRunner,
     w: *std.Io.Writer,
@@ -250,17 +251,94 @@ fn execute_gpu_prog(
         return run_gpu_cpu_fallback(gpa, env, opts, paths, library_dirs, runner, w);
     }
     switch (gpu_res.status) {
-        .invariant, .deadlock, .action_property => {
-            var replay = opts.*;
-            replay.workers = 1;
-            replay.auto_workers = false;
-            replay.tier_mode = .force_general;
-            const report = cli_check.run_checked;
-            return report(gpa, env, &replay, paths, library_dirs, runner, w, gpu_res.status);
-        },
+        .invariant, .deadlock, .action_property => return handle_gpu_violation(
+            gpa,
+            env,
+            opts,
+            paths,
+            library_dirs,
+            model_env,
+            prog,
+            gpu_cfg,
+            gpu_res,
+            start,
+            runner,
+            w,
+        ),
         else => {},
     }
     var result = try gpu_res.to_check_result(gpa);
     defer if (!env.skip_teardown) result.deinit(gpa);
     return emit_gpu_check_result(env, opts, start, &result, w);
+}
+
+fn handle_gpu_violation(
+    gpa: std.mem.Allocator,
+    env: RunEnv,
+    opts: *const CliOptions,
+    paths: *const SpecPaths,
+    library_dirs: []const []const u8,
+    model_env: *tiger_tla.eval.ModelEnv,
+    prog: *const tiger_tla.gpu_ir.GpuProgram,
+    gpu_cfg: tiger_tla.gpu_sim.GpuRunConfig,
+    gpu_res: tiger_tla.gpu_sim.GpuRunResult,
+    start: std.Io.Timestamp,
+    runner: EngineRunner,
+    w: *std.Io.Writer,
+) !u8 {
+    assert(prog.vars.len > 0);
+    assert(gpu_res.status != .ok);
+    const wants_export = opts.dump_itf != null or
+        opts.dump_mermaid != null or
+        opts.dump_svg != null or
+        opts.dump_trace_count > 0;
+    if (!opts.gpu_sim and gpu_res.used_metal and !wants_export) {
+        if (try try_gpu_rerun_trace(gpa, model_env, prog, opts, gpu_cfg, gpu_res)) |r| {
+            var res = r;
+            defer if (!env.skip_teardown) res.deinit(gpa);
+            return emit_gpu_check_result(env, opts, start, &res, w);
+        }
+    }
+    var replay = opts.*;
+    replay.workers = 1;
+    replay.auto_workers = false;
+    replay.tier_mode = .force_general;
+    return cli_check.run_checked(
+        gpa,
+        env,
+        &replay,
+        paths,
+        library_dirs,
+        runner,
+        w,
+        gpu_res.status,
+    );
+}
+
+fn try_gpu_rerun_trace(
+    gpa: std.mem.Allocator,
+    model_env: *tiger_tla.eval.ModelEnv,
+    prog: *const tiger_tla.gpu_ir.GpuProgram,
+    opts: *const CliOptions,
+    gpu_cfg: tiger_tla.gpu_sim.GpuRunConfig,
+    gpu_res: tiger_tla.gpu_sim.GpuRunResult,
+) !?types.CheckResult {
+    const words = tiger_tla.gpu_metal_trace.reconstruct_witness_words(
+        gpa,
+        prog,
+        gpu_cfg,
+        &gpu_res,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    } orelse return null;
+    defer gpa.free(words);
+    return tiger_tla.gpu_metal_trace.format_gpu_trace_result(
+        gpa,
+        model_env,
+        prog,
+        opts.check_options(),
+        gpu_res,
+        words,
+    );
 }

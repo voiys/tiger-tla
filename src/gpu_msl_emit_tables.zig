@@ -431,7 +431,8 @@ pub fn emit_one_op_rec_hi(self: *Emitter, op: GpuOp) Allocator.Error!void {
         .test_mask_none => |m| try self.emit_op_rec(.{ .tag = "OP_MASK_NONE", .mask = m }),
         .write_zero_mask => |m| try self.emit_op_rec(.{ .tag = "OP_WZERO", .mask = m }),
         .emit_state => try self.emit_zop("OP_EMIT"),
-        .emit_state_mult, .host_eval_scalar, .host_write_place => try self.emit_zop("OP_BAIL"),
+        .emit_state_mult => try self.emit_zop("OP_EMIT_MULT"),
+        .host_eval_scalar, .host_write_place => try self.emit_zop("OP_BAIL"),
         .bail => try self.emit_zop("OP_BAIL"),
         else => unreachable,
     }

@@ -68,9 +68,14 @@ pub fn run_metal_archive(
         return error.MetalUnavailable;
     }
 
-    const force_hash = cfg.visited_mode == .hash or
-        std.mem.eql(u8, EnvBridge.get("TTLA_GPU_VISITED") orelse "", "hash");
-    const mode = gpu_ir.select_visited_mode(prog, force_hash);
+    const vis_env = EnvBridge.get("TTLA_GPU_VISITED") orelse "";
+    const force_hash = cfg.visited_mode == .hash or std.mem.eql(u8, vis_env, "hash");
+    const hw = mabi.hw_profile();
+    const hw_max_4b: u6 = @intCast(@min(hw.max_table_pow2_4b, @as(u32, max_metal_table_pow2)));
+    const hw_max_wide: u6 = @intCast(@min(hw.max_table_pow2_wide, @as(u32, max_metal_table_pow2)));
+    const allow_quotient = !force_hash and !std.mem.eql(u8, vis_env, "wide");
+    const mode = gpu_ir.select_visited_mode_msl(prog, force_hash, allow_quotient, hw_max_4b);
+    const hw_max_pow = if (mbufs.is_single_pass_mode(prog, mode)) hw_max_4b else hw_max_wide;
     const io = std.Io.Threaded.global_single_threaded.io();
     const t_compile = std.Io.Timestamp.now(io, .awake);
     const msl_src = try gpu_msl.emit_kernel_mode(gpa, prog, .msl, mode);
@@ -78,7 +83,7 @@ pub fn run_metal_archive(
     const ctx = try create_metal_ctx(gpa, msl_src, archive, err_out);
     defer MetalBridge.ttla_metal_destroy(ctx);
     const t_exec = std.Io.Timestamp.now(io, .awake);
-    var res = try run_metal_attempts(ctx, prog, cfg, mode);
+    var res = try run_metal_attempts(ctx, prog, cfg, mode, hw_max_pow);
     const t_done = std.Io.Timestamp.now(io, .awake);
     res.compile_ms = @intCast(@max(t_compile.durationTo(t_exec).toMilliseconds(), 0));
     res.exec_ms = @intCast(@max(t_exec.durationTo(t_done).toMilliseconds(), 0));
@@ -103,7 +108,56 @@ pub fn run_metal_archive(
             },
         );
     }
+    if (env_flag_set(EnvBridge.get("TTLA_GPU_PROFILE"))) {
+        emit_gpu_profile(ctx, mode, &res, hw);
+    }
     return res;
+}
+
+fn emit_gpu_profile(
+    ctx: *const MetalCtx,
+    mode: VisitedMode,
+    res: *const GpuRunResult,
+    hw: mabi.HwProfileC,
+) void {
+    assert(res.used_metal);
+    var prof: mabi.MetalProfileC = .{};
+    MetalBridge.ttla_metal_get_profile(ctx, &prof);
+    var dev_buf: [128]u8 = @splat(0);
+    const dev = mabi.device_name(&dev_buf) orelse "unknown";
+    const ns_to_ms = struct {
+        fn f(ns: u64) f64 {
+            return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+        }
+    }.f;
+    std.debug.print(
+        "ttla-gpu-profile: {{\"device\":\"{s}\",\"apple_family\":{d}," ++
+            "\"working_set_mb\":{d},\"mode\":\"{s}\",\"status\":\"{s}\"," ++
+            "\"compile_ms\":{d:.2},\"bfs_gpu_ms\":{d:.2},\"commit_gpu_ms\":{d:.2}," ++
+            "\"rehash_gpu_ms\":{d:.2},\"fill_gpu_ms\":{d:.2},\"trace_gpu_ms\":{d:.2}," ++
+            "\"bfs_calls\":{d},\"commit_calls\":{d},\"rehash_calls\":{d}," ++
+            "\"waves\":{d},\"grows\":{d},\"peak_tab_mb\":{d},\"exec_ms\":{d}}}\n",
+        .{
+            dev,
+            hw.apple_family,
+            hw.recommended_working_set / (1024 * 1024),
+            @tagName(mode),
+            @tagName(res.status),
+            ns_to_ms(prof.compile_ns),
+            ns_to_ms(prof.bfs_gpu_ns),
+            ns_to_ms(prof.commit_gpu_ns),
+            ns_to_ms(prof.rehash_gpu_ns),
+            ns_to_ms(prof.fill_gpu_ns),
+            ns_to_ms(prof.trace_gpu_ns),
+            prof.bfs_calls,
+            prof.commit_calls,
+            prof.rehash_calls,
+            res.waves,
+            res.table_resizes,
+            res.peak_table_bytes / (1024 * 1024),
+            res.exec_ms,
+        },
+    );
 }
 
 fn run_metal_attempts(
@@ -111,17 +165,27 @@ fn run_metal_attempts(
     prog: *const GpuProgram,
     cfg: GpuRunConfig,
     mode: VisitedMode,
+    hw_max_pow: u6,
 ) MetalError!GpuRunResult {
     assert(cfg.initial_table_pow2 <= cfg.max_table_pow2);
-    assert(mode == .hash or gpu_ir.dense_visited_eligible(prog));
-    const max_pow: u6 = @min(cfg.max_table_pow2, max_metal_table_pow2);
-    var tpow: u6 = @min(max_pow, @max(cfg.initial_table_pow2, 8));
+    assert(mode != .dense_bitmap or gpu_ir.dense_visited_eligible(prog));
+    const max_pow: u6 = @min(cfg.max_table_pow2, hw_max_pow);
+    const is_wide = !mbufs.is_single_pass_mode(prog, mode);
+    const init_pow_cfg: u6 = if (is_wide and cfg.initial_table_pow2 > 20)
+        20
+    else
+        cfg.initial_table_pow2;
+    var tpow: u6 = @min(max_pow, @max(init_pow_cfg, 8));
+    if (mode == .quotient_u32) {
+        const min_q = gpu_ir.quotient_min_pow2(prog.total_bits);
+        assert(min_q <= max_pow);
+        tpow = @max(tpow, min_q);
+    }
     const init_need: u32 = @intCast(
         @min(@as(usize, max_metal_frontier_cap), prog.init_states.len * 2),
     );
     var fcap: u32 = @min(max_metal_frontier_cap, @max(init_need, initial_metal_frontier_cap));
     var ccap: u32 = @min(max_metal_frontier_cap, @max(fcap, initial_metal_commit_cap));
-    const is_wide = prog.hash_layout.strategy != .exact_u32;
     var attempt: u8 = 0;
     while (attempt < 8) : (attempt += 1) {
         var bufs = try MetalBuffers.init(ctx, prog, mode, tpow, fcap);
@@ -133,7 +197,9 @@ fn run_metal_attempts(
         defer if (wide_opt) |*w| w.deinit();
         const wide_ptr: ?*WideCommitBufs = if (wide_opt != null) &wide_opt.? else null;
         const res = try run_metal_waves(ctx, prog, &bufs, wide_ptr, cfg, max_pow);
-        if (res.violation == .table_full and mode == .hash and bufs.table_pow2 < max_pow) {
+        if (res.violation == .table_full and
+            (mode == .hash or mode == .quotient_u32) and bufs.table_pow2 < max_pow)
+        {
             tpow = @min(max_pow, bufs.table_pow2 + 2);
             continue;
         }

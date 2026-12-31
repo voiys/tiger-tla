@@ -399,7 +399,7 @@ pub fn analyze_direct_asgn_cfg(
                 merge_asgn_edge(kind, t, may, must, log, &seen, may_arr, must_arr, &log_arr);
                 merge_asgn_edge(kind, pc + 1, may, must, log, &seen, may_arr, must_arr, &log_arr);
             },
-            .emit_state, .bail => {},
+            .emit_state, .emit_state_mult, .bail => {},
             else => merge_asgn_edge(
                 kind,
                 pc + 1,
@@ -510,11 +510,9 @@ pub fn step_direct_stack_op(
         .guard_bail_if_false => return sp >= floor + 1 and can_emit and
             merge_sp(&plan.sp_at[pc + 1], sp - 1),
         .loop_int, .loop_idx, .loop_set_bit => {
-            const pops: u8 = switch (tape[pc]) {
-                .loop_int => 2,
-                .loop_set_bit => 1,
-                else => 0,
-            };
+            const pops: u8 = if (tape[pc] == .loop_int) 2 else @intFromBool(
+                tape[pc] == .loop_set_bit,
+            );
             const l: ir.Loop = switch (tape[pc]) {
                 .loop_int => |x| x,
                 .loop_idx => |x| x.loop,
@@ -536,6 +534,8 @@ pub fn step_direct_stack_op(
         },
         .emit_state => return lc.* == 0 or
             (can_emit and merge_sp(&plan.sp_at[pc + 1], sp)),
+        .emit_state_mult => return sp >= floor + 1 and
+            (lc.* == 0 or (can_emit and merge_sp(&plan.sp_at[pc + 1], sp - 1))),
         .bail => return true,
         else => {
             if (!can_emit and is_direct_write_op(tape[pc])) return false;

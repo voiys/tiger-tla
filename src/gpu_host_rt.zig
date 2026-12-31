@@ -647,6 +647,41 @@ fn codec_failed(err: CodecErr) Allocator.Error!bool {
     };
 }
 
+/// Decodes every state variable of `word` into `out_row` using `prog.host_doms` /
+/// `prog.host_var_doms`. Returns `false` if host domains are absent or decoding bails.
+pub fn decode_state_word(
+    gpa: Allocator,
+    pool: *value.ValuePool,
+    prog: *const gpu_ir.GpuProgram,
+    word: WordVal,
+    out_row: []Id,
+) Allocator.Error!bool {
+    assert(out_row.len == prog.vars.len);
+    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    if (prog.host_doms.len == 0 or prog.host_var_doms.len != out_row.len) return false;
+    const smeta = try build_subset_meta(gpa, pool, prog.host_doms);
+    defer free_subset_meta(gpa, smeta);
+    for (prog.host_var_doms, 0..) |vd, vi| {
+        const val = decode_dom(
+            pool,
+            prog.host_doms,
+            smeta,
+            prog.word_kind,
+            word,
+            vd.dom,
+            vd.offset,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail, error.EvalFailed => return false,
+        };
+        out_row[vi] = pool.promote(val) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return false,
+        };
+    }
+    return true;
+}
+
 fn decode_dom(
     p: *value.ValuePool,
     doms: []const HostDom,

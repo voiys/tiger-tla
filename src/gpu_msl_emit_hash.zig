@@ -22,6 +22,11 @@ pub fn emit_structs_and_hash_table(self: *Emitter) Allocator.Error!void {
         try self.emit_hash_dense();
         return;
     }
+    if (self.visited_mode == .quotient_u32) {
+        assert(self.target == .msl);
+        try self.emit_hash_quotient_msl();
+        return;
+    }
     if (self.target == .msl) {
         if (strat == .exact_u32) {
             try self.emit_hash_exact(true);
@@ -188,6 +193,82 @@ pub fn emit_hash_dense(self: *Emitter) Allocator.Error!void {
             "    return ((old & bit) == 0u) ? 1 : 0;\n" ++
             "}}\n\n",
         .{ fq, bits },
+    );
+}
+
+fn emit_quotient_mix_msl(self: *Emitter, fq: []const u8, bits: u32) Allocator.Error!void {
+    assert(bits >= 2);
+    assert(bits <= 63);
+    const mask: u64 = (@as(u64, 1) << @intCast(bits)) - 1;
+    const sh = gpu_ir.quotient_shifts(bits);
+    try self.fmt(
+        "#define K_QUOT_BITS {d}u\n" ++
+            "#define K_QUOT_MASK 0x{x:0>16}ULL\n" ++
+            "#define K_QUOT_SH1  {d}u\n" ++
+            "#define K_QUOT_SH2  {d}u\n" ++
+            "#define K_QUOT_SH3  {d}u\n\n" ++
+            "{s} u64 mix_quot(u64 x) {{\n" ++
+            "    u64 m = K_QUOT_MASK;\n" ++
+            "    u64 v = (x ^ (x >> K_QUOT_SH1)) & m;\n" ++
+            "    v = (v * 0x{x:0>16}ULL) & m;\n" ++
+            "    v = (v ^ (v >> K_QUOT_SH2)) & m;\n" ++
+            "    v = (v * 0x{x:0>16}ULL) & m;\n" ++
+            "    return (v ^ (v >> K_QUOT_SH3)) & m;\n" ++
+            "}}\n\n",
+        .{ bits, mask, sh[0], sh[1], sh[2], fq, gpu_ir.quot_mul1, gpu_ir.quot_mul2 },
+    );
+}
+
+pub fn emit_hash_quotient_msl(self: *Emitter) Allocator.Error!void {
+    const fq = self.fn_qual();
+    const bits = self.prog.total_bits;
+    assert(self.target == .msl);
+    assert(self.prog.word_kind == .w64);
+    try emit_quotient_mix_msl(self, fq, bits);
+    try self.fmt(
+        "{s} int visited_insert(\n" ++
+            "    device atomic_uint* vis, const device StateWord* slots,\n" ++
+            "    StateWord key, u32 table_mask, u32 max_probe\n" ++
+            ") {{\n" ++
+            "    (void)slots;\n" ++
+            "    u64 k = (u64)key;\n" ++
+            "    if ((k >> K_QUOT_BITS) != 0ULL) return -1;\n" ++
+            "    u32 tpow = (u32)popcount(table_mask);\n" ++
+            "    if (tpow + {d}u < K_QUOT_BITS) return -1;\n" ++
+            "    u64 y = mix_quot(k);\n" ++
+            "    u32 h = (u32)y & table_mask;\n" ++
+            "    u32 q_shifted = ((u32)(y >> tpow)) << {d}u;\n" ++
+            "    u32 limit = (max_probe <= {d}u) ? max_probe : {d}u;\n" ++
+            "    if (limit > table_mask + 1u) limit = table_mask + 1u;\n" ++
+            "    for (u32 d = 0u; d < limit; ++d) {{\n" ++
+            "        u32 slot = (h + d) & table_mask;\n" ++
+            "        u32 want = q_shifted | (d + 1u);\n" ++
+            "        u32 cur = atomic_load_explicit(&vis[slot], memory_order_relaxed);\n" ++
+            "        if (cur == want) return 0;\n" ++
+            "        if (cur == 0u) {{\n" ++
+            "            u32 exp = 0u;\n" ++
+            "            u32 tries = 0u;\n" ++
+            "            while (exp == 0u && tries < 65536u) {{\n" ++
+            "                if (atomic_compare_exchange_weak_explicit(\n" ++
+            "                        &vis[slot], &exp, want,\n" ++
+            "                        memory_order_relaxed, memory_order_relaxed)) {{\n" ++
+            "                    return 1;\n" ++
+            "                }}\n" ++
+            "                ++tries;\n" ++
+            "            }}\n" ++
+            "            if (exp == want) return 0;\n" ++
+            "            if (exp == 0u) return -1;\n" ++
+            "        }}\n" ++
+            "    }}\n" ++
+            "    return -1;\n" ++
+            "}}\n\n",
+        .{
+            fq,
+            gpu_ir.quot_q_bits,
+            gpu_ir.quot_d_bits,
+            gpu_ir.quot_max_disp + 1,
+            gpu_ir.quot_max_disp + 1,
+        },
     );
 }
 

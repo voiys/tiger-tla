@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #if __has_feature(objc_arc)
@@ -30,6 +31,7 @@
 struct ttla_metal_ctx {
     void *device;
     void *queue;
+    void *residency_set;
     void *pipeline;
     void *bfs_indirect_pipeline;
     void *bfs_advance_pipeline;
@@ -39,13 +41,82 @@ struct ttla_metal_ctx {
     void *rehash_pipeline;
     uint32_t max_threads_per_tg;
     int cache_status;
+    ttla_metal_profile_t profile;
 };
 
 struct ttla_metal_buf {
     void *buffer;
+    void *residency_set;
     void *contents;
     size_t length;
 };
+
+static uint64_t cmd_gpu_ns(id<MTLCommandBuffer> cmd) {
+    double gs = [cmd GPUStartTime];
+    double ge = [cmd GPUEndTime];
+    if (ge > gs && gs > 0.0) return (uint64_t)((ge - gs) * 1e9);
+    return 0ull;
+}
+
+static uint32_t detect_apple_family(id<MTLDevice> dev) {
+    if (!dev) return 0u;
+    if ([dev supportsFamily:(MTLGPUFamily)1010]) return 10u; /* Apple10 (M5) */
+    if ([dev supportsFamily:MTLGPUFamilyApple9]) return 9u;
+    if ([dev supportsFamily:MTLGPUFamilyApple8]) return 8u;
+    if ([dev supportsFamily:MTLGPUFamilyApple7]) return 7u;
+    return 0u;
+}
+
+static MTLCompileOptions *make_compile_options(void) {
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 15.0, *)) {
+        opts.languageVersion = MTLLanguageVersion3_2;
+    } else {
+        opts.languageVersion = MTLLanguageVersion3_1;
+    }
+    return opts;
+}
+
+static id<MTLDevice> get_default_device(void);
+
+int ttla_metal_hw_profile(ttla_metal_hw_profile_t *out) {
+    if (!out) return TTLA_METAL_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    @autoreleasepool {
+        id<MTLDevice> dev = get_default_device();
+        if (!dev) return TTLA_METAL_ERR_NO_DEVICE;
+        uint64_t ws = (uint64_t)[dev recommendedMaxWorkingSetSize];
+        uint64_t mbl = (uint64_t)[dev maxBufferLength];
+        out->apple_family = detect_apple_family(dev);
+        out->has_unified_memory = [dev hasUnifiedMemory] ? 1u : 0u;
+        out->recommended_working_set = ws;
+        out->max_buffer_length = mbl;
+        uint32_t p4 = 27u; /* 128M * 4B = 512 MiB default */
+        if (ws >= (24ull << 30) && mbl >= (1ull << 30)) p4 = 28u; /* 1 GiB */
+        if (ws >= (96ull << 30) && mbl >= (2ull << 30)) p4 = 29u; /* 2 GiB (M5 Ultra 256 GB) */
+        uint32_t pw = 27u;
+        if (ws >= (96ull << 30) && mbl >= (4ull << 30)) pw = 28u;
+        out->max_table_pow2_4b = p4;
+        out->max_table_pow2_wide = pw;
+        return TTLA_METAL_OK;
+    }
+}
+
+void ttla_metal_get_profile(const ttla_metal_ctx_t *ctx, ttla_metal_profile_t *out) {
+    if (!out) return;
+    if (!ctx) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    *out = ctx->profile;
+}
+
+void ttla_metal_reset_profile(ttla_metal_ctx_t *ctx) {
+    if (!ctx) return;
+    uint64_t c = ctx->profile.compile_ns;
+    memset(&ctx->profile, 0, sizeof(ctx->profile));
+    ctx->profile.compile_ns = c;
+}
 
 static void copy_err_str(char *dst, size_t cap, NSString *msg) {
     if (!dst || cap == 0) return;
@@ -282,8 +353,8 @@ int ttla_metal_create(
             copy_err_str(err_buf, err_cap, @"invalid UTF-8 in MSL source");
             return TTLA_METAL_ERR_INVALID;
         }
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        opts.languageVersion = MTLLanguageVersion3_1;
+        uint64_t t_compile0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        MTLCompileOptions *opts = make_compile_options();
 
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
@@ -348,9 +419,22 @@ int ttla_metal_create(
         }
         ttla_metal_ctx_t *ctx = (ttla_metal_ctx_t *)calloc(1, sizeof(ttla_metal_ctx_t));
         if (!ctx) return TTLA_METAL_ERR_ALLOC;
+        uint64_t t_compile1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        ctx->profile.compile_ns = (t_compile1 > t_compile0) ? (t_compile1 - t_compile0) : 0ull;
         ctx->cache_status = finish_cache_status(archive, apath, &tally);
         ctx->device = TTLA_BRIDGE_RETAIN(dev);
         ctx->queue = TTLA_BRIDGE_RETAIN(queue);
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+            rsd.initialCapacity = 32;
+            NSError *rs_err = nil;
+            id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:&rs_err];
+            if (rs) {
+                [rs requestResidency];
+                [queue addResidencySet:rs];
+                ctx->residency_set = TTLA_BRIDGE_RETAIN(rs);
+            }
+        }
         ctx->pipeline = pso ? TTLA_BRIDGE_RETAIN(pso) : NULL;
         ctx->bfs_indirect_pipeline = bfs_ind_pso ? TTLA_BRIDGE_RETAIN(bfs_ind_pso) : NULL;
         ctx->bfs_advance_pipeline = bfs_adv_pso ? TTLA_BRIDGE_RETAIN(bfs_adv_pso) : NULL;
@@ -386,6 +470,17 @@ int ttla_metal_cache_status(const ttla_metal_ctx_t *ctx) {
 void ttla_metal_destroy(ttla_metal_ctx_t *ctx) {
     if (!ctx) return;
     @autoreleasepool {
+        if (ctx->residency_set) {
+            if (@available(macOS 15.0, *)) {
+                id<MTLResidencySet> rs = TTLA_BRIDGE_OBJ(id<MTLResidencySet>, ctx->residency_set);
+                if (ctx->queue) {
+                    id<MTLCommandQueue> q = TTLA_BRIDGE_OBJ(id<MTLCommandQueue>, ctx->queue);
+                    [q removeResidencySet:rs];
+                }
+                [rs endResidency];
+            }
+            TTLA_BRIDGE_RELEASE(ctx->residency_set);
+        }
         if (ctx->rehash_pipeline) TTLA_BRIDGE_RELEASE(ctx->rehash_pipeline);
         if (ctx->step_indirect_pipeline) TTLA_BRIDGE_RELEASE(ctx->step_indirect_pipeline);
         if (ctx->finalize_indirect_pipeline) TTLA_BRIDGE_RELEASE(ctx->finalize_indirect_pipeline);
@@ -416,6 +511,14 @@ int ttla_metal_alloc_shared(
         b->buffer = TTLA_BRIDGE_RETAIN(mb);
         b->contents = [mb contents];
         b->length = byte_len;
+        if (ctx->residency_set && byte_len >= (1u << 20)) {
+            if (@available(macOS 15.0, *)) {
+                id<MTLResidencySet> rs = TTLA_BRIDGE_OBJ(id<MTLResidencySet>, ctx->residency_set);
+                [rs addAllocation:mb];
+                [rs commit];
+                b->residency_set = TTLA_BRIDGE_RETAIN(rs);
+            }
+        }
         *out_buf = b;
         return TTLA_METAL_OK;
     }
@@ -432,6 +535,15 @@ size_t ttla_metal_buf_length(const ttla_metal_buf_t *buf) {
 void ttla_metal_buf_free(ttla_metal_buf_t *buf) {
     if (!buf) return;
     @autoreleasepool {
+        if (buf->residency_set && buf->buffer) {
+            if (@available(macOS 15.0, *)) {
+                id<MTLResidencySet> rs = TTLA_BRIDGE_OBJ(id<MTLResidencySet>, buf->residency_set);
+                id<MTLBuffer> mb = TTLA_BRIDGE_OBJ(id<MTLBuffer>, buf->buffer);
+                [rs removeAllocation:mb];
+                [rs commit];
+            }
+            TTLA_BRIDGE_RELEASE(buf->residency_set);
+        }
         if (buf->buffer) TTLA_BRIDGE_RELEASE(buf->buffer);
     }
     free(buf);
@@ -488,6 +600,8 @@ int ttla_metal_dispatch_wave(
             log_cmd_error("dispatch_wave", cmd);
             return TTLA_METAL_ERR_DISPATCH;
         }
+        ctx->profile.bfs_gpu_ns += cmd_gpu_ns(cmd);
+        ctx->profile.bfs_calls += 1u;
         return TTLA_METAL_OK;
     }
 }
@@ -606,6 +720,8 @@ int ttla_metal_commit_batch(
             log_cmd_error("commit_batch", cmd);
             return TTLA_METAL_ERR_DISPATCH;
         }
+        ctx->profile.commit_gpu_ns += cmd_gpu_ns(cmd);
+        ctx->profile.commit_calls += 1u;
         return TTLA_METAL_OK;
     }
 }
@@ -700,6 +816,8 @@ int ttla_metal_bfs_batch(
             log_cmd_error("bfs_batch", cmd);
             return TTLA_METAL_ERR_DISPATCH;
         }
+        ctx->profile.bfs_gpu_ns += cmd_gpu_ns(cmd);
+        ctx->profile.bfs_calls += 1u;
         return TTLA_METAL_OK;
     }
 }
@@ -724,6 +842,8 @@ int ttla_metal_fill(ttla_metal_ctx_t *ctx, ttla_metal_buf_t *buf, uint32_t byte)
             log_cmd_error("fill", cmd);
             return TTLA_METAL_ERR_DISPATCH;
         }
+        ctx->profile.fill_gpu_ns += cmd_gpu_ns(cmd);
+        ctx->profile.fill_calls += 1u;
         return TTLA_METAL_OK;
     }
 }
@@ -776,6 +896,8 @@ int ttla_metal_rehash(
             log_cmd_error("rehash", cmd);
             return TTLA_METAL_ERR_DISPATCH;
         }
+        ctx->profile.rehash_gpu_ns += cmd_gpu_ns(cmd);
+        ctx->profile.rehash_calls += 1u;
         return TTLA_METAL_OK;
     }
 }

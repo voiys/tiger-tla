@@ -14,6 +14,7 @@ const mwords = @import("gpu_metal_words.zig");
 const MetalBuffers = mbufs.MetalBuffers;
 const buf_as = mbufs.buf_as;
 const dense_bitmap_claim = mwords.dense_bitmap_claim;
+const insert_visited_quotient = mwords.insert_visited_quotient;
 const insert_visited_slot = mwords.insert_visited_slot;
 const store_word_at = mwords.store_word_at;
 
@@ -126,10 +127,16 @@ pub fn seed_init_into_metal(
             record_init_violation(prog, res, .runtime_bail, .runtime_error, st, null);
             return count;
         };
-        const ins = if (bufs.mode == .dense_bitmap)
-            dense_bitmap_claim(dense_words, prog.total_bits, @truncate(key[0]))
-        else
-            insert_visited_slot(kind, prog.hash_layout.strategy, p_ptr, s_ptr, mask, key);
+        const ins = switch (bufs.mode) {
+            .dense_bitmap => dense_bitmap_claim(dense_words, prog.total_bits, @truncate(key[0])),
+            .quotient_u32 => insert_visited_quotient(
+                prog.total_bits,
+                bufs.table_pow2,
+                p_ptr,
+                key[0],
+            ),
+            .hash => insert_visited_slot(kind, prog.hash_layout.strategy, p_ptr, s_ptr, mask, key),
+        };
         const fresh = ins orelse {
             record_init_violation(prog, res, .table_full, .runtime_error, st, null);
             return count;

@@ -83,13 +83,14 @@ pub fn emit_preamble(self: *Emitter) Allocator.Error!void {
     } else {
         try self.str("#include <stdint.h>\n#include <stddef.h>\n\n");
     }
-    const stage_cap: u32 = switch (self.prog.word_kind) {
+    const base_stage_cap: u32 = switch (self.prog.word_kind) {
         .w32 => 2048,
         .w64 => 1024,
         .w128 => 512,
         .w256 => 256,
         .w512 => 128,
     };
+    const stage_cap: u32 = if (self.trace_parents) base_stage_cap / 2 else base_stage_cap;
     try self.str(k_preamble_common);
     try self.fmt("#define TTLA_TG_STAGE_CAP {d}u\n\n", .{stage_cap});
 }

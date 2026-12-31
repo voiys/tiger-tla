@@ -367,6 +367,7 @@ pub const gpu_metal_bufs = @import("gpu_metal_bufs.zig");
 pub const gpu_metal_cache = @import("gpu_metal_cache.zig");
 pub const gpu_metal_run = @import("gpu_metal_run.zig");
 pub const gpu_metal_seed = @import("gpu_metal_seed.zig");
+pub const gpu_metal_trace = @import("gpu_metal_trace.zig");
 pub const gpu_metal_wave = @import("gpu_metal_wave.zig");
 pub const gpu_metal_words = @import("gpu_metal_words.zig");
 pub const aot = @import("aot.zig");

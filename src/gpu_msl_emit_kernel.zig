@@ -8,20 +8,7 @@ const Allocator = std.mem.Allocator;
 const src_act = @import("gpu_msl_src_act.zig");
 const src_helpers = @import("gpu_msl_src_helpers.zig");
 const src_wide = @import("gpu_msl_src_wide.zig");
-
 const Emitter = @import("gpu_msl_emitter.zig").Emitter;
-const k_cand_body_prefix = src_act.k_cand_body_prefix;
-const k_cand_stage_cuda = src_act.k_cand_stage_cuda;
-const k_cand_stage_msl = src_act.k_cand_stage_msl;
-const k_flush_cuda = src_act.k_flush_cuda;
-const k_flush_msl = src_act.k_flush_msl;
-const k_bfs_step_entry_cuda_body = src_helpers.k_bfs_step_entry_cuda_body;
-const k_bfs_step_entry_cuda_head = src_helpers.k_bfs_step_entry_cuda_head;
-const k_msl_bfs_indirect = src_wide.k_msl_bfs_indirect;
-const k_msl_rehash_exact = src_wide.k_msl_rehash_exact;
-const k_msl_rehash_params = src_wide.k_msl_rehash_params;
-const k_msl_rehash_wide = src_wide.k_msl_rehash_wide;
-const k_msl_wide_commit = src_wide.k_msl_wide_commit;
 
 pub fn emit_candidate_helper(self: *Emitter) Allocator.Error!void {
     const fq = self.fn_qual();
@@ -32,7 +19,7 @@ pub fn emit_candidate_helper(self: *Emitter) Allocator.Error!void {
     if (self.target == .msl) {
         try self.fmt(
             "{s} void emit_candidate(\n" ++
-                "    StateWord cur, StateWord nxt, u64 inv_mask,\n" ++
+                "    StateWord cur, StateWord nxt, u64 inv_mask, u32 mult,\n" ++
                 "    constant BfsParams& params,\n" ++
                 "    device StateWord* frontier_out,\n" ++
                 "    device atomic_uint* out_count,\n" ++
@@ -46,12 +33,15 @@ pub fn emit_candidate_helper(self: *Emitter) Allocator.Error!void {
                 ") {{\n",
             .{ fq, vp, tr, tr },
         );
-        try self.str(k_cand_body_prefix);
-        try self.str(k_cand_stage_msl);
+        try self.str(src_act.k_cand_body_prefix);
+        try self.str(if (self.trace_parents)
+            src_act.k_cand_stage_msl_trace
+        else
+            src_act.k_cand_stage_msl);
     } else {
         try self.fmt(
             "{s} void emit_candidate(\n" ++
-                "    StateWord cur, StateWord nxt, u64 inv_mask,\n" ++
+                "    StateWord cur, StateWord nxt, u64 inv_mask, u32 mult,\n" ++
                 "    BfsParams params,\n" ++
                 "    StateWord* frontier_out,\n" ++
                 "    u32* out_count,\n" ++
@@ -65,8 +55,8 @@ pub fn emit_candidate_helper(self: *Emitter) Allocator.Error!void {
                 ") {{\n",
             .{ fq, vp },
         );
-        try self.str(k_cand_body_prefix);
-        try self.str(k_cand_stage_cuda);
+        try self.str(src_act.k_cand_body_prefix);
+        try self.str(src_act.k_cand_stage_cuda);
     }
 }
 
@@ -115,7 +105,11 @@ pub fn emit_kernel_entry_msl(self: *Emitter, vp: []const u8) Allocator.Error!voi
         .{vp},
     );
     try self.emit_kernel_expand_body();
-    try self.str(k_flush_msl);
+    try self.str(if (self.trace_parents) src_act.k_flush_msl_trace else src_act.k_flush_msl);
+    const stage_decl = if (self.trace_parents)
+        "    threadgroup StateWord tg_stage[2u * TTLA_TG_STAGE_CAP];\n"
+    else
+        "    threadgroup StateWord tg_stage[TTLA_TG_STAGE_CAP];\n";
     try self.fmt(
         "kernel void bfs_step(\n" ++
             "    constant BfsParams& params [[buffer(0)]],\n" ++
@@ -131,7 +125,7 @@ pub fn emit_kernel_entry_msl(self: *Emitter, vp: []const u8) Allocator.Error!voi
             "    uint lid [[thread_position_in_threadgroup]],\n" ++
             "    uint tg_size [[threads_per_threadgroup]]\n" ++
             ") {{\n" ++
-            "    threadgroup StateWord tg_stage[TTLA_TG_STAGE_CAP];\n" ++
+            "{s}" ++
             "    threadgroup atomic_uint tg_count;\n" ++
             "    threadgroup atomic_uint tg_gen;\n" ++
             "    threadgroup u32 tg_base;\n" ++
@@ -140,7 +134,7 @@ pub fn emit_kernel_entry_msl(self: *Emitter, vp: []const u8) Allocator.Error!voi
             "        violation_out, visited_primary, visited_slots,\n" ++
             "        tg_stage, tg_count, tg_gen, tg_base, gid, lid, tg_size);\n" ++
             "}}\n\n",
-        .{vp},
+        .{ vp, stage_decl },
     );
     try self.emit_msl_aux_kernels();
 }
@@ -148,11 +142,11 @@ pub fn emit_kernel_entry_msl(self: *Emitter, vp: []const u8) Allocator.Error!voi
 pub fn emit_kernel_entry_cuda(self: *Emitter, vp: []const u8) Allocator.Error!void {
     assert(self.target == .cuda);
     assert(vp.len > 0);
-    try self.str(k_bfs_step_entry_cuda_head);
+    try self.str(src_helpers.k_bfs_step_entry_cuda_head);
     try self.str(vp);
-    try self.str(k_bfs_step_entry_cuda_body);
+    try self.str(src_helpers.k_bfs_step_entry_cuda_body);
     try self.emit_kernel_expand_body();
-    try self.str(k_flush_cuda);
+    try self.str(src_act.k_flush_cuda);
 }
 
 /// MSL-only auxiliary kernels: indirect BFS batch, wide commit, and parallel rehash.
@@ -161,14 +155,20 @@ pub fn emit_msl_aux_kernels(self: *Emitter) Allocator.Error!void {
     assert(self.buf.items.len > 0);
     if (self.target != .msl) return;
     const exact = self.prog.hash_layout.strategy == .exact_u32;
-    if (exact or self.visited_mode == .dense_bitmap) {
-        try self.str(k_msl_bfs_indirect);
+    const is_quot = self.visited_mode == .quotient_u32;
+    if (exact or is_quot or self.visited_mode == .dense_bitmap) {
+        if (!self.trace_parents) try self.str(src_wide.k_msl_bfs_indirect);
     } else {
-        try self.str(k_msl_wide_commit);
+        if (self.trace_parents) try self.str("#define TTLA_TRACE_PARENTS 1\n");
+        try self.str(src_wide.k_msl_wide_commit);
     }
-    if (self.visited_mode == .hash) {
-        try self.str(k_msl_rehash_params);
-        try self.str(if (exact) k_msl_rehash_exact else k_msl_rehash_wide);
+    if (self.visited_mode == .hash or is_quot) {
+        try self.str(src_wide.k_msl_rehash_params);
+        if (is_quot) {
+            try self.str(src_wide.k_msl_rehash_quotient);
+        } else {
+            try self.str(if (exact) src_wide.k_msl_rehash_exact else src_wide.k_msl_rehash_wide);
+        }
     }
 }
 
@@ -189,7 +189,7 @@ pub fn emit_kernel_expand_body(self: *Emitter) Allocator.Error!void {
                 "                StateWord nxt = word_or(\n" ++
                 "                    word_and(cur, K_BIT_RULES[r].wkeep),\n" ++
                 "                    K_BIT_RULES[r].wset);\n" ++
-                "                emit_candidate(cur, nxt, K_BIT_RULES[r].inv_mask,\n" ++
+                "                emit_candidate(cur, nxt, K_BIT_RULES[r].inv_mask, 1u,\n" ++
                 "                    " ++ tail_args ++ "\n" ++
                 "            }}\n" ++
                 "        }}\n",
@@ -204,7 +204,7 @@ pub fn emit_kernel_expand_body(self: *Emitter) Allocator.Error!void {
                 "              record_violation(violation_flag, violation_out,\n" ++
                 "                  TTLA_VIOL_BAIL, cur, cur, 0xFFFFFFFFu);\n" ++
                 "          }} else if (drc > 0) {{\n" ++
-                "              emit_candidate(cur, nxt, 0x{x:0>16}ULL,\n" ++
+                "              emit_candidate(cur, nxt, 0x{x:0>16}ULL, 1u,\n" ++
                 "                    " ++ tail_args ++ "\n" ++
                 "          }} }}\n",
             .{ idx, dr.rule.check_inv_mask },
@@ -243,7 +243,7 @@ pub fn emit_kernel_action_call(
                 "              if (((lut >> n) & 1ULL) != 0ULL)\n" ++
                 "                  nxt = set_bit(nxt, c.out_bit);\n" ++
                 "          }}\n" ++
-                "          emit_candidate(cur, nxt, 0x{x:0>16}ULL,\n" ++
+                "          emit_candidate(cur, nxt, 0x{x:0>16}ULL, 1u,\n" ++
                 "                    " ++ tail_args ++ " }}\n",
             .{ range.start, range.start + range.len, act.inv_mask },
         );

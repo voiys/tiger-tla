@@ -352,6 +352,7 @@ const gpu_mods = [_][]const u8{
     "gpu_metal_cache",
     "gpu_metal_run",
     "gpu_metal_seed",
+    "gpu_metal_trace",
     "gpu_metal_wave",
     "gpu_metal_words",
     "gpu_host_rt",

@@ -31,6 +31,7 @@ pub const Emitter = struct {
     prog: *const GpuProgram,
     target: Target,
     visited_mode: gpu_ir.VisitedMode = .hash,
+    trace_parents: bool = false,
     usage: ProgUsage = .{},
     direct_plans: []?DirectActPlan = &.{},
 
@@ -104,6 +105,7 @@ pub const Emitter = struct {
     pub const emit_violation_recorder = hash.emit_violation_recorder;
     pub const emit_hash_exact = hash.emit_hash_exact;
     pub const emit_hash_dense = hash.emit_hash_dense;
+    pub const emit_hash_quotient_msl = hash.emit_hash_quotient_msl;
     pub const emit_hash_wide = hash.emit_hash_wide;
     pub const emit_msl_slot_helpers = hash.emit_msl_slot_helpers;
     pub const emit_msl_load_slot = hash.emit_msl_load_slot;

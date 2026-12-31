@@ -46,6 +46,41 @@ typedef struct ttla_metal_wave_args {
     uint64_t frontier_in_offset;       /* byte offset into frontier_in (frontier chunking) */
 } ttla_metal_wave_args_t;
 
+/* Runtime Apple Silicon hardware profile returned by `ttla_metal_hw_profile`. */
+typedef struct ttla_metal_hw_profile {
+    uint32_t apple_family;            /* 7=M1, 8=M2, 9=M3/M4, 10=M5, 0=non-Apple */
+    uint32_t has_unified_memory;      /* 1 on unified-memory Apple Silicon GPUs */
+    uint32_t max_table_pow2_4b;       /* dynamic max log2 table cap for 4 B/slot tables (27..29) */
+    uint32_t max_table_pow2_wide;     /* dynamic max log2 table cap for wide tables (26..28) */
+    uint64_t recommended_working_set; /* [device recommendedMaxWorkingSetSize] */
+    uint64_t max_buffer_length;       /* [device maxBufferLength] */
+} ttla_metal_hw_profile_t;
+
+/* Per-context GPU hardware timestamp & call profile (`TTLA_GPU_PROFILE=1`). */
+typedef struct ttla_metal_profile {
+    uint64_t compile_ns;
+    uint64_t fill_gpu_ns;
+    uint64_t bfs_gpu_ns;
+    uint64_t commit_gpu_ns;
+    uint64_t rehash_gpu_ns;
+    uint64_t trace_gpu_ns;
+    uint32_t fill_calls;
+    uint32_t bfs_calls;
+    uint32_t commit_calls;
+    uint32_t rehash_calls;
+    uint32_t trace_calls;
+    uint32_t _pad0;
+} ttla_metal_profile_t;
+
+/* Queries the default Metal GPU's runtime hardware profile. Returns 0 on success. */
+int ttla_metal_hw_profile(ttla_metal_hw_profile_t *out);
+
+/* Copies accumulated per-phase GPU timings and call counts from `ctx`. */
+void ttla_metal_get_profile(const ttla_metal_ctx_t *ctx, ttla_metal_profile_t *out);
+
+/* Resets accumulated phase timings and call counts (preserving compile_ns). */
+void ttla_metal_reset_profile(ttla_metal_ctx_t *ctx);
+
 /* Returns 1 if a default Apple Metal GPU device is available, else 0. */
 int ttla_metal_is_available(void);
 

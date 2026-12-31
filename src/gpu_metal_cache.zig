@@ -17,7 +17,7 @@ const is_supported_platform = mabi.is_supported_platform;
 // =========================================================================
 
 /// Bumped whenever the archive contents or host ABI change incompatibly.
-pub const cache_version_tag = "ttla-metal-v3";
+pub const cache_version_tag = "ttla-metal-v4";
 
 /// Environment inputs for the archive location (injected so tests stay hermetic).
 pub const CacheEnv = struct {

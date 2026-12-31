@@ -259,13 +259,14 @@ fn dispatch_bfs_batch(
     assert(bufs.table_pow2 <= max_pow);
     const ind = buf_as(*BfsIndirectStateC, bufs.bfs_indirect);
     const cap_u64: u64 = @as(u64, 1) << bufs.table_pow2;
-    const load_num = table_load_num(bufs.table_pow2);
-    const tgrow: u64 = if (bufs.mode == .hash and bufs.table_pow2 < max_pow)
+    const load_num = table_load_num(bufs.mode, bufs.table_pow2);
+    const tgrow: u64 = if ((bufs.mode == .hash or bufs.mode == .quotient_u32) and
+        bufs.table_pow2 < max_pow)
         (cap_u64 * load_num + 9) / 10
     else
         std.math.maxInt(u64);
     ind.grow_thresh = if (bufs.frontier_cap < max_metal_frontier_cap)
-        bufs.frontier_cap / 4
+        bufs.frontier_cap / 6
     else
         std.math.maxInt(u32);
     ind.table_grow_lo = @truncate(tgrow);

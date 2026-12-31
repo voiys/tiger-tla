@@ -310,10 +310,26 @@ pub fn emit_direct_op_hi(
                 "    if (!word_eql(asgn, K_STATE_MASK) ||\n" ++
                     "        (logical & K_REQUIRED_ASSIGNMENTS) != K_REQUIRED_ASSIGNMENTS)\n" ++
                     "        TTLA_VM_BAIL();\n" ++
-                    "    emit_candidate(cur, st, inv_mask, params, frontier_out,\n" ++
+                    "    emit_candidate(cur, st, inv_mask, 1u, params, frontier_out,\n" ++
                     "        out_count, violation_flag, violation_out,\n" ++
                     "        visited_primary, visited_slots, tg_stage, tg_count,\n" ++
                     "        local_gen, local_emitted);\n",
+            );
+            if (!in_loop) try self.str("    return;\n");
+        },
+        .emit_state_mult => {
+            try self.fmt(
+                "    if (s{d} > 0x00FFFFFFULL) TTLA_VM_BAIL();\n" ++
+                    "    if (s{d} > 0ULL) {{\n" ++
+                    "        if (!word_eql(asgn, K_STATE_MASK) ||\n" ++
+                    "            (logical & K_REQUIRED_ASSIGNMENTS) != K_REQUIRED_ASSIGNMENTS)\n" ++
+                    "            TTLA_VM_BAIL();\n" ++
+                    "        emit_candidate(cur, st, inv_mask, (u32)s{d}, params,\n" ++
+                    "            frontier_out, out_count, violation_flag, violation_out,\n" ++
+                    "            visited_primary, visited_slots, tg_stage, tg_count,\n" ++
+                    "            local_gen, local_emitted);\n" ++
+                    "    }}\n",
+                .{ sp - 1, sp - 1, sp - 1 },
             );
             if (!in_loop) try self.str("    return;\n");
         },

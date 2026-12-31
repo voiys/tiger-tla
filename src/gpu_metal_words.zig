@@ -132,6 +132,39 @@ pub fn rehash_visited_entries(
     }
 }
 
+/// Host-side single-pass 32-bit bijective quotiented insert, bit-identical to MSL `.quotient_u32`.
+/// Returns `true` if freshly inserted, `false` if duplicate, `null` if out-of-range or probe-full.
+pub fn insert_visited_quotient(
+    total_bits: u32,
+    table_pow2: u6,
+    p_ptr: [*]u8,
+    key_u64: u64,
+) ?bool {
+    assert(total_bits >= 2);
+    assert(total_bits <= 63);
+    assert(table_pow2 >= 8);
+    if ((key_u64 >> @intCast(total_bits)) != 0) return null;
+    if (@as(u32, table_pow2) + gpu_ir.quot_q_bits < total_bits) return null;
+    const arr: [*]u32 = @ptrCast(@alignCast(p_ptr));
+    const mask: usize = (@as(usize, 1) << table_pow2) - 1;
+    const y = gpu_ir.quotient_mix(total_bits, key_u64);
+    const h: usize = @as(usize, @truncate(y)) & mask;
+    const q: u32 = @truncate(y >> table_pow2);
+    const q_shifted: u32 = q << gpu_ir.quot_d_bits;
+    const limit: usize = @min(@as(usize, gpu_ir.quot_max_disp + 1), mask + 1);
+    for (0..limit) |d| {
+        const slot = (h + d) & mask;
+        const want: u32 = q_shifted | @as(u32, @intCast(d + 1));
+        const cur = arr[slot];
+        if (cur == want) return false;
+        if (cur == 0) {
+            arr[slot] = want;
+            return true;
+        }
+    }
+    return null;
+}
+
 /// Host-side dense bitmap claim, bit-identical to the emitted `atomic_fetch_or` kernel path.
 /// Returns null for an out-of-range key (the kernel reports that as table-full).
 pub fn dense_bitmap_claim(words: []u32, total_bits: u32, key: u32) ?bool {

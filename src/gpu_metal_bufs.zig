@@ -17,12 +17,20 @@ const MetalError = mabi.MetalError;
 const RehashArgsC = mabi.RehashArgsC;
 const word_bytes = mwords.word_bytes;
 
-pub const max_metal_table_pow2: u6 = 27;
+pub const max_metal_table_pow2: u6 = 29;
 pub const max_metal_frontier_cap: u32 = 1 << 25;
 pub const initial_metal_frontier_cap: u32 = 1 << 16;
 pub const initial_metal_commit_cap: u32 = 1 << 16;
 pub const commit_batch_rounds: u32 = 6;
 pub const bfs_batch_waves: u32 = 16;
+
+/// True iff `mode` uses a single-pass 32-bit atomic visited buffer (no 2-pass wide commit).
+pub fn is_single_pass_mode(prog: *const GpuProgram, mode: VisitedMode) bool {
+    assert(@backingInt(mode) <= @backingInt(VisitedMode.quotient_u32));
+    assert(prog.hash_layout.word_kind == prog.word_kind);
+    return mode == .dense_bitmap or mode == .quotient_u32 or
+        prog.hash_layout.strategy == .exact_u32;
+}
 
 pub const MetalBuffers = struct {
     frontier_a: *MetalBuf,
@@ -49,18 +57,18 @@ pub const MetalBuffers = struct {
         return buf.?;
     }
 
-    /// Byte size of the visited "primary" buffer: dense bitmap words or hash tags/keys.
+    /// Byte size of the visited "primary" buffer: dense bitmap words or 4B hash/quotient entries.
     pub fn primary_bytes(prog: *const GpuProgram, mode: VisitedMode, table_pow2: u6) usize {
         assert(table_pow2 >= 8);
         assert(table_pow2 <= max_metal_table_pow2);
-        assert(mode == .hash or gpu_ir.dense_visited_eligible(prog));
+        assert(mode != .dense_bitmap or gpu_ir.dense_visited_eligible(prog));
         if (mode == .dense_bitmap) return gpu_ir.dense_visited_words(prog.total_bits) * 4;
         return (@as(usize, 1) << table_pow2) * 4;
     }
 
-    /// Empty-slot fill byte: dense bitmap 0, exact_u32 sentinel 0xFF, wide tags 0.
+    /// Empty-slot fill byte: dense bitmap 0, exact_u32 sentinel 0xFF, quotient/wide tags 0.
     pub fn empty_byte(prog: *const GpuProgram, mode: VisitedMode) u32 {
-        assert(@backingInt(mode) <= @backingInt(VisitedMode.dense_bitmap));
+        assert(@backingInt(mode) <= @backingInt(VisitedMode.quotient_u32));
         assert(prog.hash_layout.word_kind == prog.word_kind);
         if (mode == .hash and prog.hash_layout.strategy == .exact_u32) return 0xFF;
         return 0x00;
@@ -71,11 +79,8 @@ pub const MetalBuffers = struct {
         assert(self.table_pow2 <= max_metal_table_pow2);
         const wb = word_bytes(prog.word_kind);
         const tcap: usize = @as(usize, 1) << self.table_pow2;
-        const exact_slots = prog.hash_layout.strategy == .exact_u32;
-        const slots_bytes: usize = if (exact_slots or self.mode == .dense_bitmap)
-            wb
-        else
-            tcap * wb;
+        const single = is_single_pass_mode(prog, self.mode);
+        const slots_bytes: usize = if (single) wb else tcap * wb;
         const pbytes = primary_bytes(prog, self.mode, self.table_pow2);
         assert(pbytes > 0);
         assert(slots_bytes > 0);
@@ -95,8 +100,8 @@ pub const MetalBuffers = struct {
         assert(frontier_cap <= max_metal_frontier_cap);
         const wb = word_bytes(prog.word_kind);
         const tcap: usize = @as(usize, 1) << table_pow2;
-        const exact_slots = prog.hash_layout.strategy == .exact_u32;
-        const slots_bytes: usize = if (exact_slots or mode == .dense_bitmap) wb else tcap * wb;
+        const single = is_single_pass_mode(prog, mode);
+        const slots_bytes: usize = if (single) wb else tcap * wb;
         const fa = try alloc_one(ctx, @as(usize, frontier_cap) * wb);
         errdefer MetalBridge.ttla_metal_buf_free(fa);
         const fb = try alloc_one(ctx, @as(usize, frontier_cap) * wb);
@@ -167,16 +172,16 @@ pub const MetalBuffers = struct {
     ) MetalError!void {
         assert(new_pow2 > self.table_pow2);
         assert(new_pow2 <= max_metal_table_pow2);
-        assert(self.mode == .hash);
+        assert(self.mode == .hash or self.mode == .quotient_u32);
         const wb = word_bytes(prog.word_kind);
-        const is_exact_u32 = prog.hash_layout.strategy == .exact_u32;
+        const single_primary = is_single_pass_mode(prog, self.mode);
         const old_cap: usize = @as(usize, 1) << self.table_pow2;
         const new_cap: usize = @as(usize, 1) << new_pow2;
         assert(expected_keys <= old_cap);
         const new_vp = try alloc_one(ctx, new_cap * 4);
         errdefer MetalBridge.ttla_metal_buf_free(new_vp);
-        const new_vs = if (is_exact_u32) self.vis_slots else try alloc_one(ctx, new_cap * wb);
-        errdefer if (!is_exact_u32) MetalBridge.ttla_metal_buf_free(new_vs);
+        const new_vs = if (single_primary) self.vis_slots else try alloc_one(ctx, new_cap * wb);
+        errdefer if (!single_primary) MetalBridge.ttla_metal_buf_free(new_vs);
         const args: RehashArgsC = .{
             .params = .{
                 .old_cap = @intCast(old_cap),
@@ -188,7 +193,7 @@ pub const MetalBuffers = struct {
             .new_primary = new_vp,
             .new_slots = new_vs,
             .counters = self.rehash_ctr,
-            .empty_byte = empty_byte(prog, .hash),
+            .empty_byte = empty_byte(prog, self.mode),
         };
         if (MetalBridge.ttla_metal_rehash(ctx, &args) != 0) return error.MetalDispatchFailed;
         const ctr = buf_as(*const [2]u32, self.rehash_ctr);
@@ -201,7 +206,7 @@ pub const MetalBuffers = struct {
         }
         MetalBridge.ttla_metal_buf_free(self.vis_primary);
         self.vis_primary = new_vp;
-        if (!is_exact_u32) {
+        if (!single_primary) {
             MetalBridge.ttla_metal_buf_free(self.vis_slots);
             self.vis_slots = new_vs;
         }
@@ -282,16 +287,28 @@ pub const WideCommitBufs = struct {
     residual_count: *MetalBuf,
     indirect: *MetalBuf,
     cap: u32,
+    pair_stride: u32 = 1,
     /// Frontier states expanded per `bfs_step` dispatch; halved whenever the candidate
     /// staging buffer overflows (wide `bfs_step` never mutates the visited table).
     chunk: u32 = max_metal_frontier_cap,
 
-    pub fn init(ctx: *MetalCtx, prog: *const GpuProgram, cap: u32) MetalError!WideCommitBufs {
+    const WideArrays = struct {
+        cand: *MetalBuf,
+        cand_slot: *MetalBuf,
+        active_a: *MetalBuf,
+        active_b: *MetalBuf,
+    };
+
+    fn alloc_arrays(
+        ctx: *MetalCtx,
+        prog: *const GpuProgram,
+        cap: u32,
+        stride: u32,
+    ) MetalError!WideArrays {
         assert(cap >= 1024);
-        assert(cap <= max_metal_frontier_cap);
-        assert(prog.hash_layout.strategy != .exact_u32);
+        assert(stride == 1 or stride == 2);
         const wb = word_bytes(prog.word_kind);
-        const cand = try MetalBuffers.alloc_one(ctx, @as(usize, cap) * wb);
+        const cand = try MetalBuffers.alloc_one(ctx, @as(usize, cap) * stride * wb);
         errdefer MetalBridge.ttla_metal_buf_free(cand);
         const cslot = try MetalBuffers.alloc_one(ctx, @as(usize, cap) * 4);
         errdefer MetalBridge.ttla_metal_buf_free(cslot);
@@ -299,6 +316,29 @@ pub const WideCommitBufs = struct {
         errdefer MetalBridge.ttla_metal_buf_free(act_a);
         const act_b = try MetalBuffers.alloc_one(ctx, @as(usize, cap) * 4);
         errdefer MetalBridge.ttla_metal_buf_free(act_b);
+        return .{ .cand = cand, .cand_slot = cslot, .active_a = act_a, .active_b = act_b };
+    }
+
+    pub fn init(ctx: *MetalCtx, prog: *const GpuProgram, cap: u32) MetalError!WideCommitBufs {
+        return init_stride(ctx, prog, cap, 1);
+    }
+
+    pub fn init_stride(
+        ctx: *MetalCtx,
+        prog: *const GpuProgram,
+        cap: u32,
+        stride: u32,
+    ) MetalError!WideCommitBufs {
+        assert(cap >= 1024);
+        assert(cap <= max_metal_frontier_cap);
+        assert(prog.hash_layout.strategy != .exact_u32);
+        const arr = try alloc_arrays(ctx, prog, cap, stride);
+        errdefer {
+            MetalBridge.ttla_metal_buf_free(arr.active_b);
+            MetalBridge.ttla_metal_buf_free(arr.active_a);
+            MetalBridge.ttla_metal_buf_free(arr.cand_slot);
+            MetalBridge.ttla_metal_buf_free(arr.cand);
+        }
         const ccnt = try MetalBuffers.alloc_one(ctx, 4);
         errdefer MetalBridge.ttla_metal_buf_free(ccnt);
         const rcnt = try MetalBuffers.alloc_one(ctx, 4);
@@ -306,14 +346,15 @@ pub const WideCommitBufs = struct {
         const ind = try MetalBuffers.alloc_one(ctx, @sizeOf(CommitIndirectStateC));
         errdefer MetalBridge.ttla_metal_buf_free(ind);
         return .{
-            .cand = cand,
-            .cand_slot = cslot,
-            .active_a = act_a,
-            .active_b = act_b,
+            .cand = arr.cand,
+            .cand_slot = arr.cand_slot,
+            .active_a = arr.active_a,
+            .active_b = arr.active_b,
             .cand_count = ccnt,
             .residual_count = rcnt,
             .indirect = ind,
             .cap = cap,
+            .pair_stride = stride,
         };
     }
 
@@ -339,30 +380,23 @@ pub const WideCommitBufs = struct {
         assert(new_cap > self.cap);
         assert(new_cap <= max_metal_frontier_cap);
         assert(prog.hash_layout.strategy != .exact_u32);
-        const wb = word_bytes(prog.word_kind);
-        const cand = try MetalBuffers.alloc_one(ctx, @as(usize, new_cap) * wb);
-        errdefer MetalBridge.ttla_metal_buf_free(cand);
-        const cslot = try MetalBuffers.alloc_one(ctx, @as(usize, new_cap) * 4);
-        errdefer MetalBridge.ttla_metal_buf_free(cslot);
-        const act_a = try MetalBuffers.alloc_one(ctx, @as(usize, new_cap) * 4);
-        errdefer MetalBridge.ttla_metal_buf_free(act_a);
-        const act_b = try MetalBuffers.alloc_one(ctx, @as(usize, new_cap) * 4);
-        errdefer MetalBridge.ttla_metal_buf_free(act_b);
+        const arr = try alloc_arrays(ctx, prog, new_cap, self.pair_stride);
         MetalBridge.ttla_metal_buf_free(self.active_b);
         MetalBridge.ttla_metal_buf_free(self.active_a);
         MetalBridge.ttla_metal_buf_free(self.cand_slot);
         MetalBridge.ttla_metal_buf_free(self.cand);
-        self.cand = cand;
-        self.cand_slot = cslot;
-        self.active_a = act_a;
-        self.active_b = act_b;
+        self.cand = arr.cand;
+        self.cand_slot = arr.cand_slot;
+        self.active_a = arr.active_a;
+        self.active_b = arr.active_b;
         self.cap = new_cap;
     }
 };
 
-pub fn table_load_num(table_pow2: u6) u64 {
+pub fn table_load_num(mode: VisitedMode, table_pow2: u6) u64 {
     assert(table_pow2 >= 8);
     assert(table_pow2 <= max_metal_table_pow2);
+    if (mode == .quotient_u32) return 6;
     const num: u64 = if (table_pow2 >= 23) 7 else 5;
     assert(num == 5 or num == 7);
     return num;
@@ -383,14 +417,19 @@ pub fn maybe_grow_buffers(
     assert(bufs.table_pow2 >= 8);
     assert(bufs.table_pow2 <= max_pow);
     assert(flen <= bufs.frontier_cap);
-    const load_num = table_load_num(bufs.table_pow2);
-    if (try bufs.grow_for_load(ctx, prog, distinct, distinct, load_num, max_pow)) {
+    const load_num = table_load_num(bufs.mode, bufs.table_pow2);
+    const cap_u64: u64 = @as(u64, 1) << bufs.table_pow2;
+    const lookahead = bufs.mode == .quotient_u32 or
+        (bufs.table_pow2 < 26 and @as(u64, flen) * 8 >= cap_u64);
+    const projected: u64 = if (lookahead) distinct + @as(u64, flen) * 2 else distinct;
+    if (try bufs.grow_for_load(ctx, prog, distinct, projected, load_num, max_pow)) {
         table_resizes.* += 1;
     }
-    if (flen >= bufs.frontier_cap / 4 and bufs.frontier_cap < max_metal_frontier_cap) {
+    if (flen >= bufs.frontier_cap / 6 and bufs.frontier_cap < max_metal_frontier_cap) {
         var next_cap = bufs.frontier_cap;
-        while (flen >= next_cap / 4 and next_cap < max_metal_frontier_cap) {
-            next_cap = @min(max_metal_frontier_cap, next_cap * 4);
+        while (flen >= next_cap / 6 and next_cap < max_metal_frontier_cap) {
+            const mul: u32 = if (next_cap >= 4 * 1024 * 1024) 2 else 4;
+            next_cap = @min(max_metal_frontier_cap, next_cap * mul);
         }
         try bufs.grow_frontiers(ctx, prog, cur_in, cur_out, flen, 0, next_cap);
     }

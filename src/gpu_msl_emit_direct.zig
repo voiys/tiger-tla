@@ -169,7 +169,7 @@ pub fn emit_direct_action_cfg(
                     "    if (s{d} != 0ULL) {{ bb = {d}u; break; }}\n",
                 .{ sp - 1, sp - 1, t },
             ),
-            .emit_state, .bail => {
+            .emit_state, .emit_state_mult, .bail => {
                 try self.emit_direct_op_hi(tape[pc], sp, false, plan.fast_chk[pc]);
                 block_open = false;
             },

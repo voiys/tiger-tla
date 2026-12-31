@@ -218,6 +218,21 @@ pub const k_vm_act_popgrid =
     \\
 ;
 
+pub const k_vm_emit_mult_body =
+    \\                u64 mult = stk[--sp];
+    \\                if (mult > 0x00FFFFFFULL) TTLA_VM_BAIL();
+    \\                if (mult > 0ULL) {
+    \\                    if (!word_eql(asgn, K_STATE_MASK) ||
+    \\                        (logical & K_REQUIRED_ASSIGNMENTS) != K_REQUIRED_ASSIGNMENTS) {
+    \\                        TTLA_VM_BAIL();
+    \\                    }
+    \\                    emit_candidate(cur, st, inv_mask, (u32)mult, params, frontier_out,
+    \\                        out_count, violation_flag, violation_out, visited_primary,
+    \\                        visited_slots, tg_stage, tg_count, local_gen, local_emitted);
+    \\                }
+    \\
+;
+
 pub const k_vm_act_end_noloop =
     \\            case OP_GUARD_BAIL: {
     \\                if (sp <= floor) TTLA_VM_BAIL();
@@ -230,10 +245,16 @@ pub const k_vm_act_end_noloop =
     \\                    (logical & K_REQUIRED_ASSIGNMENTS) != K_REQUIRED_ASSIGNMENTS) {
     \\                    TTLA_VM_BAIL();
     \\                }
-    \\                emit_candidate(cur, st, inv_mask, params, frontier_out, out_count,
+    \\                emit_candidate(cur, st, inv_mask, 1u, params, frontier_out, out_count,
     \\                    violation_flag, violation_out, visited_primary, visited_slots,
     \\                    tg_stage, tg_count, local_gen, local_emitted);
     \\                return;
+    \\            case OP_EMIT_MULT: {
+    \\                if (sp <= floor) TTLA_VM_BAIL();
+    \\
+++ k_vm_emit_mult_body ++
+    \\                return;
+    \\            }
     \\            default: TTLA_VM_BAIL();
     \\        }
     \\    }
@@ -375,11 +396,17 @@ pub const k_vm_act_loops_end =
     \\                    (logical & K_REQUIRED_ASSIGNMENTS) != K_REQUIRED_ASSIGNMENTS) {
     \\                    TTLA_VM_BAIL();
     \\                }
-    \\                emit_candidate(cur, st, inv_mask, params, frontier_out, out_count,
+    \\                emit_candidate(cur, st, inv_mask, 1u, params, frontier_out, out_count,
     \\                    violation_flag, violation_out, visited_primary, visited_slots,
     \\                    tg_stage, tg_count, local_gen, local_emitted);
     \\                if (lc == 0u) return;
     \\                break;
+    \\            case OP_EMIT_MULT: {
+    \\                if (!can_emit || sp <= floor) TTLA_VM_BAIL();
+    \\
+++ k_vm_emit_mult_body ++
+    \\                if (lc == 0u) return;
+    \\            } break;
     \\            default: TTLA_VM_BAIL();
     \\        }
     \\    }
@@ -389,7 +416,22 @@ pub const k_vm_act_loops_end =
     \\
 ;
 
-pub const k_flush_msl =
+pub const k_flush_drain_loop_trace =
+    \\    for (u32 i = lid; i < staged; i += tg_size) {
+    \\        u32 dst = tg_base + i;
+    \\        if (dst < params.frontier_out_cap) {
+    \\            frontier_out[dst * 2u] = tg_stage[i * 2u];
+    \\            frontier_out[dst * 2u + 1u] = tg_stage[i * 2u + 1u];
+    \\        } else {
+    \\            record_violation(violation_flag, violation_out, TTLA_VIOL_FRONT_OVF,
+    \\                tg_stage[i * 2u], word_zero(), 0xFFFFFFFFu);
+    \\        }
+    \\    }
+    \\}
+    \\
+;
+
+pub const k_flush_msl_head =
     \\    u32 sg_gen = simd_sum(local_gen);
     \\    if (simd_is_first() && sg_gen > 0u) {
     \\        atomic_fetch_add_explicit(&tg_gen, sg_gen, memory_order_relaxed);
@@ -415,7 +457,10 @@ pub const k_flush_msl =
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
-++ k_flush_drain_loop;
+;
+
+pub const k_flush_msl = k_flush_msl_head ++ k_flush_drain_loop;
+pub const k_flush_msl_trace = k_flush_msl_head ++ k_flush_drain_loop_trace;
 
 pub const k_flush_drain_loop =
     \\    for (u32 i = lid; i < staged; i += tg_size) {
@@ -445,7 +490,7 @@ pub const k_flush_cuda =
 ++ k_flush_drain_loop;
 
 pub const k_cand_body_prefix =
-    \\    local_gen += 1u; local_emitted += 1u;
+    \\    local_gen += mult; local_emitted += 1u;
     \\    int imp_rc = check_implied_actions(cur, nxt);
     \\    if (imp_rc < 0) {
     \\        record_violation(violation_flag, violation_out, TTLA_VIOL_BAIL,
@@ -512,6 +557,28 @@ pub const k_cand_stage_msl =
     \\    if (gpos < params.frontier_out_cap) frontier_out[gpos] = nxt;
     \\    else record_violation(violation_flag, violation_out, TTLA_VIOL_FRONT_OVF,
     \\        nxt, cur, 0xFFFFFFFFu);
+    \\}
+    \\
+    \\
+;
+
+pub const k_cand_stage_msl_trace =
+    \\    if (atomic_load_explicit(tg_count, memory_order_relaxed) < TTLA_TG_STAGE_CAP) {
+    \\        u32 pos = simd_alloc_tg(tg_count);
+    \\        if (pos < TTLA_TG_STAGE_CAP) {
+    \\            tg_stage[pos * 2u] = nxt;
+    \\            tg_stage[pos * 2u + 1u] = cur;
+    \\            return;
+    \\        }
+    \\    }
+    \\    u32 gpos = simd_alloc_dev(out_count);
+    \\    if (gpos < params.frontier_out_cap) {
+    \\        frontier_out[gpos * 2u] = nxt;
+    \\        frontier_out[gpos * 2u + 1u] = cur;
+    \\    } else {
+    \\        record_violation(violation_flag, violation_out, TTLA_VIOL_FRONT_OVF,
+    \\            nxt, cur, 0xFFFFFFFFu);
+    \\    }
     \\}
     \\
     \\

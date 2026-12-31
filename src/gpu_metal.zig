@@ -361,7 +361,12 @@ fn expect_metal_matches_sim(
     try testing.expectEqual(sim.violation, gpu.violation);
     try testing.expectEqual(sim.depth, gpu.depth);
     try testing.expectEqual(sim.init_distinct, gpu.init_distinct);
-    const mode = gpu_ir.select_visited_mode(&prog, pref == .hash);
+    const mode = gpu_ir.select_visited_mode_msl(
+        &prog,
+        pref == .hash,
+        pref != .hash,
+        max_metal_table_pow2,
+    );
     if (sim.status == .ok) {
         try testing.expectEqual(sim.distinct, gpu.distinct);
         try testing.expectEqual(sim.generated, gpu.generated);
@@ -392,6 +397,10 @@ test "gpu_metal: dense bitmap and hash table Metal runs match gpu_sim (pass, inv
 test "gpu_metal: MTLBinaryArchive cache writes on miss, hits on reuse, rebuilds when corrupt" {
     if (comptime !is_supported_platform) return error.SkipZigTest;
     if (!is_available()) return error.SkipZigTest;
+    // Apple Metal shader validation disables binary-archive hits to instrument shader IR.
+    if (std.c.getenv("MTL_SHADER_VALIDATION")) |v| {
+        if (v[0] != 0 and v[0] != '0') return error.SkipZigTest;
+    }
     const testing = std.testing;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -808,4 +817,55 @@ test "gpu_metal: Moderate #2 indirect BFS counts final-wave distinct states on v
         try testing.expectEqual(sim.distinct, gpu.distinct);
         try testing.expectEqual(sim.depth, gpu.depth);
     }
+}
+
+test "gpu_metal: quotient_u32 bijective mix, GPU rehash_table growth, and hw_profile" {
+    const testing = std.testing;
+    // Exhaustive bijectivity of quotient_mix on 10-bit domain (2^10 = 1024 keys).
+    var seen: [1024]bool = @splat(false);
+    for (0..1024) |x| {
+        const y = gpu_ir.quotient_mix(10, @intCast(x));
+        try testing.expect(y < 1024);
+        try testing.expect(!seen[@intCast(y)]);
+        seen[@intCast(y)] = true;
+    }
+    if (comptime !is_supported_platform) return error.SkipZigTest;
+    if (!is_available()) return error.SkipZigTest;
+    const hw = mabi.hw_profile();
+    try testing.expect(hw.recommended_working_set > 0);
+    try testing.expect(hw.max_table_pow2_4b >= 27);
+
+    // 34-bit w64 model (>28b -> quotient_u32), starts at 2^12=4096 slots and explores 5,000
+    // states so GPU rehash_table executes at least once and matches CPU sim exactly.
+    const quot_grow_tla =
+        \\---- MODULE QuotGrow ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b, c
+        \\TypeOK == a \in 0..99 /\ b \in 0..49 /\ c \in 0..16777215
+        \\Init == a = 0 /\ b = 0 /\ c = 0
+        \\Next == (a < 99 /\ a' = a + 1 /\ UNCHANGED <<b, c>>)
+        \\     \/ (b < 49 /\ b' = b + 1 /\ UNCHANGED <<a, c>>)
+        \\====
+    ;
+    const quot_grow_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    try expect_metal_matches_sim(quot_grow_tla, quot_grow_cfg, .auto);
+    const gpa = testing.allocator;
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, testing.io, quot_grow_tla, quot_grow_cfg);
+    defer loaded.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
+    defer prog.deinit(gpa);
+    try testing.expectEqual(gpu_ir.WordKind.w64, prog.word_kind);
+    try testing.expectEqual(
+        gpu_ir.VisitedMode.quotient_u32,
+        gpu_ir.select_visited_mode_msl(&prog, false, true, 28),
+    );
+    const gpu = try run_metal_archive(gpa, &prog, .{
+        .initial_table_pow2 = 12,
+        .max_table_pow2 = 24,
+        .visited_mode = .auto,
+    }, .none, null);
+    try testing.expectEqual(@as(u64, 5000), gpu.distinct);
+    try testing.expect(gpu.table_resizes >= 1);
 }

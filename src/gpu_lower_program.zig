@@ -714,7 +714,17 @@ fn assemble_extended_program(
             comp.host_regions.items,
         )
     else
-        .{};
+        host_lower.build_host_doms(
+            scratch,
+            ctx,
+            env,
+            comp.pool,
+            comp.vars,
+            &.{},
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => .{},
+        };
     return prog_asm.build_gpu_program(
         scratch,
         env,
