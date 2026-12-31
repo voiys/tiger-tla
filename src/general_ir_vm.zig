@@ -194,9 +194,9 @@ pub const VmExec = struct {
 
     pub fn memo_shift_for_workers(wcount: u32, fp_mem_limited: bool) u3 {
         assert(wcount >= 1);
-        if (fp_mem_limited or wcount >= 17) return 3;
-        if (wcount >= 9) return 2;
-        if (wcount >= 5) return 1;
+        if (fp_mem_limited or wcount >= 9) return 3;
+        if (wcount >= 4) return 2;
+        if (wcount >= 2) return 1;
         return 0;
     }
 

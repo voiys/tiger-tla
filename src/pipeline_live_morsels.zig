@@ -496,6 +496,16 @@ pub fn safety_atoms_parallel_safe(run: Run, low: *const Lowered, ids: []const u3
 
 pub const FillSafetyOutcome = enum { ok, eval_failed, pool_failed };
 
+fn live_memo_shift(nt: u32, state_count: u32, bounded_mem: bool) u3 {
+    assert(nt >= 1);
+    const base = general_ir.VmExec.memo_shift_for_workers(nt, bounded_mem);
+    // On small graphs, 4K-slot worker memos already exceed the full state space while
+    // avoiding multi-MiB per-worker RSS spikes across parallel liveness & ENABLED VMs.
+    const small: u3 = if (nt >= 2 and state_count <= 8192) 3 else 0;
+    assert(base <= 7);
+    return @max(base, small);
+}
+
 pub fn fill_safety_atom_bits(
     run: Run,
     low: *const Lowered,
@@ -528,7 +538,7 @@ pub fn fill_safety_atom_bits(
         .words = words,
         .n_threads = nt,
         .morsel_words = morsel_words_for(span, nt),
-        .memo_shift = general_ir.VmExec.memo_shift_for_workers(nt, run.opts.fp_mem_mib > 0),
+        .memo_shift = live_memo_shift(nt, state_count, run.opts.fp_mem_mib > 0),
         .eligible = eligible,
         .slices = slices,
         .next_word = .init(fw),
@@ -571,7 +581,11 @@ fn build_bits_common(
         .words = words,
         .n_threads = nt,
         .morsel_words = morsel_words_for(words, nt),
-        .memo_shift = general_ir.VmExec.memo_shift_for_workers(nt, run.opts.fp_mem_mib > 0),
+        .memo_shift = live_memo_shift(
+            nt,
+            if (live) |lv| lv.state_count else item_count,
+            run.opts.fp_mem_mib > 0,
+        ),
         .is_action = is_action,
         .eligible = eligible,
         .slices = bits.slices,
@@ -833,7 +847,7 @@ pub fn check_rows_parallel(
         .atom_bits = atom_bits,
         .action_bits = action_bits,
         .n_vars = run.env.var_count(),
-        .memo_shift = general_ir.VmExec.memo_shift_for_workers(nt, run.opts.fp_mem_mib > 0),
+        .memo_shift = live_memo_shift(nt, graph.state_count, run.opts.fp_mem_mib > 0),
         .active_threads = nt,
         .diameter = main_ctx.diameter,
     };

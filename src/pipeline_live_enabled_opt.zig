@@ -172,6 +172,7 @@ pub const Evidence = struct {
 };
 
 const max_slots = 16;
+const min_capacity = 512;
 const capacity = 16384;
 const Entry = struct {
     atom: u32 = invalid,
@@ -181,7 +182,17 @@ const Entry = struct {
 
 comptime {
     assert(@sizeOf(Entry) * capacity <= 2 * 1024 * 1024);
+    assert(std.math.isPowerOfTwo(min_capacity));
     assert(std.math.isPowerOfTwo(capacity));
+    assert(min_capacity <= capacity);
+}
+
+fn projection_capacity(state_count: u32) usize {
+    assert(min_capacity <= capacity);
+    assert(std.math.isPowerOfTwo(capacity));
+    if (state_count <= min_capacity) return min_capacity;
+    if (state_count >= capacity) return capacity;
+    return @min(capacity, std.math.ceilPowerOfTwoPromote(usize, state_count));
 }
 
 pub const Probe = struct {
@@ -204,7 +215,8 @@ pub const Projection = struct {
     entries: []Entry = &.{},
 
     pub fn deinit(self: *Projection, gpa: Allocator) void {
-        assert(self.entries.len == 0 or self.entries.len == capacity);
+        assert(self.entries.len == 0 or std.math.isPowerOfTwo(self.entries.len));
+        assert(self.entries.len <= capacity);
         gpa.free(self.entries);
         self.* = .{};
     }
@@ -240,10 +252,12 @@ pub const Projection = struct {
         }
         if (len == 0 or len >= slots.len) return .{};
         if (self.entries.len == 0) {
-            self.entries = try gpa.alloc(Entry, capacity);
+            const cap = projection_capacity(pg.store.count);
+            self.entries = try gpa.alloc(Entry, cap);
             @memset(self.entries, .{});
         }
-        const shift: u5 = @intCast(32 - @as(u6, std.math.log2_int(u32, capacity)));
+        const cap_u32: u32 = @intCast(self.entries.len);
+        const shift: u5 = @intCast(32 - @as(u6, std.math.log2_int(u32, cap_u32)));
         const e = &self.entries[h >> shift];
         if (e.atom == id and std.mem.eql(u32, e.slots[0..len], p.key.slots[0..len])) {
             p.hit = e.answer;

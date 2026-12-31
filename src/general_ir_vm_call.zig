@@ -599,7 +599,9 @@ pub fn store_rec_memo_scratch(
     assert(res != none);
     assert(rc.pool.empty_set != none);
     const mp = try self.ensure_rec_memo_pool(rc);
-    if (mp.scratch_count() >= rec_memo_arena_cap) {
+    const arena_cap = rec_memo_arena_cap >> self.memo_scale_shift;
+    assert(arena_cap > 0);
+    if (mp.scratch_count() >= arena_cap) {
         mp.reset_scratch();
         self.rec_memo_gen +%= 1;
         if (self.rec_memo_gen == 0) self.rec_memo_gen = 1;

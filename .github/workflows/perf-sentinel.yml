@@ -45,9 +45,10 @@ jobs:
             --allow-fetch \
             --structural-only \
             --max-rss-mb 512
+          # ubuntu-latest has 2 physical cores (4 SMT vCPUs); enforce physical-core scaling (1,2).
           zig build perf-gate -- \
             --tier scale \
-            --workers-list 1,2,4 \
+            --workers-list 1,2 \
             --enforce-scale
 
       - name: Run DST online oracle benchmark (3 trials) and enforce throughput floor
