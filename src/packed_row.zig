@@ -62,6 +62,7 @@ pub const ShapeNode = pr_types.ShapeNode;
 pub const ChildStep = pr_types.ChildStep;
 pub const pack_bitset_words = pr_types.pack_bitset_words;
 pub const materialize_bitset_words = pr_types.materialize_bitset_words;
+pub const raw_word_fp = pr_pack.raw_word_fp;
 
 pub const PackedSchema = pr_schema.PackedSchema;
 

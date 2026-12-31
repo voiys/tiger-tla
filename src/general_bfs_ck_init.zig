@@ -608,7 +608,7 @@ pub fn try_load_direct_sym_ast(self: *Checker, p: Pred) value.Error!bool {
             error.EvalFailed => return false,
         };
         const cnt = env.pool.elem_count(c);
-        if (cnt <= 1) continue;
+        if (cnt == 0) continue;
         if (cnt > max_sym_elems or total_elems + cnt > max_sym_elems) return false;
         const first_v = env.pool.elem_at(c, 0);
         for (0..cnt) |k| {
@@ -625,6 +625,7 @@ pub fn try_load_direct_sym_ast(self: *Checker, p: Pred) value.Error!bool {
             if (gop.found_existing) return false;
             block_buf[k] = sid;
         }
+        if (cnt <= 1) continue;
         std.mem.sort(intern.StrId, block_buf[0..cnt], {}, std.sort.asc(intern.StrId));
         try self.direct_sym.add_block(self.gpa, block_buf[0..cnt]);
         total_elems += cnt;

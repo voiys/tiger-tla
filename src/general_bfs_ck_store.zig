@@ -139,6 +139,29 @@ pub fn build_direct_from_orbits(
     return true;
 }
 
+fn is_singleton_perm_call(
+    env: *eval.ModelEnv,
+    p: Pred,
+    c: ValueId,
+) error{OutOfMemory}!bool {
+    assert(p.node != intern.invalid_id);
+    assert(c != none);
+    if (env.pool.elem_count(c) > 1) return false;
+    const body = env.node(p.node);
+    if (body != .apply or body.apply.args.len != 1) return false;
+    const res = env.resolve_ref(
+        body.apply.op_name,
+        body.apply.module_alias,
+        p.env,
+        env.node_ids(body.apply.args),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return false,
+    };
+    return res.kind == .builtin and
+        @import("stdlib.zig").table[res.builtin].info.id == .permutations;
+}
+
 /// SYMMETRY: closes the generator permutations under composition into the symmetry group,
 /// or installs the direct-product stabilizer-chain fast path when `|G| >= 2`.
 pub fn load_symmetry(
@@ -147,13 +170,11 @@ pub fn load_symmetry(
     assert(self.metadata_valid());
     const p = self.env.symmetry orelse return;
     const env = self.env;
-    if (try self.try_load_direct_sym_ast(p)) {
-        env.reset_scratch();
-        return;
-    }
+    if (try self.try_load_direct_sym_ast(p)) return env.reset_scratch();
     env.reset_scratch();
     const set = try env.eval_value(p, null, null);
     const c = try env.pool.elems(set);
+    if (try is_singleton_perm_call(env, p, c)) return env.reset_scratch();
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer {
         var it = seen.keyIterator();

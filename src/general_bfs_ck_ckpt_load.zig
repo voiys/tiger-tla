@@ -422,6 +422,22 @@ pub fn decode_ckpt_fps(
     assert(self.fps.size == n_fps);
 }
 
+fn rebuild_ckpt_exact_keys(self: *Checker, perm_rows: usize) disk_store.StoreError!void {
+    assert(self.exact_keys_active());
+    assert(perm_rows <= self.count());
+    var j: usize = 0;
+    while (j < perm_rows) : (j += 1) {
+        const seed: u32 = if (self.perms.items.len > 0) self.state_perm.items[j] else 0;
+        const key = self.fingerprint_full(self.row(@intCast(j)), seed) catch |err| {
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.CorruptData;
+        };
+        self.store_exact_key(key) catch |err| {
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.CorruptData;
+        };
+        self.env.reset_scratch();
+    }
+}
+
 pub fn decode_ckpt_states(
     self: *Checker,
     cur: *disk_store.Cursor,
@@ -443,6 +459,9 @@ pub fn decode_ckpt_states(
             return if (err == error.OutOfMemory) error.OutOfMemory else error.CorruptData;
         };
         self.env.reset_scratch();
+    }
+    if (self.exact_keys_active() and (self.env.view != null or self.has_symmetry())) {
+        try rebuild_ckpt_exact_keys(self, perm_rows);
     }
     if (self.frontier) |*front| {
         front.level = fl;

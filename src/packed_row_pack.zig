@@ -241,7 +241,7 @@ pub inline fn slot_term_hi(slot: usize, fp_hi: u64) u64 {
     return x ^ (x >> 31);
 }
 
-inline fn raw_word_fp(w: LeafId) Fp128 {
+pub inline fn raw_word_fp(w: LeafId) Fp128 {
     const x: u64 = @as(u64, w) +% 1;
     assert(x >= 1);
     assert(x <= (@as(u64, std.math.maxInt(LeafId)) + 1));

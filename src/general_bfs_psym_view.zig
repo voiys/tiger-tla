@@ -331,7 +331,7 @@ const Cursor = struct {
                 const lid = c.slots[c.plan.view.?.inverse[si][p]];
                 const pm: value.Fp128 = if (c.schema.slot_is_raw[si]) blk: {
                     const word = c.set(si, p);
-                    break :blk .{ .lo = word, .hi = word };
+                    break :blk row.raw_word_fp(word);
                 } else blk: {
                     const orb = Direct.packed_leaf_orb(c.plan, c.local, lid);
                     break :blk switch (orb.src) {
