@@ -10,7 +10,7 @@ const Value = std.json.Value;
 const file_max_bytes: usize = 16 * 1024 * 1024;
 const err_max: usize = 100_000;
 const ref_slugs = [_][]const u8{
-    "model", "evidence", "diagnose", "rewrite", "reduce", "prove", "progress", "trace",
+    "model", "evidence", "diagnose", "rewrite", "reduce", "prove", "progress", "trace", "hunt",
 };
 const manifest_paths = [_][]const u8{
     "packaging/npm/package.json",

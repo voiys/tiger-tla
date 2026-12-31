@@ -33,6 +33,7 @@ Load one focused guide on demand (`ttla skill --guide <slug>`, MCP `ttla://skill
 | Unbounded proof / infinite ints | `ttla --prove`, `--symbolic`, `--symbolic=ic3`, `--export-btor2` | [references/prove.md](references/prove.md) |
 | Stability / liveness / leads-to | Shape menu (`[]P`, `<>P`, `[]<>P`, `<>[]P`, `[](P => []Q)`, `P ~> Q`, `[][A]_vars`) | [references/progress.md](references/progress.md) |
 | Real NDJSON or ITF log replay | `ttla --trace run.ndjson --require-all-fields` or `ttla conform` | [references/trace.md](references/trace.md) |
+| Deep bug hunt / release audit | `modeling-brief.md` + `MC_hunt_*.cfg` + `ttla conform` + repro | [references/hunt.md](references/hunt.md) |
 
 ## 3. Commands
 
@@ -94,7 +95,7 @@ SANY codes: `E4200` undefined symbol, `E4201` arity, `E4202` level (`f[k]' = v`)
 ```
 
 Tools: `sany_parse`, `sany_symbol`, `tlc_smoke`, `tlc_explore`, `tlc_check`, `ttla_conform`, `ttla_explain`.
-Resources: `ttla://skill` and `ttla://skill/references/<slug>.md` (`model`, `evidence`, `diagnose`, `rewrite`, `reduce`, `prove`, `progress`, `trace`).
+Resources: `ttla://skill` and `ttla://skill/references/<slug>.md` (`model`, `evidence`, `diagnose`, `rewrite`, `reduce`, `prove`, `progress`, `trace`, `hunt`).
 
 ## 7. Install (cold start)
 

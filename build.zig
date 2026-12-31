@@ -936,6 +936,7 @@ fn attach_cli_skill_imports(b: *std.Build, mod: *std.Build.Module) void {
         .{ .name = "skill_guide_prove", .path = "skills/tiger-tla/references/prove.md" },
         .{ .name = "skill_guide_progress", .path = "skills/tiger-tla/references/progress.md" },
         .{ .name = "skill_guide_trace", .path = "skills/tiger-tla/references/trace.md" },
+        .{ .name = "skill_guide_hunt", .path = "skills/tiger-tla/references/hunt.md" },
     };
     for (guides) |g| {
         mod.addAnonymousImport(g.name, .{ .root_source_file = b.path(g.path) });

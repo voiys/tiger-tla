@@ -88,12 +88,19 @@ pub const guides = [_]Guide{
         .summary = "--diff-trace, NDJSON/ITF validation, per-row --require-all-fields, replay.",
         .content = @embedFile("skill_guide_trace"),
     },
+    .{
+        .slug = "hunt",
+        .uri = "ttla://skill/references/hunt.md",
+        .title = "Autonomous bug hunting & release audits",
+        .summary = "5-phase code audit: brief, MC_hunt configs, ttla conform, repro ledger.",
+        .content = @embedFile("skill_guide_hunt"),
+    },
 };
 
 comptime {
     assert(skill_markdown.len > 1000);
     assert(mcp_tool_names.len == 7);
-    assert(guides.len == 8);
+    assert(guides.len == 9);
     for (guides) |g| {
         assert(g.slug.len > 0);
         assert(g.content.len > 500);
@@ -101,7 +108,7 @@ comptime {
 }
 
 pub fn find_guide(slug: []const u8) ?*const Guide {
-    assert(guides.len == 8);
+    assert(guides.len == 9);
     assert(slug.len <= 1024);
     for (&guides) |*g| {
         if (std.mem.eql(u8, g.slug, slug)) return g;
@@ -110,7 +117,7 @@ pub fn find_guide(slug: []const u8) ?*const Guide {
 }
 
 pub fn find_guide_by_uri(uri: []const u8) ?*const Guide {
-    assert(guides.len == 8);
+    assert(guides.len == 9);
     assert(uri.len <= 4096);
     for (&guides) |*g| {
         if (std.mem.eql(u8, g.uri, uri)) return g;
@@ -125,7 +132,7 @@ pub fn write_skill_markdown(w: *std.Io.Writer) std.Io.Writer.Error!void {
 }
 
 pub fn write_guides_json_array(w: *std.Io.Writer) std.Io.Writer.Error!void {
-    assert(guides.len == 8);
+    assert(guides.len == 9);
     assert(resource_uri.len > 0);
     try w.writeByte('[');
     for (guides, 0..) |g, i| {
@@ -179,7 +186,7 @@ fn write_guide_json(w: *std.Io.Writer, g: *const Guide) std.Io.Writer.Error!void
 }
 
 fn write_list_text(w: *std.Io.Writer) std.Io.Writer.Error!void {
-    assert(guides.len == 8);
+    assert(guides.len == 9);
     assert(skill_version.len > 0);
     try w.print("tiger-tla skill v{s} (root: {s})\n\nGuides (`ttla skill --guide <slug>`):\n", .{
         skill_version, resource_uri,
@@ -190,7 +197,7 @@ fn write_list_text(w: *std.Io.Writer) std.Io.Writer.Error!void {
 }
 
 fn write_list_json(w: *std.Io.Writer) std.Io.Writer.Error!void {
-    assert(guides.len == 8);
+    assert(guides.len == 9);
     assert(skill_version.len > 0);
     try w.writeAll("{\"name\":\"tiger-tla\",\"version\":");
     try error_codes.write_json_string(w, skill_version);
@@ -208,7 +215,7 @@ pub const skill_usage =
     \\
     \\  --list           list available deep guide slugs and MCP resource URIs
     \\  --guide SLUG     emit one guide (model, evidence, diagnose, rewrite,
-    \\                   reduce, prove, progress, trace)
+    \\                   reduce, prove, progress, trace, hunt)
     \\  --json, -json    emit structured JSON
     \\  --help, -h       show this help
     \\
@@ -226,7 +233,7 @@ fn parse_skill_args(
     w: *std.Io.Writer,
 ) std.Io.Writer.Error!?ParsedSkillArgs {
     assert(argv.len < std.math.maxInt(u32));
-    assert(guides.len == 8);
+    assert(guides.len == 9);
     var out: ParsedSkillArgs = .{};
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
@@ -288,7 +295,7 @@ pub fn run_skill_cli(argv: []const []const u8, w: *std.Io.Writer) std.Io.Writer.
 
 const testing = std.testing;
 
-test "skill: emits canonical 1+8 markdown, guides, list, and JSON with zero em-dashes" {
+test "skill: emits canonical 1+9 markdown, guides, list, and JSON with zero em-dashes" {
     const gpa = testing.allocator;
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -337,7 +344,7 @@ test "skill: emits canonical 1+8 markdown, guides, list, and JSON with zero em-d
     try testing.expectEqualStrings(skill_version, parsed.value.object.get("version").?.string);
     try testing.expectEqualStrings("ttla://skill", parsed.value.object.get("uri").?.string);
     try testing.expectEqual(@as(usize, 7), parsed.value.object.get("tools").?.array.items.len);
-    try testing.expectEqual(@as(usize, 8), parsed.value.object.get("guides").?.array.items.len);
+    try testing.expectEqual(@as(usize, 9), parsed.value.object.get("guides").?.array.items.len);
     try testing.expectEqualStrings(skill_markdown, parsed.value.object.get("content").?.string);
 
     aw.clearRetainingCapacity();
@@ -349,6 +356,13 @@ test "skill: emits canonical 1+8 markdown, guides, list, and JSON with zero em-d
     aw.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 0), try run_skill_cli(&.{ "--guide", "progress" }, &aw.writer));
     try testing.expect(std.mem.indexOf(u8, aw.written(), "implied_inits") != null);
+
+    aw.clearRetainingCapacity();
+    try testing.expectEqual(
+        @as(u8, 0),
+        try run_skill_cli(&.{ "--guide", "hunt" }, &aw.writer),
+    );
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "modeling-brief.md") != null);
 
     aw.clearRetainingCapacity();
     try testing.expectEqual(

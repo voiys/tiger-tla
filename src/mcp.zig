@@ -146,7 +146,7 @@ pub const Server = struct {
         id: ?std.json.Value,
         out_msgs: *std.ArrayList([]u8),
     ) !void {
-        assert(skill.guides.len == 8);
+        assert(skill.guides.len == 9);
         assert(out_msgs.items.len <= 1024);
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.gpa);
@@ -788,7 +788,7 @@ test "mcp P1: sibling cfg keeps file pipeline for local EXTENDS and prove report
     try testing.expect(std.mem.indexOf(u8, r_inf, "\"proved\":true") != null);
     try testing.expect(std.mem.indexOf(u8, r_inf, "\"inferred_cfg\":true") != null);
 
-    // resources/list exposes ttla://skill + all 8 deep guides; unknown URI returns -32002.
+    // resources/list exposes ttla://skill + all 9 deep guides; unknown URI returns -32002.
     const r_list = try call_rpc(
         &srv,
         "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"resources/list\"}",
@@ -797,7 +797,7 @@ test "mcp P1: sibling cfg keeps file pipeline for local EXTENDS and prove report
     const p_list = try std.json.parseFromSlice(std.json.Value, gpa, r_list, .{});
     defer p_list.deinit();
     const res_arr = p_list.value.object.get("result").?.object.get("resources").?.array.items;
-    try testing.expectEqual(@as(usize, 9), res_arr.len);
+    try testing.expectEqual(@as(usize, 10), res_arr.len);
 
     const r_guide = try call_rpc(
         &srv,
