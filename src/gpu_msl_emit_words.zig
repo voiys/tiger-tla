@@ -81,7 +81,18 @@ pub fn emit_preamble(self: *Emitter) Allocator.Error!void {
     if (self.target == .msl) {
         try self.str("#include <metal_stdlib>\nusing namespace metal;\n\n");
     } else {
-        try self.str("#include <stdint.h>\n#include <stddef.h>\n\n");
+        try self.str(
+            "#if !defined(__HIPCC_RTC__) && !defined(__CUDACC_RTC__)\n" ++
+                "#include <stdint.h>\n#include <stddef.h>\n" ++
+                "#else\n" ++
+                "typedef unsigned char uint8_t;\n" ++
+                "typedef unsigned short uint16_t;\n" ++
+                "typedef unsigned int uint32_t;\n" ++
+                "typedef unsigned long long uint64_t;\n" ++
+                "typedef signed int int32_t;\n" ++
+                "typedef signed long long int64_t;\n" ++
+                "#endif\n\n",
+        );
     }
     const base_stage_cap: u32 = switch (self.prog.word_kind) {
         .w32 => 2048,

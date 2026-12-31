@@ -55,7 +55,7 @@ pub fn emit_kernel_trace_mode(
     target: Target,
     mode: gpu_ir.VisitedMode,
 ) Allocator.Error![]u8 {
-    assert(target == .msl);
+    assert(target == .msl or target == .cuda);
     return emit_kernel_full(gpa, prog, target, mode, true);
 }
 
@@ -68,7 +68,7 @@ fn emit_kernel_full(
 ) Allocator.Error![]u8 {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     assert(mode != .dense_bitmap or gpu_ir.dense_visited_eligible(prog));
-    assert(mode != .quotient_u32 or (target == .msl and prog.word_kind == .w64));
+    assert(mode != .quotient_u32 or prog.word_kind == .w64);
     var em: Emitter = .{
         .gpa = gpa,
         .prog = prog,

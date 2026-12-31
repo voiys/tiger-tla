@@ -18,7 +18,7 @@ const insert_visited_quotient = mwords.insert_visited_quotient;
 const insert_visited_slot = mwords.insert_visited_slot;
 const store_word_at = mwords.store_word_at;
 
-fn record_init_violation(
+pub fn record_init_violation(
     prog: *const GpuProgram,
     res: *GpuRunResult,
     kind: gpu_sim.GpuViolationKind,
@@ -70,7 +70,7 @@ fn seed_dense_u32_fast(
     return count;
 }
 
-fn seed_check_invs(prog: *const GpuProgram, st: WordVal, res: *GpuRunResult) bool {
+pub fn seed_check_invs(prog: *const GpuProgram, st: WordVal, res: *GpuRunResult) bool {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     assert(res.status == .ok);
     const inv = gpu_sim.check_init_invariants(prog, st) catch {
@@ -82,6 +82,30 @@ fn seed_check_invs(prog: *const GpuProgram, st: WordVal, res: *GpuRunResult) boo
         return false;
     }
     return true;
+}
+
+pub const InitStep = enum { emit, skip, abort };
+
+/// Checks `CONSTRAINT`, canonicalizes `st`, and returns whether to insert `key_out`.
+pub fn filter_init_state(
+    prog: *const GpuProgram,
+    st: WordVal,
+    res: *GpuRunResult,
+    key_out: *WordVal,
+) InitStep {
+    assert(res.status == .ok);
+    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    res.generated += 1;
+    const allowed = gpu_sim.check_constraints(prog, st) catch {
+        record_init_violation(prog, res, .runtime_bail, .runtime_error, st, null);
+        return .abort;
+    };
+    if (!allowed) return if (seed_check_invs(prog, st, res)) .skip else .abort;
+    key_out.* = gpu_sim.canonicalize_key(prog, st) catch {
+        record_init_violation(prog, res, .runtime_bail, .runtime_error, st, null);
+        return .abort;
+    };
+    return .emit;
 }
 
 /// Seeds initial states identically to `gpu_sim`: checks `CONSTRAINT`, canonicalizes visited
@@ -114,19 +138,12 @@ pub fn seed_init_into_metal(
         &.{};
     var count: u32 = 0;
     for (prog.init_states) |st| {
-        res.generated += 1;
-        const allowed = gpu_sim.check_constraints(prog, st) catch {
-            record_init_violation(prog, res, .runtime_bail, .runtime_error, st, null);
-            return count;
-        };
-        if (!allowed) {
-            if (!seed_check_invs(prog, st, res)) return count;
-            continue;
+        var key: WordVal = undefined;
+        switch (filter_init_state(prog, st, res, &key)) {
+            .emit => {},
+            .skip => continue,
+            .abort => return count,
         }
-        const key = gpu_sim.canonicalize_key(prog, st) catch {
-            record_init_violation(prog, res, .runtime_bail, .runtime_error, st, null);
-            return count;
-        };
         const ins = switch (bufs.mode) {
             .dense_bitmap => dense_bitmap_claim(dense_words, prog.total_bits, @truncate(key[0])),
             .quotient_u32 => insert_visited_quotient(

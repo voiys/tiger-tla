@@ -23,8 +23,7 @@ pub fn emit_structs_and_hash_table(self: *Emitter) Allocator.Error!void {
         return;
     }
     if (self.visited_mode == .quotient_u32) {
-        assert(self.target == .msl);
-        try self.emit_hash_quotient_msl();
+        try self.emit_hash_quotient();
         return;
     }
     if (self.target == .msl) {
@@ -219,12 +218,21 @@ fn emit_quotient_mix_msl(self: *Emitter, fq: []const u8, bits: u32) Allocator.Er
     );
 }
 
-pub fn emit_hash_quotient_msl(self: *Emitter) Allocator.Error!void {
+pub fn emit_hash_quotient(self: *Emitter) Allocator.Error!void {
     const fq = self.fn_qual();
     const bits = self.prog.total_bits;
-    assert(self.target == .msl);
     assert(self.prog.word_kind == .w64);
     try emit_quotient_mix_msl(self, fq, bits);
+    if (self.target == .msl) {
+        try emit_hash_quotient_msl_body(self, fq);
+    } else {
+        try emit_hash_quotient_cuda_body(self, fq);
+    }
+}
+
+fn emit_hash_quotient_msl_body(self: *Emitter, fq: []const u8) Allocator.Error!void {
+    assert(self.target == .msl);
+    assert(fq.len > 0);
     try self.fmt(
         "{s} int visited_insert(\n" ++
             "    device atomic_uint* vis, const device StateWord* slots,\n" ++
@@ -258,6 +266,47 @@ pub fn emit_hash_quotient_msl(self: *Emitter) Allocator.Error!void {
             "            }}\n" ++
             "            if (exp == want) return 0;\n" ++
             "            if (exp == 0u) return -1;\n" ++
+            "        }}\n" ++
+            "    }}\n" ++
+            "    return -1;\n" ++
+            "}}\n\n",
+        .{
+            fq,
+            gpu_ir.quot_q_bits,
+            gpu_ir.quot_d_bits,
+            gpu_ir.quot_max_disp + 1,
+            gpu_ir.quot_max_disp + 1,
+        },
+    );
+}
+
+fn emit_hash_quotient_cuda_body(self: *Emitter, fq: []const u8) Allocator.Error!void {
+    assert(self.target == .cuda);
+    assert(fq.len > 0);
+    try self.fmt(
+        "{s} int visited_insert(\n" ++
+            "    u32* vis, StateWord* slots,\n" ++
+            "    StateWord key, u32 table_mask, u32 max_probe\n" ++
+            ") {{\n" ++
+            "    (void)slots;\n" ++
+            "    u64 k = (u64)key;\n" ++
+            "    if ((k >> K_QUOT_BITS) != 0ULL) return -1;\n" ++
+            "    u32 tpow = (u32)__popc(table_mask);\n" ++
+            "    if (tpow + {d}u < K_QUOT_BITS) return -1;\n" ++
+            "    u64 y = mix_quot(k);\n" ++
+            "    u32 h = (u32)y & table_mask;\n" ++
+            "    u32 q_hi = ((u32)(y >> tpow)) << {d}u;\n" ++
+            "    u32 lim = (max_probe <= {d}u) ? max_probe : {d}u;\n" ++
+            "    if (lim > table_mask + 1u) lim = table_mask + 1u;\n" ++
+            "    for (u32 d = 0u; d < lim; ++d) {{\n" ++
+            "        u32 slot = (h + d) & table_mask;\n" ++
+            "        u32 want = q_hi | (d + 1u);\n" ++
+            "        u32 cur = ((volatile u32*)vis)[slot];\n" ++
+            "        if (cur == want) return 0;\n" ++
+            "        if (cur == 0u) {{\n" ++
+            "            u32 old = atomicCAS(&vis[slot], 0u, want);\n" ++
+            "            if (old == 0u) return 1;\n" ++
+            "            if (old == want) return 0;\n" ++
             "        }}\n" ++
             "    }}\n" ++
             "    return -1;\n" ++
@@ -355,14 +404,25 @@ pub fn emit_cuda_slot_helpers(self: *Emitter) Allocator.Error!void {
     try self.fmt(
         "{s} void store_slot_cuda(StateWord* slots, u32 slot, StateWord k) {{\n" ++
             "    for (u32 i = 0u; i < {d}u; ++i) {{\n" ++
+            "#ifdef __HIPCC_RTC__\n" ++
+            "        __hip_atomic_store((unsigned long long*)&slots[slot].w[i],\n" ++
+            "            (unsigned long long)k.w[i], __ATOMIC_RELAXED,\n" ++
+            "            __HIP_MEMORY_SCOPE_AGENT);\n" ++
+            "#else\n" ++
             "        atomicExch((unsigned long long*)&slots[slot].w[i],\n" ++
             "            (unsigned long long)k.w[i]);\n" ++
+            "#endif\n" ++
             "    }}\n" ++
             "}}\n" ++
             "{s} bool eql_slot_cuda(StateWord* slots, u32 slot, StateWord k) {{\n" ++
             "    for (u32 i = 0u; i < {d}u; ++i) {{\n" ++
+            "#ifdef __HIPCC_RTC__\n" ++
+            "        u64 cur = (u64)__hip_atomic_load((unsigned long long*)&slots[slot].w[i],\n" ++
+            "            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);\n" ++
+            "#else\n" ++
             "        u64 cur = (u64)atomicAdd(\n" ++
             "            (unsigned long long*)&slots[slot].w[i], 0ULL);\n" ++
+            "#endif\n" ++
             "        if (cur != k.w[i]) return false;\n" ++
             "    }}\n" ++
             "    return true;\n" ++
@@ -377,7 +437,14 @@ pub fn emit_hash_wide_cuda(self: *Emitter) Allocator.Error!void {
     assert(fq.len > 0);
     try self.emit_cuda_slot_helpers();
     try self.fmt(
-        "{s} int visited_insert(\n" ++
+        "{s} unsigned long long load_tag_acq(unsigned long long* p) {{\n" ++
+            "#ifdef __HIPCC_RTC__\n" ++
+            "    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);\n" ++
+            "#else\n" ++
+            "    return atomicAdd(p, 0ULL);\n" ++
+            "#endif\n" ++
+            "}}\n" ++
+            "{s} int visited_insert(\n" ++
             "    unsigned long long* tags, StateWord* slots,\n" ++
             "    StateWord key, u32 table_mask, u32 max_probe\n" ++
             ") {{\n" ++
@@ -385,28 +452,35 @@ pub fn emit_hash_wide_cuda(self: *Emitter) Allocator.Error!void {
             "    unsigned long long writing = (unsigned long long)(fp | 1ULL);\n" ++
             "    unsigned long long ready = (unsigned long long)(fp | 2ULL);\n" ++
             probe_loop_head ++
-            "        unsigned long long cur = atomicAdd(&tags[slot], 0ULL);\n" ++
+            "        unsigned long long cur = load_tag_acq(&tags[slot]);\n" ++
             "        if (cur == 0ULL) {{\n" ++
             "            unsigned long long old = atomicCAS(&tags[slot], 0ULL, writing);\n" ++
             "            if (old == 0ULL) {{\n" ++
             "                store_slot_cuda(slots, slot, key);\n" ++
+            "#ifdef __HIPCC_RTC__\n" ++
+            "                __hip_atomic_store(&tags[slot], ready,\n" ++
+            "                    __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);\n" ++
+            "#else\n" ++
             "                __threadfence();\n" ++
             "                atomicExch(&tags[slot], ready);\n" ++
+            "#endif\n" ++
             "                return 1;\n" ++
             "            }}\n" ++
             "            cur = old;\n" ++
             "        }}\n" ++
             "        if ((((u64)cur) & ~3ULL) == fp) {{\n" ++
             "            for (u32 sp = 0u; sp < 4096u && (cur & 3ULL) == 1ULL; ++sp)\n" ++
-            "                cur = atomicAdd(&tags[slot], 0ULL);\n" ++
+            "                cur = load_tag_acq(&tags[slot]);\n" ++
             "            if ((cur & 3ULL) == 1ULL) return -1;\n" ++
+            "#ifndef __HIPCC_RTC__\n" ++
             "            __threadfence();\n" ++
+            "#endif\n" ++
             "            if (cur == ready && eql_slot_cuda(slots, slot, key)) return 0;\n" ++
             "        }}\n" ++
             "        slot = (slot + 1u) & table_mask;\n" ++
             "    }}\n" ++
             "    return -1;\n" ++
             "}}\n\n",
-        .{fq},
+        .{ fq, fq },
     );
 }

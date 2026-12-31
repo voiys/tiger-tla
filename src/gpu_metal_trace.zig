@@ -42,10 +42,10 @@ const store_word_at = mwords.store_word_at;
 const word_bytes = mwords.word_bytes;
 
 /// Maximum host RAM reserved for wave `(state, parent)` pairs during a trace rerun.
-const max_trace_pair_bytes: usize = 256 * 1024 * 1024;
+pub const max_trace_pair_bytes: usize = 256 * 1024 * 1024;
 const viol_frontier_overflow: u32 = @backingInt(gpu_sim.GpuViolationKind.frontier_overflow);
 
-const WavePair = struct {
+pub const WavePair = struct {
     state: WordVal,
     parent: WordVal,
 };
@@ -103,6 +103,60 @@ const TraceWaveBufs = struct {
     }
 };
 
+pub const TracePlan = union(enum) {
+    shallow: []WordVal,
+    goal: TraceGoal,
+    none,
+};
+
+pub fn prepare_trace_plan(
+    gpa: Allocator,
+    gpu_res: *const GpuRunResult,
+) Allocator.Error!TracePlan {
+    assert(gpu_res.status == .invariant or gpu_res.status == .deadlock or
+        gpu_res.status == .action_property);
+    const vstate = gpu_res.violation_state orelse return .none;
+    if (gpu_res.depth <= 1) {
+        if (gpu_res.violation == .deadlock or gpu_res.violation_parent == null) {
+            const out = try gpa.alloc(WordVal, 1);
+            out[0] = vstate;
+            return .{ .shallow = out };
+        }
+        const out = try gpa.alloc(WordVal, 2);
+        out[0] = gpu_res.violation_parent.?;
+        out[1] = vstate;
+        return .{ .shallow = out };
+    }
+    const target = if (gpu_res.violation == .deadlock)
+        vstate
+    else
+        gpu_res.violation_parent orelse return .none;
+    return .{ .goal = .{
+        .target_wave = gpu_res.depth - 1,
+        .target_state = target,
+        .is_deadlock = gpu_res.violation == .deadlock,
+        .vstate = vstate,
+    } };
+}
+
+pub fn reconstruct_with(
+    Err: type,
+    comptime rerun_fn: fn (Allocator, *const GpuProgram, GpuRunConfig, TraceGoal) Err!?[]WordVal,
+    gpa: Allocator,
+    prog: *const GpuProgram,
+    cfg: GpuRunConfig,
+    gpu_res: *const GpuRunResult,
+    avail: bool,
+) Err!?[]WordVal {
+    const goal = switch (try prepare_trace_plan(gpa, gpu_res)) {
+        .shallow => |p| return p,
+        .none => return null,
+        .goal => |g| g,
+    };
+    if (!avail) return null;
+    return rerun_fn(gpa, prog, cfg, goal);
+}
+
 /// Reconstructs a shortest witness path of packed `WordVal`s for a Metal violation.
 /// Returns `null` when rerun is unavailable or exceeds the trace pair memory budget.
 pub fn reconstruct_witness_words(
@@ -111,32 +165,8 @@ pub fn reconstruct_witness_words(
     cfg: GpuRunConfig,
     gpu_res: *const GpuRunResult,
 ) MetalError!?[]WordVal {
-    assert(gpu_res.status == .invariant or gpu_res.status == .deadlock or
-        gpu_res.status == .action_property);
-    const vstate = gpu_res.violation_state orelse return null;
-    if (gpu_res.depth <= 1) {
-        if (gpu_res.violation == .deadlock or gpu_res.violation_parent == null) {
-            const out = try gpa.alloc(WordVal, 1);
-            out[0] = vstate;
-            return out;
-        }
-        const out = try gpa.alloc(WordVal, 2);
-        out[0] = gpu_res.violation_parent.?;
-        out[1] = vstate;
-        return out;
-    }
-    if (comptime !mabi.is_supported_platform) return null;
-    if (!mabi.is_available()) return null;
-    const goal: TraceGoal = .{
-        .target_wave = gpu_res.depth - 1,
-        .target_state = if (gpu_res.violation == .deadlock)
-            vstate
-        else
-            gpu_res.violation_parent orelse return null,
-        .is_deadlock = gpu_res.violation == .deadlock,
-        .vstate = vstate,
-    };
-    return run_parent_rerun(gpa, prog, cfg, goal);
+    const avail = (comptime mabi.is_supported_platform) and mabi.is_available();
+    return reconstruct_with(MetalError, run_parent_rerun, gpa, prog, cfg, gpu_res, avail);
 }
 
 fn run_parent_rerun(
@@ -189,14 +219,14 @@ fn run_parent_rerun(
     return null;
 }
 
-const TraceGoal = struct {
+pub const TraceGoal = struct {
     target_wave: u32,
     target_state: WordVal,
     is_deadlock: bool,
     vstate: WordVal,
 };
 
-const TraceAttemptRes = union(enum) {
+pub const TraceAttemptRes = union(enum) {
     found: []WordVal,
     retry_table,
     retry_frontier,
@@ -458,7 +488,7 @@ fn run_trace_commit_rounds(
     }
 }
 
-fn walk_backward(
+pub fn walk_backward(
     gpa: Allocator,
     kind: gpu_ir.WordKind,
     wave_pairs: []const []WavePair,

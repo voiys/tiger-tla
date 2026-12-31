@@ -419,3 +419,43 @@ test "gpu_msl: TCommit collapses bipartite patterns to SWAR and direct-compiles 
     try testing.expect(std.mem.indexOf(u8, msl_src, "vm_exec_action(") == null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "kernel void bfs_step_indirect(") != null);
 }
+
+test "gpu_msl: CUDA/HIP emits seed_visited, rehash_table, quotient_u32, and trace_parents" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tla_src =
+        \\---- MODULE HipEmitSpec ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\TypeOK == x \in 0..1048575 /\ y \in 0..1048575
+        \\Init == x = 0 /\ y = 0
+        \\Next == x' = (x + 1) % 1048576 /\ y' = (y + 1) % 1048576
+        \\Inv == x <= 1048575
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
+    defer loaded.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
+    defer prog.deinit(gpa);
+    try testing.expectEqual(gpu_ir.WordKind.w64, prog.word_kind);
+
+    const quot_src = try gpu_msl.emit_kernel_mode(gpa, &prog, .cuda, .quotient_u32);
+    defer gpa.free(quot_src);
+    try testing.expect(std.mem.indexOf(u8, quot_src, "__HIPCC_RTC__") != null);
+    try testing.expect(std.mem.indexOf(u8, quot_src, "void seed_visited(") != null);
+    try testing.expect(std.mem.indexOf(u8, quot_src, "void rehash_table(") != null);
+    try testing.expect(std.mem.indexOf(u8, quot_src, "u32* visited_primary") != null);
+    try testing.expect(std.mem.indexOf(u8, quot_src, "mix_quot(") != null);
+
+    const trace_src = try gpu_msl.emit_kernel_trace_mode(gpa, &prog, .cuda, .hash);
+    defer gpa.free(trace_src);
+    try testing.expect(std.mem.indexOf(u8, trace_src, "2u * TTLA_TG_STAGE_CAP") != null);
+    const parent_wr = "frontier_out[gpos * 2u + 1u] = cur";
+    const prim_u64 = "unsigned long long* visited_primary";
+    try testing.expect(std.mem.indexOf(u8, trace_src, parent_wr) != null);
+    try testing.expect(std.mem.indexOf(u8, trace_src, prim_u64) != null);
+}

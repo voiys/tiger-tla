@@ -81,6 +81,9 @@ pub const Emitter = struct {
             assert(self.target == .msl);
             return "device atomic_uint*";
         }
+        if (self.visited_mode == .dense_bitmap or self.visited_mode == .quotient_u32) {
+            return "u32*";
+        }
         const s = switch (self.prog.hash_layout.strategy) {
             .exact_u32 => "u32*",
             .exact_u64, .fp64_verify_slot => "unsigned long long*",
@@ -105,7 +108,7 @@ pub const Emitter = struct {
     pub const emit_violation_recorder = hash.emit_violation_recorder;
     pub const emit_hash_exact = hash.emit_hash_exact;
     pub const emit_hash_dense = hash.emit_hash_dense;
-    pub const emit_hash_quotient_msl = hash.emit_hash_quotient_msl;
+    pub const emit_hash_quotient = hash.emit_hash_quotient;
     pub const emit_hash_wide = hash.emit_hash_wide;
     pub const emit_msl_slot_helpers = hash.emit_msl_slot_helpers;
     pub const emit_msl_load_slot = hash.emit_msl_load_slot;

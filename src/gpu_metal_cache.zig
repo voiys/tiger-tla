@@ -49,19 +49,60 @@ pub fn env_flag_set(val: ?[]const u8) bool {
     return v.len > 0 and !std.mem.eql(u8, v, "0");
 }
 
+pub fn cache_key_hex_ext(
+    src: []const u8,
+    dev_name: []const u8,
+    extra: ?[]const u8,
+    version_tag: []const u8,
+) [64]u8 {
+    assert(src.len > 0);
+    assert(dev_name.len < 4096);
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    hasher.update(src);
+    hasher.update(&.{0});
+    hasher.update(dev_name);
+    hasher.update(&.{0});
+    if (extra) |ex| {
+        hasher.update(ex);
+        hasher.update(&.{0});
+    }
+    hasher.update(version_tag);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 /// `BLAKE3(msl_source || 0 || device_name || 0 || cache_version_tag)` as lowercase hex.
 pub fn cache_key_hex(msl_source: []const u8, dev_name: []const u8) [64]u8 {
     assert(msl_source.len > 0);
     assert(dev_name.len < 4096);
-    var hasher = std.crypto.hash.Blake3.init(.{});
-    hasher.update(msl_source);
-    hasher.update(&.{0});
-    hasher.update(dev_name);
-    hasher.update(&.{0});
-    hasher.update(cache_version_tag);
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    return std.fmt.bytesToHex(digest, .lower);
+    return cache_key_hex_ext(msl_source, dev_name, null, cache_version_tag);
+}
+
+pub fn resolve_cache_path_ext(
+    buf: []u8,
+    env: CacheEnv,
+    key_hex: []const u8,
+    sub_dir: []const u8,
+    ext: []const u8,
+) error{NameTooLong}!?[:0]const u8 {
+    assert(buf.len >= 128);
+    assert(key_hex.len == 64);
+    if (env_flag_set(env.no_cache)) return null;
+    const xdg = env.xdg_cache_home orelse "";
+    const home = env.home orelse "";
+    const base, const pfx = if (xdg.len > 0 and xdg[0] == '/')
+        .{ xdg, "" }
+    else if (home.len > 0)
+        .{ home, ".cache/" }
+    else
+        return null;
+    return std.fmt.bufPrintSentinel(
+        buf,
+        "{s}/{s}{s}/{s}{s}",
+        .{ base, pfx, sub_dir, key_hex, ext },
+        0,
+    ) catch error.NameTooLong;
 }
 
 /// Resolves `$XDG_CACHE_HOME/ttla/metal/<key>.metalarchive` (fallback `$HOME/.cache/...`).
@@ -73,22 +114,7 @@ pub fn resolve_archive_path(
 ) error{NameTooLong}!?[:0]const u8 {
     assert(buf.len >= 128);
     assert(key_hex.len == 64);
-    if (env_flag_set(env.no_cache)) return null;
-    const xdg = env.xdg_cache_home orelse "";
-    const home = env.home orelse "";
-    const base, const sub = if (xdg.len > 0 and xdg[0] == '/')
-        .{ xdg, "ttla/metal" }
-    else if (home.len > 0)
-        .{ home, ".cache/ttla/metal" }
-    else
-        return null;
-    return std.fmt.bufPrintSentinel(
-        buf,
-        "{s}/{s}/{s}.metalarchive",
-        .{ base, sub, key_hex },
-        0,
-    ) catch
-        error.NameTooLong;
+    return resolve_cache_path_ext(buf, env, key_hex, "ttla/metal", ".metalarchive");
 }
 
 fn archive_path_for(buf: []u8, msl_source: []const u8) ?[:0]const u8 {

@@ -106,7 +106,7 @@ fn write_json_perf(
         p.subtier
     else if (res.symbolic_active) .symbolic else if (res.simulated) .simulate else .unknown;
     const is_gpu = subtier == .gpu_metal_dense or subtier == .gpu_metal_hash or
-        subtier == .gpu_sim;
+        subtier == .gpu_hip_dense or subtier == .gpu_hip_hash or subtier == .gpu_sim;
     const tier: []const u8 = if (is_gpu)
         "gpu"
     else if (res.used_jit)

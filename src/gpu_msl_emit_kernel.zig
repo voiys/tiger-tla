@@ -6,6 +6,7 @@ const gpu_ir = @import("gpu_ir.zig");
 const Allocator = std.mem.Allocator;
 
 const src_act = @import("gpu_msl_src_act.zig");
+const src_cuda = @import("gpu_msl_src_cuda.zig");
 const src_helpers = @import("gpu_msl_src_helpers.zig");
 const src_wide = @import("gpu_msl_src_wide.zig");
 const Emitter = @import("gpu_msl_emitter.zig").Emitter;
@@ -56,7 +57,10 @@ pub fn emit_candidate_helper(self: *Emitter) Allocator.Error!void {
             .{ fq, vp },
         );
         try self.str(src_act.k_cand_body_prefix);
-        try self.str(src_act.k_cand_stage_cuda);
+        try self.str(if (self.trace_parents)
+            src_cuda.k_cand_stage_cuda_trace
+        else
+            src_act.k_cand_stage_cuda);
     }
 }
 
@@ -144,9 +148,71 @@ pub fn emit_kernel_entry_cuda(self: *Emitter, vp: []const u8) Allocator.Error!vo
     assert(vp.len > 0);
     try self.str(src_helpers.k_bfs_step_entry_cuda_head);
     try self.str(vp);
-    try self.str(src_helpers.k_bfs_step_entry_cuda_body);
+    try self.str(src_helpers.k_bfs_step_entry_cuda_mid);
+    try self.str(if (self.trace_parents)
+        "    __shared__ StateWord tg_stage[2u * TTLA_TG_STAGE_CAP];\n"
+    else
+        "    __shared__ StateWord tg_stage[TTLA_TG_STAGE_CAP];\n");
+    try self.str(src_helpers.k_bfs_step_entry_cuda_tail);
     try self.emit_kernel_expand_body();
-    try self.str(src_act.k_flush_cuda);
+    try self.str(if (self.trace_parents) src_act.k_flush_cuda_trace else src_act.k_flush_cuda);
+    try emit_cuda_aux_kernels(self, vp);
+}
+
+fn emit_cuda_rehash_exact(self: *Emitter, is_u32: bool) Allocator.Error!void {
+    assert(self.target == .cuda);
+    assert(is_u32 == (self.prog.word_kind == .w32));
+    const pty = if (is_u32) "u32" else "unsigned long long";
+    const emp = if (is_u32) "0xFFFFFFFFu" else "0xFFFFFFFFFFFFFFFFULL";
+    try self.fmt(
+        "extern \"C\" __global__ void rehash_table(\n" ++
+            "    RehashParams params,\n" ++
+            "    const {s}* __restrict__ old_primary,\n" ++
+            "    const StateWord* __restrict__ old_slots,\n" ++
+            "    {s}* __restrict__ new_primary,\n" ++
+            "    StateWord* __restrict__ new_slots,\n" ++
+            "    u32* __restrict__ counters\n" ++
+            ") {{\n    (void)old_slots; (void)new_slots;\n",
+        .{ pty, pty },
+    );
+    try self.str(src_cuda.k_cuda_rehash_prolog);
+    try self.fmt(
+        "    if (gid < params.old_cap) {{\n" ++
+            "        {s} k = old_primary[gid];\n" ++
+            "        if (k != {s}) {{\n" ++
+            "            u32 slot = hash_word((StateWord)k) & params.new_mask;\n" ++
+            "            u32 limit = (params.max_probe <= params.new_mask)\n" ++
+            "                ? params.max_probe : (params.new_mask + 1u);\n" ++
+            "            for (u32 p = 0u; p < limit; ++p) {{\n" ++
+            "                if (atomicCAS(&new_primary[slot], ({s}){s}, k) == ({s}){s}) {{\n" ++
+            "                    moved = 1u; break;\n" ++
+            "                }}\n" ++
+            "                slot = (slot + 1u) & params.new_mask;\n" ++
+            "            }}\n" ++
+            "            if (moved == 0u) failed = 1u;\n" ++
+            "        }}\n    }}\n",
+        .{ pty, emp, pty, emp, pty, emp },
+    );
+    try self.str(src_cuda.k_cuda_rehash_counters);
+}
+
+fn emit_cuda_aux_kernels(self: *Emitter, vp: []const u8) Allocator.Error!void {
+    assert(self.target == .cuda);
+    assert(vp.len > 0);
+    try self.str(src_cuda.k_cuda_seed_head);
+    try self.str(vp);
+    try self.str(src_cuda.k_cuda_seed_tail);
+    if (self.visited_mode == .dense_bitmap) return;
+    try self.str(src_cuda.k_cuda_rehash_params);
+    if (self.visited_mode == .quotient_u32) {
+        try self.str(src_cuda.k_cuda_rehash_quotient);
+        return;
+    }
+    switch (self.prog.hash_layout.strategy) {
+        .exact_u32 => try emit_cuda_rehash_exact(self, true),
+        .exact_u64 => try emit_cuda_rehash_exact(self, false),
+        .fp64_verify_slot => try self.str(src_cuda.k_cuda_rehash_wide),
+    }
 }
 
 /// MSL-only auxiliary kernels: indirect BFS batch, wide commit, and parallel rehash.

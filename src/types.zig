@@ -261,6 +261,8 @@ pub const SubTier = enum(u8) {
     general_ast,
     gpu_metal_dense,
     gpu_metal_hash,
+    gpu_hip_dense,
+    gpu_hip_hash,
     gpu_sim,
     symbolic,
     simulate,

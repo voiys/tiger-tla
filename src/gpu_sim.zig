@@ -75,6 +75,7 @@ pub const GpuRunResult = struct {
     cache_status: u8 = 0,
     peak_table_bytes: u64 = 0,
     used_metal: bool = false,
+    used_hip: bool = false,
     dense_visited: bool = false,
 
     pub fn to_check_result(self: GpuRunResult, gpa: Allocator) Allocator.Error!types.CheckResult {
@@ -99,12 +100,12 @@ pub const GpuRunResult = struct {
                     "GPU model checking encountered a runtime error.",
             ),
         };
-        const subtier: types.SubTier = if (!self.used_metal)
-            .gpu_sim
-        else if (self.dense_visited)
-            .gpu_metal_dense
+        const subtier: types.SubTier = if (self.used_hip)
+            (if (self.dense_visited) .gpu_hip_dense else .gpu_hip_hash)
+        else if (self.used_metal)
+            (if (self.dense_visited) .gpu_metal_dense else .gpu_metal_hash)
         else
-            .gpu_metal_hash;
+            .gpu_sim;
         return .{
             .status = self.status,
             .generated = self.generated,

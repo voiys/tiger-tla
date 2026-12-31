@@ -213,6 +213,17 @@ pub const MetalBuffers = struct {
         self.table_pow2 = new_pow2;
     }
 
+    pub fn next_table_pow2(cur: u6, max_pow: u6, projected: u64, load_num: u64) u6 {
+        assert(load_num >= 1);
+        assert(load_num < 10);
+        assert(cur <= max_pow);
+        var target = cur;
+        while (projected * 10 >= (@as(u64, 1) << target) * load_num and target < max_pow) {
+            target += 1;
+        }
+        return target;
+    }
+
     /// Grows once, straight to the smallest power of two keeping `keys / cap < num / 10`.
     pub fn grow_for_load(
         self: *MetalBuffers,
@@ -223,15 +234,9 @@ pub const MetalBuffers = struct {
         load_num: u64,
         max_pow: u6,
     ) MetalError!bool {
-        assert(load_num >= 1);
-        assert(load_num < 10);
-        assert(self.table_pow2 <= max_pow);
         assert(occupied <= projected);
         if (self.mode == .dense_bitmap) return false;
-        var target = self.table_pow2;
-        while (projected * 10 >= (@as(u64, 1) << target) * load_num and target < max_pow) {
-            target += 1;
-        }
+        const target = next_table_pow2(self.table_pow2, max_pow, projected, load_num);
         if (target == self.table_pow2) return false;
         try self.grow_table(ctx, prog, target, occupied);
         return true;

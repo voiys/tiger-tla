@@ -47,6 +47,50 @@ pub fn run_metal(
     return run_metal_archive(gpa, prog, cfg, .from_env, err_out);
 }
 
+pub fn gpu_prog_supported(prog: *const GpuProgram) bool {
+    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    assert(prog.vars.len > 0);
+    return prog.symmetry == null and
+        (prog.view == null or prog.view.? != .parts) and
+        prog.state_domain == null and
+        prog.implied_inits.len == 0;
+}
+
+pub fn finalize_gpu_result(
+    res: *GpuRunResult,
+    compile_ms: u32,
+    exec_ms: u32,
+    cstat: c_int,
+    mode: VisitedMode,
+    verbose: bool,
+    tag: []const u8,
+) void {
+    assert(tag.len > 0);
+    res.compile_ms = compile_ms;
+    res.exec_ms = exec_ms;
+    res.cache_status = if (cstat >= 0 and cstat <= 255) @intCast(cstat) else 0;
+    res.dense_visited = mode == .dense_bitmap;
+    if (res.status == .runtime_error) {
+        std.debug.print("{s}: GPU run ended in runtime error ({s})\n", .{
+            tag,
+            @tagName(res.violation),
+        });
+    } else if (verbose) {
+        std.debug.print(
+            "{s}: mode={s} compile={d}ms exec={d}ms waves={d} peak_tab={d}MB grows={d}\n",
+            .{
+                tag,
+                @tagName(mode),
+                res.compile_ms,
+                res.exec_ms,
+                res.waves,
+                res.peak_table_bytes / (1024 * 1024),
+                res.table_resizes,
+            },
+        );
+    }
+}
+
 /// `run_metal` with an explicit MTLBinaryArchive location (tests pass `.none` or a temp path).
 pub fn run_metal_archive(
     gpa: Allocator,
@@ -60,13 +104,7 @@ pub fn run_metal_archive(
     assert(cfg.initial_table_pow2 <= cfg.max_table_pow2);
     if (comptime !is_supported_platform) return error.MetalUnavailable;
     if (!is_available()) return error.MetalUnavailable;
-    if (prog.symmetry != null or
-        (prog.view != null and prog.view.? == .parts) or
-        prog.state_domain != null or
-        prog.implied_inits.len > 0)
-    {
-        return error.MetalUnavailable;
-    }
+    if (!gpu_prog_supported(prog)) return error.MetalUnavailable;
 
     const vis_env = EnvBridge.get("TTLA_GPU_VISITED") orelse "";
     const force_hash = cfg.visited_mode == .hash or std.mem.eql(u8, vis_env, "hash");
@@ -85,29 +123,18 @@ pub fn run_metal_archive(
     const t_exec = std.Io.Timestamp.now(io, .awake);
     var res = try run_metal_attempts(ctx, prog, cfg, mode, hw_max_pow);
     const t_done = std.Io.Timestamp.now(io, .awake);
-    res.compile_ms = @intCast(@max(t_compile.durationTo(t_exec).toMilliseconds(), 0));
-    res.exec_ms = @intCast(@max(t_exec.durationTo(t_done).toMilliseconds(), 0));
-    const cstat = MetalBridge.ttla_metal_cache_status(ctx);
-    res.cache_status = if (cstat >= 0 and cstat <= 255) @intCast(cstat) else 0;
+    const compile_ms: u32 = @intCast(@max(t_compile.durationTo(t_exec).toMilliseconds(), 0));
+    const exec_ms: u32 = @intCast(@max(t_exec.durationTo(t_done).toMilliseconds(), 0));
     res.used_metal = true;
-    res.dense_visited = mode == .dense_bitmap;
-    if (res.status == .runtime_error) {
-        std.debug.print("ttla-metal: GPU run ended in runtime error ({s})\n", .{
-            @tagName(res.violation),
-        });
-    } else if (env_flag_set(EnvBridge.get("TTLA_METAL_VERBOSE"))) {
-        std.debug.print(
-            "ttla-metal: mode={s} compile={d}ms exec={d}ms waves={d} peak_tab={d}MB grows={d}\n",
-            .{
-                @tagName(mode),
-                res.compile_ms,
-                res.exec_ms,
-                res.waves,
-                res.peak_table_bytes / (1024 * 1024),
-                res.table_resizes,
-            },
-        );
-    }
+    finalize_gpu_result(
+        &res,
+        compile_ms,
+        exec_ms,
+        MetalBridge.ttla_metal_cache_status(ctx),
+        mode,
+        env_flag_set(EnvBridge.get("TTLA_METAL_VERBOSE")),
+        "ttla-metal",
+    );
     if (env_flag_set(EnvBridge.get("TTLA_GPU_PROFILE"))) {
         emit_gpu_profile(ctx, mode, &res, hw);
     }

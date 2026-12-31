@@ -48,6 +48,8 @@ const subtier_ranks = [_]SubtierRank{
     .{ .name = "gpu_sim", .rank = 92 },
     .{ .name = "gpu_metal_hash", .rank = 95 },
     .{ .name = "gpu_metal_dense", .rank = 100 },
+    .{ .name = "gpu_hip_hash", .rank = 95 },
+    .{ .name = "gpu_hip_dense", .rank = 100 },
     .{ .name = "symbolic", .rank = 80 },
     .{ .name = "simulate", .rank = 50 },
 };

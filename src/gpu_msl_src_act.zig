@@ -476,7 +476,7 @@ pub const k_flush_drain_loop =
     \\
 ;
 
-pub const k_flush_cuda =
+pub const k_flush_cuda_head =
     \\    if (local_gen > 0u) atomicAdd(&tg_gen, local_gen);
     \\    __syncthreads();
     \\    u32 staged = tg_count;
@@ -487,7 +487,10 @@ pub const k_flush_cuda =
     \\    }
     \\    __syncthreads();
     \\
-++ k_flush_drain_loop;
+;
+
+pub const k_flush_cuda = k_flush_cuda_head ++ k_flush_drain_loop;
+pub const k_flush_cuda_trace = k_flush_cuda_head ++ k_flush_drain_loop_trace;
 
 pub const k_cand_body_prefix =
     \\    local_gen += mult; local_emitted += 1u;

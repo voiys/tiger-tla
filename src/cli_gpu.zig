@@ -159,9 +159,12 @@ pub fn run_gpu_cli(
     if (!gpu_options_supported(opts)) {
         return run_gpu_cpu_fallback(gpa, env, opts, paths, library_dirs, runner, w);
     }
-    if (!opts.gpu_sim and !tiger_tla.gpu_metal.is_available()) {
+    const has_hw_gpu = tiger_tla.gpu_metal.is_available() or tiger_tla.gpu_hip.is_available();
+    if (!opts.gpu_sim and !has_hw_gpu) {
         if (!opts.json and !opts.terse) {
-            try w.writeAll("GPU (--gpu): Metal unavailable on this host; falling back to CPU.\n");
+            try w.writeAll(
+                "GPU (--gpu): no Metal/HIP GPU available on this host; falling back to CPU.\n",
+            );
         }
         return run_gpu_cpu_fallback(gpa, env, opts, paths, library_dirs, runner, w);
     }
@@ -201,6 +204,61 @@ pub fn run_gpu_cli(
     return execute_gpu_prog(gpa, env, opts, paths, library_dirs, &loaded.env, &prog, runner, w);
 }
 
+fn make_gpu_cfg(opts: *const CliOptions, use_hip: bool) tiger_tla.gpu_sim.GpuRunConfig {
+    assert(opts.gpu or opts.gpu_sim);
+    assert(opts.workers > 0);
+    if (opts.gpu_sim) return .{ .check_deadlock = opts.check_deadlock };
+    const max_pow: u6 = if (use_hip)
+        tiger_tla.gpu_hip.max_hip_table_pow2
+    else
+        tiger_tla.gpu_metal.max_metal_table_pow2;
+    return .{
+        .initial_table_pow2 = 22,
+        .max_table_pow2 = max_pow,
+        .check_deadlock = opts.check_deadlock,
+    };
+}
+
+fn dispatch_gpu_backend(
+    gpa: std.mem.Allocator,
+    opts: *const CliOptions,
+    prog: *const tiger_tla.gpu_ir.GpuProgram,
+    gpu_cfg: tiger_tla.gpu_sim.GpuRunConfig,
+    use_metal: bool,
+    backend_name: []const u8,
+    w: *std.Io.Writer,
+) !?tiger_tla.gpu_sim.GpuRunResult {
+    assert(prog.vars.len > 0);
+    assert(backend_name.len > 0);
+    if (opts.gpu_sim) return try tiger_tla.gpu_sim.run_sim(gpa, prog, gpu_cfg);
+    const res_or_err = if (use_metal)
+        tiger_tla.gpu_metal.run_metal(gpa, prog, gpu_cfg, null)
+    else
+        tiger_tla.gpu_hip.run_hip(gpa, prog, gpu_cfg, null);
+    const gpu_res = res_or_err catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            if (!opts.json and !opts.terse) {
+                try w.print(
+                    "GPU (--gpu): {s} fallback ({s}); using CPU.\n",
+                    .{ backend_name, @errorName(err) },
+                );
+            }
+            return null;
+        },
+    };
+    if (gpu_res.status == .runtime_error) {
+        if (!opts.json and !opts.terse) {
+            try w.print(
+                "GPU (--gpu): {s} fallback ({s}); using CPU.\n",
+                .{ backend_name, @tagName(gpu_res.violation) },
+            );
+        }
+        return null;
+    }
+    return gpu_res;
+}
+
 fn execute_gpu_prog(
     gpa: std.mem.Allocator,
     env: RunEnv,
@@ -218,38 +276,19 @@ fn execute_gpu_prog(
         return fallback_gpu_liveness(gpa, env, opts, paths, library_dirs, runner, w);
     }
     const start = std.Io.Timestamp.now(env.io, .awake);
-    const gpu_cfg: tiger_tla.gpu_sim.GpuRunConfig = if (opts.gpu_sim)
-        .{ .check_deadlock = opts.check_deadlock }
-    else
-        .{
-            .initial_table_pow2 = 22,
-            .max_table_pow2 = tiger_tla.gpu_metal.max_metal_table_pow2,
-            .check_deadlock = opts.check_deadlock,
-        };
-    const gpu_res = if (opts.gpu_sim)
-        try tiger_tla.gpu_sim.run_sim(gpa, prog, gpu_cfg)
-    else
-        tiger_tla.gpu_metal.run_metal(gpa, prog, gpu_cfg, null) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                if (!opts.json and !opts.terse) {
-                    try w.print(
-                        "GPU (--gpu): Metal fallback ({s}); using CPU.\n",
-                        .{@errorName(err)},
-                    );
-                }
-                return run_gpu_cpu_fallback(gpa, env, opts, paths, library_dirs, runner, w);
-            },
-        };
-    if (!opts.gpu_sim and gpu_res.status == .runtime_error) {
-        if (!opts.json and !opts.terse) {
-            try w.print(
-                "GPU (--gpu): Metal fallback ({s}); using CPU.\n",
-                .{@tagName(gpu_res.violation)},
-            );
-        }
-        return run_gpu_cpu_fallback(gpa, env, opts, paths, library_dirs, runner, w);
-    }
+    const use_metal = tiger_tla.gpu_metal.is_available();
+    const use_hip = !use_metal and tiger_tla.gpu_hip.is_available();
+    const gpu_cfg = make_gpu_cfg(opts, use_hip);
+    const backend_name: []const u8 = if (use_hip) "HIP" else "Metal";
+    const gpu_res = (try dispatch_gpu_backend(
+        gpa,
+        opts,
+        prog,
+        gpu_cfg,
+        use_metal,
+        backend_name,
+        w,
+    )) orelse return run_gpu_cpu_fallback(gpa, env, opts, paths, library_dirs, runner, w);
     switch (gpu_res.status) {
         .invariant, .deadlock, .action_property => return handle_gpu_violation(
             gpa,
@@ -292,7 +331,7 @@ fn handle_gpu_violation(
         opts.dump_mermaid != null or
         opts.dump_svg != null or
         opts.dump_trace_count > 0;
-    if (!opts.gpu_sim and gpu_res.used_metal and !wants_export) {
+    if (!opts.gpu_sim and (gpu_res.used_metal or gpu_res.used_hip) and !wants_export) {
         if (try try_gpu_rerun_trace(gpa, model_env, prog, opts, gpu_cfg, gpu_res)) |r| {
             var res = r;
             defer if (!env.skip_teardown) res.deinit(gpa);
@@ -323,15 +362,23 @@ fn try_gpu_rerun_trace(
     gpu_cfg: tiger_tla.gpu_sim.GpuRunConfig,
     gpu_res: tiger_tla.gpu_sim.GpuRunResult,
 ) !?types.CheckResult {
-    const words = tiger_tla.gpu_metal_trace.reconstruct_witness_words(
-        gpa,
-        prog,
-        gpu_cfg,
-        &gpu_res,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    } orelse return null;
+    const words_opt = if (gpu_res.used_hip)
+        tiger_tla.gpu_hip.reconstruct_witness_words(gpa, prog, gpu_cfg, &gpu_res) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            }
+    else
+        tiger_tla.gpu_metal_trace.reconstruct_witness_words(
+            gpa,
+            prog,
+            gpu_cfg,
+            &gpu_res,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    const words = words_opt orelse return null;
     defer gpa.free(words);
     return tiger_tla.gpu_metal_trace.format_gpu_trace_result(
         gpa,

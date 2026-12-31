@@ -198,13 +198,16 @@ pub const k_bfs_step_entry_cuda_head =
     \\    
 ;
 
-pub const k_bfs_step_entry_cuda_body =
+pub const k_bfs_step_entry_cuda_mid =
     \\ visited_primary,
     \\    StateWord* __restrict__ visited_slots
     \\) {
     \\    u32 gid = blockIdx.x * blockDim.x + threadIdx.x;
     \\    u32 lid = threadIdx.x; u32 tg_size = blockDim.x;
-    \\    __shared__ StateWord tg_stage[TTLA_TG_STAGE_CAP];
+    \\
+;
+
+pub const k_bfs_step_entry_cuda_tail =
     \\    __shared__ u32 tg_count; __shared__ u32 tg_gen;
     \\    __shared__ u32 tg_base;
     \\    if (lid == 0u) { tg_count = 0u; tg_gen = 0u; }
