@@ -444,6 +444,50 @@
       "config": "TraceObservability_BugMissAmbiguity.cfg",
       "expect": "invariant",
       "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "ExternalIdStore",
+      "spec": "ExternalIdStore.tla",
+      "config": "ExternalIdStore.cfg",
+      "expect": "ok",
+      "min_distinct": 2093,
+      "max_distinct": 2093,
+      "vacuity": true,
+      "observations": [
+        "ObsSpilled",
+        "ObsCompacted",
+        "ObsCollisionBothStored",
+        "ObsZeroFpStored",
+        "ObsCycleDiskHit"
+      ]
+    },
+    {
+      "name": "ExternalIdStoreBugDropIdOnSpill",
+      "spec": "ExternalIdStore.tla",
+      "config": "ExternalIdStore_BugDropIdOnSpill.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "ExternalIdStoreBugDedupEqualFpOnMerge",
+      "spec": "ExternalIdStore.tla",
+      "config": "ExternalIdStore_BugDedupEqualFpOnMerge.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "ExternalIdStoreBugStopAtFirstFpMatch",
+      "spec": "ExternalIdStore.tla",
+      "config": "ExternalIdStore_BugStopAtFirstFpMatch.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
+    },
+    {
+      "name": "ExternalIdStoreBugReassignIdOnCompact",
+      "spec": "ExternalIdStore.tla",
+      "config": "ExternalIdStore_BugReassignIdOnCompact.cfg",
+      "expect": "invariant",
+      "expect_violated": "ProtocolSound"
     }
   ]
 }

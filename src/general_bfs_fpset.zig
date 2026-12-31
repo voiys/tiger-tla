@@ -5,6 +5,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const disk_store = @import("disk_store.zig");
 const dst_yield = @import("dst_yield.zig");
 const plan = @import("plan.zig");
 const value = @import("value.zig");
@@ -386,6 +387,27 @@ pub const FpSet128 = struct {
         for (self.groups) |*grp| {
             for (0..group_width) |lane| {
                 if (grp.ctrl[lane] != 0) out.appendAssumeCapacity(grp.fps[lane]);
+            }
+        }
+        assert(out.items.len == before + self.size);
+    }
+
+    pub fn collect_all_pairs(
+        self: *const FpSet128,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayList(disk_store.FpIdPair),
+    ) error{OutOfMemory}!void {
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.ids.len == self.groups.len * group_width);
+        const before = out.items.len;
+        try out.ensureUnusedCapacity(gpa, self.size);
+        for (self.groups, 0..) |*grp, g| {
+            for (0..group_width) |lane| {
+                if (grp.ctrl[lane] == 0) continue;
+                out.appendAssumeCapacity(.{
+                    .fp = grp.fps[lane],
+                    .id = self.ids[g * group_width + lane],
+                });
             }
         }
         assert(out.items.len == before + self.size);

@@ -250,12 +250,15 @@ pub fn maybe_periodic_live(self: *Checker) BfsError!?Failure {
         .outdegree = self.outdegree(),
     };
     errdefer res.deinit(self.gpa);
-    const tripped = if (self.packed_active) blk: {
+    const tripped = if (self.packed_active or self.disk_rows != null) blk: {
         const pcb = h.periodic_live_packed_fn orelse break :blk false;
-        const pg: PackedGraph = .{
+        const pg: PackedGraph = if (self.packed_active) .{
             .schema = self.packed_schema,
             .leaves = self.packed_leaves,
             .store = self.packed_all,
+        } else .{
+            .disk_rows = self.disk_rows,
+            .disk_gpa = self.gpa,
         };
         break :blk try pcb(h.ctx, &graph, &pg, &res);
     } else try cb(h.ctx, &graph, self.states.items, &res);
@@ -282,10 +285,14 @@ pub fn maybe_level_commit_hook(self: *Checker, lvl: u32, level_end: u32) BfsErro
     assert(self.frontier == null);
     assert(self.hook_lvl_start <= level_end);
     assert(self.hook_lvl_edge_start <= self.edge_to.items.len);
+    const has_pg = self.packed_active or self.disk_rows != null;
     const pg: PackedGraph = if (self.packed_active) .{
         .schema = self.packed_schema,
         .leaves = self.packed_leaves,
         .store = self.packed_all,
+    } else if (self.disk_rows != null) .{
+        .disk_rows = self.disk_rows,
+        .disk_gpa = self.gpa,
     } else .empty;
     const view: general_bfs.LevelView = .{
         .lvl = lvl,
@@ -297,8 +304,8 @@ pub fn maybe_level_commit_hook(self: *Checker, lvl: u32, level_end: u32) BfsErro
         .edge_to = self.edge_to.items,
         .edge_act = self.edge_act.items,
         .lvl_edge_start = self.hook_lvl_edge_start,
-        .all_rows = if (self.packed_active) &.{} else self.states.items,
-        .packed_graph = if (self.packed_active) &pg else null,
+        .all_rows = if (has_pg) &.{} else self.states.items,
+        .packed_graph = if (has_pg) &pg else null,
         .n = self.n,
     };
     self.hook_lvl_start = level_end;
@@ -636,7 +643,14 @@ pub fn initial_one(self: *Checker, r: []const ValueId) BfsError!?Failure {
                 ),
                 else => |se| return try self.store_failure("Disk store write failed", se),
             };
-            if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, key.fp, id);
+            if (self.exact_keys_active()) {
+                try self.fps.insert_new(self.gpa, key.fp, id);
+                if (self.fp_spill_limit > 0 and self.fps.size >= self.fp_spill_limit) {
+                    self.spill_hot_fps() catch |err| {
+                        return try self.store_failure("Disk fingerprint store failed", err);
+                    };
+                }
+            }
             if (self.record) try self.inits.append(self.gpa, id);
         }
         if (try self.check_possible(r, null, no_parent, -1)) |f| return f;

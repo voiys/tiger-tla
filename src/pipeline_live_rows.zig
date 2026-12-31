@@ -63,7 +63,7 @@ pub fn check_temporal_graph_ext(
         try low.live_ir.ensure_jit(
             run.gpa,
             &run.env.pool,
-            if (packed_graph) |pg| &pg.schema else null,
+            if (packed_graph) |pg| if (pg.has_packed()) &pg.schema else null else null,
         );
     }
     var pool: ?WorkerPool = null;
@@ -413,9 +413,10 @@ fn check_rows_with_bits(
         .packed_graph = packed_graph,
         .unch_cache = &unch_cache,
     };
-    const want_par = can_check_rows_parallel(run, low, has_view);
-    const want_ufscc = can_check_single_group_ufscc(run, low, graph, has_view);
-    const want_act = can_build_action_bits(run, low, graph, has_view);
+    const is_disk = packed_graph != null and packed_graph.?.has_disk();
+    const want_par = !is_disk and can_check_rows_parallel(run, low, has_view);
+    const want_ufscc = !is_disk and can_check_single_group_ufscc(run, low, graph, has_view);
+    const want_act = !is_disk and can_build_action_bits(run, low, graph, has_view);
     var live_opt: ?liveness.LiveGraph = null;
     defer if (live_opt) |*lv| if (!run.opts.skip_teardown) lv.deinit(gpa);
     var action_bits: pipe_live_morsels.LiveBits = .{};

@@ -616,6 +616,7 @@ pub fn build_live_atom_bits(
     assert(packed_graph != null or rows.len == @as(usize, run.env.var_count()) * graph.state_count);
     assert(run.env.frozen);
     if (comptime is_wasm_target) return .{};
+    if (packed_graph != null and packed_graph.?.has_disk()) return .{};
     const min_states: u32 = if (run.opts.workers > 1) 512 else 4096;
     if ((graph.state_count < min_states and run.evidence == null) or
         run.env.is_worker or run.env.view != null or

@@ -117,7 +117,7 @@ pub fn trace_text(self: *Checker, f: Failure) disk_store.StoreError![]const u8 {
     assert(steps.items.len <= self.depth);
     if (self.frontier != null and steps.items.len > 0) {
         try self.trace_replay(&out, steps.items, f);
-    } else if (self.packed_active and steps.items.len > 0) {
+    } else if ((self.packed_active or self.disk_rows != null) and steps.items.len > 0) {
         try self.trace_packed_recorded(&out, steps.items, f);
     } else {
         var ids: std.ArrayList(u32) = .empty;
@@ -162,8 +162,8 @@ pub fn trace_packed_recorded(
     out: *std.ArrayList(u8),
     steps: []const TraceStep,
     f: Failure,
-) BfsError!void {
-    assert(self.packed_active);
+) disk_store.StoreError!void {
+    assert(self.packed_active or self.disk_rows != null);
     assert(self.frontier == null);
     assert(steps.len > 0);
     const total_vals = std.math.mul(usize, steps.len, self.n) catch
@@ -177,7 +177,10 @@ pub fn trace_packed_recorded(
     var mat_buf: [packed_row.max_vars]ValueId = undefined;
     var slot_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
     for (steps) |st| {
-        const row_vals = materialize_row_buf(
+        const row_vals = if (self.disk_rows) |dr| blk: {
+            try dr.read_row(self.gpa, &self.env.pool, st.sid, mat_buf[0..self.n]);
+            break :blk mat_buf[0..self.n];
+        } else materialize_row_buf(
             &self.packed_schema,
             &self.packed_leaves,
             null,
@@ -641,6 +644,12 @@ pub fn release_search_scratch(self: *Checker) void {
         self.worker_pool = null;
     }
     self.fps.deinit(self.gpa);
+    if (self.disk_fp_id) |*dfpid| {
+        dfpid.deinit(self.gpa);
+        self.disk_fp_id = null;
+    }
+    self.spill_id_buf.clearAndFree(self.gpa);
+    self.exact_id_buf.clearAndFree(self.gpa);
     self.outdeg.clearAndFree(self.gpa);
     self.state_accs.clearAndFree(self.gpa);
     self.record_curr_accs.clearAndFree(self.gpa);
@@ -674,6 +683,42 @@ pub fn take_packed_graph(self: *Checker, n: u32, out: *PackedGraph) BfsError!voi
     self.packed_leaves = .empty;
     self.packed_all = .empty;
     self.packed_active = false;
+}
+
+pub fn take_disk_row_graph(self: *Checker, n: u32, out: *PackedGraph) void {
+    const dr = self.disk_rows.?;
+    assert(!self.packed_active);
+    assert(dr.total_count == n);
+    out.* = .{ .disk_rows = dr, .disk_gpa = self.gpa };
+    self.disk_rows = null;
+}
+
+pub fn materialize_disk_rows_into(
+    self: *Checker,
+    n: u32,
+    out_rows: *std.ArrayList(ValueId),
+) BfsError!void {
+    const dr = self.disk_rows.?;
+    assert(dr.total_count == n);
+    assert(self.n <= packed_row.max_vars);
+    const total = std.math.mul(usize, n, self.n) catch return error.OutOfMemory;
+    try out_rows.ensureTotalCapacity(self.gpa, total);
+    var rbuf: [packed_row.max_vars]ValueId = undefined;
+    var s: u32 = 0;
+    while (s < n) : (s += 1) {
+        dr.read_row(self.gpa, &self.env.pool, s, rbuf[0..self.n]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        for (rbuf[0..self.n]) |v| {
+            const pv = self.env.pool.promote(v) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return,
+            };
+            out_rows.appendAssumeCapacity(pv);
+        }
+        self.env.reset_scratch();
+    }
 }
 
 pub fn take_graph(self: *Checker, n: u32, g: *types.CsrGraph) BfsError!void {

@@ -663,3 +663,107 @@ test "boolean config overrides replace parameterized definitions in ASSUME and I
         try expect_text_exit(spec, cfg, .{}, .ok, 0);
     }
 }
+
+test "Step 5B: ID-bearing external state store and disk-backed liveness match RAM BFS" {
+    if (comptime @import("disk_store.zig").is_wasm) return;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try std.fmt.allocPrint(
+        testing.allocator,
+        ".zig-cache/tmp/{s}",
+        .{&tmp.sub_path},
+    );
+    defer testing.allocator.free(root_dir);
+
+    const live_tla =
+        \\---- MODULE DiskLive ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\Step ==
+        \\  \/ (x < 9 /\ x' = x + 1 /\ y' = y)
+        \\  \/ (x = 9 /\ y < 4 /\ x' = 0 /\ y' = y + 1)
+        \\  \/ (x = 9 /\ y = 4 /\ x' = 0 /\ y' = 0)
+        \\Spec == Init /\ [][Step]_<<x, y>> /\ WF_<<x, y>>(Step)
+        \\LiveOk == []<>(x = 9 /\ y = 4)
+        \\LiveBad == []<>(x = 9 /\ y = 9)
+        \\SafeBad == [](x < 5)
+        \\InvBad == x < 7
+        \\====
+    ;
+    const cases = [_]struct {
+        tag: []const u8,
+        cfg: []const u8,
+        want: types.CheckStatus,
+        exact_zero: bool,
+    }{
+        .{
+            .tag = "live_ok",
+            .cfg = "SPECIFICATION Spec\nPROPERTY LiveOk\n",
+            .want = .ok,
+            .exact_zero = false,
+        },
+        .{
+            .tag = "live_ok_exact_zero",
+            .cfg = "SPECIFICATION Spec\nPROPERTY LiveOk\n",
+            .want = .ok,
+            .exact_zero = true,
+        },
+        .{
+            .tag = "live_bad_lasso",
+            .cfg = "SPECIFICATION Spec\nPROPERTY LiveBad\n",
+            .want = .property,
+            .exact_zero = false,
+        },
+        .{
+            .tag = "safe_temporal_bad",
+            .cfg = "SPECIFICATION Spec\nPROPERTY SafeBad\n",
+            .want = .invariant,
+            .exact_zero = false,
+        },
+        .{
+            .tag = "inv_exact_zero",
+            .cfg = "INIT Init\nNEXT Step\nINVARIANT InvBad\nCHECK_DEADLOCK FALSE\n",
+            .want = .invariant,
+            .exact_zero = true,
+        },
+    };
+
+    for (cases) |tc| {
+        var ram = check_text(live_tla, tc.cfg, .{
+            .tier_mode = .force_general,
+            .workers = 1,
+            .exact_keys = tc.exact_zero,
+            .force_zero_fp = tc.exact_zero,
+        });
+        defer ram.deinit(testing.allocator);
+        try testing.expectEqual(tc.want, ram.status);
+
+        for ([_]u32{ 1, 2 }) |w| {
+            const sdir = try std.fmt.allocPrint(
+                testing.allocator,
+                "{s}/{s}_w{d}",
+                .{ root_dir, tc.tag, w },
+            );
+            defer testing.allocator.free(sdir);
+            var disk = check_text(live_tla, tc.cfg, .{
+                .tier_mode = .force_general,
+                .workers = w,
+                .store_dir = sdir,
+                .fp_spill_threshold = 6,
+                .exact_keys = tc.exact_zero,
+                .force_zero_fp = tc.exact_zero,
+            });
+            defer disk.deinit(testing.allocator);
+            try testing.expectEqual(ram.status, disk.status);
+            try testing.expectEqual(ram.distinct, disk.distinct);
+            try testing.expectEqual(ram.generated, disk.generated);
+            try testing.expectEqual(ram.depth, disk.depth);
+            try testing.expectEqual(ram.loop_to, disk.loop_to);
+            if (ram.trace_text) |rt| {
+                try testing.expect(disk.trace_text != null);
+                try testing.expectEqualStrings(rt, disk.trace_text.?);
+            }
+        }
+    }
+}

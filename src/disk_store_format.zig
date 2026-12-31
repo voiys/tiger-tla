@@ -20,6 +20,8 @@ pub const FileKind = enum(u32) {
     fp_partition = 3,
     fp_manifest = 4,
     trace_log = 5,
+    row_store = 6,
+    fp_id_partition = 7,
 };
 
 pub const fp_num_partitions: usize = 64;

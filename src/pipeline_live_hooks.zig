@@ -264,6 +264,7 @@ pub const LiveHooksCtx = struct {
 
     fn make_atom_ctx(
         self: *LiveHooksCtx,
+        state_id: u32,
         row: []const ValueId,
         all_rows: []const ValueId,
         n: u32,
@@ -276,6 +277,7 @@ pub const LiveHooksCtx = struct {
             .atoms = self.low.lw.atoms.items,
             .all_rows = all_rows,
             .extra_row = row,
+            .extra_state_id = state_id,
             .n = n,
             .err_text = err_text,
             .gpa = self.run.gpa,
@@ -290,7 +292,7 @@ pub const LiveHooksCtx = struct {
         assert(self.low.lw.pool == &self.low.pool);
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(self.run.gpa);
-        const ctx = self.make_atom_ctx(row, row, @intCast(row.len), &text);
+        const ctx = self.make_atom_ctx(0, row, row, @intCast(row.len), &text);
         var cache: InitAtomCache = .{ .inner = ctx.safety_eval(), .last_state = 0 };
         const ev = cache.safety_eval();
         if (self.low.safety_mon) |*mon| {
@@ -352,7 +354,7 @@ pub const LiveHooksCtx = struct {
         }
         var err_text: std.ArrayList(u8) = .empty;
         defer err_text.deinit(self.run.gpa);
-        const actx = self.make_atom_ctx(row, all_rows, n, &err_text);
+        const actx = self.make_atom_ctx(state_id, row, all_rows, n, &err_text);
         var cache: InitAtomCache = .{ .inner = actx.safety_eval(), .last_state = state_id };
         const ev = cache.safety_eval();
         if (self.low.safety_mon) |*mon| {
@@ -442,7 +444,7 @@ pub const LiveHooksCtx = struct {
         }
         var err_text: std.ArrayList(u8) = .empty;
         defer err_text.deinit(self.run.gpa);
-        const actx = self.make_atom_ctx(dst_row, all_rows, n, &err_text);
+        const actx = self.make_atom_ctx(dst_id, dst_row, all_rows, n, &err_text);
         const ev = actx.safety_eval();
         const hit = self.low.safety_mon.?.on_step(src_id, dst_id, act, ev) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;

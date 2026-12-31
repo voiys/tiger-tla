@@ -377,9 +377,13 @@ pub const LiveCtx = struct {
             self.env.ctx.stats.diameter = self.diameter;
         }
         if (self.packed_graph) |pg| {
-            if (try self.eval_compiled_packed(pg, atom_id, s, null)) |ok| return ok;
+            if (pg.has_packed()) {
+                if (try self.eval_compiled_packed(pg, atom_id, s, null)) |ok| return ok;
+            }
             var probe: opt.Probe = .{};
-            if (self.atoms[atom_id].what == .enabled and self.unch_cache != null) {
+            if (pg.has_packed() and self.atoms[atom_id].what == .enabled and
+                self.unch_cache != null)
+            {
                 if (self.live_ir) |lc| if (atom_id < lc.atoms.len) {
                     const mask = lc.atoms[atom_id].read_cur_mask;
                     probe = try self.unch_cache.?.enabled.probe(self.gpa, pg, atom_id, mask, s);
@@ -417,17 +421,20 @@ pub const LiveCtx = struct {
             if (try self.unchanged_cached_fp(atom_id, src, dst, act_id)) |same| return same;
         }
         if (self.packed_graph) |pg| {
-            if (a.what == .unchanged and a.has_unchanged_vars) {
+            if (pg.has_packed() and a.what == .unchanged and a.has_unchanged_vars) {
                 return packed_unchanged(pg, a, src, dst);
             }
-            if (a.what != .unchanged) {
+            if (pg.has_packed() and a.what != .unchanged) {
                 if (try self.eval_compiled_packed(pg, atom_id, src, dst)) |ok| return ok;
             }
             var s_buf: [packed_row.max_vars]ValueId = undefined;
             var t_buf: [packed_row.max_vars]ValueId = undefined;
             const sr = pg.materialize_state(&self.env.pool, src, &s_buf) catch |err|
                 return self.failed(err);
-            const tr = if (src == dst)
+            const tr = if (act_id >= 0 and self.graph != null and
+                self.graph.?.sym_succ_rows.len > 0 and edge_csr != invalid)
+                self.graph.?.sym_succ_rows[@as(usize, edge_csr) * self.n ..][0..self.n]
+            else if (src == dst)
                 sr
             else
                 pg.materialize_state(&self.env.pool, dst, &t_buf) catch |err|
@@ -494,14 +501,21 @@ pub const LiveCtx = struct {
         assert(entry < lc.model.code.len);
         assert(self.n == self.env.var_count());
         const res = if (self.packed_graph) |pg| blk: {
-            var s_slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
-            var pctx: general_ir.PackedExecCtx = .{
-                .schema = &pg.schema,
-                .leaves = &pg.leaves,
-                .cur_slots = pg.read_row(s, &s_slots_buf),
-                .live_jit = if (lc.packed_jit.buf.code_ptr != null) &lc.packed_jit else null,
-            };
-            break :blk vm.eval_val_packed(&lc.model, entry, self.env, &pctx) catch
+            if (pg.has_packed()) {
+                var s_slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+                var pctx: general_ir.PackedExecCtx = .{
+                    .schema = &pg.schema,
+                    .leaves = &pg.leaves,
+                    .cur_slots = pg.read_row(s, &s_slots_buf),
+                    .live_jit = if (lc.packed_jit.buf.code_ptr != null) &lc.packed_jit else null,
+                };
+                break :blk vm.eval_val_packed(&lc.model, entry, self.env, &pctx) catch
+                    return error.OutOfMemory;
+            }
+            var s_buf: [packed_row.max_vars]ValueId = undefined;
+            const sr = pg.materialize_state(&self.env.pool, s, &s_buf) catch |err|
+                return self.failed(err);
+            break :blk vm.eval_val(&lc.model, entry, self.env, sr, null) catch
                 return error.OutOfMemory;
         } else vm.eval_val(&lc.model, entry, self.env, self.row(s), null) catch
             return error.OutOfMemory;

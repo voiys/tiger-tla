@@ -397,6 +397,20 @@ pub fn key_matches_stored(
         const stored = self.canon_keys.items[start..][0..self.n];
         return rows_equal(&self.env.pool, key.canon_row, stored);
     }
+    if (self.disk_rows) |dr| {
+        assert(self.n <= packed_row.max_vars);
+        var rbuf: [packed_row.max_vars]ValueId = undefined;
+        dr.read_row(self.gpa, &self.env.pool, stored_id, rbuf[0..self.n]) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => self.env.pool.fail(
+                    "External state store read failed ({s}).",
+                    .{@errorName(err)},
+                ),
+            };
+        };
+        return rows_equal(&self.env.pool, r, rbuf[0..self.n]);
+    }
     return rows_equal(&self.env.pool, r, self.row(stored_id));
 }
 
@@ -410,6 +424,21 @@ pub fn find_existing_exact(
     var it = self.fps.probe(key.fp);
     while (it.next()) |stored_id| {
         if (try self.key_matches_stored(r, key, stored_id)) return stored_id;
+    }
+    if (self.disk_fp_id) |*dfpid| {
+        self.exact_id_buf.clearRetainingCapacity();
+        dfpid.collect_matching_ids(self.gpa, key.fp, &self.exact_id_buf) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => self.env.pool.fail(
+                    "External fingerprint store read failed ({s}).",
+                    .{@errorName(err)},
+                ),
+            };
+        };
+        for (self.exact_id_buf.items) |stored_id| {
+            if (try self.key_matches_stored(r, key, stored_id)) return stored_id;
+        }
     }
     return null;
 }
@@ -529,7 +558,12 @@ pub fn store_state(
         try self.level.ensureUnusedCapacity(self.gpa, 1);
         try self.act.ensureUnusedCapacity(self.gpa, 1);
         if (save_acc) try self.state_accs.ensureUnusedCapacity(self.gpa, 1);
-        try self.store_permanent_row(r);
+        if (self.disk_rows) |dr| {
+            const disk_id = try dr.append_row(self.gpa, &self.env.pool, r);
+            assert(disk_id == id);
+        } else {
+            try self.store_permanent_row(r);
+        }
         self.level.appendAssumeCapacity(lvl);
         self.act.appendAssumeCapacity(act);
         if (save_acc) self.state_accs.appendAssumeCapacity(key.acc);

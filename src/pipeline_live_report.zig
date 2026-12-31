@@ -43,6 +43,7 @@ pub const SafetyAtomCtx = struct {
     atoms: []const Atom,
     all_rows: []const ValueId,
     extra_row: []const ValueId = &.{},
+    extra_state_id: u32 = liveness.invalid_id,
     n: u32,
     err_text: *std.ArrayList(u8),
     gpa: Allocator,
@@ -61,7 +62,7 @@ pub const SafetyAtomCtx = struct {
     pub fn eval_atom(raw: *const anyopaque, state_id: u32, atom_id: u32) liveness.EvalError!bool {
         const self: *const SafetyAtomCtx = @ptrCast(@alignCast(raw));
         assert(atom_id < self.atoms.len);
-        if (state_id != liveness.invalid_id) {
+        if (state_id != liveness.invalid_id and state_id != self.extra_state_id) {
             if (self.atom_bits.lookup(atom_id, state_id)) |hit| return hit;
             if (self.graph) |g| {
                 if (state_id < g.level.len) self.env.ctx.stats.level = g.level[state_id];
@@ -71,7 +72,7 @@ pub const SafetyAtomCtx = struct {
                 return self.eval_atom_packed(pg, state_id, atom_id);
             }
         }
-        const r = if (state_id == liveness.invalid_id)
+        const r = if (state_id == liveness.invalid_id or state_id == self.extra_state_id)
             self.extra_row
         else
             self.all_rows[@as(usize, state_id) * self.n ..][0..self.n];
@@ -86,18 +87,20 @@ pub const SafetyAtomCtx = struct {
     ) liveness.EvalError!bool {
         assert(pg.active());
         assert(atom_id < self.atoms.len);
-        if (live_atom_plan(self.live_ir, self.vm, atom_id)) |lp| {
-            if (!lp.plan.is_enabled) {
-                if (try eval_live_plan_bool_packed(
-                    self.env,
-                    lp.lc,
-                    lp.vm,
-                    pg,
-                    lp.plan.entry,
-                    state_id,
-                    null,
-                    true,
-                )) |ok| return ok;
+        if (pg.has_packed()) {
+            if (live_atom_plan(self.live_ir, self.vm, atom_id)) |lp| {
+                if (!lp.plan.is_enabled) {
+                    if (try eval_live_plan_bool_packed(
+                        self.env,
+                        lp.lc,
+                        lp.vm,
+                        pg,
+                        lp.plan.entry,
+                        state_id,
+                        null,
+                        true,
+                    )) |ok| return ok;
+                }
             }
         }
         var buf: [packed_row.max_vars]ValueId = undefined;
@@ -341,7 +344,7 @@ pub fn probe_safety_graph(
         try low.live_ir.ensure_jit(
             run.gpa,
             &run.env.pool,
-            if (packed_graph) |pg| &pg.schema else null,
+            if (packed_graph) |pg| if (pg.has_packed()) &pg.schema else null else null,
         );
     }
     const n = run.env.var_count();

@@ -1,22 +1,15 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const disk_store_format = @import("disk_store_format.zig");
-const disk_store_io = @import("disk_store_io.zig");
+const fmt = @import("disk_store_format.zig");
+const io_mod = @import("disk_store_io.zig");
 const mem_util = @import("mem_util.zig");
+const plan = @import("plan.zig");
 const value = @import("value.zig");
 
-const FileKind = disk_store_format.FileKind;
-const StoreError = disk_store_format.StoreError;
-const chunk_checksum = disk_store_format.chunk_checksum;
-const chunk_header_len = disk_store_format.chunk_header_len;
-const eof_checksum = disk_store_format.eof_checksum;
-const file_header_len = disk_store_format.file_header_len;
-const fp_chunk_size = disk_store_format.fp_chunk_size;
-const fp_num_partitions = disk_store_format.fp_num_partitions;
-const fp_per_chunk = disk_store_format.fp_per_chunk;
-const parse_file_header = disk_store_format.parse_file_header;
-const join_path = disk_store_io.join_path;
-const plan = @import("plan.zig");
+const StoreError = fmt.StoreError;
+const fp_chunk_size = fmt.fp_chunk_size;
+const fp_num_partitions = fmt.fp_num_partitions;
+const fp_per_chunk = fmt.fp_per_chunk;
 
 // ==================================================================== DiskFpStore (Issue #3)
 
@@ -156,14 +149,46 @@ pub fn encode_fp_at(raw: []u8, slot: usize, fp: value.Fp128) void {
     std.mem.writeInt(u64, raw[off + 8 ..][0..8], fp.hi, .little);
 }
 
-pub fn run_chunk_count(count: u64, chunk_idx: u32, num_chunks: u32) u16 {
+pub fn chunk_item_count(per_chunk: usize, count: u64, chunk_idx: u32, num_chunks: u32) u16 {
     assert(count > 0);
     assert(chunk_idx < num_chunks);
-    if (chunk_idx + 1 < num_chunks) return @intCast(fp_per_chunk);
-    const full = @as(u64, chunk_idx) * fp_per_chunk;
+    if (chunk_idx + 1 < num_chunks) return @intCast(per_chunk);
+    const full = @as(u64, chunk_idx) * per_chunk;
     assert(count > full);
-    assert(count - full <= fp_per_chunk);
+    assert(count - full <= per_chunk);
     return @intCast(count - full);
+}
+
+pub fn run_chunk_count(count: u64, chunk_idx: u32, num_chunks: u32) u16 {
+    return chunk_item_count(fp_per_chunk, count, chunk_idx, num_chunks);
+}
+
+pub fn read_verified_chunk_payload(
+    io: std.Io,
+    file: std.Io.File,
+    chunk_idx: u32,
+    num_chunks: u32,
+    expect_bytes: usize,
+    raw_buf: *[fp_chunk_size]u8,
+) StoreError![]const u8 {
+    assert(chunk_idx < num_chunks);
+    assert(expect_bytes > 0);
+    assert(expect_bytes <= fmt.fp_chunk_payload_max);
+    const off: u64 = fmt.file_header_len + @as(u64, chunk_idx) * fp_chunk_size;
+    const read_bytes = fmt.chunk_header_len + expect_bytes;
+    const got = file.readPositionalAll(io, raw_buf[0..read_bytes], off) catch return error.IoError;
+    if (got < fmt.chunk_header_len) return error.TruncatedStream;
+    const len = std.mem.readInt(u32, raw_buf[0..4], .little);
+    const idx = std.mem.readInt(u32, raw_buf[4..8], .little);
+    const want = std.mem.readInt(u64, raw_buf[8..16], .little);
+    if (idx != chunk_idx or len != expect_bytes) return error.CorruptChunk;
+    if (got < read_bytes) return error.TruncatedStream;
+    const payload = raw_buf[fmt.chunk_header_len..read_bytes];
+    if (fmt.chunk_checksum(chunk_idx, payload) != want) return error.CorruptChunk;
+    if (chunk_idx + 1 == num_chunks) {
+        try verify_eof_at(io, file, off + read_bytes, num_chunks);
+    }
+    return payload;
 }
 
 pub fn read_verified_fp_chunk(
@@ -178,21 +203,14 @@ pub fn read_verified_fp_chunk(
     assert(chunk_idx < num_chunks);
     assert(expect_n > 0);
     assert(expect_n <= fp_per_chunk);
-    const off: u64 = file_header_len + @as(u64, chunk_idx) * fp_chunk_size;
-    const expect_bytes: usize = @as(usize, expect_n) * 16;
-    const read_bytes = chunk_header_len + expect_bytes;
-    const got = file.readPositionalAll(io, raw_buf[0..read_bytes], off) catch return error.IoError;
-    if (got < chunk_header_len) return error.TruncatedStream;
-    const len = std.mem.readInt(u32, raw_buf[0..4], .little);
-    const idx = std.mem.readInt(u32, raw_buf[4..8], .little);
-    const want = std.mem.readInt(u64, raw_buf[8..16], .little);
-    if (idx != chunk_idx or len != expect_bytes) return error.CorruptChunk;
-    if (got < read_bytes) return error.TruncatedStream;
-    const payload = raw_buf[chunk_header_len..read_bytes];
-    if (chunk_checksum(chunk_idx, payload) != want) return error.CorruptChunk;
-    if (chunk_idx + 1 == num_chunks) {
-        try verify_eof_at(io, file, off + read_bytes, num_chunks);
-    }
+    const payload = try read_verified_chunk_payload(
+        io,
+        file,
+        chunk_idx,
+        num_chunks,
+        @as(usize, expect_n) * 16,
+        raw_buf,
+    );
     decode_fp_payload(payload, out_fps[0..expect_n]);
 }
 
@@ -202,19 +220,19 @@ pub fn verify_eof_at(
     off: u64,
     expected_chunks: u32,
 ) StoreError!void {
-    assert(off >= file_header_len);
+    assert(off >= fmt.file_header_len);
     assert(expected_chunks <= std.math.maxInt(u32) - 1);
-    var eof_ch: [chunk_header_len]u8 = undefined;
+    var eof_ch: [fmt.chunk_header_len]u8 = undefined;
     const got = file.readPositionalAll(io, &eof_ch, off) catch return error.IoError;
-    if (got < chunk_header_len) return error.TruncatedStream;
+    if (got < fmt.chunk_header_len) return error.TruncatedStream;
     const len = std.mem.readInt(u32, eof_ch[0..4], .little);
     const idx = std.mem.readInt(u32, eof_ch[4..8], .little);
     const want = std.mem.readInt(u64, eof_ch[8..16], .little);
-    if (len != 0 or idx != expected_chunks or want != eof_checksum(expected_chunks)) {
+    if (len != 0 or idx != expected_chunks or want != fmt.eof_checksum(expected_chunks)) {
         return error.CorruptChunk;
     }
     var extra: [1]u8 = undefined;
-    const tail = file.readPositionalAll(io, &extra, off + chunk_header_len) catch
+    const tail = file.readPositionalAll(io, &extra, off + fmt.chunk_header_len) catch
         return error.IoError;
     if (tail != 0) return error.CorruptChunk;
 }
@@ -222,21 +240,21 @@ pub fn verify_eof_at(
 pub fn open_verified_file(
     io: std.Io,
     path: []const u8,
-    expected_kind: FileKind,
+    expected_kind: fmt.FileKind,
 ) StoreError!std.Io.File {
     assert(path.len > 0);
     assert(@backingInt(expected_kind) >= 1);
     var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.IoError;
-    var hdr: [file_header_len]u8 = undefined;
+    var hdr: [fmt.file_header_len]u8 = undefined;
     const got = file.readPositionalAll(io, &hdr, 0) catch {
         file.close(io);
         return error.IoError;
     };
-    if (got < file_header_len) {
+    if (got < fmt.file_header_len) {
         file.close(io);
         return error.TruncatedStream;
     }
-    parse_file_header(&hdr, expected_kind) catch |err| {
+    fmt.parse_file_header(&hdr, expected_kind) catch |err| {
         file.close(io);
         return err;
     };
@@ -256,9 +274,9 @@ pub fn stream_copy_atomic(
     assert(buf.len >= 4096);
     const cwd = std.Io.Dir.cwd();
     mem_util.ensure_dir_path(io, dst_dir) catch return error.IoError;
-    const src_path = try join_path(gpa, src_dir, file_name);
+    const src_path = try io_mod.join_path(gpa, src_dir, file_name);
     defer gpa.free(src_path);
-    const dst_path = try join_path(gpa, dst_dir, file_name);
+    const dst_path = try io_mod.join_path(gpa, dst_dir, file_name);
     defer gpa.free(dst_path);
     const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp", .{dst_path});
     defer gpa.free(tmp_path);

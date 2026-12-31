@@ -67,6 +67,9 @@ pub const sort_and_bucket_queries = disk_store_fp_run.sort_and_bucket_queries;
 pub const DiskFpStore = disk_store_fp.DiskFpStore;
 pub const TraceRec = disk_store_trace.TraceRec;
 pub const DiskTraceLog = disk_store_trace.DiskTraceLog;
+pub const FpIdPair = @import("disk_store_fp_id.zig").FpIdPair;
+pub const DiskFpIdStore = @import("disk_store_fp_id.zig").DiskFpIdStore;
+pub const DiskRowStore = @import("disk_store_rows.zig").DiskRowStore;
 
 // ==================================================================== Unit tests
 
@@ -194,20 +197,36 @@ test "disk_store: streaming DiskLevelWriter and DiskLevelReader cross 64 KiB bou
     delete_level_file(gpa, io, dir, 3);
 }
 
+const TestDirStore = struct {
+    tmp: test_support.TmpIo,
+    dir: []u8,
+    store: DiskFpStore,
+
+    fn init(gpa: std.mem.Allocator, threshold: u32) !TestDirStore {
+        std.debug.assert(threshold > 0);
+        var tmp = test_support.TmpIo.init(gpa);
+        errdefer tmp.deinit();
+        const dir = try tmp.dir_path(gpa);
+        errdefer gpa.free(dir);
+        const store = try DiskFpStore.init(gpa, tmp.io(), dir, compute_fp_budget(0, threshold));
+        return .{ .tmp = tmp, .dir = dir, .store = store };
+    }
+
+    fn deinit_all(self: *TestDirStore, gpa: std.mem.Allocator, with_store: bool) void {
+        std.debug.assert(self.dir.len > 0);
+        if (with_store) self.store.deinit(gpa);
+        gpa.free(self.dir);
+        self.tmp.deinit();
+    }
+};
+
 test "disk_store: DiskFpStore spill, LSM merge-compaction, fp == 0, and batch lookup" {
     if (comptime is_wasm) return;
     const testing = std.testing;
     const gpa = testing.allocator;
-    var tmp = test_support.TmpIo.init(gpa);
-    defer tmp.deinit();
-    const io = tmp.io();
-
-    const dir = try tmp.dir_path(gpa);
-    defer gpa.free(dir);
-
-    const budget = compute_fp_budget(0, 64);
-    var store = try DiskFpStore.init(gpa, io, dir, budget);
-    defer store.deinit(gpa);
+    var ctx = try TestDirStore.init(gpa, 64);
+    defer ctx.deinit_all(gpa, true);
+    const store = &ctx.store;
 
     // Spill 7 rounds (triggers L0, L1, L2 binary-carry merges) including Fp128.zero & duplicates,
     // plus > 4095 entries in partition 0 to span multiple 64 KiB chunks.
@@ -273,15 +292,12 @@ test "disk_store: DiskFpStore detects single-bit flip & truncation on partition 
     if (comptime is_wasm) return;
     const testing = std.testing;
     const gpa = testing.allocator;
-    var tmp = test_support.TmpIo.init(gpa);
-    defer tmp.deinit();
-    const io = tmp.io();
-
-    const dir = try tmp.dir_path(gpa);
-    defer gpa.free(dir);
-
-    const budget = compute_fp_budget(0, 32);
-    var store = try DiskFpStore.init(gpa, io, dir, budget);
+    var ctx = try TestDirStore.init(gpa, 32);
+    defer ctx.deinit_all(gpa, false);
+    const io = ctx.tmp.io();
+    const dir = ctx.dir;
+    const budget = ctx.store.budget;
+    const store = &ctx.store;
     var batch: [128]value.Fp128 = undefined;
     batch[0] = .zero;
     for (1..batch.len) |i| {

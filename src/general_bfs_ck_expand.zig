@@ -1,6 +1,7 @@
 //! Checker serial expansion, POR ample sets, successors and results.
 const std = @import("std");
 const assert = std.debug.assert;
+const disk_store = @import("disk_store.zig");
 const dispatch_mod = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
 const eval_types = @import("eval_types.zig");
@@ -60,7 +61,7 @@ pub fn temporal_hit_failure(
             defer if (!name_transferred) self.gpa.free(v.prop_name);
             defer self.gpa.free(v.states);
             defer self.gpa.free(v.actions);
-            defer if (self.packed_active) self.env.reset_scratch();
+            defer if (self.packed_active or self.disk_rows != null) self.env.reset_scratch();
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(self.gpa);
             var cur_buf: [packed_row.max_vars]ValueId = undefined;
@@ -84,7 +85,7 @@ pub fn temporal_hit_failure(
                 else
                     null;
                 try self.trace_state(&out, i + 1, step_act, cur, nxt, prev);
-                if (self.packed_active) self.env.reset_scratch();
+                if (self.packed_active or self.disk_rows != null) self.env.reset_scratch();
             }
             const msg = try std.fmt.allocPrint(
                 self.gpa,
@@ -113,6 +114,19 @@ pub fn temporal_hit_row(
     buf: *[packed_row.max_vars]ValueId,
 ) value.Error![]const ValueId {
     if (st == no_parent) return extra_row;
+    if (self.disk_rows) |dr| {
+        assert(self.n <= packed_row.max_vars);
+        dr.read_row(self.gpa, &self.env.pool, st, buf[0..self.n]) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => self.env.pool.fail(
+                    "External state store read failed ({s}).",
+                    .{@errorName(err)},
+                ),
+            };
+        };
+        return buf[0..self.n];
+    }
     if (!self.packed_active) return self.row(st);
     var slots_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
     const slots = self.packed_all.read_row(st, &slots_buf);
@@ -163,7 +177,15 @@ pub fn violation(
 }
 
 /// Generates and checks the successors of state `sid` (at level `lvl`).
-pub inline fn prepare_expand_cur(self: *Checker, sid: u32) BfsError![]const ValueId {
+pub inline fn prepare_expand_cur(
+    self: *Checker,
+    sid: u32,
+) disk_store.StoreError![]const ValueId {
+    if (self.disk_rows) |dr| {
+        try self.expand_row.resize(self.gpa, self.n);
+        try dr.read_row(self.gpa, &self.env.pool, sid, self.expand_row.items);
+        return self.expand_row.items;
+    }
     const cur = self.row(sid);
     if (self.frontier != null) return cur;
     try self.expand_row.resize(self.gpa, self.n);
@@ -207,7 +229,10 @@ pub fn expand(self: *Checker, sid: u32, lvl: u32, level_end: u32) BfsError!?Fail
     }
     value.truncate_list(&self.rows, 0);
     value.truncate_list(&self.acts, 0);
-    const cur = try self.prepare_expand_cur(sid);
+    const cur = self.prepare_expand_cur(sid) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try self.store_failure("Disk row store read failed", err),
+    };
     var fresh: u32 = 0;
     var sctx: UnpackedStreamCtx = .{
         .ck = self,
@@ -260,7 +285,12 @@ fn complete_source(self: *Checker, sid: u32, level_end: u32) BfsError!?Failure {
     const done = hooks.on_source_done_fn orelse return null;
     // The temporal graph includes the implicit stutter even if Next has no successors.
     // It does not contribute to generated or distinct state counts.
-    if (try step(hooks.ctx, sid, sid, self.row(sid), -1, self.states.items, self.n)) |hit| {
+    var rbuf: [packed_row.max_vars]ValueId = undefined;
+    const cur_row = self.load_row(sid, &rbuf) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try self.store_failure("Disk row store read failed", err),
+    };
+    if (try step(hooks.ctx, sid, sid, cur_row, -1, self.states.items, self.n)) |hit| {
         if (!self.opts.continue_on_error) {
             return try self.temporal_hit_failure(hit, &.{}, -1, false);
         }
@@ -421,7 +451,14 @@ pub fn commit_por_ample(
                 ),
                 else => |se| return try self.store_failure("Disk store write failed", se),
             };
-            if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, key.fp, id);
+            if (self.exact_keys_active()) {
+                try self.fps.insert_new(self.gpa, key.fp, id);
+                if (self.fp_spill_limit > 0 and self.fps.size >= self.fp_spill_limit) {
+                    self.spill_hot_fps() catch |err| {
+                        return try self.store_failure("Disk fingerprint store failed", err);
+                    };
+                }
+            }
             fresh += 1;
         }
         const x: Succ = .{ .sid = sid, .lvl = lvl, .s = cur, .t = t, .ai = ai };
@@ -437,7 +474,10 @@ pub fn expand_por(self: *Checker, sid: u32, lvl: u32, level_end: u32) BfsError!?
     assert(sid < level_end);
     assert(level_end <= self.count());
     const n = self.n;
-    const cur = try self.prepare_expand_cur(sid);
+    const cur = self.prepare_expand_cur(sid) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try self.store_failure("Disk row store read failed", err),
+    };
     for (self.por_plan.ample_order) |comp_idx| {
         self.rows.clearRetainingCapacity();
         self.acts.clearRetainingCapacity();
@@ -538,7 +578,14 @@ pub fn successor(
                 ),
                 else => |se| return try self.store_failure("Disk store write failed", se),
             };
-            if (self.exact_keys_active()) try self.fps.insert_new(self.gpa, key.fp, id);
+            if (self.exact_keys_active()) {
+                try self.fps.insert_new(self.gpa, key.fp, id);
+                if (self.fp_spill_limit > 0 and self.fps.size >= self.fp_spill_limit) {
+                    self.spill_hot_fps() catch |err| {
+                        return try self.store_failure("Disk fingerprint store failed", err);
+                    };
+                }
+            }
             fresh.* += 1;
         }
         if (self.record) try self.add_edge(x.sid, id, x.ai, x.t);

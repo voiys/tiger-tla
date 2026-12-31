@@ -87,6 +87,8 @@ pub fn can_use(run: Run, low: *const Lowered) bool {
     assert(run.opts.workers >= 1);
     if (comptime pipe_live_morsels.is_wasm_target) return false;
     if (run.opts.workers <= 1 or !run.opts.record_graph or run.opts.continue_on_error) return false;
+    if (run.opts.store_dir != null and
+        (run.opts.fp_mem_mib > 0 or run.opts.fp_spill_threshold > 0)) return false;
     if (run.env.is_worker or !run.env.compiled.parallel_safe) return false;
     const mon = low.safety_mon orelse return false;
     return mon.trackers.items.len > 0;
@@ -450,7 +452,7 @@ pub const ParSafetyMonitor = struct {
         try self.low.live_ir.ensure_jit(
             self.gpa,
             &self.run.env.pool,
-            if (view.packed_graph) |pg| &pg.schema else null,
+            if (view.packed_graph) |pg| if (pg.has_packed()) &pg.schema else null else null,
         );
         const words: u32 = @intCast((@as(u64, view.state_count) + 63) / 64);
         for (self.atom_ids, 0..) |aid, si| {

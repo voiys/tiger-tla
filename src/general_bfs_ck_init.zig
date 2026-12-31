@@ -8,6 +8,7 @@ const eval_cold = @import("eval_cold.zig");
 const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
+const packed_row = @import("packed_row.zig");
 const por = @import("por.zig");
 const stdlib = @import("stdlib.zig");
 const types = @import("types.zig");
@@ -49,25 +50,50 @@ pub fn init_fp_cfg(
     save_ids: bool,
 ) BfsError!InitFpCfg {
     assert(env.frozen);
-    const want = !disk_store.is_wasm and opts.store_dir != null and !retain_rows and
-        !save_ids and env.ctx.io != null and
+    const has_budget = !disk_store.is_wasm and opts.store_dir != null and env.ctx.io != null and
         (opts.fp_mem_mib > 0 or opts.fp_spill_threshold > 0);
-    if (!want) return .{};
+    if (!has_budget) return .{};
     const budget = disk_store.compute_fp_budget(opts.fp_mem_mib, opts.fp_spill_threshold);
     const init_cap = @max(@as(u64, 64), @min(@as(u64, 1 << 12), budget.hot_cap));
-    const tl = disk_store.DiskTraceLog.init(
+    assert(budget.hot_limit > 0);
+    if (!retain_rows and !save_ids) {
+        const tl = disk_store.DiskTraceLog.init(
+            gpa,
+            env.ctx.io,
+            opts.store_dir.?,
+            "trace.tgrd",
+        ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .{};
+        return .{
+            .budget = budget,
+            .spill_limit = budget.hot_limit,
+            .init_cap = init_cap,
+            .fp_dir = opts.store_dir,
+            .trace_log = tl,
+        };
+    }
+    const want_id_store = retain_rows and !opts.iterate_depths() and !opts.por and
+        opts.checkpoint_dir == null and opts.recover_dir == null and
+        env.view == null and env.var_count() <= packed_row.max_vars;
+    if (!want_id_store) return .{};
+    const dr = try gpa.create(disk_store.DiskRowStore);
+    errdefer gpa.destroy(dr);
+    dr.* = disk_store.DiskRowStore.init(
         gpa,
         env.ctx.io,
         opts.store_dir.?,
-        "trace.tgrd",
-    ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else unreachable;
-    assert(budget.hot_limit > 0);
+        "rows.tgrd",
+        env.var_count(),
+    ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else blk: {
+        gpa.destroy(dr);
+        break :blk .{};
+    };
     return .{
         .budget = budget,
         .spill_limit = budget.hot_limit,
         .init_cap = init_cap,
         .fp_dir = opts.store_dir,
-        .trace_log = tl,
+        .use_fp_id = true,
+        .disk_rows = dr,
     };
 }
 
@@ -102,6 +128,45 @@ pub fn init(
     return ck;
 }
 
+fn deinit_fp_cfg(gpa: std.mem.Allocator, fp_cfg: *InitFpCfg) void {
+    assert(fp_cfg.init_cap >= 64);
+    assert(!fp_cfg.use_fp_id or fp_cfg.trace_log == null);
+    if (fp_cfg.trace_log) |*tl| tl.deinit(gpa);
+    if (fp_cfg.disk_rows) |dr| {
+        dr.deinit(gpa);
+        gpa.destroy(dr);
+    }
+}
+
+fn init_possible_hits(
+    gpa: std.mem.Allocator,
+    env: *const ModelEnv,
+) BfsError!std.ArrayList(u64) {
+    assert(env.frozen);
+    assert(env.possible.items.len <= std.math.maxInt(u32));
+    var hits: std.ArrayList(u64) = .empty;
+    errdefer hits.deinit(gpa);
+    if (env.possible.items.len > 0) {
+        try hits.resize(gpa, env.possible.items.len);
+        @memset(hits.items, 0);
+    }
+    return hits;
+}
+
+fn apply_fp_cfg(self: *Checker, fp_cfg: InitFpCfg) void {
+    assert(fp_cfg.init_cap >= 64);
+    assert(!fp_cfg.use_fp_id or fp_cfg.trace_log == null);
+    const use_disk_id = fp_cfg.disk_rows != null;
+    self.packed_disabled = use_disk_id;
+    self.parallel_disabled = use_disk_id;
+    self.use_disk_fp_id = fp_cfg.use_fp_id;
+    self.disk_rows = fp_cfg.disk_rows;
+    self.fp_budget = fp_cfg.budget;
+    self.fp_spill_limit = fp_cfg.spill_limit;
+    self.disk_fp_dir = fp_cfg.fp_dir;
+    self.trace_log = fp_cfg.trace_log;
+}
+
 pub fn init_in_place(
     self: *Checker,
     gpa: std.mem.Allocator,
@@ -113,12 +178,8 @@ pub fn init_in_place(
 ) BfsError!void {
     assert(env.frozen);
     assert(env.var_count() <= std.math.maxInt(u16));
-    var possible_hits: std.ArrayList(u64) = .empty;
+    var possible_hits = try init_possible_hits(gpa, env);
     errdefer possible_hits.deinit(gpa);
-    if (env.possible.items.len > 0) {
-        try possible_hits.resize(gpa, env.possible.items.len);
-        @memset(possible_hits.items, 0);
-    }
     var por_plan: por.PorPlan = .empty;
     if (opts.por) por_plan = try por.PorPlan.build(gpa, env, opts);
     errdefer por_plan.deinit(gpa);
@@ -128,7 +189,7 @@ pub fn init_in_place(
     const retain_rows = record or keep_rows or exact or hooks != null or iterate or
         needs_retained_trace(env);
     var fp_cfg = try init_fp_cfg(gpa, env, opts, retain_rows, save_ids);
-    errdefer if (fp_cfg.trace_log) |*tl| tl.deinit(gpa);
+    errdefer deinit_fp_cfg(gpa, &fp_cfg);
     const want_sig = opts.checkpoint_dir != null or opts.recover_dir != null;
     const ms = general_ir.VmExec.memo_shift_for_workers(@max(opts.workers, 1), opts.fp_mem_mib > 0);
     self.* = .{
@@ -143,7 +204,7 @@ pub fn init_in_place(
         .step = .empty,
         .frontier = if (retain_rows) null else .{},
         .inits = .empty,
-        .fps = try FpSet128.init_mode(gpa, fp_cfg.init_cap, save_ids),
+        .fps = try FpSet128.init_mode(gpa, fp_cfg.init_cap, save_ids or fp_cfg.use_fp_id),
         .generated = 0,
         .init_generated = 0,
         .init_distinct = 0,
@@ -164,12 +225,9 @@ pub fn init_in_place(
         .hooks = hooks,
         .vm = .{ .memo_scale_shift = ms },
         .por_plan = por_plan,
-        .fp_budget = fp_cfg.budget,
-        .fp_spill_limit = fp_cfg.spill_limit,
-        .disk_fp_dir = fp_cfg.fp_dir,
-        .trace_log = fp_cfg.trace_log,
         .content_sig = if (want_sig) content_signature(env) else 0,
     };
+    apply_fp_cfg(self, fp_cfg);
     @import("general_bfs_smt_preserve.zig").init(self);
 }
 
@@ -194,6 +252,15 @@ pub fn deinit(self: *Checker) void {
     if (self.disk_fp) |*dfp| {
         dfp.deinit(gpa);
         self.disk_fp = null;
+    }
+    if (self.disk_fp_id) |*dfpid| {
+        dfpid.deinit(gpa);
+        self.disk_fp_id = null;
+    }
+    if (self.disk_rows) |dr| {
+        dr.deinit(gpa);
+        gpa.destroy(dr);
+        self.disk_rows = null;
     }
     if (self.trace_log) |*tl| {
         tl.deinit(gpa);
@@ -249,6 +316,11 @@ pub inline fn metadata_valid(self: *const Checker) bool {
         return self.level.items.len == self.parent.items.len and
             self.packed_all.count == self.parent.items.len;
     }
+    if (self.disk_rows) |dr| {
+        return self.level.items.len == self.parent.items.len and
+            dr.total_count == self.parent.items.len and
+            self.states.items.len == 0;
+    }
     return self.level.items.len == self.parent.items.len and
         self.states.items.len == self.parent.items.len * self.n;
 }
@@ -262,6 +334,7 @@ pub fn count(self: *const Checker) u32 {
 pub fn has_spilled_fps(self: *const Checker) bool {
     assert(self.metadata_valid());
     assert(self.fps.groups.len == self.fps.group_mask + 1);
+    if (self.disk_fp_id) |*dfpid| return dfpid.on_disk_count > 0;
     const dfp = self.disk_fp orelse return false;
     return dfp.on_disk_count > 0;
 }
@@ -271,20 +344,42 @@ pub fn spill_hot_fps(self: *Checker) disk_store.StoreError!void {
     assert(self.fp_budget != null);
     assert(self.disk_fp_dir != null);
     if (self.fps.size == 0) return;
-    if (self.disk_fp == null) {
-        self.disk_fp = try disk_store.DiskFpStore.init(
-            self.gpa,
-            self.env.ctx.io,
-            self.disk_fp_dir.?,
-            self.fp_budget.?,
-        );
+    if (self.use_disk_fp_id) {
+        if (self.disk_fp_id == null) {
+            self.disk_fp_id = try disk_store.DiskFpIdStore.init(
+                self.gpa,
+                self.env.ctx.io,
+                self.disk_fp_dir.?,
+                self.fp_budget.?,
+            );
+        }
+        self.spill_id_buf.clearRetainingCapacity();
+        try self.fps.collect_all_pairs(self.gpa, &self.spill_id_buf);
+        try self.disk_fp_id.?.spill_unsorted(self.gpa, self.spill_id_buf.items);
+        self.spill_id_buf.clearRetainingCapacity();
+    } else {
+        if (self.disk_fp == null) {
+            self.disk_fp = try disk_store.DiskFpStore.init(
+                self.gpa,
+                self.env.ctx.io,
+                self.disk_fp_dir.?,
+                self.fp_budget.?,
+            );
+        }
+        self.spill_buf.clearRetainingCapacity();
+        try self.fps.collect_all(self.gpa, &self.spill_buf);
+        try self.disk_fp.?.spill_unsorted(self.gpa, self.spill_buf.items);
+        self.spill_buf.clearRetainingCapacity();
     }
-    self.spill_buf.clearRetainingCapacity();
-    try self.fps.collect_all(self.gpa, &self.spill_buf);
-    try self.disk_fp.?.spill_unsorted(self.gpa, self.spill_buf.items);
-    self.spill_buf.clearRetainingCapacity();
     self.fps.clear();
     assert(self.fps.size == 0);
+}
+
+fn lookup_spilled_fp(self: *Checker, fp: value.Fp128) disk_store.StoreError!?u32 {
+    assert(self.disk_fp_id != null or self.disk_fp != null);
+    assert(self.fps.groups.len == self.fps.group_mask + 1);
+    if (self.disk_fp_id) |*dfpid| return dfpid.lookup_first_id(self.gpa, fp);
+    return if (try self.disk_fp.?.contains(self.gpa, fp)) @as(u32, 0) else null;
 }
 
 pub fn put_fp(
@@ -295,18 +390,16 @@ pub fn put_fp(
 ) disk_store.StoreError!?u32 {
     assert(self.fps.groups.len == self.fps.group_mask + 1);
     assert(id < disk_seen_id);
-    if (self.disk_fp == null) {
-        const hit = try self.fps.put(self.gpa, fp, id);
-        if (hit != null) return hit;
-        if (self.fp_spill_limit > 0 and self.fps.size >= self.fp_spill_limit) {
-            try self.spill_hot_fps();
+    if (self.disk_fp_id != null or self.disk_fp != null) {
+        if (self.fps.get(fp)) |eid| return eid;
+        if (check_disk) {
+            if (try lookup_spilled_fp(self, fp)) |eid| return eid;
         }
-        return null;
+        const dup = try self.fps.put(self.gpa, fp, id);
+        assert(dup == null);
+    } else {
+        if (try self.fps.put(self.gpa, fp, id)) |hit| return hit;
     }
-    if (self.fps.get(fp)) |eid| return eid;
-    if (check_disk and try self.disk_fp.?.contains(self.gpa, fp)) return 0;
-    const dup = try self.fps.put(self.gpa, fp, id);
-    assert(dup == null);
     if (self.fp_spill_limit > 0 and self.fps.size >= self.fp_spill_limit) {
         try self.spill_hot_fps();
     }
@@ -369,6 +462,20 @@ pub fn row(self: *const Checker, id: u32) []const ValueId {
     const start = @as(usize, index) * self.n;
     assert(start + self.n <= values.len);
     return values[start .. start + self.n];
+}
+
+pub fn load_row(
+    self: *Checker,
+    id: u32,
+    buf: *[packed_row.max_vars]ValueId,
+) disk_store.StoreError![]const ValueId {
+    assert(id < self.count());
+    if (self.disk_rows) |dr| {
+        assert(self.n <= packed_row.max_vars);
+        try dr.read_row(self.gpa, &self.env.pool, id, buf[0..self.n]);
+        return buf[0..self.n];
+    }
+    return self.row(id);
 }
 
 pub fn sync_stats(self: *Checker, lvl: u32) void {

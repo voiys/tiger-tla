@@ -11,6 +11,7 @@
 //! but the search does not split across threads.
 const std = @import("std");
 const assert = std.debug.assert;
+const disk_store = @import("disk_store.zig");
 const dispatch_mod = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
@@ -53,21 +54,38 @@ pub const TemporalHit = union(enum) {
     }
 };
 
-/// Packed state-row storage returned from `run_general_bfs_packed` when record mode runs packed.
+/// Packed or disk-backed state-row storage returned from `run_general_bfs_packed`.
 pub const PackedGraph = struct {
     schema: packed_row.PackedSchema = .empty,
     leaves: packed_row.PackedLeafPool = .empty,
     store: packed_row.PackedRowStore = .empty,
+    disk_rows: ?*disk_store.DiskRowStore = null,
+    disk_gpa: ?std.mem.Allocator = null,
 
     pub const empty: PackedGraph = .{};
 
-    pub fn active(self: *const PackedGraph) bool {
+    pub fn has_packed(self: *const PackedGraph) bool {
         assert(!self.schema.active or self.schema.total_slots > 0);
         return self.schema.active;
     }
 
+    pub fn has_disk(self: *const PackedGraph) bool {
+        assert(self.disk_rows == null or self.disk_gpa != null);
+        return self.disk_rows != null;
+    }
+
+    pub fn active(self: *const PackedGraph) bool {
+        assert(!self.schema.active or self.disk_rows == null);
+        return self.schema.active or self.disk_rows != null;
+    }
+
     pub fn deinit(self: *PackedGraph, gpa: std.mem.Allocator) void {
         assert(!self.schema.active or self.schema.total_slots > 0);
+        assert(!self.schema.active or self.disk_rows == null);
+        if (self.disk_rows) |dr| {
+            dr.deinit(gpa);
+            gpa.destroy(dr);
+        }
         self.store.deinit(gpa);
         self.leaves.deinit(gpa);
         self.schema.deinit(gpa);
@@ -89,7 +107,20 @@ pub const PackedGraph = struct {
         s: u32,
         out: *[packed_row.max_vars]ValueId,
     ) value.Error![]const ValueId {
-        assert(self.schema.active);
+        assert(self.active());
+        if (self.disk_rows) |dr| {
+            assert(dr.n_vars <= packed_row.max_vars);
+            dr.read_row(self.disk_gpa.?, pool, s, out[0..dr.n_vars]) catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => pool.fail(
+                        "External state store read failed ({s}).",
+                        .{@errorName(err)},
+                    ),
+                };
+            };
+            return out[0..dr.n_vars];
+        }
         var buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
         const slots = self.store.read_row(s, &buf);
         return materialize_row_buf(&self.schema, &self.leaves, null, pool, slots, out);
@@ -340,28 +371,45 @@ fn run_general_bfs_impl(
     r.hit_state_limit = ck.hit_distinct_cap;
     r.cancelled = ck.cancelled;
     if (out_rows != null or graph != null or out_packed != null) {
-        const n_states = ck.count();
-        ck.release_search_scratch();
-        if (graph) |g| try ck.take_graph(n_states, g);
-        if (ck.packed_active) {
-            if (out_packed) |pg| try ck.take_packed_graph(n_states, pg);
-        } else if (out_rows) |rows| {
-            // Stored rows are promoted (permanent), so they outlive the scratch resets below.
-            rows.* = ck.states;
-            ck.states = .empty;
-            assert(rows.items.len == @as(usize, n_states) * ck.n);
-        }
-        ck.total_distinct = 0;
-        ck.init_distinct = 0;
-        ck.head = 0;
-        ck.states.clearAndFree(gpa);
-        ck.packed_all.deinit(gpa);
-        ck.parent.clearAndFree(gpa);
-        ck.level.clearAndFree(gpa);
-        ck.act.clearAndFree(gpa);
+        try extract_outputs(gpa, ck, graph, out_rows, out_packed);
     }
     assert(r.generated >= r.distinct or r.status != .ok);
     return r;
+}
+
+fn extract_outputs(
+    gpa: std.mem.Allocator,
+    ck: *Checker,
+    graph: ?*types.CsrGraph,
+    out_rows: ?*std.ArrayList(ValueId),
+    out_packed: ?*PackedGraph,
+) BfsError!void {
+    assert(out_rows != null or graph != null or out_packed != null);
+    const n_states = ck.count();
+    ck.release_search_scratch();
+    if (graph) |g| try ck.take_graph(n_states, g);
+    if (ck.packed_active) {
+        if (out_packed) |pg| try ck.take_packed_graph(n_states, pg);
+    } else if (ck.disk_rows != null) {
+        if (out_packed) |pg| {
+            ck.take_disk_row_graph(n_states, pg);
+        } else if (out_rows) |rows| {
+            try ck.materialize_disk_rows_into(n_states, rows);
+        }
+    } else if (out_rows) |rows| {
+        // Stored rows are promoted (permanent), so they outlive the scratch resets below.
+        rows.* = ck.states;
+        ck.states = .empty;
+        assert(rows.items.len == @as(usize, n_states) * ck.n);
+    }
+    ck.total_distinct = 0;
+    ck.init_distinct = 0;
+    ck.head = 0;
+    ck.states.clearAndFree(gpa);
+    ck.packed_all.deinit(gpa);
+    ck.parent.clearAndFree(gpa);
+    ck.level.clearAndFree(gpa);
+    ck.act.clearAndFree(gpa);
 }
 
 // ==================================================================== tests
