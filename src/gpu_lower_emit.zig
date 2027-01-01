@@ -429,7 +429,7 @@ pub fn apply_place_steps(
 }
 
 /// Resolves a term to a finite `[]const BitItem` (wide/narrow subset place, nested static
-/// `set_filter`, `set_diff`, or LET-bound `filtered_set` / `term_alias`). Iterative only.
+/// `set_filter`, `set_map`, `set_diff`, or LET-bound `filtered_set` / `term_alias`). Iterative.
 pub fn resolve_bit_set(self: *ExtCompiler, root: Term) Err!?[]const BitItem {
     assert(root.node < self.ctx.node_count());
     assert(root.env < self.ctx.cell_count());
@@ -461,24 +461,8 @@ pub fn resolve_bit_set(self: *ExtCompiler, root: Term) Err!?[]const BitItem {
             },
             .stop => return null,
         };
-        const n = self.ctx.expr(t);
-        if (n == .set_filter) {
-            if (depth >= layers.len or n.set_filter.bound.set_node == none) return null;
-            layers[depth] = .{ .filter = .{
-                .term = t,
-                .bound = n.set_filter.bound,
-                .pred = n.set_filter.pred,
-            } };
-            depth += 1;
-            cur = t.with(n.set_filter.bound.set_node);
-            continue;
-        }
-        if (n == .op and n.op.kind == .set_diff) {
-            if (n.op.args.len != 2 or depth >= layers.len) return null;
-            const rv = (try self.ctx.eval_const(t.with(n.op.args[1]))) orelse return null;
-            layers[depth] = .{ .diff = try self.ctx.enumerate_set(rv, max_items) };
-            depth += 1;
-            cur = t.with(n.op.args[0]);
+        if (try peel_bit_set_layer(self, t, &layers, &depth)) |next_cur| {
+            cur = next_cur;
             continue;
         }
         if (try self.resolve_place(t)) |pl| {
@@ -491,6 +475,45 @@ pub fn resolve_bit_set(self: *ExtCompiler, root: Term) Err!?[]const BitItem {
         return null;
     }
     return self.apply_bit_set_layers(base orelse return null, layers[0..depth]);
+}
+
+fn peel_bit_set_layer(
+    self: *ExtCompiler,
+    t: Term,
+    layers: *[16]BitSetLayer,
+    depth: *usize,
+) Err!?Term {
+    assert(t.node < self.ctx.node_count());
+    assert(depth.* <= layers.len);
+    const n = self.ctx.expr(t);
+    if (n == .set_filter) {
+        if (depth.* >= layers.len or n.set_filter.bound.set_node == none) return null;
+        layers[depth.*] = .{ .filter = .{
+            .term = t,
+            .bound = n.set_filter.bound,
+            .pred = n.set_filter.pred,
+        } };
+        depth.* += 1;
+        return t.with(n.set_filter.bound.set_node);
+    }
+    if (n == .set_map) {
+        if (depth.* >= layers.len or n.set_map.bound.set_node == none) return null;
+        layers[depth.*] = .{ .map = .{
+            .term = t,
+            .bound = n.set_map.bound,
+            .elem = n.set_map.elem,
+        } };
+        depth.* += 1;
+        return t.with(n.set_map.bound.set_node);
+    }
+    if (n == .op and n.op.kind == .set_diff) {
+        if (n.op.args.len != 2 or depth.* >= layers.len) return null;
+        const rv = (try self.ctx.eval_const(t.with(n.op.args[1]))) orelse return null;
+        layers[depth.*] = .{ .diff = try self.ctx.enumerate_set(rv, max_items) };
+        depth.* += 1;
+        return t.with(n.op.args[0]);
+    }
+    return null;
 }
 
 pub fn lookup_bit_set_sym(self: *const ExtCompiler, t: Term) ?SymBitRes {
@@ -553,11 +576,42 @@ pub fn apply_bit_set_layers(
                     }
                 }
             },
+            .map => |mp| {
+                if (!try apply_bit_set_map_layer(self, items, mp.term, mp.bound, mp.elem, &out)) {
+                    return null;
+                }
+            },
         }
         items = out.items;
     }
     if (items.len == 0 and has_next) return null;
     return items;
+}
+
+fn apply_bit_set_map_layer(
+    self: *ExtCompiler,
+    items: []const BitItem,
+    term: Term,
+    bound: lower_types.CoreBound,
+    elem: ExprId,
+    out: *std.ArrayList(BitItem),
+) Err!bool {
+    assert(elem < self.ctx.node_count());
+    assert(out.items.len == 0);
+    for (items) |bi| {
+        const bt = try self.ctx.bind_bound(term, bound, bi.val);
+        const mv = (try self.ctx.eval_const(bt.with(elem))) orelse return false;
+        // Require injectivity so every BitItem caller (Cardinality, witness, \E) stays exact.
+        for (out.items) |prev| {
+            if (try self.ctx.same(prev.val, mv)) return false;
+        }
+        try out.append(self.ctx.gpa, .{
+            .bit_off = bi.bit_off,
+            .val = mv,
+            .source = bi.source,
+        });
+    }
+    return true;
 }
 
 /// Evaluates a predicate that may be constant (returns true/false) or state-dependent (null).

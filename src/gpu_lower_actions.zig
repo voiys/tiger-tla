@@ -415,6 +415,47 @@ pub fn finish_flat_branch(self: *ExtCompiler, action_id: u32, mult_slot: ?u4) Er
     try self.actions.append(self.ctx.gpa, act);
 }
 
+fn compile_implied_action_term(self: *ExtCompiler, tm: Term) Err!void {
+    assert(tm.node < self.ctx.node_count());
+    assert(self.tape_start == self.ops.items.len);
+    const exp = try self.ctx.expand(tm);
+    const n = self.ctx.expr(exp);
+    if (n == .op and n.op.kind == .box_act and n.op.args.len == 2) {
+        const saved_vals = self.tables.values.items.len;
+        const saved_hr = self.host_regions.items.len;
+        if (try try_compile_box_stutter_first(self, exp, n.op.args[0], n.op.args[1])) return;
+        self.ops.shrinkRetainingCapacity(self.tape_start);
+        self.tables.values.shrinkRetainingCapacity(saved_vals);
+        self.host_regions.shrinkRetainingCapacity(saved_hr);
+    }
+    try self.compile_bool_expr(tm);
+}
+
+fn try_compile_box_stutter_first(
+    self: *ExtCompiler,
+    exp: Term,
+    act_node: core_ir.ExprId,
+    unch_node: core_ir.ExprId,
+) Err!bool {
+    assert(act_node < self.ctx.node_count());
+    assert(unch_node < self.ctx.node_count());
+    const start = self.ops.items.len;
+    self.compile_bool_expr(exp.with(unch_node)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return false,
+    };
+    if (tape_may_error(self.ops.items[start..])) return false;
+    const hit = try self.emit_jump(.{ .jump_if_true = 0 });
+    const a_start = self.ops.items.len;
+    self.compile_bool_expr(exp.with(act_node)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return false,
+    };
+    if (tape_may_error(self.ops.items[a_start..])) return false;
+    try self.emit_else_push(hit, 1);
+    return true;
+}
+
 pub fn compile_pred_list(
     self: *ExtCompiler,
     kind: core_ir.PinsKind,
@@ -430,7 +471,11 @@ pub fn compile_pred_list(
         for (terms.items) |tm| {
             if (try self.is_tautology_type_conj(tm)) continue;
             self.begin_tape();
-            try self.compile_bool_expr(tm);
+            if (kind == .implied_action) {
+                try compile_implied_action_term(self, tm);
+            } else {
+                try self.compile_bool_expr(tm);
+            }
             const rg = self.end_tape();
             if (out_invs) |oi| {
                 const may_err = tape_may_error(self.ops.items[rg.start..][0..rg.len]);

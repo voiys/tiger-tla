@@ -658,6 +658,7 @@ pub const PlaceStep = union(enum) { key: Id, field: StrId };
 pub const BitSetLayer = union(enum) {
     filter: struct { term: lower_types.Term, bound: lower_types.CoreBound, pred: ExprId },
     diff: []const Id,
+    map: struct { term: lower_types.Term, bound: lower_types.CoreBound, elem: ExprId },
 };
 
 pub const SymBitRes = union(enum) {

@@ -19,6 +19,7 @@ const lower = @import("gpu_lower.zig");
 const ExtCompiler = lower.ExtCompiler;
 const max_items = lower.max_items;
 const lower_types = @import("gpu_lower_types.zig");
+const bitset_mod = @import("gpu_lower_bitset.zig");
 const CoreExpr = lower_types.CoreExpr;
 const DynRecState = lower_types.DynRecState;
 const Err = lower_types.Err;
@@ -291,14 +292,17 @@ pub fn compile_op_node_ext(
             try self.compile_in_set(work, t, kind == .not_in_set, xs, last_kind);
         },
         .subseteq => {
-            const sub_ok = try self.try_compile_const_subseteq_bitset(
+            if (try self.try_compile_const_subseteq_bitset(
                 t.with(xs[0]),
                 t.with(xs[1]),
                 last_kind,
-            );
-            if (sub_ok) {
-                return;
-            }
+            )) return;
+            if (try bitset_mod.try_compile_bitset_subseteq(
+                self,
+                t.with(xs[0]),
+                t.with(xs[1]),
+                last_kind,
+            )) return;
             try work.append(self.ctx.gpa, .{ .set_bin = .{
                 .rhs = t.with(xs[1]),
                 .op = .set_subseteq,
@@ -474,8 +478,8 @@ pub fn resolve_static_domain(self: *ExtCompiler, raw: Term, check_vals: bool) Er
         const n = self.ctx.expr(cur);
         if (n == .except_one) {
             const es = n.except_one;
-            if (!try self.ctx.term_is_total(cur.with(es.val_expr), 8)) return null;
-            if (!es.is_field and !try self.ctx.term_is_total(cur.with(es.key_or_field), 8)) {
+            if (!try term_is_total_ext(self, cur.with(es.val_expr), 8)) return null;
+            if (!es.is_field and !try term_is_total_ext(self, cur.with(es.key_or_field), 8)) {
                 return null;
             }
             cur = cur.with(es.base);
@@ -493,7 +497,7 @@ pub fn resolve_static_domain(self: *ExtCompiler, raw: Term, check_vals: bool) Er
                         .{ .sym = fd.sym, .set_node = fd.set_expr },
                         k,
                     );
-                    if (!try self.ctx.term_is_total(bt.with(fd.body), 8)) return null;
+                    if (!try term_is_total_ext(self, bt.with(fd.body), 8)) return null;
                 }
             }
             return keys;
@@ -542,4 +546,193 @@ pub fn enum_vals_equal(self: *const ExtCompiler, a: []const Id, b: []const Id) E
     }
     assert(a.len == b.len);
     return true;
+}
+
+const TotalExtItem = struct { term: Term, must_be_set: bool, depth: u8 };
+
+fn bitems_all_current(items: []const lower_types.BitItem) bool {
+    assert(items.len <= lower.max_subset_elems);
+    for (items) |bi| if (bi.source != .current) return false;
+    assert(items.len == 0 or items[0].source == .current);
+    return true;
+}
+
+/// Compiler-aware totality proof extending `ExtCtx.term_is_total` with packed current-state
+/// places, `resolve_bit_set` derived sets, and set algebra (`\cup`, `\cap`, `\`, `{x}`).
+pub fn term_is_total_ext(self: *ExtCompiler, root: Term, depth: u8) Err!bool {
+    assert(root.node < self.ctx.node_count());
+    assert(root.env < self.ctx.cell_count());
+    var work: std.ArrayList(TotalExtItem) = .empty;
+    defer work.deinit(self.ctx.gpa);
+    try work.append(self.ctx.gpa, .{ .term = root, .must_be_set = false, .depth = depth });
+    var steps: u32 = 0;
+    while (work.pop()) |it| {
+        steps += 1;
+        if (steps > max_items) return false;
+        if (!try step_total_ext(self, it, &work)) return false;
+    }
+    assert(steps > 0);
+    return true;
+}
+
+fn step_total_ext(
+    self: *ExtCompiler,
+    it: TotalExtItem,
+    work: *std.ArrayList(TotalExtItem),
+) Err!bool {
+    assert(it.term.node < self.ctx.node_count());
+    if (it.depth == 0) return false;
+    const t = self.ctx.expand(it.term) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => return false,
+    };
+    if (!it.must_be_set) {
+        if (try self.ctx.term_is_total(t, it.depth)) return true;
+        if (try self.resolve_place(t)) |pl| {
+            if (pl.source == .current and self.prime_depth == 0) return true;
+        }
+    }
+    if (try self.ctx.eval_const(t)) |cv| {
+        return !it.must_be_set or self.ctx.pool.is_set(cv);
+    }
+    if (try self.resolve_bit_set(t)) |items| {
+        if (self.prime_depth == 0 and bitems_all_current(items)) return true;
+    }
+    if (try self.resolve_place(t)) |pl| {
+        if (pl.source == .current and self.prime_depth == 0 and
+            self.pool.nodes.items[pl.dom].kind == .subset) return true;
+    }
+    return step_total_ext_compound(self, t, it, work);
+}
+
+fn step_total_ext_compound(
+    self: *ExtCompiler,
+    t: Term,
+    it: TotalExtItem,
+    work: *std.ArrayList(TotalExtItem),
+) Err!bool {
+    assert(it.depth > 0);
+    assert(t.node < self.ctx.node_count());
+    switch (self.ctx.expr(t)) {
+        .op => |o| {
+            if (o.kind == .cup or o.kind == .cap or o.kind == .set_diff) {
+                if (o.args.len != 2) return false;
+                for (o.args) |a| try work.append(self.ctx.gpa, .{
+                    .term = t.with(a),
+                    .must_be_set = true,
+                    .depth = it.depth - 1,
+                });
+                return true;
+            }
+            if (o.kind == .set_enum and o.args.len <= 1) {
+                for (o.args) |a| try work.append(self.ctx.gpa, .{
+                    .term = t.with(a),
+                    .must_be_set = false,
+                    .depth = it.depth - 1,
+                });
+                return true;
+            }
+            if (!it.must_be_set and o.kind == .tuple) {
+                for (o.args) |a| try work.append(self.ctx.gpa, .{
+                    .term = t.with(a),
+                    .must_be_set = false,
+                    .depth = it.depth - 1,
+                });
+                return true;
+            }
+        },
+        .record => |fs| if (!it.must_be_set) {
+            for (fs) |f| try work.append(self.ctx.gpa, .{
+                .term = t.with(f.expr),
+                .must_be_set = false,
+                .depth = it.depth - 1,
+            });
+            return true;
+        },
+        else => {},
+    }
+    return false;
+}
+
+test "gpu_lower_node: derived-fcn EXCEPT eq, named _vars, wide subseteq, and colliding set_map" {
+    const testing = std.testing;
+    const gpu_sim = @import("gpu_sim.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // (1) Derived fcn EXCEPT eq + named _vars + wide bitset S \subseteq S' + colliding set_map.
+    const tla =
+        \\---- MODULE RefinementOps ----
+        \\EXTENDS Integers
+        \\VARIABLES msgs, x
+        \\vars == <<msgs, x>>
+        \\M == [k : 1..2, v : 1..2, pad : 1..18]
+        \\votes == [k \in 1..2 |-> {m.v : m \in {mm \in msgs : mm.k = k /\ mm.pad = 1}}]
+        \\bals == {m.k : m \in msgs}
+        \\Init == msgs = {} /\ x = 0
+        \\Next ==
+        \\  \/ \E k \in 1..2, v \in 1..2 :
+        \\       /\ [k |-> k, v |-> v, pad |-> 1] \notin msgs
+        \\       /\ msgs' = msgs \cup {[k |-> k, v |-> v, pad |-> 1]}
+        \\       /\ x' = x
+        \\  \/ (1 \in bals /\ x = 0 /\ x' = 1 /\ UNCHANGED msgs)
+        \\TypeOK == msgs \subseteq M /\ x \in 0..1
+        \\PropOk ==
+        \\  /\ [][msgs \subseteq msgs']_vars
+        \\  /\ [][\E k \in 1..2, v \in 1..2 :
+        \\         votes' = [votes EXCEPT ![k] = votes[k] \cup {v}]]_<<votes, x>>
+        \\PropBad == [][x = 0 => x' = 0]_vars
+        \\====
+    ;
+    var ok_env: gpu_ir.LoadedEnv = undefined;
+    const ok_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY PropOk\n";
+    try ok_env.load_buffers(gpa, io, tla, ok_cfg);
+    defer ok_env.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog = try lower.try_lower_extended(gpa, &ok_env.env, .{}, &diag);
+    defer prog.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), prog.host_regions.len);
+    const res = try gpu_sim.run_sim(gpa, &prog, .{ .check_deadlock = false });
+    try testing.expectEqual(gpu_sim.GpuViolationKind.none, res.violation);
+    try testing.expectEqual(@as(u64, 28), res.distinct);
+
+    // (2) Negative refinement mutant reports action_property violation.
+    var bad_env: gpu_ir.LoadedEnv = undefined;
+    const bad_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY PropBad\n";
+    try bad_env.load_buffers(gpa, io, tla, bad_cfg);
+    defer bad_env.deinit(gpa);
+    var bad_prog = try lower.try_lower_extended(gpa, &bad_env.env, .{}, &diag);
+    defer bad_prog.deinit(gpa);
+    const bad_res = try gpu_sim.run_sim(gpa, &bad_prog, .{ .check_deadlock = false });
+    try testing.expectEqual(gpu_sim.GpuViolationKind.implied_action, bad_res.violation);
+
+    // (3) Non-total EXCEPT val_expr (1 \div 0) must not be masked by pure EXCEPT lowering.
+    const err_tla =
+        \\---- MODULE ExceptDivZero ----
+        \\EXTENDS Integers
+        \\VARIABLE f
+        \\Init == f = [k \in 1..2 |-> 0]
+        \\Next == f' = [f EXCEPT ![1] = 1]
+        \\TypeOK == f \in [1..2 -> 0..1]
+        \\PropErr == [][f' = [f EXCEPT ![2] = 1 \div 0]]_f
+        \\====
+    ;
+    var err_env: gpu_ir.LoadedEnv = undefined;
+    const err_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY PropErr\n";
+    try err_env.load_buffers(gpa, io, err_tla, err_cfg);
+    defer err_env.deinit(gpa);
+    var err_diag: gpu_ir.LowerDiag = .{};
+    const err_low = lower.try_lower_extended_mode(gpa, &err_env.env, .{}, &err_diag, .{
+        .allow_host_regions = false,
+    });
+    if (err_low) |out| switch (out) {
+        .ok => |p_in| {
+            var p = p_in;
+            defer p.deinit(gpa);
+            const r = try gpu_sim.run_sim(gpa, &p, .{ .check_deadlock = false });
+            try testing.expectEqual(gpu_sim.GpuViolationKind.runtime_bail, r.violation);
+        },
+        .needs_obs => {},
+    } else |e| {
+        try testing.expectEqual(gpu_ir.LowerError.GpuUnsupported, e);
+    }
 }

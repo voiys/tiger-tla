@@ -4,6 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ExprWork = std.ArrayList(ExprTask);
 const core_ir = @import("core_ir.zig");
+const gpu_ir = @import("gpu_ir.zig");
 const intern = @import("intern.zig");
 const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
@@ -399,13 +400,14 @@ pub fn emit_eq_kinds(
     last_kind.* = .boolean;
 }
 
-pub fn emit_word_chunks_eq(
+pub fn emit_word_chunks_cmp(
     self: *ExtCompiler,
     l_off: u16,
     l_src: ir.StateSource,
     r_off: u16,
     r_src: ir.StateSource,
     total_bits: u16,
+    cmp_op: gpu_ir.GpuOp,
     neg: bool,
 ) Err!void {
     assert(@as(u32, l_off) + total_bits <= self.total_bits);
@@ -428,7 +430,7 @@ pub fn emit_word_chunks_eq(
         const rf: ir.Field = .{ .offset = r_off + done, .width = w, .max_code = ir.mask64(w) };
         try self.emit(.{ .read_field = .{ .field = lf, .source = l_src } });
         try self.emit(.{ .read_field = .{ .field = rf, .source = r_src } });
-        try self.emit(.eq);
+        try self.emit(cmp_op);
         if (done + w < total_bits) {
             exits[n_exits] = try self.emit_jump(.{ .jump_if_false = 0 });
             n_exits += 1;
@@ -442,6 +444,20 @@ pub fn emit_word_chunks_eq(
         self.patch_jump(end_j);
     }
     if (neg) try self.emit(.bool_not);
+}
+
+pub fn emit_word_chunks_eq(
+    self: *ExtCompiler,
+    l_off: u16,
+    l_src: ir.StateSource,
+    r_off: u16,
+    r_src: ir.StateSource,
+    total_bits: u16,
+    neg: bool,
+) Err!void {
+    assert(@as(u32, l_off) + total_bits <= self.total_bits);
+    assert(@as(u32, r_off) + total_bits <= self.total_bits);
+    return emit_word_chunks_cmp(self, l_off, l_src, r_off, r_src, total_bits, .eq, neg);
 }
 
 fn try_compile_tuple_eq(
@@ -465,6 +481,19 @@ fn try_compile_tuple_eq(
     for (ln.op.args, rn.op.args) |la, ra| {
         const le = try self.ctx.expand(lhs_t.with(la));
         const re = try self.ctx.expand(rhs_t.with(ra));
+        const lpl = try self.resolve_place_at(le, lhs_p);
+        const rpl = try self.resolve_place_at(re, rhs_p);
+        if (lpl != null and rpl != null and try self.dom_exact_equal(lpl.?.dom, rpl.?.dom)) {
+            try pairs.append(self.ctx.gpa, .{
+                .lhs = le,
+                .lhs_prime = lhs_p,
+                .lhs_pl = lpl,
+                .rhs = re,
+                .rhs_prime = rhs_p,
+                .rhs_pl = rpl,
+            });
+            continue;
+        }
         const sub = try self.collect_point_eq_pairs(le, lhs_p, re, rhs_p, &pairs);
         if (sub == .mismatch) {
             try self.emit(.{ .push = @intFromBool(neg) });

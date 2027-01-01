@@ -149,6 +149,27 @@ fn fcn_apply_is_total(
     if (fe == .record and ctx.pool.tag(arg_v) == .str_v) {
         return rec_fields_total(ctx, fcn_t, fe.record, ctx.pool.get(arg_v).a, depth, work);
     }
+    if (fe == .fcn_def and fe.fcn_def.rec_sym == none and fe.fcn_def.set_expr != none) {
+        const fd = fe.fcn_def;
+        const dom_v = (ctx.eval_const(fcn_t.with(fd.set_expr)) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return false,
+        }) orelse return false;
+        const keys = ctx.enumerate_set(dom_v, max_items) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => return false,
+        };
+        if ((try ctx.find_val(keys, arg_v)) == null) return false;
+        const b: lower_types.CoreBound = .{ .sym = fd.sym, .set_node = fd.set_expr };
+        for (keys) |k| {
+            const bt = ctx.bind_bound(fcn_t, b, k) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bail => return false,
+            };
+            try work.append(ctx.gpa, .{ .t = bt.with(fd.body), .depth = depth - 1 });
+        }
+        return true;
+    }
     return false;
 }
 

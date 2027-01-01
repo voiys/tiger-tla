@@ -22,8 +22,45 @@ const lower = @import("gpu_lower.zig");
 const ExtCompiler = lower.ExtCompiler;
 const max_items = lower.max_items;
 const lower_types = @import("gpu_lower_types.zig");
+const bitset_mod = @import("gpu_lower_bitset.zig");
 const value = @import("value.zig");
 const Id = value.ValueId;
+
+fn try_step_point_eq_fast(
+    self: *ExtCompiler,
+    pair: lower_types.PointEqPair,
+) lower_types.Err!bool {
+    assert(self.tape_start <= self.ops.items.len);
+    assert(pair.lhs.node < self.ctx.node_count());
+    if (pair.lhs_pl != null and pair.rhs_pl != null) {
+        const lpl = pair.lhs_pl.?;
+        const rpl = pair.rhs_pl.?;
+        if (try self.dom_exact_equal(lpl.dom, rpl.dom)) {
+            const ld = self.pool.nodes.items[lpl.dom];
+            try self.emit_word_chunks_eq(
+                lpl.off,
+                lpl.source,
+                rpl.off,
+                rpl.source,
+                ld.bits,
+                false,
+            );
+            return true;
+        }
+    }
+    if (pair.lhs_pl == null and pair.rhs_pl == null and
+        pair.lhs_at == null and pair.rhs_at == null)
+    {
+        return bitset_mod.try_compile_bit_items_eq(
+            self,
+            pair.lhs,
+            pair.lhs_prime,
+            pair.rhs,
+            pair.rhs_prime,
+        );
+    }
+    return false;
+}
 
 pub fn step_point_eq(
     self: *ExtCompiler,
@@ -47,6 +84,10 @@ pub fn step_point_eq(
     const pair = st.pairs[st.idx];
     st.idx += 1;
     try work.append(self.ctx.gpa, .{ .point_eq_check = st });
+    if (try try_step_point_eq_fast(self, pair)) {
+        last_kind.* = .boolean;
+        return;
+    }
     try work.append(self.ctx.gpa, .{ .point_eq_rhs = .{
         .st = st,
         .rhs = pair.rhs,
@@ -250,6 +291,7 @@ pub fn compile_in_set(
             last_kind.* = .boolean;
             return;
         }
+        if (try bitset_mod.try_compile_in_bit_set_map(self, ev, set_t, last_kind)) return;
     }
     if (self.prime_depth == 0) {
         if (try self.resolve_place(elem_t)) |pl| {
