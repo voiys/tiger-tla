@@ -384,6 +384,7 @@ pub noinline fn exec_bitset_nxt_upd(
     assert(vi < pctx.schema.n_vars);
     assert(vi < 64);
     if (inst.flags == 3) return null;
+    st.mat_nxt_mask &= ~(@as(u64, 1) << @intCast(vi));
     if (inst.flags == 1) {
         const bit: u64 = @as(u64, 1) << @intCast(vi);
         if ((st.nxt_packed_mask & bit) != 0) return .fallback;

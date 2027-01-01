@@ -436,9 +436,45 @@ pub fn exec_eq_fcn_except1(
     return .ok;
 }
 
+pub inline fn sync_mat_cur(
+    self: *VmExec,
+    pctx: *PackedExecCtx,
+    pool: *const ValuePool,
+) void {
+    assert(pctx.schema.active);
+    assert(pool.empty_set != none);
+    const cur_ptr = @intFromPtr(pctx.cur_slots.ptr);
+    const pctx_addr = @intFromPtr(pctx);
+    const want_hi: u8 = 0x80 | (@as(u8, @intCast((@intFromPtr(self) >> 6) & 7)) << 4);
+    const hit = (pctx.state_fp_len & 0xF0) == want_hi and
+        pctx.state_fp_slots_ptr == cur_ptr and
+        self.mat_cur_pctx == pctx_addr and
+        self.mat_cur_ptr == cur_ptr and
+        self.mat_cur_epoch == pool.scratch_epoch and
+        self.mat_cur_pool == pool and
+        self.mat_cur_leaves == pctx.leaves and
+        self.mat_cur_wbuf == pctx.wbuf and
+        self.mat_cur_schema == pctx.schema;
+    if (hit) return;
+    self.mat_cur_mask = 0;
+    self.mat_cur_pctx = pctx_addr;
+    self.mat_cur_ptr = cur_ptr;
+    self.mat_cur_epoch = pool.scratch_epoch;
+    self.mat_cur_pool = pool;
+    self.mat_cur_leaves = pctx.leaves;
+    self.mat_cur_wbuf = pctx.wbuf;
+    self.mat_cur_schema = pctx.schema;
+    if (pctx.state_fp_slots_ptr != cur_ptr) {
+        pctx.state_fp_slots_ptr = cur_ptr;
+        pctx.state_fp_len = want_hi;
+    } else {
+        pctx.state_fp_len = want_hi | (pctx.state_fp_len & 0x0F);
+    }
+}
+
 pub fn read_cur_var_packed(
     self: *VmExec,
-    pctx: *const PackedExecCtx,
+    pctx: *PackedExecCtx,
     pool: *ValuePool,
     vi: u16,
     st: *VmState,
@@ -452,21 +488,48 @@ pub fn read_cur_var_packed(
         st.sp += 1;
         return .ok;
     }
-    const bit = @as(u64, 1) << @intCast(vi);
-    if (st.primed_swap_depth == 0 and (st.mat_cur_mask & bit) != 0) {
-        self.stack[st.sp] = self.mat_cur[vi];
-        st.sp += 1;
-        return .ok;
+    const can_cache = st.primed_swap_depth == 0 and vi < 64;
+    const bit: u64 = if (can_cache) (@as(u64, 1) << @intCast(vi)) else 0;
+    if (can_cache) {
+        self.sync_mat_cur(pctx, pool);
+        if ((self.mat_cur_mask & bit) != 0) {
+            self.stack[st.sp] = self.mat_cur[vi];
+            st.sp += 1;
+            return .ok;
+        }
     }
     const v = pctx.mat_node(pool, root, pctx.cur_slots[start..]) catch |err|
         return map_err(err);
-    if (st.primed_swap_depth == 0) {
+    if (can_cache) {
         self.mat_cur[vi] = v;
-        st.mat_cur_mask |= bit;
+        self.mat_cur_mask |= bit;
     }
     self.stack[st.sp] = v;
     st.sp += 1;
     return .ok;
+}
+
+inline fn sync_mat_nxt_edge(
+    self: *VmExec,
+    pctx: *const PackedExecCtx,
+    pool: *const ValuePool,
+) void {
+    assert(pctx.schema.active);
+    assert(pool.empty_set != none);
+    if (self.mat_nxt_edge_epoch == pool.scratch_epoch and
+        self.mat_nxt_edge_pool == pool and
+        self.mat_nxt_edge_leaves == pctx.leaves and
+        self.mat_nxt_edge_wbuf == pctx.wbuf and
+        self.mat_nxt_edge_schema == pctx.schema)
+    {
+        return;
+    }
+    self.mat_nxt_edge_mask = 0;
+    self.mat_nxt_edge_epoch = pool.scratch_epoch;
+    self.mat_nxt_edge_pool = pool;
+    self.mat_nxt_edge_leaves = pctx.leaves;
+    self.mat_nxt_edge_wbuf = pctx.wbuf;
+    self.mat_nxt_edge_schema = pctx.schema;
 }
 
 pub fn read_nxt_var_packed(
@@ -478,13 +541,52 @@ pub fn read_nxt_var_packed(
 ) error{OutOfMemory}!StepStatus {
     assert(vi < pctx.schema.n_vars);
     assert(st.sp < max_vm_stack);
-    const slots: []const packed_row.LeafId = if (pctx.nxt_slots) |ns| ns else blk: {
-        if ((st.nxt_packed_mask & (@as(u64, 1) << @intCast(vi))) == 0) return .fallback;
-        break :blk self.nxt_packed[0..pctx.schema.total_slots];
-    };
     const root = pctx.schema.var_roots[vi];
-    const start = pctx.schema.var_slot_start[vi];
+    const start: usize = pctx.schema.var_slot_start[vi];
+    const cnt: usize = pctx.schema.var_slot_count[vi];
+    const can_cache = st.primed_swap_depth == 0 and vi < 64 and
+        pctx.schema.nodes[root].kind != .leaf;
+    const bit: u64 = if (can_cache) (@as(u64, 1) << @intCast(vi)) else 0;
+    if (pctx.nxt_slots) |ns| {
+        if (can_cache) {
+            sync_mat_nxt_edge(self, pctx, pool);
+            if ((self.mat_nxt_edge_mask & bit) != 0 and
+                start + cnt <= self.mat_nxt_snap.len and
+                std.mem.eql(
+                    packed_row.LeafId,
+                    ns[start..][0..cnt],
+                    self.mat_nxt_snap[start..][0..cnt],
+                ))
+            {
+                st.mat_nxt_mask |= bit;
+                self.stack[st.sp] = self.mat_nxt[vi];
+                st.sp += 1;
+                return .ok;
+            }
+        }
+        const v = pctx.mat_node(pool, root, ns[start..]) catch |err| return map_err(err);
+        if (can_cache and start + cnt <= self.mat_nxt_snap.len) {
+            @memcpy(self.mat_nxt_snap[start..][0..cnt], ns[start..][0..cnt]);
+            self.mat_nxt[vi] = v;
+            self.mat_nxt_edge_mask |= bit;
+            st.mat_nxt_mask |= bit;
+        }
+        self.stack[st.sp] = v;
+        st.sp += 1;
+        return .ok;
+    }
+    if (vi >= 64 or (st.nxt_packed_mask & (@as(u64, 1) << @intCast(vi))) == 0) return .fallback;
+    if (can_cache and (st.mat_nxt_mask & bit) != 0) {
+        self.stack[st.sp] = self.mat_nxt[vi];
+        st.sp += 1;
+        return .ok;
+    }
+    const slots = self.nxt_packed[0..pctx.schema.total_slots];
     const v = pctx.mat_node(pool, root, slots[start..]) catch |err| return map_err(err);
+    if (can_cache) {
+        self.mat_nxt[vi] = v;
+        st.mat_nxt_mask |= bit;
+    }
     self.stack[st.sp] = v;
     st.sp += 1;
     return .ok;

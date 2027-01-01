@@ -172,6 +172,9 @@ pub fn backtrack_powerset_step(
             rc.pool.rewind_scratch(self.ps_marks[ci]);
             st.call0_mask = 0;
             st.call0_primed_mask = 0;
+            self.mat_cur_mask = 0;
+            self.mat_nxt_edge_mask = 0;
+            st.mat_nxt_mask = 0;
         } else {
             rc.pool.advance_scratch_mark(&self.ps_marks[ci]);
             self.ps_emitted[ci] = cur_emitted;

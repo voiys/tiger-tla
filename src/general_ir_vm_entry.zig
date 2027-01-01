@@ -96,12 +96,36 @@ pub fn init_in_place(self: *VmExec, memo_scale_shift: u3) void {
     self.skip_top_rec_memo = false;
     self.memo_scale_shift = memo_scale_shift;
     self.interp_steps = 0;
+    init_cache_fields(self);
     if (comptime jit_rt.supported) {
         self.jit_ctx = .{};
+        @memset(&self.ctor_cache, .{});
     }
     self.jit_st = .{};
     assert(self.except_var == invalid_u16);
     assert(self.nxt_buf[0] == none);
+}
+
+fn init_cache_fields(self: *VmExec) void {
+    assert(self.interp_steps == 0);
+    self.mat_cur_mask = 0;
+    self.mat_cur_pctx = 0;
+    self.mat_cur_ptr = 0;
+    self.mat_cur_epoch = 0;
+    self.mat_cur_pool = null;
+    self.mat_cur_leaves = null;
+    self.mat_cur_wbuf = null;
+    self.mat_cur_schema = null;
+    self.mat_nxt_edge_mask = 0;
+    self.mat_nxt_edge_epoch = 0;
+    self.mat_nxt_edge_pool = null;
+    self.mat_nxt_edge_leaves = null;
+    self.mat_nxt_edge_wbuf = null;
+    self.mat_nxt_edge_schema = null;
+    self.rec_memo_disabled_mask = 0;
+    self.ctor_cache_pool = null;
+    self.ctor_cache_perm = null;
+    assert(self.mat_cur_mask == 0);
 }
 
 pub fn deinit(self: *VmExec, gpa: std.mem.Allocator) void {

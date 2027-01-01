@@ -278,6 +278,7 @@ pub fn materialize_enabled_cur(
     assert(n_vars <= pctx.schema.n_vars);
     assert(n_vars <= max_mask_vars);
     assert(pctx.cur_slots.len == pctx.schema.total_slots);
+    nvm.mat_cur_mask = 0;
     for (0..n_vars) |vi| {
         const start = pctx.schema.var_slot_start[vi];
         nvm.mat_cur[vi] = pctx.mat_node(

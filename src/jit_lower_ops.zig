@@ -10,6 +10,7 @@ const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
 const lc = @import("jit_lower_cold.zig");
 const lcl = @import("jit_lower_call.zig");
+const lct = @import("jit_lower_ctor.zig");
 const ll = @import("jit_lower_load.zig");
 const lt = @import("jit_lower_tos.zig");
 const rt = @import("jit_rt.zig");
@@ -159,7 +160,6 @@ pub fn emit_branch_outcome(
 // ---------------------------------------------------------------- generic instruction tail
 
 pub fn emit_inst_rest(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
-    const C = @TypeOf(self.*);
     assert(abs_pc < self.code.len);
     assert(rel < self.unit_len);
     assert(self.unit_base + rel == abs_pc);
@@ -179,9 +179,7 @@ pub fn emit_inst_rest(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void
             abs_pc,
         ),
         .set_cup, .set_diff => {
-            if (comptime @hasDecl(C, "emit_set_cup_diff_cached")) {
-                if (inst.flags <= 1) return self.emit_set_cup_diff_cached(inst, abs_pc);
-            }
+            if (inst.flags <= 1) return lct.emit_set_cup_diff_cached(self, inst, abs_pc);
             const arg = @as(u32, @backingInt(inst.op)) | (@as(u32, inst.flags) << 8);
             const bin = @intFromPtr(&rt.jit_op_binary_stdlib);
             return lcl.emit_tier_a_u32_stack(self, bin, arg, abs_pc);
@@ -203,13 +201,8 @@ pub fn emit_inst_rest(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void
             return self.emit_tier_a_inst_stack(misc, inst, abs_pc)
         else
             return self.emit_check_set(inst, abs_pc, rel),
-        .mk_tuple => {
-            if (comptime @hasDecl(C, "emit_mk_tuple2")) {
-                if (inst.a == 2) return self.emit_mk_tuple2(abs_pc);
-            }
-            return self.emit_tier_a_inst_stack(misc, inst, abs_pc);
-        },
-        .mk_record, .mk_rec_set, .mk_set, .cross, .subseteq, .set_enum_subseteq, .assert_true => {
+        .mk_tuple, .mk_record, .mk_set => return lct.emit_ctor_op(self, inst, abs_pc, rel),
+        .mk_rec_set, .cross, .subseteq, .set_enum_subseteq, .assert_true => {
             return self.emit_tier_a_inst_stack(misc, inst, abs_pc);
         },
         .rec_fold_rev_reduce => {
@@ -361,10 +354,32 @@ pub fn emit_arith_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void 
 pub const EqJumps = struct {
     j_eq1: Miss,
     j_eq2: Miss,
+    j_eq3: Miss,
     j_ne1: Miss,
     j_ne2: Miss,
     slow: [6]Miss,
 };
+
+fn emit_eq_diff_tag_checks(self: anytype, j_diff: Miss, slow_out: *[3]Miss) Err!Miss {
+    const C = @TypeOf(self.*);
+    const m = C.mac;
+    const w = C.R;
+    const a = &self.a;
+    assert(j_diff.is_cond);
+    assert(self.code.len > 0);
+    m.bind(a, j_diff);
+    try m.cmpi32(a, w.w2, jc.tag_model_v);
+    const j_chk_b = try m.jcc(a, .ne);
+    try m.ld32(a, w.w4, w.entry, jc.entry_off_b);
+    slow_out[0] = try m.jnz32(a, w.w4);
+    const j_ne4 = try m.jmp(a);
+    m.bind(a, j_chk_b);
+    try m.cmpi32(a, w.w3, jc.tag_model_v);
+    slow_out[1] = try m.jcc(a, .ne);
+    try m.ld32(a, w.w4, w.ids, jc.entry_off_b);
+    slow_out[2] = try m.jnz32(a, w.w4);
+    return j_ne4;
+}
 
 /// Inline equality of the two stack tops: identical ids, small ints, scalar booleans, and equal
 /// or provably different entries; everything else is returned in `slow` for the cold runtime path.
@@ -395,6 +410,8 @@ pub fn emit_eq_core_checks(self: anytype) Err!EqJumps {
     try m.ld8(a, w.w3, w.ids, jc.entry_off_tag);
     try m.cmp32(a, w.w2, w.w3);
     const j_diff = try m.jcc(a, .ne);
+    try m.cmpi32(a, w.w2, jc.tag_int_v);
+    const j_int = try m.jcc(a, .eq);
     try m.cmpi32(a, w.w2, jc.tag_str_v);
     const j_str = try m.jcc(a, .eq);
     try m.cmpi32(a, w.w2, jc.tag_model_v);
@@ -410,26 +427,25 @@ pub fn emit_eq_core_checks(self: anytype) Err!EqJumps {
     const j_eq2 = try m.jcc(a, .eq);
     const j_ne3 = try m.jmp(a);
 
-    // Different tags: an untyped model value on either side is unequal inline; others take slow.
-    m.bind(a, j_diff);
-    try m.cmpi32(a, w.w2, jc.tag_model_v);
-    const j_chk_b = try m.jcc(a, .ne);
-    try m.ld32(a, w.w4, w.entry, jc.entry_off_b);
-    const j_s2a = try m.jnz32(a, w.w4);
-    const j_ne4 = try m.jmp(a);
-    m.bind(a, j_chk_b);
-    try m.cmpi32(a, w.w3, jc.tag_model_v);
-    const j_s2b = try m.jcc(a, .ne);
-    try m.ld32(a, w.w4, w.ids, jc.entry_off_b);
-    const j_s2c = try m.jnz32(a, w.w4);
+    m.bind(a, j_int);
+    try m.ld64(a, w.w4, w.entry, jc.entry_off_i);
+    try m.ld64(a, w.w3, w.ids, jc.entry_off_i);
+    try m.cmp64(a, w.w4, w.w3);
+    const j_eq3 = try m.jcc(a, .eq);
+    const j_ne5 = try m.jmp(a);
+
+    var diff_slow: [3]Miss = undefined;
+    const j_ne4 = try emit_eq_diff_tag_checks(self, j_diff, &diff_slow);
     m.bind(a, j_ne3);
     m.bind(a, j_ne4);
+    m.bind(a, j_ne5);
     return .{
         .j_eq1 = j_eq1,
         .j_eq2 = j_eq2,
+        .j_eq3 = j_eq3,
         .j_ne1 = j_ne1,
         .j_ne2 = j_ne2,
-        .slow = .{ j_s1, j_s2a, j_s2b, j_s2c, j_s3, j_s4 },
+        .slow = .{ j_s1, diff_slow[0], diff_slow[1], diff_slow[2], j_s3, j_s4 },
     };
 }
 
@@ -448,7 +464,7 @@ pub fn emit_eq_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
         return self.tos_replace_2_with_1(w.w0);
     }
     if (inst.flags != 0) {
-        return self.emit_tier_a_inst_stack(@intFromPtr(&rt.jit_op_stack_misc), inst, abs_pc);
+        return lct.emit_eq_compound(self, inst, abs_pc, rel);
     }
     const tos_in = self.tos_depth;
     const eq_val: u32 = @intFromBool(inst.op == .eq);
@@ -459,6 +475,7 @@ pub fn emit_eq_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void {
     const j_done = try m.jmp(&self.a);
     m.bind(&self.a, j.j_eq1);
     m.bind(&self.a, j.j_eq2);
+    m.bind(&self.a, j.j_eq3);
     try m.movi32(&self.a, w.w0, eq_val);
     m.bind(&self.a, j_done);
     try self.tos_replace_2_with_1(w.w0);

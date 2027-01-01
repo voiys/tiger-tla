@@ -23,6 +23,7 @@ const lm = @import("jit_lower_member.zig");
 const le = @import("jit_lower_ev.zig");
 const la = @import("jit_lower_assign.zig");
 const lch = @import("jit_lower_choice.zig");
+const stubs = @import("jit_a64_stubs.zig");
 
 const PackedSchema = packed_row.PackedSchema;
 const Inst = general_ir.Inst;
@@ -82,6 +83,9 @@ const JitCompiler = struct {
     colds: std.ArrayList(ColdStub) = .empty,
     is_target: std.ArrayList(bool) = .empty,
     block_hw: std.ArrayList(u16) = .empty,
+    rec_descs: std.ArrayList(rt.JitRecDesc) = .empty,
+    next_ctor_site: u32 = 0,
+    ctor_buf_tag: u32 = 1,
     tos_depth: u8 = 0,
     exit_epilogue_pos: u32 = 0,
     exit_action_done_pos: u32 = 0,
@@ -89,7 +93,10 @@ const JitCompiler = struct {
     shared_guard_fail_pos: u32 = 0,
     shared_ensure_nxt_pos: u32 = 0,
     shared_resolve_scratch_pos: u32 = 0,
+    shared_load_two_ints_pos: u32 = 0,
     shared_next_bitset_pos: u32 = 0,
+    batch_tramp_pos: u32 = rt.invalid_pc,
+    batch_after_action_pos: u32 = 0,
 
     pub fn deinit(self: *JitCompiler) void {
         assert(self.code.len == self.pc_to_off.len);
@@ -224,7 +231,7 @@ const JitCompiler = struct {
     }
 
     /// `dst = src op imm` for an arbitrary 32-bit immediate (materialised in x17 when > 4095).
-    fn emit_alu_imm(
+    pub fn emit_alu_imm(
         self: *JitCompiler,
         comptime op: AluImmOp,
         dst: a64.Reg,
@@ -255,7 +262,7 @@ const JitCompiler = struct {
     }
 
     /// `cbz`/`cbnz` to `target`, via an inverted skip + `b` when out of conditional range.
-    fn emit_cb_far(
+    pub fn emit_cb_far(
         self: *JitCompiler,
         comptime nonzero: bool,
         is64: bool,
@@ -286,7 +293,7 @@ const JitCompiler = struct {
         try self.emit_alu_imm(.add64, .x7, .x7, jc.vm_ev_meta_base);
     }
 
-    fn emit_copy_slots_dyn_x17_x16_x11(self: *JitCompiler) error{OutOfMemory}!void {
+    pub fn emit_copy_slots_dyn_x17_x16_x11(self: *JitCompiler) error{OutOfMemory}!void {
         assert(self.a.pos() > 0);
         assert(self.code.len > 0);
         // Input: x17 = dst, x16 = src, w11 = cnt. Clobbers x9, x10, x11, x16, x17.
@@ -313,7 +320,7 @@ const JitCompiler = struct {
         self.a.patch_cond(j_done);
     }
 
-    fn emit_copy_slots_u32(
+    pub fn emit_copy_slots_u32(
         self: *JitCompiler,
         dst_reg: a64.Reg,
         src_reg: a64.Reg,
@@ -371,371 +378,7 @@ const JitCompiler = struct {
     }
 
     pub fn emit_shared_stubs(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.a.pos() == 0);
-        assert(self.code.len > 0);
-        // Trampoline at offset 0: fn(ctx: *JitCtx [x0], target_addr: usize [x1]) callconv(.c) void
-        try self.a.stp_pre(.fp, .lr, a64.sp, -96);
-        try self.a.mov_rr64(.fp, a64.sp);
-        try self.a.stp_off(.x19, .x20, a64.sp, 16);
-        try self.a.stp_off(.x21, .x22, a64.sp, 32);
-        try self.a.stp_off(.x23, .x24, a64.sp, 48);
-        try self.a.stp_off(.x25, .x26, a64.sp, 64);
-        try self.a.stp_off(.x27, .x28, a64.sp, 80);
-        try self.a.mov_rr64(r_ctx, .x0);
-        try self.emit_load_pinned();
-        try self.a.ldr_u64(r_nxtp, r_ctx, jc.off_nxtp);
-        try self.a.ldr_u64(r_sbase, r_ctx, jc.off_sbase);
-        try self.a.ldr_u64(r_cbase, r_ctx, jc.off_cbase);
-        try self.a.br(.x1);
-
-        // Shared epilogue:
-        self.exit_epilogue_pos = self.a.pos();
-        try self.a.ldp_off(.x27, .x28, a64.sp, 80);
-        try self.a.ldp_off(.x25, .x26, a64.sp, 64);
-        try self.a.ldp_off(.x23, .x24, a64.sp, 48);
-        try self.a.ldp_off(.x21, .x22, a64.sp, 32);
-        try self.a.ldp_off(.x19, .x20, a64.sp, 16);
-        try self.a.ldp_post(.fp, .lr, a64.sp, 96);
-        try self.a.ret();
-
-        // Shared exit_action_done:
-        self.exit_action_done_pos = self.a.pos();
-        try self.a.mov_ri32(.x0, rt.out_action_done);
-        try self.a.str_u32(.x0, r_ctx, jc.off_otag);
-        try self.a.b_to(self.exit_epilogue_pos);
-
-        // Shared exit_fallback:
-        self.exit_fallback_pos = self.a.pos();
-        try self.a.mov_ri32(.x0, rt.out_fallback);
-        try self.a.str_u32(.x0, r_ctx, jc.off_otag);
-        try self.a.b_to(self.exit_epilogue_pos);
-
-        try self.emit_shared_ensure_nxt();
-        try self.emit_shared_resolve_scratch();
-        try self.emit_shared_next_bitset();
-        try self.emit_shared_guard_fail();
-        assert(self.shared_guard_fail_pos > self.shared_next_bitset_pos);
-    }
-
-    fn emit_shared_ensure_nxt(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.a.pos() > 0);
-        assert(self.code.len > 0);
-        // Called via `bl`; copies `stride` u32s from r_cur to r_nxtp if nxt_copied == 0.
-        // Clobbers x9, x10, x11, x16, x17. Preserves x0..x8, x12..x15, x19..x28.
-        self.shared_ensure_nxt_pos = self.a.pos();
-        if (self.schema) |sc| {
-            try self.emit_copy_slots_u32(r_nxtp, r_cur, sc.total_slots);
-        } else {
-            try self.a.ldr_u32(.x11, r_ctx, jc.off_stride);
-            const j_done = try self.a.cbz_placeholder(false, .x11);
-            try self.a.mov_rr64(.x16, r_cur);
-            try self.a.mov_rr64(.x17, r_nxtp);
-            try self.emit_copy_slots_dyn_x17_x16_x11();
-            self.a.patch_cond(j_done);
-        }
-        try self.a.mov_ri32(.x9, 1);
-        try self.a.str_u32(.x9, r_ctx, jc.off_ncopied);
-        try self.a.ret();
-    }
-
-    fn emit_shared_resolve_scratch(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.a.pos() > 0);
-        assert(self.code.len > 0);
-        // Input: w0 = scratch/curr ValueId (bit 31 set).
-        // Output: x8 = &entry, x9 = ids. Clobbers w0, x8, x9, x10. Preserves x1..x7, x14..x28.
-        self.shared_resolve_scratch_pos = self.a.pos();
-        try self.a.mov_ri32(.x10, 0x7FFF_FFFF);
-        try self.a.and_rr32(.x0, .x0, .x10);
-        try self.a.ldr_u32(.x10, r_ctx, jc.off_clen);
-        try self.a.cmp_rr32(.x0, .x10);
-        const j_scr = try self.a.b_cond_placeholder(.cs);
-        try self.a.ldr_u64(.x8, r_ctx, jc.off_cent);
-        try self.a.ldr_u64(.x9, r_ctx, jc.off_cids);
-        const j_mul = try self.a.b_placeholder();
-        self.a.patch_cond(j_scr);
-        try self.a.sub_rr32(.x0, .x0, .x10);
-        try self.a.ldr_u64(.x8, r_ctx, jc.off_sent);
-        try self.a.ldr_u64(.x9, r_ctx, jc.off_sids);
-        self.a.patch_b(j_mul);
-        try self.a.add_rr64_sh(.x10, .x0, .x0, .lsl, 1);
-        try self.a.add_rr64_sh(.x8, .x8, .x10, .lsl, 3);
-        try self.a.ret();
-    }
-
-    /// shared_next_bitset(w0 = desc_idx, w1 = start_bit) -> w0 = next_bit or -1, w2 = elem.
-    /// Clobbers x0..x3, x8..x11. Preserves x4..x7, x12..x15, x19..x28.
-    fn emit_shared_next_bitset(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.shared_resolve_scratch_pos > 0);
-        assert(self.code.len > 0);
-        assert(@sizeOf(rt.JitBitsetDesc) == 32);
-        self.shared_next_bitset_pos = self.a.pos();
-        try self.a.ldr_u64(.x8, r_ctx, jc.off_bs_descs);
-        try self.a.add_rr64_sh(.x8, .x8, .x0, .lsl, 5);
-        try self.a.ldr_u32(.x3, .x8, jc.bs_off_cnt);
-        try self.a.ldr_u32(.x10, .x8, jc.bs_off_start);
-        try self.a.ldr_u32(.x2, .x8, jc.bs_off_is_nxt);
-        try self.a.mov_rr64(.x0, r_cur);
-        const j_cur = try self.a.cbz_placeholder(false, .x2);
-        try self.a.ldr_u64(.x0, r_ctx, jc.off_nxts);
-        self.a.patch_cond(j_cur);
-        try self.a.add_rr64_sh(.x10, .x0, .x10, .lsl, 2);
-        try self.a.ldr_u64(.x9, .x8, jc.bs_off_mask);
-
-        try self.a.lsr_ri32(.x11, .x1, 5);
-        try self.a.cmp_rr32(.x11, .x3);
-        const j_none1 = try self.a.b_cond_placeholder(.cs);
-
-        try self.a.ldr_reg32_lsl2(.x0, .x10, .x11);
-        const j_nm1 = try self.a.cbz_placeholder(true, .x9);
-        try self.a.ldr_reg32_lsl2(.x2, .x9, .x11);
-        try self.a.and_rr32(.x0, .x0, .x2);
-        self.a.patch_cond(j_nm1);
-        try self.a.mov_ri32(.x2, 31);
-        try self.a.and_rr32(.x2, .x1, .x2);
-        try self.a.lsr_rr32(.x0, .x0, .x2);
-        const j_lp = try self.a.cbz_placeholder(false, .x0);
-        try self.a.rbit64(.x0, .x0);
-        try self.a.clz64(.x0, .x0);
-        try self.a.add_rr32(.x0, .x0, .x1);
-        const j_found1 = try self.a.b_placeholder();
-
-        const lp_pos = self.a.pos();
-        self.a.patch_cond(j_lp);
-        try self.a.add_ri32(.x11, .x11, 1);
-        try self.a.cmp_rr32(.x11, .x3);
-        const j_none2 = try self.a.b_cond_placeholder(.cs);
-        try self.a.ldr_reg32_lsl2(.x0, .x10, .x11);
-        const j_nm2 = try self.a.cbz_placeholder(true, .x9);
-        try self.a.ldr_reg32_lsl2(.x2, .x9, .x11);
-        try self.a.and_rr32(.x0, .x0, .x2);
-        self.a.patch_cond(j_nm2);
-        try self.a.cbz_to(false, .x0, lp_pos);
-        try self.a.rbit64(.x0, .x0);
-        try self.a.clz64(.x0, .x0);
-        try self.a.lsl_ri32(.x11, .x11, 5);
-        try self.a.add_rr32(.x0, .x0, .x11);
-
-        self.a.patch_b(j_found1);
-        try self.a.ldr_u64(.x8, .x8, jc.bs_off_elems);
-        try self.a.ldr_reg32_lsl2(.x2, .x8, .x0);
-        try self.a.ret();
-
-        self.a.patch_cond(j_none1);
-        self.a.patch_cond(j_none2);
-        try self.a.mov_ri32(.x0, 0xFFFF_FFFF);
-        try self.a.ret();
-    }
-
-    fn emit_bt_unwind_trail(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.a.pos() > 0);
-        assert(self.code.len > 0);
-        assert(jc.off_trail > 0);
-        assert(jc.off_vstarts > 0);
-        // On entry: x12 = &cps[cp - 1], w2 = n_assigned (> w3 = c.trail_len), stride != 0.
-        try self.a.ldr_u64(.x4, r_ctx, jc.off_trail);
-        try self.a.ldr_u64(.x5, r_ctx, jc.off_nmask);
-        try self.a.ldr_u32(.x6, r_ctx, jc.off_ncopied);
-        try self.a.ldr_u64(.x7, r_ctx, jc.off_vstarts);
-        try self.a.ldr_u64(.x8, r_ctx, jc.off_vcnts);
-        const lp = self.a.pos();
-        try self.a.sub_ri32(.x2, .x2, 1);
-        try self.a.ldrb_reg(.x0, .x4, .x2);
-        try self.a.mov_ri64(.x9, 1);
-        try self.a.lsl_rr64(.x9, .x9, .x0);
-        try self.a.bic_rr64(.x5, .x5, .x9);
-        const j_skip = try self.a.cbz_placeholder(false, .x6);
-        try self.a.ldrh_reg_lsl1(.x9, .x7, .x0);
-        try self.a.ldrh_reg_lsl1(.x11, .x8, .x0);
-        const j_skip2 = try self.a.cbz_placeholder(false, .x11);
-        try self.a.add_rr64_sh(.x16, r_cur, .x9, .lsl, 2);
-        try self.a.add_rr64_sh(.x17, r_nxtp, .x9, .lsl, 2);
-        try self.emit_copy_slots_dyn_x17_x16_x11();
-        self.a.patch_cond(j_skip);
-        self.a.patch_cond(j_skip2);
-        try self.a.cmp_rr32(.x2, .x3);
-        try self.a.b_cond_to(.hi, lp);
-        try self.a.str_u64(.x5, r_ctx, jc.off_nmask);
-        try self.a.str_u32(.x2, r_ctx, jc.off_nasg);
-    }
-
-    fn emit_bt_validate_cp(self: *JitCompiler) error{OutOfMemory}![4]u32 {
-        assert(self.a.pos() > 0);
-        assert(self.code.len > 0);
-        assert(jc.small_int_count == 2049);
-        // Input: x12 = &vm.cps[cp - 1].
-        try self.a.ldrb_u(.x2, .x12, jc.cp_off_kind);
-        try self.a.cmp_ri32(.x2, 3);
-        const js4 = try self.a.b_cond_placeholder(.hi);
-        const j_ok_kind = try self.a.cbz_placeholder(false, .x2);
-        try self.a.ldrb_u(.x3, .x12, jc.cp_off_arity);
-        const js5 = try self.a.cbnz_placeholder(false, .x3);
-        try self.a.cmp_ri32(.x2, 1);
-        const j_ok2 = try self.a.b_cond_placeholder(.eq);
-        try self.a.cmp_ri32(.x2, 2);
-        const j_chk_bs = try self.a.b_cond_placeholder(.ne);
-        try self.a.ldr_u64(.x0, .x12, jc.cp_off_cur_i);
-        try self.a.add_ri64(.x3, .x0, 1024);
-        try self.a.cmp_ri64(.x3, jc.small_int_count);
-        const js7 = try self.a.b_cond_placeholder(.cs);
-        const j_ok3 = try self.a.b_placeholder();
-        self.a.patch_cond(j_chk_bs);
-        try self.a.ldr_u64(.x0, r_ctx, jc.off_bs_descs);
-        const js_bs = try self.a.cbz_placeholder(true, .x0);
-        self.a.patch_cond(j_ok_kind);
-        self.a.patch_cond(j_ok2);
-        self.a.patch_b(j_ok3);
-        return .{ js4, js5, js7, js_bs };
-    }
-
-    fn emit_bt_dispatch_bitset(self: *JitCompiler) error{OutOfMemory}!u32 {
-        assert(self.shared_next_bitset_pos > 0);
-        assert(self.a.pos() > 0);
-        assert(self.code.len > 0);
-        try self.a.ldr_u32(.x0, .x12, jc.cp_off_set_c);
-        try self.a.ldr_u32(.x1, .x12, jc.cp_off_idx);
-        try self.a.ldr_u64(.x8, r_ctx, jc.off_bs_descs);
-        try self.a.add_rr64_sh(.x8, .x8, .x0, .lsl, 5);
-        try self.a.ldr_u64(.x8, .x8, jc.bs_off_elems);
-        try self.a.ldr_reg32_lsl2(.x2, .x8, .x1);
-        try self.a.ldrh_u(.x4, .x12, jc.cp_off_slot);
-        try self.a.ldr_u64(.x5, r_ctx, jc.off_all_loc);
-        try self.a.str_reg32_lsl2(.x2, .x5, .x4);
-        try self.a.add_ri32(.x1, .x1, 1);
-        try self.a.bl_to(self.shared_next_bitset_pos);
-        try self.a.cmp_ri32(.x0, 0);
-        const j_bs_pop = try self.a.b_cond_placeholder(.mi);
-        try self.a.str_u32(.x0, .x12, jc.cp_off_idx);
-        const j_go5 = try self.a.b_placeholder();
-        self.a.patch_cond(j_bs_pop);
-        try self.a.ldr_u32(.x3, r_ctx, jc.off_cp);
-        try self.a.sub_ri32(.x3, .x3, 1);
-        try self.a.str_u32(.x3, r_ctx, jc.off_cp);
-        return j_go5;
-    }
-
-    fn emit_bt_dispatch_kind(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.a.pos() > 0);
-        assert(self.shared_next_bitset_pos > 0);
-        assert(self.shared_resolve_scratch_pos > 0);
-        try self.a.ldrb_u(.x2, .x12, jc.cp_off_kind);
-        const j_not_disj = try self.a.cbnz_placeholder(false, .x2);
-        try self.a.ldr_u32(.x3, r_ctx, jc.off_cp);
-        try self.a.sub_ri32(.x3, .x3, 1);
-        try self.a.str_u32(.x3, r_ctx, jc.off_cp);
-        const j_go1 = try self.a.b_placeholder();
-
-        self.a.patch_cond(j_not_disj);
-        try self.a.cmp_ri32(.x2, 1);
-        const j_intv = try self.a.b_cond_placeholder(.ne);
-        try self.a.ldr_u32(.x0, .x12, jc.cp_off_set_c);
-        try self.emit_resolve_entry_x8_ids_x9();
-        try self.a.ldr_u32(.x0, .x8, jc.entry_off_a);
-        try self.a.ldr_u32(.x3, .x12, jc.cp_off_idx);
-        try self.a.add_rr32(.x0, .x0, .x3);
-        try self.a.ldr_reg32_lsl2(.x0, .x9, .x0);
-        try self.a.ldrh_u(.x4, .x12, jc.cp_off_slot);
-        try self.a.ldr_u64(.x5, r_ctx, jc.off_all_loc);
-        try self.a.str_reg32_lsl2(.x0, .x5, .x4);
-        try self.a.add_ri32(.x3, .x3, 1);
-        try self.a.str_u32(.x3, .x12, jc.cp_off_idx);
-        try self.a.ldr_u32(.x4, .x12, jc.cp_off_len);
-        try self.a.cmp_rr32(.x3, .x4);
-        const j_keep1 = try self.a.b_cond_placeholder(.cc);
-        try self.a.ldr_u32(.x3, r_ctx, jc.off_cp);
-        try self.a.sub_ri32(.x3, .x3, 1);
-        try self.a.str_u32(.x3, r_ctx, jc.off_cp);
-        const j_go2 = try self.a.b_placeholder();
-
-        self.a.patch_cond(j_intv);
-        try self.a.cmp_ri32(.x2, 2);
-        const j_bs = try self.a.b_cond_placeholder(.ne);
-        try self.a.ldr_u64(.x0, .x12, jc.cp_off_cur_i);
-        try self.a.add_ri32(.x3, .x0, jc.small_int_zero);
-        try self.a.ldrh_u(.x4, .x12, jc.cp_off_slot);
-        try self.a.ldr_u64(.x5, r_ctx, jc.off_all_loc);
-        try self.a.str_reg32_lsl2(.x3, .x5, .x4);
-        try self.a.ldr_u64(.x3, .x12, jc.cp_off_hi_i);
-        try self.a.cmp_rr64(.x0, .x3);
-        const j_pop2 = try self.a.b_cond_placeholder(.ge);
-        try self.a.add_ri64(.x0, .x0, 1);
-        try self.a.str_u64(.x0, .x12, jc.cp_off_cur_i);
-        const j_go3 = try self.a.b_placeholder();
-        self.a.patch_cond(j_pop2);
-        try self.a.ldr_u32(.x3, r_ctx, jc.off_cp);
-        try self.a.sub_ri32(.x3, .x3, 1);
-        try self.a.str_u32(.x3, r_ctx, jc.off_cp);
-        const j_go4 = try self.a.b_placeholder();
-
-        self.a.patch_cond(j_bs);
-        const j_go5 = try self.emit_bt_dispatch_bitset();
-
-        self.a.patch_b(j_go1);
-        self.a.patch_cond(j_keep1);
-        self.a.patch_b(j_go2);
-        self.a.patch_b(j_go3);
-        self.a.patch_b(j_go4);
-        self.a.patch_b(j_go5);
-        try self.a.ldr_u32(.x0, .x12, jc.cp_off_alt);
-        try self.a.ldr_u64(.x8, r_ctx, jc.off_p2o);
-        try self.a.ldr_reg32_lsl2(.x0, .x8, .x0);
-        try self.a.add_rr64(.x0, .x0, r_cbase);
-        try self.a.br(.x0);
-    }
-
-    fn emit_shared_guard_fail(self: *JitCompiler) error{OutOfMemory}!void {
-        assert(self.exit_action_done_pos > 0);
-        assert(self.exit_epilogue_pos > 0);
-        assert(self.shared_next_bitset_pos > 0);
-        // Input: w1 = abs_pc. Assumes TOS already flushed to r_sp.
-        self.shared_guard_fail_pos = self.a.pos();
-        try self.a.ldr_u32(.x0, r_ctx, jc.off_cp);
-        try self.emit_cb_far(false, false, .x0, self.exit_action_done_pos);
-        try self.a.str_u32(.x1, r_ctx, jc.off_oval);
-
-        try self.a.ldr_u32(.x2, r_ctx, jc.off_bp);
-        const js1 = try self.a.cbnz_placeholder(false, .x2);
-        try self.a.sub_ri32(.x0, .x0, 1);
-        try self.a.mov_ri32(.x9, @intCast(jc.cp_size));
-        try self.a.mul64(.x12, .x0, .x9);
-        try self.a.ldr_u64(.x2, r_ctx, jc.off_vm);
-        try self.emit_alu_imm(.add64, .x2, .x2, jc.vm_off_cps);
-        try self.a.add_rr64(.x12, .x12, .x2);
-        try self.a.ldrh_u(.x2, .x12, jc.cp_off_ep);
-        try self.a.ldr_u32(.x3, r_ctx, jc.off_ep);
-        try self.a.cmp_rr32(.x2, .x3);
-        const js2 = try self.a.b_cond_placeholder(.ne);
-        try self.a.ldrh_u(.x2, .x12, jc.cp_off_tp);
-        try self.a.ldr_u32(.x3, r_ctx, jc.off_tp);
-        try self.a.cmp_rr32(.x2, .x3);
-        const js3 = try self.a.b_cond_placeholder(.ne);
-        const vjs = try self.emit_bt_validate_cp();
-
-        try self.a.ldr_u32(.x2, r_ctx, jc.off_nasg);
-        try self.a.ldr_u32(.x3, .x12, jc.cp_off_trail);
-        try self.a.cmp_rr32(.x2, .x3);
-        const j_no_unw = try self.a.b_cond_placeholder(.ls);
-        try self.a.ldr_u32(.x4, r_ctx, jc.off_stride);
-        const js8 = try self.a.cbz_placeholder(false, .x4);
-        try self.emit_bt_unwind_trail();
-
-        self.a.patch_cond(j_no_unw);
-        try self.a.ldrh_u(.x2, .x12, jc.cp_off_sp);
-        try self.a.add_rr64_sh(r_sp, r_sbase, .x2, .lsl, 2);
-        try self.a.ldrh_u(.x2, .x12, jc.cp_off_lp);
-        try self.a.str_u32(.x2, r_ctx, jc.off_lp);
-        try self.emit_step_budget_check();
-        try self.emit_bt_dispatch_kind();
-
-        for ([_]u32{ js1, js2, js3, vjs[0], vjs[1], vjs[2], vjs[3], js8 }) |jp| {
-            self.a.patch_cond(jp);
-        }
-        try self.a.str_u64(r_sp, r_ctx, jc.off_sp);
-        try self.a.mov_rr64(.x0, r_ctx);
-        try self.a.ldr_u32(.x1, r_ctx, jc.off_oval);
-        try self.a.call_abs(@intFromPtr(&rt.jit_backtrack));
-        try self.emit_load_pinned();
-        try self.emit_cb_far(false, true, .x0, self.exit_epilogue_pos);
-        try self.a.br(.x0);
+        return stubs.emit_shared_stubs(self);
     }
 
     // ---------------------------------------------------------------- 2-reg TOS cache (w14, w15)
@@ -884,4 +527,282 @@ test "a64 lowering paths type-check on every host" {
     var emit = &lc.Emitter(JitCompiler).run;
     _ = &emit;
     try std.testing.expect(@intFromPtr(emit) != 0);
+}
+
+const A64TestEnv = struct {
+    const intern = @import("intern.zig");
+    const stdlib = @import("stdlib.zig");
+
+    strings: intern.StringPool,
+    pool: value.ValuePool,
+    ectx: stdlib.Ctx,
+    dcache: std.AutoHashMapUnmanaged(u64, value.ValueId),
+    vm: general_ir.VmExec,
+
+    fn init(self: *A64TestEnv, gpa: std.mem.Allocator) !void {
+        try intern.StringPool.init_in_place(&self.strings, gpa);
+        errdefer self.strings.deinit(gpa);
+        try value.ValuePool.init_in_place(&self.pool, gpa, &self.strings);
+        self.ectx = .{ .gpa = gpa, .pool = &self.pool };
+        self.dcache = .empty;
+        self.vm.init_in_place(0);
+        assert(self.ectx.pool == &self.pool);
+        assert(self.dcache.count() == 0);
+    }
+
+    fn deinit(self: *A64TestEnv, gpa: std.mem.Allocator) void {
+        assert(self.ectx.pool == &self.pool);
+        assert(self.vm.loop_mark_count == 0);
+        self.vm.deinit(gpa);
+        self.dcache.deinit(gpa);
+        self.pool.deinit();
+        self.strings.deinit(gpa);
+    }
+
+    fn run_ctx(
+        self: *A64TestEnv,
+        model: *const CompiledModel,
+        code: []const Inst,
+        spans: []const u32,
+    ) general_ir.VmExec.RunCtx {
+        assert(code.len > 0);
+        assert(spans.len == code.len);
+        return .{
+            .model = model,
+            .code = code,
+            .spans = spans,
+            .pool = &self.pool,
+            .ctx = &self.ectx,
+            .def_cache = &self.dcache,
+            .cur = &.{},
+        };
+    }
+
+    fn diff_val(
+        self: *A64TestEnv,
+        rc: *const general_ir.VmExec.RunCtx,
+        jit: *const NativeJit,
+        entry: u32,
+    ) !general_ir.RunOutcome {
+        assert(entry < rc.code.len);
+        assert(jit.entry_addr(entry) != null);
+        const interp = try self.vm.run_interp(rc, entry);
+        const native = try exec_run(&self.vm, rc, entry, &jit.buf, jit.entry_addr(entry).?);
+        try std.testing.expectEqual(@backingInt(interp), @backingInt(native));
+        if (interp == .val) {
+            try std.testing.expect(try rc.pool.value_eq(interp.val, native.val));
+        } else if (interp == .bool_v) {
+            try std.testing.expectEqual(interp.bool_v, native.bool_v);
+        }
+        return native;
+    }
+};
+
+test "w2b-l5: a64 div_floor, mod_op and pooled big-int arithmetic match interpreter" {
+    if (comptime !supported) return;
+    const gpa = std.testing.allocator;
+    var env: A64TestEnv = undefined;
+    try env.init(gpa);
+    defer env.deinit(gpa);
+    const consts = [_]value.ValueId{try env.pool.mk_int_in(.perm, 5000)};
+    const code = [_]Inst{
+        .{ .op = .load_local, .a = 0 }, .{ .op = .load_local, .a = 1 },
+        .{ .op = .div_floor },          .{ .op = .ret_val },
+        .{ .op = .load_local, .a = 0 }, .{ .op = .load_local, .a = 1 },
+        .{ .op = .mod_op },             .{ .op = .ret_val },
+        .{ .op = .load_local, .a = 0 }, .{ .op = .load_local, .a = 1 },
+        .{ .op = .add },                .{ .op = .ret_val },
+        .{ .op = .load_local, .a = 0 }, .{ .op = .load_local, .a = 1 },
+        .{ .op = .sub },                .{ .op = .ret_val },
+        .{ .op = .load_local, .a = 0 }, .{ .op = .load_local, .a = 1 },
+        .{ .op = .lt },                 .{ .op = .ret_bool },
+        .{ .op = .load_local, .a = 0 }, .{ .op = .load_local, .a = 1 },
+        .{ .op = .eq },                 .{ .op = .ret_bool },
+        .{ .op = .load_local, .a = 0 }, .{ .op = .load_const, .a = 0 },
+        .{ .op = .lt },                 .{ .op = .jmp_false, .a = 6 },
+        .{ .op = .load_const, .a = 0 }, .{ .op = .ret_val },
+        .{ .op = .load_local, .a = 0 }, .{ .op = .ret_val },
+    };
+    const spans: [code.len]u32 = @splat(0);
+    const preds = [_]general_ir.CompiledPred{
+        .{ .entry = 0, .code_len = 4 },  .{ .entry = 4, .code_len = 4 },
+        .{ .entry = 8, .code_len = 4 },  .{ .entry = 12, .code_len = 4 },
+        .{ .entry = 16, .code_len = 4 }, .{ .entry = 20, .code_len = 4 },
+        .{ .entry = 24, .code_len = 8 },
+    };
+    const model: CompiledModel = .{
+        .code = &code,
+        .spans = &spans,
+        .consts = &consts,
+        .invariants = &preds,
+    };
+    var jit = try NativeJit.build_model(gpa, &model, &env.pool);
+    defer jit.deinit(gpa);
+    const rc = env.run_ctx(&model, &code, &spans);
+    const as = [_]i64{ -1025, -1024, -7, -6, -1, 0, 1, 7, 1024, 1025, 5000, value.tlc_int_max };
+    const bs = [_]i64{ -3, -1, 0, 1, 2, 4, 1024, 1025 };
+    for (as) |av| {
+        for (bs) |bv| {
+            env.vm.locals[0] = try env.pool.mk_int(av);
+            env.vm.locals[1] = try env.pool.mk_int(bv);
+            for ([_]u32{ 0, 4, 8, 12, 16, 20 }) |ep| _ = try env.diff_val(&rc, &jit, ep);
+        }
+        env.vm.locals[0] = try env.pool.mk_int(av);
+        _ = try env.diff_val(&rc, &jit, 24);
+    }
+}
+
+test "w2b-l5: a64 constructors, folded eq, and ctor_cache across scratch resets" {
+    if (comptime !supported) return;
+    const gpa = std.testing.allocator;
+    var env: A64TestEnv = undefined;
+    try env.init(gpa);
+    defer env.deinit(gpa);
+    const fnames = [_]value.StrId{
+        try env.strings.intern(gpa, "b"),
+        try env.strings.intern(gpa, "a"),
+    };
+    const code = [_]Inst{
+        .{ .op = .load_local, .a = 0 },        .{ .op = .load_local, .a = 1 },
+        .{ .op = .mk_record, .a = 2, .b = 0 }, .{ .op = .ret_val },
+        .{ .op = .load_local, .a = 0 },        .{ .op = .load_local, .a = 1 },
+        .{ .op = .mk_tuple, .a = 2 },          .{ .op = .ret_val },
+        .{ .op = .load_local, .a = 2 },        .{ .op = .load_local, .a = 0 },
+        .{ .op = .load_local, .a = 1 },        .{ .op = .eq, .a = 2, .b = 0, .flags = 1 },
+        .{ .op = .ret_bool },                  .{ .op = .load_local, .a = 0 },
+        .{ .op = .load_local, .a = 1 },        .{ .op = .mk_record, .a = 2, .b = 0 },
+        .{ .op = .field_access, .a = 1 },      .{ .op = .ret_val },
+    };
+    const spans: [code.len]u32 = @splat(0);
+    const preds = [_]general_ir.CompiledPred{
+        .{ .entry = 0, .code_len = 4 }, .{ .entry = 4, .code_len = 4 },
+        .{ .entry = 8, .code_len = 5 }, .{ .entry = 13, .code_len = 5 },
+    };
+    const model: CompiledModel = .{
+        .code = &code,
+        .spans = &spans,
+        .field_names = &fnames,
+        .invariants = &preds,
+    };
+    var jit = try NativeJit.build_model(gpa, &model, &env.pool);
+    defer jit.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), jit.buf.rec_descs.len);
+    const rc = env.run_ctx(&model, &code, &spans);
+    for (0..2) |_| {
+        env.vm.locals[0] = try env.pool.mk_int(10);
+        env.vm.locals[1] = try env.pool.mk_int(20);
+        const rec = (try env.diff_val(&rc, &jit, 0)).val;
+        _ = try env.diff_val(&rc, &jit, 4);
+        env.vm.locals[2] = rec;
+        try std.testing.expect((try env.diff_val(&rc, &jit, 8)).bool_v);
+        env.vm.locals[0] = try env.pool.mk_int(11);
+        try std.testing.expect(!(try env.diff_val(&rc, &jit, 8)).bool_v);
+        try std.testing.expectEqual(
+            try env.pool.mk_int(20),
+            (try env.diff_val(&rc, &jit, 13)).val,
+        );
+        env.pool.reset_scratch();
+    }
+}
+
+test "w2b-l5: a64 state-scoped mat_cur invalidation and native batch loop" {
+    if (comptime !supported) return;
+    const gpa = std.testing.allocator;
+    var env: A64TestEnv = undefined;
+    try env.init(gpa);
+    defer env.deinit(gpa);
+    var fnames = [_]value.StrId{
+        try env.strings.intern(gpa, "a"),
+        try env.strings.intern(gpa, "b"),
+    };
+    var nodes = [_]packed_row.ShapeNode{
+        .{
+            .kind = .fixed_record,
+            .dom_kind = .rec_fields,
+            .len = 2,
+            .uniform = true,
+            .child_node = 1,
+            .slot_count = 2,
+        },
+        .{ .kind = .leaf, .len = 1, .slot_count = 1 },
+    };
+    var schema: PackedSchema = .{
+        .active = true,
+        .n_vars = 1,
+        .total_slots = 2,
+        .nodes = &nodes,
+        .field_names = &fnames,
+    };
+    schema.var_roots[0] = 0;
+    schema.var_slot_start[0] = 0;
+    schema.var_slot_count[0] = 2;
+    var leaves: packed_row.PackedLeafPool = .{};
+    defer leaves.deinit(gpa);
+    const l1 = try leaves.intern_master(gpa, &env.pool, try env.pool.mk_int(1));
+    const l2 = try leaves.intern_master(gpa, &env.pool, try env.pool.mk_int(2));
+    const l3 = try leaves.intern_master(gpa, &env.pool, try env.pool.mk_int(3));
+    var code = [_]Inst{
+        .{ .op = .load_cur_var, .a = 0 },  .{ .op = .pop },
+        .{ .op = .load_cur_var, .a = 0 },  .{ .op = .field_access, .a = 0 },
+        .{ .op = .load_const, .a = 0 },    .{ .op = .eq },
+        .{ .op = .guard_check },           .{ .op = .unchanged_var, .a = 0 },
+        .{ .op = .emit_action },           .{ .op = .load_cur_var, .a = 0 },
+        .{ .op = .field_access, .a = 1 },  .{ .op = .load_const, .a = 1 },
+        .{ .op = .eq },                    .{ .op = .guard_check },
+        .{ .op = .unchanged_var, .a = 0 }, .{ .op = .emit_action },
+    };
+    var spans: [code.len]u32 = @splat(0);
+    const consts = [_]value.ValueId{ try env.pool.mk_int(1), try env.pool.mk_int(3) };
+    var act_entries = [_]u32{ 0, 9 };
+    const model: CompiledModel = .{
+        .code = &code,
+        .spans = &spans,
+        .consts = &consts,
+        .field_names = &fnames,
+    };
+    var pcode: PackedCode = .{ .code = &code, .spans = &spans, .action_entries = &act_entries };
+    pcode.jit = try NativeJit.build_packed(gpa, &model, &env.pool, &pcode, &schema);
+    defer pcode.jit.deinit(gpa);
+    try std.testing.expect(pcode.jit.buf.batch_tramp_off != rt.invalid_pc);
+
+    var cur_buf = [_]packed_row.LeafId{ l1, l2 };
+    var out_rows: std.ArrayList(packed_row.LeafId) = .empty;
+    defer out_rows.deinit(gpa);
+    var acts: std.ArrayList(u32) = .empty;
+    defer acts.deinit(gpa);
+    var pctx: general_ir.PackedExecCtx = .{
+        .schema = &schema,
+        .leaves = &leaves,
+        .cur_slots = &cur_buf,
+        .out_packed_rows = &out_rows,
+        .out_packed_gpa = gpa,
+        .code = &code,
+        .spans = &spans,
+        .pcode = &pcode,
+    };
+    var batch = rt.prepare_packed_actions(
+        &env.vm,
+        &model,
+        &env.pool,
+        &env.ectx,
+        &env.dcache,
+        &pctx,
+        1,
+        &acts,
+        &pcode.jit.buf,
+        false,
+    );
+    var mask: u64 = 0b11;
+    var stut: u32 = 0;
+    const step1 = try rt.exec_prepared_batch_step(&batch, &act_entries, &mask, &stut);
+    try std.testing.expectEqual(rt.BatchStepResult.done, step1);
+    try std.testing.expectEqualSlices(u32, &.{0}, acts.items);
+    acts.clearRetainingCapacity();
+    out_rows.clearRetainingCapacity();
+    cur_buf = .{ l2, l3 };
+    pctx.state_fp_len = 0;
+    mask = 0b11;
+    const step2 = try rt.exec_prepared_batch_step(&batch, &act_entries, &mask, &stut);
+    try std.testing.expectEqual(rt.BatchStepResult.done, step2);
+    try std.testing.expectEqualSlices(u32, &.{1}, acts.items);
 }

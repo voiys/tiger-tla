@@ -808,6 +808,26 @@ pub fn eq_bool32(a: *Asm, x: Reg, y: Reg) Err!void {
     assert(a.pos() == at + 8);
 }
 
+/// Euclidean `a \div b` / `a % b` for signed `R.w0 = a` and positive `R.w1 = b`.
+/// Writes signed result to `R.w0`; clobbers `R.w1..R.w3`, `x16`.
+pub fn div_mod_euclid32(a: *Asm, want_mod: bool) Err!void {
+    assert((a.pos() & 3) == 0);
+    const at = a.pos();
+    try a.sxtw(R.w0, R.w0);
+    try a.sxtw(R.w1, R.w1);
+    try a.sdiv64(R.w2, R.w0, R.w1);
+    try a.msub64(R.w3, R.w2, R.w1, R.w0);
+    try a.cmp_ri32(R.w3, 0);
+    if (want_mod) {
+        try a.add_rr32(scratch, R.w3, R.w1);
+        try a.csel32(R.w0, scratch, R.w3, .lt);
+    } else {
+        try a.sub_ri32(scratch, R.w2, 1);
+        try a.csel32(R.w0, scratch, R.w2, .lt);
+    }
+    assert(a.pos() == at + 28);
+}
+
 fn expect_same(m: *const Asm, raw: *const Asm) !void {
     try std.testing.expectEqualSlices(u8, raw.buf.items, m.buf.items);
 }

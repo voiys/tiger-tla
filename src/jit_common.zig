@@ -35,12 +35,14 @@ pub fn deinit_compiler(self: anytype) void {
     self.rel_offs.deinit(self.gpa);
     self.jumps.deinit(self.gpa);
     self.colds.deinit(self.gpa);
+    self.rec_descs.deinit(self.gpa);
 }
 
 pub const small_int_base: u32 = rt.small_int_base;
 pub const small_int_count: u32 = 2049;
 pub const small_int_zero: u32 = small_int_base + 1024;
 pub const domain_loop_flag: u8 = 0x80;
+pub const tag_int_v: u8 = @backingInt(value.Tag.int_v);
 pub const tag_str_v: u8 = @backingInt(value.Tag.str_v);
 pub const tag_model_v: u8 = @backingInt(value.Tag.model_v);
 pub const tag_tuple: u8 = @backingInt(value.Tag.tuple);
@@ -175,23 +177,27 @@ pub const off_bs_descs: i32 = @intCast(@offsetOf(JitCtx, "bs_descs_ptr"));
 pub const off_ev_dst: i32 = @intCast(@offsetOf(JitCtx, "except_dst"));
 pub const off_call0m: i32 = @intCast(@offsetOf(JitCtx, "call0_mask"));
 pub const off_st: i32 = @intCast(@offsetOf(JitCtx, "st_ptr"));
-pub const off_tb_used: i32 = @intCast(@offsetOf(JitCtx, "tier_b_used"));
-pub const off_st_inited: i32 = @intCast(@offsetOf(JitCtx, "st_inited"));
-pub const off_epc: i32 = @intCast(@offsetOf(JitCtx, "entry_pc"));
-pub const off_nxt_dirty: i32 = @intCast(@offsetOf(JitCtx, "nxt_dirty"));
-pub const off_ev_dirty: i32 = @intCast(@offsetOf(JitCtx, "ev_dirty"));
-pub const off_stutter_ok: i32 = @intCast(@offsetOf(JitCtx, "stutter_ok"));
-pub const off_stutter_cnt: i32 = @intCast(@offsetOf(JitCtx, "stutter_count"));
-pub const off_batch_active: i32 = @intCast(@offsetOf(JitCtx, "batch_active"));
-pub const off_batch_elen: i32 = @intCast(@offsetOf(JitCtx, "batch_entries_len"));
-pub const off_batch_sbase: i32 = @intCast(@offsetOf(JitCtx, "batch_stutter_base"));
-pub const off_batch_mask: i32 = @intCast(@offsetOf(JitCtx, "batch_mask"));
-pub const off_batch_eptr: i32 = @intCast(@offsetOf(JitCtx, "batch_entries_ptr"));
-pub const off_batch_rbase: i32 = @intCast(@offsetOf(JitCtx, "batch_rows_base"));
-pub const off_batch_abase: i32 = @intCast(@offsetOf(JitCtx, "batch_acts_base"));
-pub const off_dense_bits: i32 = @intCast(@offsetOf(JitCtx, "dense_bits_ptr"));
-pub const off_dense_table: i32 = @intCast(@offsetOf(JitCtx, "dense_table_ptr"));
-pub const off_op_cache: i32 = @intCast(@offsetOf(JitCtx, "op_cache_ptr"));
+pub inline fn ctx_off(comptime field: []const u8) i32 {
+    return @intCast(@offsetOf(JitCtx, field));
+}
+
+pub const off_tb_used: i32 = ctx_off("tier_b_used");
+pub const off_st_inited: i32 = ctx_off("st_inited");
+pub const off_epc: i32 = ctx_off("entry_pc");
+pub const off_nxt_dirty: i32 = ctx_off("nxt_dirty");
+pub const off_ev_dirty: i32 = ctx_off("ev_dirty");
+pub const off_stutter_ok: i32 = ctx_off("stutter_ok");
+pub const off_stutter_cnt: i32 = ctx_off("stutter_count");
+pub const off_batch_active: i32 = ctx_off("batch_active");
+pub const off_batch_elen: i32 = ctx_off("batch_entries_len");
+pub const off_batch_sbase: i32 = ctx_off("batch_stutter_base");
+pub const off_batch_mask: i32 = ctx_off("batch_mask");
+pub const off_batch_eptr: i32 = ctx_off("batch_entries_ptr");
+pub const off_batch_rbase: i32 = ctx_off("batch_rows_base");
+pub const off_batch_abase: i32 = ctx_off("batch_acts_base");
+pub const off_dense_bits: i32 = ctx_off("dense_bits_ptr");
+pub const off_dense_table: i32 = ctx_off("dense_table_ptr");
+pub const off_op_cache: i32 = ctx_off("op_cache_ptr");
 
 /// Layout invariants every JIT backend relies on; referenced only when the target is supported.
 pub const layout_ok: bool = blk: {
@@ -629,6 +635,7 @@ pub fn free_buf(
     }
     if (buf.pc_to_off.len > 0) gpa.free(buf.pc_to_off);
     if (buf.bs_descs.len > 0) gpa.free(buf.bs_descs);
+    if (buf.rec_descs.len > 0) gpa.free(buf.rec_descs);
 }
 
 /// Generic `NativeJit`: `compile_units` and `free_exec_mem` are the per-arch hooks.
@@ -828,7 +835,10 @@ pub fn emit_inst(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMe
         .add, .sub, .mul, .neg, .lt, .le, .gt, .ge => {
             return self.emit_arith_op(inst, abs_pc, rel);
         },
-        .div_floor, .mod_op, .pow_op, .dot_dot => {
+        .div_floor, .mod_op => {
+            return @import("jit_lower_int.zig").emit_div_mod_op(self, inst, abs_pc, rel);
+        },
+        .pow_op, .dot_dot => {
             return self.emit_tier_a_arith_direct(inst.op, abs_pc);
         },
         .eq, .ne, .eqv => return self.emit_eq_op(inst, abs_pc, rel),

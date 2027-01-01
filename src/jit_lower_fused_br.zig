@@ -232,6 +232,13 @@ fn emit_eq_const_tag_guard(
     }
     try m.cmpi32(a, w.w2, @backingInt(ce.tag));
     slow_j[0] = try m.jcc(a, .ne);
+    if (ce.tag == .int_v) {
+        try m.ld64(a, w.w3, w.entry, jc.entry_off_i);
+        try m.movi64(a, w.w4, @bitCast(ce.i));
+        try m.cmp64(a, w.w3, w.w4);
+        j_eq2.* = try m.jcc(a, .eq);
+        return 1;
+    }
     if (ce.tag == .tuple and ce.n == 0) {
         try m.ld32(a, w.w2, w.entry, jc.entry_off_n);
         j_eq2.* = try m.jz32(a, w.w2);
@@ -276,7 +283,9 @@ pub fn try_emit_fused_eq_const_br(
         c_vid < jc.small_int_base + jc.small_int_count;
     const is_empty_col = (ce.tag == .tuple and ce.n == 0) or
         (ce.tag == .set_enum and ce.b == 0 and ce.n == 0);
-    if (!(c_vid <= 1 or is_small or ce.tag == .str_v or ce.tag == .model_v or is_empty_col)) {
+    if (!(c_vid <= 1 or is_small or ce.tag == .int_v or ce.tag == .str_v or
+        ce.tag == .model_v or is_empty_col))
+    {
         return false;
     }
     try self.flush_to_max(1);
@@ -338,6 +347,7 @@ pub fn emit_fused_eq_br(
 
     m.bind(&self.a, j.j_eq1);
     m.bind(&self.a, j.j_eq2);
+    m.bind(&self.a, j.j_eq3);
     if (tos_in < 2) try m.subi64(&self.a, C.R.sp, pop_bytes);
     const eq_after = self.a.pos();
     if (on_eq) try lo.emit_branch_outcome(self, br, is_eq, eq_abs + 1, eq_rel + 1);

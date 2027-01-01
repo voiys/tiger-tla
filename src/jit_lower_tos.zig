@@ -445,6 +445,39 @@ pub inline fn is_branch_or_guard(inst: Inst, unit_len: u32) bool {
     };
 }
 
+fn try_emit_fused_const_br(
+    self: anytype,
+    c: @import("value.zig").ValueId,
+    op1: Inst,
+    op2: Inst,
+    abs_pc: u32,
+    rel: u32,
+) Err!bool {
+    assert(abs_pc + 2 < self.code.len);
+    assert(rel + 2 < self.unit_len);
+    if ((op1.op == .eq or op1.op == .ne) and op1.flags == 0) {
+        return self.try_emit_fused_eq_const_br(c, op1.op == .eq, op2, abs_pc + 1, rel + 1);
+    }
+    if (op1.op != .lt and op1.op != .le and op1.op != .gt and op1.op != .ge) return false;
+    if (c >= jc.small_int_base and c < jc.small_int_base + jc.small_int_count) {
+        try self.emit_fused_cmp_const_br(c, op1.op, op2, abs_pc + 1, rel + 1);
+        return true;
+    }
+    if (@import("value.zig").ValuePool.is_scratch(c)) return false;
+    const ce = self.pool.get(c);
+    if (ce.tag != .int_v) return false;
+    try @import("jit_lower_int.zig").emit_fused_cmp_bigint_const_br(
+        self,
+        c,
+        ce.i,
+        op1.op,
+        op2,
+        abs_pc + 1,
+        rel + 1,
+    );
+    return true;
+}
+
 pub fn try_emit_fused(self: anytype, abs_pc: u32, rel: u32) Err!?u32 {
     assert(abs_pc < self.code.len);
     assert(rel < self.unit_len);
@@ -467,28 +500,18 @@ pub fn try_emit_fused(self: anytype, abs_pc: u32, rel: u32) Err!?u32 {
     }
     // P10: mk_tuple(2) + load_* + in_set/not_in_set -> zero-alloc jit_op_pair_in_set
     if (try self.try_emit_fused_pair_in_set(op0, op1, abs_pc, rel)) return 2;
+    // P11: constructor + immediate consumer (`mk_record + field_access/eq`, `mk_tuple + eq/assign`)
+    if (try @import("jit_lower_ctor.zig").try_emit_fused_ctor(self, op0, op1, abs_pc, rel)) {
+        return 1;
+    }
     // P4 & P7: load_const(C) + eq/ne/lt/le/gt/ge + jmp_false/jmp_true/guard_check
-    if (op0.op == .load_const and rel + 2 < self.unit_len and
-        !self.is_target.items[rel + 2])
-    {
+    if (op0.op == .load_const and rel + 2 < self.unit_len and !self.is_target.items[rel + 2]) {
         const op2 = self.code[abs_pc + 2];
-        if (is_branch_or_guard(op2, self.unit_len)) {
-            const c = self.model.consts[op0.a];
-            if ((op1.op == .eq or op1.op == .ne) and op1.flags == 0) {
-                if (try self.try_emit_fused_eq_const_br(
-                    c,
-                    op1.op == .eq,
-                    op2,
-                    abs_pc + 1,
-                    rel + 1,
-                )) return 2;
-            } else if ((op1.op == .lt or op1.op == .le or op1.op == .gt or
-                op1.op == .ge) and
-                c >= jc.small_int_base and c < jc.small_int_base + jc.small_int_count)
-            {
-                try self.emit_fused_cmp_const_br(c, op1.op, op2, abs_pc + 1, rel + 1);
-                return 2;
-            }
+        const c = self.model.consts[op0.a];
+        if (is_branch_or_guard(op2, self.unit_len) and
+            try try_emit_fused_const_br(self, c, op1, op2, abs_pc, rel))
+        {
+            return 2;
         }
     }
     // P6: not_op + jmp_false/jmp_true/guard_check

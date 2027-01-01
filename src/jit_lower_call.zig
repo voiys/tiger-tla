@@ -181,7 +181,8 @@ pub fn emit_builtin_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!voi
     assert(self.unit_base + rel == abs_pc);
     const fn_id: stdlib.Fn = @fromBackingInt(@intCast(inst.a));
     if (inst.b != 1 or (fn_id != .len and fn_id != .head and fn_id != .cardinality)) {
-        return self.emit_tier_a_inst_stack(@intFromPtr(&rt.jit_op_stack_misc), inst, abs_pc);
+        const helper = @import("jit_rt_ops.zig").jit_op_builtin;
+        return self.emit_tier_a_inst_stack(@intFromPtr(&helper), inst, abs_pc);
     }
     const tos_in = self.tos_depth;
     const want_tag: u8 = if (fn_id == .cardinality) jc.tag_set_enum else jc.tag_tuple;
@@ -243,6 +244,19 @@ pub fn emit_call_def_memo_probe(
     assert(abs_pc < self.code.len);
     assert(def_id < self.model.rec_defs.len);
     assert(self.tos_depth == 0);
+    if (def_id < 64) {
+        const bit: u64 = @as(u64, 1) << @intCast(def_id);
+        const j_dis = try C.mac.jtest_mem64(
+            &self.a,
+            .ne,
+            C.R.ctx,
+            jc.ctx_off("rec_memo_disabled_mask"),
+            bit,
+            C.R.w0,
+            C.R.w1,
+        );
+        try self.push_cold_at(.tier_b_call_ret, j_dis, abs_pc, rel);
+    }
     try C.mac.st64(&self.a, C.R.sp, C.R.ctx, jc.off_sp);
     try C.mac.mov64(&self.a, C.R.arg[0], C.R.ctx);
     try C.mac.movi32(&self.a, C.R.arg[1], def_id);

@@ -15,8 +15,58 @@ const Op = general_ir.Op;
 const VmExec = general_ir.VmExec;
 const RunCtx = VmExec.RunCtx;
 const JitCtx = rt.JitCtx;
+const StepStatus = VmExec.StepStatus;
 const none: ValueId = value.none;
 const err_hi: u64 = rt.err_hi;
+
+pub inline fn fail_u64(ctx: *JitCtx, err: value.Error) u64 {
+    assert(err == error.OutOfMemory or err == error.EvalFailed);
+    ctx.outcome_tag = if (err == error.OutOfMemory) rt.out_oom else rt.out_eval_failed;
+    return err_hi;
+}
+
+pub inline fn fail_pack_u64(
+    ctx: *JitCtx,
+    pctx: *general_ir.PackedExecCtx,
+    vi: u16,
+    err: packed_row.PackError,
+) u64 {
+    assert(pctx.schema.active);
+    assert(vi < pctx.schema.n_vars);
+    switch (err) {
+        error.OutOfMemory => ctx.outcome_tag = rt.out_oom,
+        error.EvalFailed => ctx.outcome_tag = rt.out_eval_failed,
+        error.ShapeMismatch => {
+            pctx.shape_mismatch = true;
+            pctx.mismatch_var_mask |= (@as(u64, 1) << @intCast(vi));
+            ctx.outcome_tag = rt.out_fallback;
+        },
+        error.LeafTableFull => {
+            pctx.shape_mismatch = true;
+            ctx.outcome_tag = rt.out_fallback;
+        },
+    }
+    return err_hi;
+}
+
+pub inline fn jit_status_to_u32(ctx: *JitCtx, st: general_ir.VmExec.JitStatus) u32 {
+    if (st == .ok) return 0;
+    assert(st == .fallback or st == .eval_failed or st == .oom);
+    ctx.outcome_tag = switch (st) {
+        .ok => unreachable,
+        .fallback => rt.out_fallback,
+        .eval_failed => rt.out_eval_failed,
+        .oom => rt.out_oom,
+    };
+    return 1;
+}
+
+pub inline fn status_to_u32(ctx: *JitCtx, st: StepStatus) u32 {
+    if (st == .ok) return 0;
+    assert(st == .eval_failed or st == .fallback);
+    ctx.outcome_tag = if (st == .eval_failed) rt.out_eval_failed else rt.out_fallback;
+    return 1;
+}
 
 pub fn jit_val_of_leaf(ctx: *JitCtx, lid: u32) callconv(.c) u32 {
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
@@ -436,17 +486,33 @@ pub fn jit_op_unary_val(ctx: *JitCtx, op_u32: u32) callconv(.c) u32 {
     return rt.status_to_u32(ctx, st);
 }
 
-pub fn jit_op_stack_misc(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
+inline fn exec_stack_helper(comptime is_builtin: bool, ctx: *JitCtx, inst_bits: u64) u32 {
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
     const inst: Inst = @bitCast(inst_bits);
     var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
     assert(sp <= general_ir.max_vm_stack);
     assert(ctx.vm_ptr != 0);
-    const st = vm.exec_stack_misc_jit(rc, inst, &sp);
+    const st = if (is_builtin)
+        vm.exec_builtin_fast_jit(rc, inst, &sp)
+    else
+        vm.exec_stack_misc_jit(rc, inst, &sp);
     ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
     rt.refresh_perm(ctx, rc.pool);
     return rt.jit_status_to_u32(ctx, st);
+}
+
+pub fn jit_op_stack_misc(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
+    assert(ctx.vm_ptr != 0);
+    assert(ctx.rc_ptr != 0);
+    return exec_stack_helper(false, ctx, inst_bits);
+}
+
+/// Direct Tier-A helper for non-inline `.call_builtin` (skips `exec_stack_misc_jit` switch).
+pub fn jit_op_builtin(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
+    assert(ctx.vm_ptr != 0);
+    assert(ctx.rc_ptr != 0);
+    return exec_stack_helper(true, ctx, inst_bits);
 }
 
 inline fn try_call_memo_inner(comptime primed: bool, ctx: *JitCtx, def_id: u32) u32 {
@@ -509,6 +575,11 @@ pub fn jit_op_eval_enabled(ctx: *JitCtx, inst_bits: u64, abs_pc: u32) callconv(.
     rt.refresh_perm(ctx, rc.pool);
     if (rc.packed_ctx) |pctx| {
         ctx.global_leaf_vals = @intFromPtr(pctx.leaves.val_ids.items.ptr);
+        if (ctx.primed_depth == 0) {
+            vm.sync_mat_cur(pctx, rc.pool);
+            ctx.mat_cur_mask = vm.mat_cur_mask;
+            ctx.mat_cur_armed = 1;
+        }
         if (pctx.interner != null) {
             ctx.p2l_ptr = @intFromPtr(pctx.leaves.perm_to_leaf.items.ptr);
             ctx.p2l_len = @intCast(pctx.leaves.perm_to_leaf.items.len);
@@ -530,11 +601,23 @@ pub fn jit_op_load_var(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
     const st = rt.ensure_st(ctx);
     st.sp = (ctx.sp_ptr - ctx.stack_base) >> 2;
     st.nxt_packed_mask = ctx.nxt_packed_mask;
+    if (ctx.mat_nxt_armed == 0) st.mat_nxt_mask = 0;
     assert(st.sp <= general_ir.max_vm_stack);
     assert(ctx.vm_ptr != 0);
     const res = vm.exec_var_load_jit(rc, inst, st);
     ctx.sp_ptr = ctx.stack_base + st.sp * @sizeOf(ValueId);
     rt.refresh_perm(ctx, rc.pool);
+    if (res == .ok and ctx.primed_depth == 0) {
+        if (rc.packed_ctx) |pctx| {
+            if (ctx.mat_cur_armed == 0) vm.sync_mat_cur(pctx, rc.pool);
+            ctx.mat_cur_mask = vm.mat_cur_mask;
+            ctx.mat_cur_armed = 1;
+            if (st.mat_nxt_mask != 0) {
+                ctx.mat_nxt_mask = st.mat_nxt_mask;
+                ctx.mat_nxt_armed = 1;
+            }
+        }
+    }
     return rt.jit_status_to_u32(ctx, res);
 }
 
@@ -595,5 +678,23 @@ pub fn jit_op_mk_tuple2(ctx: *JitCtx, a: u32, b: u32) callconv(.c) u64 {
     assert(b != none);
     const id = rc.pool.mk_tuple2_scratch(a, b) catch |err| return rt.fail_u64(ctx, err);
     rt.refresh_perm(ctx, rc.pool);
+    return id;
+}
+
+/// Boxes a TLC i32 integer outside `[-1024, 1024]`, hitting the permanent hash-cons table
+/// lock-free before allocating in scratch so cached big ints avoid scratch growth & interning.
+pub fn jit_mk_int(ctx: *JitCtx, v: i64) callconv(.c) u64 {
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    assert(v >= value.tlc_int_min);
+    assert(v <= value.tlc_int_max);
+    if (v >= value.small_int_min and v <= value.small_int_max) return ValuePool.mk_small_int(v);
+    const pool = rc.pool;
+    const p = pool.shared_perm_pool orelse pool;
+    if (p.buckets.items.len > 0) {
+        const e: value.Entry = .{ .tag = .int_v, .i = v, .deep = true, .prep = true };
+        if (p.intern_find(p.struct_hash(e, &.{}), e, &.{})) |hit| return hit;
+    }
+    const id = pool.mk_int(v) catch |err| return rt.fail_u64(ctx, err);
+    rt.refresh_perm(ctx, pool);
     return id;
 }

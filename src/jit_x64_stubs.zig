@@ -76,6 +76,7 @@ pub fn emit_shared_stubs(self: anytype) Err!void {
 
     try emit_shared_ev_materialize(self);
     try emit_shared_resolve_scratch(self);
+    try emit_shared_load_two_ints(self);
     try emit_shared_next_bitset(self);
     try emit_shared_guard_fail(self);
     if (self.schema) |sc| {
@@ -238,7 +239,10 @@ fn emit_batch_after_action(self: anytype, next_pos: u32) Err!void {
     try self.a.alu_rm32(.or_op, .rax, .rbx, jc.off_cp);
     try self.a.alu_rm32(.or_op, .rax, .rbx, jc.off_lp);
     try self.a.alu_rm32(.or_op, .rax, .rbx, jc.off_tp);
-    try self.a.alu_rm32(.or_op, .rax, .rbx, jc.off_st_inited);
+    try self.a.mov_rm8_zx(.rcx, .rbx, jc.off_st_inited);
+    try self.a.alu_rr32(.or_op, .rax, .rcx);
+    try self.a.mov_rm8_zx(.rcx, .rbx, jc.ctx_off("mat_nxt_armed"));
+    try self.a.alu_rr32(.or_op, .rax, .rcx);
     self.a.patch_rel32(try self.a.jcc_rel32(.e), next_pos);
     try self.a.alu_rr32(.xor_op, .rax, .rax);
     try self.a.mov_mr64(.rbx, jc.off_nmask, .rax);
@@ -249,7 +253,8 @@ fn emit_batch_after_action(self: anytype, next_pos: u32) Err!void {
     try self.a.mov_mr32(.rbx, jc.off_ncopied, .rax);
     try self.a.mov_mr32(.rbx, jc.off_nxt_dirty, .rax);
     try self.a.mov_mr32(.rbx, jc.off_ev_dirty, .rax);
-    try self.a.mov_mr32(.rbx, jc.off_st_inited, .rax);
+    try self.a.mov_mi8(.rbx, jc.off_st_inited, 0);
+    try self.a.mov_mi8(.rbx, jc.ctx_off("mat_nxt_armed"), 0);
     self.a.patch_rel32(try self.a.jmp_rel32(), next_pos);
     self.a.patch_rel32(j_clean, self.a.pos());
     try self.a.mov_mi32(.rbx, jc.off_otag, rt.out_batch_step);
@@ -277,6 +282,30 @@ fn emit_shared_resolve_scratch(self: anytype) Err!void {
     try self.a.mov_rm64(.r8, .rbx, jc.off_cent);
     try self.a.lea64_sib(.r8, .r8, .rdx, 3, 0);
     try self.a.mov_rm64(.r9, .rbx, jc.off_cids);
+    try self.a.ret();
+}
+
+/// shared_load_two_ints(eax = a_vid, ecx = b_vid) -> eax = 0 (ok) / 1 (miss),
+/// rsi = a_i64 (`R.w3`), rdi = b_i64 (`R.w4`).
+fn emit_shared_load_two_ints(self: anytype) Err!void {
+    assert(self.shared_resolve_scratch_pos > 0);
+    assert(self.code.len > 0);
+    self.shared_load_two_ints_pos = self.a.pos();
+    try self.emit_resolve_entry();
+    try self.a.cmp_mi8(.r8, jc.entry_off_tag, jc.tag_int_v);
+    const j_miss1 = try self.a.jcc_rel32(.ne);
+    try self.a.mov_rm64(.rsi, .r8, jc.entry_off_i);
+    try self.a.mov_rr32(.rax, .rcx);
+    try self.emit_resolve_entry();
+    try self.a.cmp_mi8(.r8, jc.entry_off_tag, jc.tag_int_v);
+    const j_miss2 = try self.a.jcc_rel32(.ne);
+    try self.a.mov_rm64(.rdi, .r8, jc.entry_off_i);
+    try self.a.alu_rr32(.xor_op, .rax, .rax);
+    try self.a.ret();
+    const miss_pos = self.a.pos();
+    self.a.patch_rel32(j_miss1, miss_pos);
+    self.a.patch_rel32(j_miss2, miss_pos);
+    try self.a.mov_ri32(.rax, 1);
     try self.a.ret();
 }
 
@@ -386,6 +415,7 @@ fn emit_bt_unwind_trail(self: anytype) Err!void {
     self.a.patch_rel32(j_more, lp);
     try self.a.mov_mr32(.rbx, jc.off_nasg, .rdx);
     self.a.patch_rel32(j_done, self.a.pos());
+    try self.a.mov_mi8(.rbx, jc.ctx_off("mat_nxt_armed"), 0);
 }
 
 fn emit_bt_jump_alt(self: anytype) Err!void {

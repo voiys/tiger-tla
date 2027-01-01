@@ -782,6 +782,25 @@ pub fn eq_bool32(a: *Asm, x: Reg, y: Reg) Err!void {
     assert(a.pos() > at);
 }
 
+/// Euclidean `a \div b` / `a % b` for signed `R.w0 = eax = a` and positive `R.w1 = ecx = b`.
+/// Writes signed result to `R.w0 = eax`; clobbers `rcx, rdx, rsi`.
+pub fn div_mod_euclid32(a: *Asm, want_mod: bool) Err!void {
+    assert(a.buf.items.len <= a.buf.capacity);
+    const at = a.pos();
+    // cdq (0x99); idiv ecx (0xF7 0xF9): eax = trunc(a/b), edx = rem(a/b)
+    try a.buf.appendSlice(a.gpa, &.{ 0x99, 0xF7, 0xF9 });
+    try a.test_rr32(.rdx, .rdx);
+    if (want_mod) {
+        try a.lea32_sib(.rsi, .rdx, .rcx, 0, 0);
+        try a.cmovcc32(.s, .rdx, .rsi);
+        try a.mov_rr32(.rax, .rdx);
+    } else {
+        try a.lea32(.rsi, .rax, -1);
+        try a.cmovcc32(.s, .rax, .rsi);
+    }
+    assert(a.pos() > at + 8);
+}
+
 fn bytes_eq(a: *const Asm, want: []const u8) !void {
     try std.testing.expectEqualSlices(u8, want, a.buf.items);
 }
@@ -837,4 +856,17 @@ test "x64 mac: entry address and re-biased add select lea forms" {
     try raw.lea64_sib(.r8, R.pent, .r8, 3, 0);
     try raw.lea32_sib(.rax, .rax, .rcx, 0, -1033);
     try bytes_eq(&m, raw.buf.items);
+}
+
+test "x64 mac: div_mod_euclid32 emits cdq, idiv ecx and branchless floor/mod adjust" {
+    var d = Asm.init(std.testing.allocator);
+    defer d.deinit();
+    try div_mod_euclid32(&d, false);
+    var r = Asm.init(std.testing.allocator);
+    defer r.deinit();
+    try div_mod_euclid32(&r, true);
+    try std.testing.expectEqualSlices(u8, &.{ 0x99, 0xF7, 0xF9 }, d.buf.items[0..3]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x99, 0xF7, 0xF9 }, r.buf.items[0..3]);
+    try std.testing.expectEqual(@as(usize, 11), d.buf.items.len);
+    try std.testing.expectEqual(@as(usize, 13), r.buf.items.len);
 }

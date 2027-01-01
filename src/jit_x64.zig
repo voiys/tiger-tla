@@ -71,6 +71,7 @@ pub const JitCompiler = struct {
     shared_ensure_nxt_pos: u32 = 0,
     shared_ev_mat_pos: u32 = 0,
     shared_resolve_scratch_pos: u32 = 0,
+    shared_load_two_ints_pos: u32 = 0,
     shared_next_bitset_pos: u32 = 0,
     shared_guard_fail_pos: u32 = 0,
     shared_dense_check_pos: u32 = 0,
@@ -87,6 +88,9 @@ pub const JitCompiler = struct {
     rel_offs: std.ArrayList(u32) = .empty,
     jumps: std.ArrayList(JumpPatch) = .empty,
     colds: std.ArrayList(ColdStub) = .empty,
+    rec_descs: std.ArrayList(rt.JitRecDesc) = .empty,
+    next_ctor_site: u32 = 0,
+    ctor_buf_tag: u32 = 1,
 
     pub const deinit = jc.deinit_compiler;
 
@@ -629,67 +633,7 @@ pub const JitCompiler = struct {
         }
         try self.a.mov_mr32_sib(.r10, .r8, 2, start_b, .rax);
         try self.a.mov_mi32(.rbx, jc.off_nxt_dirty, 1);
-    }
-
-    pub fn emit_set_cup_diff_cached(
-        self: *JitCompiler,
-        inst: Inst,
-        abs_pc: u32,
-    ) error{OutOfMemory}!void {
-        assert(abs_pc < self.code.len);
-        assert((inst.op == .set_cup or inst.op == .set_diff));
-        assert(inst.flags <= 1);
-        try self.flush_tos();
-        const cop: u8 = if (inst.flags == 1)
-            (if (inst.op == .set_cup)
-                packed_row.WorkerOpCache.op_cup_elem
-            else
-                packed_row.WorkerOpCache.op_diff_elem)
-        else
-            (if (inst.op == .set_cup)
-                packed_row.WorkerOpCache.op_cup
-            else
-                packed_row.WorkerOpCache.op_diff);
-        const op_term: u32 = @as(u32, cop) *% packed_row.WorkerOpCache.hash_mul_op;
-        try self.a.mov_rm64(.r9, .rbx, jc.off_op_cache);
-        try self.a.test_rr64(.r9, .r9);
-        const j1 = try self.a.jcc_rel32(.e);
-        try self.a.mov_rm32(.rax, .r13, -8);
-        try self.a.mov_rm32(.rcx, .r13, -4);
-        try self.a.mov_rr32(.rdx, .rax);
-        try self.a.alu_rr32(.or_op, .rdx, .rcx);
-        try self.a.test_rr32(.rdx, .rdx);
-        const j2 = try self.a.jcc_rel32(.s);
-        try self.a.imul_rri32(.r8, .rax, @bitCast(packed_row.WorkerOpCache.hash_mul_a));
-        try self.a.imul_rri32(.rdx, .rcx, @bitCast(packed_row.WorkerOpCache.hash_mul_b));
-        try self.a.alu_rr32(.xor_op, .r8, .rdx);
-        try self.a.alu_ri32(.xor_op, .r8, @bitCast(op_term));
-        try self.a.mov_rr32(.rdx, .r8);
-        try self.a.shift_ri32(.shr, .rdx, 16);
-        try self.a.alu_rr32(.xor_op, .r8, .rdx);
-        try self.a.alu_ri32(.and_op, .r8, @intCast(packed_row.WorkerOpCache.mask));
-        try self.a.shift_ri32(.shl, .r8, 4);
-        try self.a.lea64_sib(.r9, .r9, .r8, 0, 0);
-        try self.a.cmp_mi8(.r9, 12, cop);
-        const j3 = try self.a.jcc_rel32(.ne);
-        try self.a.alu_rm32(.cmp, .rax, .r9, 0);
-        const j4 = try self.a.jcc_rel32(.ne);
-        try self.a.alu_rm32(.cmp, .rcx, .r9, 4);
-        const j5 = try self.a.jcc_rel32(.ne);
-        try self.a.mov_rm32(.rax, .r9, 8);
-        try self.a.mov_mr32(.r13, -8, .rax);
-        try self.a.alu_ri64(.sub, .r13, 4);
-        const j_ok = try self.a.jmp_rel32();
-        const arg = @as(u32, @backingInt(inst.op)) | (@as(u32, inst.flags) << 8);
-        const miss = @import("jit_rt_ops.zig").jit_op_binary_stdlib_miss;
-        for ([_]u32{ j3, j4, j5 }) |jp| self.a.patch_rel32(jp, self.a.pos());
-        const miss_arg = arg | (@as(u32, cop) << 16);
-        try lcl.emit_tier_a_u32_stack(self, @intFromPtr(&miss), miss_arg, abs_pc);
-        const j_filled = try self.a.jmp_rel32();
-        for ([_]u32{ j1, j2 }) |jp| self.a.patch_rel32(jp, self.a.pos());
-        try lcl.emit_tier_a_u32_stack(self, @intFromPtr(&rt.jit_op_binary_stdlib), arg, abs_pc);
-        self.a.patch_rel32(j_filled, self.a.pos());
-        self.a.patch_rel32(j_ok, self.a.pos());
+        try self.a.mov_mi8(.rbx, jc.ctx_off("mat_nxt_armed"), 0);
     }
 
     fn emit_bitset_nxt_upd_clear(self: *JitCompiler, vi: u32) error{OutOfMemory}!void {

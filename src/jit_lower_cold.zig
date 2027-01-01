@@ -21,6 +21,7 @@ const PackedCode = general_ir.PackedCode;
 const UnitSpan = jc.UnitSpan;
 const ColdStub = arch.ColdStub;
 const Err = error{OutOfMemory};
+const li = @import("jit_lower_int.zig");
 
 // ---------------------------------------------------------------- cold stubs
 
@@ -45,6 +46,9 @@ pub fn emit_one_cold(self: anytype, cs: ColdStub) Err!void {
     assert(self.tos_depth == 0);
     switch (cs.kind) {
         .tier_a_load_var, .tier_a_stack_misc => try cold_inst_stack(self, cs),
+        .tier_a_mk_record, .tier_a_mk_tuple, .tier_a_mk_set => {
+            try @import("jit_lower_ctor.zig").emit_cold_ctor(self, cs);
+        },
         .tier_b_except, .tier_b_action, .tier_b_loop, .tier_b_call_ret => {
             try cold_tier_b(self, cs);
         },
@@ -95,7 +99,7 @@ fn marshal(self: anytype, args: []const arch.Arg(@TypeOf(self.*).mac.Reg)) Err!v
 }
 
 /// Marshals `args`, calls the slow-path helper and exits through the error check.
-fn call_checked(
+pub fn call_checked(
     self: anytype,
     cs: ColdStub,
     fn_addr: usize,
@@ -155,15 +159,8 @@ fn cold_tier_a(self: anytype, cs: ColdStub) Err!void {
     assert(cs.abs_pc < self.code.len);
     try lt.emit_flush_tos_exact(self, cs.tos_in);
     switch (cs.kind) {
-        .tier_a_eq_push => {
-            const f = @intFromPtr(&rt.jit_op_eq_slow);
-            try call_checked(self, cs, f, &.{ .ctx, .{ .sp_load32 = -8 }, .{ .sp_load32 = -4 } });
-            if (cs.aux != 0) try m.xori32(a, C.R.ret, 1);
-            try m.replace2(a, C.R.ret);
-        },
-        .tier_a_arith => {
-            try self.emit_tier_a_arith_direct(@fromBackingInt(@intCast(cs.aux)), cs.abs_pc);
-        },
+        .tier_a_eq_push => try li.emit_cold_eq_push(self, cs),
+        .tier_a_arith => try li.emit_cold_arith(self, cs),
         .tier_a_neg => {
             try call_checked(self, cs, @intFromPtr(&rt.jit_op_neg_slow), &.{
                 .ctx, .{ .sp_load32 = -4 },
@@ -195,58 +192,20 @@ fn cold_tier_a(self: anytype, cs: ColdStub) Err!void {
 
 /// Fused compare/equality slow paths: branch to `aux2` (taken) or resume (fall through).
 fn cold_fused(self: anytype, cs: ColdStub) Err!void {
-    const C = @TypeOf(self.*);
-    const m = C.mac;
-    const a = &self.a;
     assert(cs.resume_pos > 0);
     assert(cs.abs_pc < self.code.len);
     try lt.emit_flush_tos_exact(self, cs.tos_in);
-    const arith = @intFromPtr(&rt.jit_op_arith_slow);
-    const eq = @intFromPtr(&rt.jit_op_eq_slow);
     switch (cs.kind) {
         .fused_add_const_slow => {
-            try call_checked(self, cs, arith, &.{
-                .ctx, .{ .imm32 = cs.aux2 }, .{ .sp_load32 = -4 }, .{ .imm32 = @intCast(cs.aux) },
-            });
-            try m.st32(a, C.R.ret, C.R.sp, -4);
+            try li.emit_cold_fused_add_const(self, cs);
             return cold_leave(self, cs);
         },
-        .fused_cmp_slow => {
-            try call_checked(self, cs, arith, &.{
-                .ctx, .{ .imm32 = @intCast(cs.aux) }, .{ .sp_load32 = -8 }, .{ .sp_load32 = -4 },
-            });
-            try m.subi64(a, C.R.sp, 8);
-            try m.cmpi32(a, C.R.ret, cs.aux3);
-            try m.jcc_to(a, .eq, cs.aux2);
-        },
-        .fused_cmp_const_slow => {
-            try call_checked(self, cs, arith, &.{
-                .ctx,
-                .{ .imm32 = @truncate(cs.aux) },
-                .{ .sp_load32 = -4 },
-                .{ .imm32 = @truncate(cs.aux >> 32) },
-            });
-            try m.subi64(a, C.R.sp, 4);
-            try m.cmpi32(a, C.R.ret, cs.aux3);
-            try m.jcc_to(a, .eq, cs.aux2);
-        },
-        .fused_eq_slow => {
-            try call_checked(self, cs, eq, &.{ .ctx, .{ .sp_load32 = -8 }, .{ .sp_load32 = -4 } });
-            try m.subi64(a, C.R.sp, 8);
-            try m.jnz32_to(a, C.R.ret, cs.resume_pos);
-            return m.jmp_to(a, cs.aux2);
-        },
-        .fused_eq_const_slow => {
-            try call_checked(self, cs, eq, &.{
-                .ctx, .{ .sp_load32 = -4 }, .{ .imm32 = @intCast(cs.aux) },
-            });
-            try m.subi64(a, C.R.sp, 4);
-            try m.jnz32_to(a, C.R.ret, cs.resume_pos);
-            return m.jmp_to(a, cs.aux2);
-        },
+        .fused_cmp_slow => try li.emit_cold_fused_cmp(self, cs, false),
+        .fused_cmp_const_slow => try li.emit_cold_fused_cmp(self, cs, true),
+        .fused_eq_slow => try li.emit_cold_fused_eq(self, cs, false),
+        .fused_eq_const_slow => try li.emit_cold_fused_eq(self, cs, true),
         else => unreachable,
     }
-    try m.jmp_to(a, cs.resume_pos);
 }
 
 // ---------------------------------------------------------------- unit compilation driver
@@ -301,6 +260,7 @@ pub fn compile_units(
     errdefer gpa.free(pc_to_off);
     @memset(pc_to_off, rt.invalid_pc);
 
+    const ctor_buf_tag = @import("jit_rt_ctor.zig").alloc_ctor_buf_tag();
     var comp: C = .{
         .gpa = gpa,
         .model = model,
@@ -310,6 +270,7 @@ pub fn compile_units(
         .code = code,
         .a = C.mac.Asm.init(gpa),
         .pc_to_off = pc_to_off,
+        .ctor_buf_tag = ctor_buf_tag,
     };
     defer comp.deinit();
 
@@ -320,7 +281,14 @@ pub fn compile_units(
     const bs_descs = try jc.build_jit_bitset_descs(gpa, pcode, schema);
     errdefer if (bs_descs.len > 0) gpa.free(bs_descs);
 
+    const rec_descs: []rt.JitRecDesc = if (comp.rec_descs.items.len > 0)
+        try comp.rec_descs.toOwnedSlice(gpa)
+    else
+        &.{};
+    errdefer if (rec_descs.len > 0) gpa.free(rec_descs);
+
     const mem = C.finalize_exec(bytes) orelse {
+        if (rec_descs.len > 0) gpa.free(rec_descs);
         if (bs_descs.len > 0) gpa.free(bs_descs);
         gpa.free(pc_to_off);
         return .{};
@@ -330,7 +298,9 @@ pub fn compile_units(
         .code_len = mem.len,
         .pc_to_off = pc_to_off,
         .bs_descs = bs_descs,
+        .rec_descs = rec_descs,
         .code_src_ptr = @intFromPtr(code.ptr),
+        .ctor_buf_tag = if (comp.next_ctor_site > 0) ctor_buf_tag else 0,
         .batch_tramp_off = if (comptime @hasField(C, "batch_tramp_pos"))
             comp.batch_tramp_pos
         else

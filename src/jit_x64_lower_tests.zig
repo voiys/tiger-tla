@@ -480,3 +480,26 @@ test "x64 lowering exercises choices and loops" {
     };
     _ = try emit_case_full(&env, &ts.pc, &ts.sc, &code, &.{});
 }
+
+fn emit_schema_prog(text: []const u8, fused: ?[]const u32) !usize {
+    assert(text.len > 0);
+    var env: Env = undefined;
+    try env.init(std.testing.allocator);
+    defer env.deinit(std.testing.allocator);
+    var ts: TestSchema = undefined;
+    try ts.init(&env);
+    var buf: [32]Inst = undefined;
+    const code = prog(&buf, text);
+    assert(code.len > 0);
+    return emit_case_full(&env, &ts.pc, &ts.sc, code, fused);
+}
+
+test "x64 lowering exercises w2b-l5 div/mod, big-int cmp, ctors, folded eq and mat_cur/nxt" {
+    _ = try emit_schema_prog(
+        \\load_local 0; load_const 4; lt; jmp_false 20
+        \\load_local 0; load_local 1; div_floor; load_local 1; mod_op; pop
+        \\mk_tuple 0; mk_set 0; pop; pop
+        \\load_local 0; mk_record 1 0; field_access 0; load_local 1; eq 1 0 1; pop
+        \\load_cur_var 0; load_nxt_var 0; set_cup 0 0 0; ret_val
+    , &.{ 2, 3, 16 });
+}

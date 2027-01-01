@@ -600,6 +600,55 @@ pub noinline fn exec_eq_tuple(
     return .ok;
 }
 
+fn mk_record_fast(
+    pool: *ValuePool,
+    names: []const StrId,
+    vals: []const ValueId,
+) value.Error!ValueId {
+    const n = names.len;
+    assert(n == vals.len);
+    assert(n >= 1);
+    assert(n <= 8);
+    var kids: [16]u32 = undefined;
+    var or_bits: u32 = 0;
+    for (0..n) |k| {
+        const nm = names[k];
+        const vl = vals[k];
+        or_bits |= vl;
+        var j = k;
+        while (j > 0 and kids[j - 1] > nm) : (j -= 1) {
+            kids[j] = kids[j - 1];
+            kids[n + j] = kids[n + j - 1];
+        }
+        kids[j] = nm;
+        kids[n + j] = vl;
+    }
+    if ((or_bits & value.scratch_bit) == 0) {
+        const p = pool.shared_perm_pool orelse pool;
+        if (p.buckets.items.len > 0) {
+            var all_deep = true;
+            for (kids[n .. 2 * n]) |v| {
+                if (!p.get(v).deep) {
+                    all_deep = false;
+                    break;
+                }
+            }
+            if (all_deep) {
+                const e: value.Entry = .{
+                    .tag = .record,
+                    .n = @intCast(n),
+                    .deep = true,
+                    .prep = true,
+                };
+                if (p.intern_find(p.struct_hash(e, kids[0 .. 2 * n]), e, kids[0 .. 2 * n])) |hit| {
+                    return hit;
+                }
+            }
+        }
+    }
+    return pool.mk_record_sorted(.scratch, kids[0..n], kids[n .. 2 * n]);
+}
+
 pub noinline fn exec_ctor_op(
     self: *VmExec,
     model: *const CompiledModel,
@@ -619,9 +668,7 @@ pub noinline fn exec_ctor_op(
         .mk_set => pool.mk_set_raw(slice),
         .mk_record => blk: {
             const names = model.field_names[inst.b .. inst.b + n];
-            if (n >= 1 and n <= 8) {
-                if (pool.find_perm_record(names, slice)) |hit| break :blk hit;
-            }
+            if (n >= 1 and n <= 8) break :blk mk_record_fast(pool, names, slice);
             break :blk pool.mk_record(names, slice);
         },
         .mk_rec_set => blk: {

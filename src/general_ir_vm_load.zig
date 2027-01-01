@@ -586,6 +586,7 @@ pub inline fn backtrack_exhausted(self: *VmExec, rc: *const RunCtx, st: *VmState
     } else {
         st.n_assigned = 0;
         st.nxt_packed_mask = 0;
+        st.mat_nxt_mask = 0;
     }
     return if (rc.enabled_vars != null or rc.enabled_plain)
         .{ .bool_v = false }
@@ -609,7 +610,9 @@ pub inline fn backtrack_restore(
             const start = pctx.schema.var_slot_start[vi];
             const cnt = pctx.schema.var_slot_count[vi];
             @memcpy(self.nxt_packed[start..][0..cnt], pctx.cur_slots[start..][0..cnt]);
-            st.nxt_packed_mask &= ~(@as(u64, 1) << @intCast(vi));
+            const vbit = @as(u64, 1) << @intCast(vi);
+            st.nxt_packed_mask &= ~vbit;
+            st.mat_nxt_mask &= ~vbit;
         } else {
             self.nxt_buf[vi] = none;
         }

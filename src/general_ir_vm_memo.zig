@@ -11,6 +11,7 @@ const ValueId = value.ValueId;
 const ValuePool = value.ValuePool;
 const none = value.none;
 const ir_types = @import("general_ir_types.zig");
+const jit_rt = @import("jit_rt.zig");
 const packed_row = @import("packed_row.zig");
 const invalid_pc = ir_types.invalid_pc;
 const general_ir = @import("general_ir.zig");
@@ -96,7 +97,8 @@ fn cached_packed_state_mask_fp(
         pc.state_fp_len = 0;
         pc.state_fp_slots_ptr = ptr;
     }
-    const len: usize = pc.state_fp_len;
+    const mat_bits: u8 = pc.state_fp_len & 0xF0;
+    const len: usize = pc.state_fp_len & 0x0F;
     assert(len <= pc.state_fp_masks.len);
     for (0..len) |i| {
         if (pc.state_fp_masks[i] == read_mask) return pc.state_fp_vals[i];
@@ -114,7 +116,7 @@ fn cached_packed_state_mask_fp(
     if (len < pc.state_fp_masks.len) {
         pc.state_fp_masks[len] = read_mask;
         pc.state_fp_vals[len] = state_fp;
-        pc.state_fp_len = @intCast(len + 1);
+        pc.state_fp_len = mat_bits | @as(u8, @intCast(len + 1));
     }
     return state_fp;
 }
@@ -139,13 +141,20 @@ pub fn compute_def_memo_key(
             return null;
         }
     }
+    var perm_mask: u64 = 0;
     const err_len = rc.pool.err_msg.items.len;
-    for (args) |a| {
+    for (args, 0..) |a, ai| {
         if (ValuePool.is_small_int(a) or ValuePool.is_bool(a)) {
             mix_fp_u64(&h, a);
             continue;
         }
-        if (!rc.pool.get(a).fin or rc.pool.has_lazy_above(a, 0)) return null;
+        const ea = rc.pool.get(a);
+        if (!ea.fin or rc.pool.has_lazy_above(a, 0)) return null;
+        if (!ValuePool.is_scratch(a) and ea.deep) {
+            perm_mask |= @as(u64, 1) << @intCast(ai);
+            mix_fp_u64(&h, a);
+            continue;
+        }
         const fp = rc.pool.value_fp(a) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => {
@@ -155,6 +164,7 @@ pub fn compute_def_memo_key(
         };
         mix_fp_128(&h, fp);
     }
+    if (perm_mask != 0) h.hi ^= (perm_mask << 8) *% 0x9E37_79B9_7F4A_7C15;
     return h;
 }
 
@@ -175,6 +185,8 @@ pub fn ensure_rec_memo(self: *VmExec, rc: *const RunCtx) error{OutOfMemory}!void
         self.rec_memo_promoted = 0;
         @memset(&self.rec_memo_probes, 0);
         @memset(&self.rec_memo_hits, 0);
+        self.rec_memo_disabled_mask = 0;
+        if (comptime jit_rt.supported) self.jit_ctx.rec_memo_disabled_mask = 0;
     }
     if (self.rec_memo.len == 0) {
         const want_len = rec_memo_size >> self.memo_scale_shift;
@@ -327,9 +339,10 @@ fn try_rec_memo_mru(
     assert(cnt <= 4);
     const gen = self.rec_memo_gen;
     const cnt_u8: u8 = @intCast(cnt);
+    const want: u128 = @bitCast(svals);
     for (&self.rec0_mru[def_id], 0..) |*mru, wi| {
         if (mru.gen != gen or mru.slot_count != cnt_u8) continue;
-        if (!std.mem.eql(packed_row.LeafId, mru.slots[0..cnt], svals[0..cnt])) continue;
+        if (@as(u128, @bitCast(mru.slots)) != want) continue;
         if (mru.is_perm) return mru.result;
         if (mru.local_epoch == rc.pool.scratch_epoch and mru.local_pool == rc.pool and
             mru.local_result != none) return mru.local_result;
@@ -489,7 +502,19 @@ pub fn probe_rec_memo(
         self.rec_memo_hits[def_id] >>= 1;
     }
     const probes = self.rec_memo_probes[def_id];
-    if (probes >= 64 and @as(u32, self.rec_memo_hits[def_id]) * 6 < probes) return null;
+    if (probes >= 64 and @as(u32, self.rec_memo_hits[def_id]) * 6 < probes) {
+        if (def_id < 64 and !endpoint.eligible(rc, rc.model.rec_defs[def_id])) {
+            const bit = @as(u64, 1) << @intCast(def_id);
+            self.rec_memo_disabled_mask |= bit;
+            if (comptime jit_rt.supported) self.jit_ctx.rec_memo_disabled_mask |= bit;
+        }
+        return null;
+    }
+    if (def_id < 64 and (self.rec_memo_disabled_mask & (@as(u64, 1) << @intCast(def_id))) != 0) {
+        const bit = @as(u64, 1) << @intCast(def_id);
+        self.rec_memo_disabled_mask &= ~bit;
+        if (comptime jit_rt.supported) self.jit_ctx.rec_memo_disabled_mask &= ~bit;
+    }
     const key_fp = (try compute_def_memo_key(rc, def_id, read_mask, args)) orelse return null;
     self.rec_memo_probes[def_id] += 1;
     assert(self.rec_memo.len > 0);

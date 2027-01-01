@@ -463,22 +463,57 @@ pub fn emit_load_var_field(
     self.patch_load_colds(saved_c, res_pos, tos_in, self.tos_depth);
 }
 
+/// Inline hit path for non-leaf packed `load_cur_var` / `load_nxt_var` (`vi < 64`):
+/// loads `vm.mat_cur[vi]` / `vm.mat_nxt[vi]` directly when armed and cached, falling back to
+/// `jit_op_load_var` on miss.
+fn emit_load_mat_cached(
+    self: anytype,
+    comptime is_nxt: bool,
+    inst: Inst,
+    abs_pc: u32,
+    rel: u32,
+) error{OutOfMemory}!void {
+    const C = @TypeOf(self.*);
+    const m = C.mac;
+    const w = C.R;
+    const a = &self.a;
+    assert(inst.a < 64);
+    assert(abs_pc < self.code.len);
+    assert(rel < self.unit_len);
+    try self.flush_to_max(1);
+    const tos_in = self.tos_depth;
+    const saved_c = self.colds.items.len;
+    const off_armed = jc.ctx_off(if (is_nxt) "mat_nxt_armed" else "mat_cur_armed");
+    const off_mask = jc.ctx_off(if (is_nxt) "mat_nxt_mask" else "mat_cur_mask");
+    const off_ptr = jc.ctx_off(if (is_nxt) "mat_nxt_ptr" else "mat_cur_ptr");
+    const bit: u64 = @as(u64, 1) << @intCast(inst.a);
+    const j_unarmed = try m.jz_mem8(a, w.ctx, off_armed);
+    const j_miss = try m.jtest_mem64(a, .eq, w.ctx, off_mask, bit, w.w0, w.w1);
+    try m.ld64(a, w.w1, w.ctx, off_ptr);
+    try m.ld32(a, w.w0, w.w1, @as(i32, @intCast(inst.a)) * 4);
+    try self.tos_push_reg(w.w0);
+    const res_pos = a.pos();
+    try self.push_load_colds(&.{ j_unarmed, j_miss }, inst, abs_pc, rel, res_pos);
+    self.patch_load_colds(saved_c, res_pos, tos_in, self.tos_depth);
+}
+
 pub fn emit_load_nxt_var(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{OutOfMemory}!void {
     const C = @TypeOf(self.*);
     assert(abs_pc < self.code.len);
     assert(rel < self.unit_len);
     assert(self.code.len > 0);
-    try self.flush_tos();
     const sc_opt = self.schema;
     if (sc_opt) |sc| {
-        if (inst.a >= sc.n_vars or inst.a >= 64 or
-            sc.nodes[sc.var_roots[inst.a]].kind != .leaf)
-        {
+        if (inst.a >= sc.n_vars or inst.a >= 64) {
             return self.emit_tier_a_load_var_inline(inst, abs_pc);
+        }
+        if (sc.nodes[sc.var_roots[inst.a]].kind != .leaf) {
+            return emit_load_mat_cached(self, true, inst, abs_pc, rel);
         }
     } else if (inst.a >= general_ir.max_mask_vars) {
         return self.emit_tier_a_load_var_inline(inst, abs_pc);
     }
+    try self.flush_tos();
     const saved_c = self.colds.items.len;
     const base = try self.emit_load_base_reg(inst.a, true, inst, abs_pc, rel);
     if (sc_opt) |sc| {
@@ -583,7 +618,11 @@ pub fn emit_var_load_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) error{
         },
         .load_cur_var => {
             if (self.schema) |sc| {
+                if (inst.a >= sc.n_vars) {
+                    return self.emit_tier_a_load_var_inline(inst, abs_pc);
+                }
                 if (sc.nodes[sc.var_roots[inst.a]].kind != .leaf) {
+                    if (inst.a < 64) return emit_load_mat_cached(self, false, inst, abs_pc, rel);
                     return self.emit_tier_a_load_var_inline(inst, abs_pc);
                 }
                 try self.flush_to_max(1);
