@@ -209,6 +209,55 @@
       "deadlock": true
     },
     {
+      "name": "LivenessCacheProtocolImpOpt",
+      "spec": "LivenessCacheProtocolImpOpt.tla",
+      "config": "LivenessCacheProtocolImpOpt.cfg",
+      "expect": "ok",
+      "deadlock": true,
+      "min_distinct": 792,
+      "max_distinct": 792,
+      "vacuity": true,
+      "observations": [
+        "ObsUnchBitCacheHit",
+        "ObsStutterSkipped",
+        "ObsPartialErrPreserved",
+        "ObsRawDedupHit",
+        "ObsBareStutterRejected"
+      ]
+    },
+    {
+      "name": "LivenessCacheImpOptNegDropUnchBit",
+      "spec": "LivenessCacheProtocolImpOpt.tla",
+      "config": "LivenessCacheProtocolImpOpt_neg_drop_unch_bit.cfg",
+      "expect": "invariant",
+      "expect_violated": "ImpliedActionOracleAgreement",
+      "deadlock": true
+    },
+    {
+      "name": "LivenessCacheImpOptNegCollapseMixed",
+      "spec": "LivenessCacheProtocolImpOpt.tla",
+      "config": "LivenessCacheProtocolImpOpt_neg_collapse_mixed.cfg",
+      "expect": "invariant",
+      "expect_violated": "ImpliedActionOracleAgreement",
+      "deadlock": true
+    },
+    {
+      "name": "LivenessCacheImpOptNegStutterBare",
+      "spec": "LivenessCacheProtocolImpOpt.tla",
+      "config": "LivenessCacheProtocolImpOpt_neg_stutter_bare.cfg",
+      "expect": "invariant",
+      "expect_violated": "ImpliedActionOracleAgreement",
+      "deadlock": true
+    },
+    {
+      "name": "LivenessCacheImpOptNegStutterPartialErr",
+      "spec": "LivenessCacheProtocolImpOpt.tla",
+      "config": "LivenessCacheProtocolImpOpt_neg_stutter_partial_err.cfg",
+      "expect": "invariant",
+      "expect_violated": "ImpliedActionOracleAgreement",
+      "deadlock": true
+    },
+    {
       "name": "ScopeMemoAndFilterReuse",
       "spec": "ScopeMemoAndFilterReuse.tla",
       "config": "ScopeMemoAndFilterReuse.cfg",
