@@ -151,6 +151,7 @@ pub const DiskFpIdStore = struct {
     bloom_bit_mask: u64 = 0,
     cache: []Engine.CacheSlot = &.{},
     cache_mask: usize = 0,
+    fd_pool: Engine.FdPool = .{},
     raw_buf: *[fp_chunk_size]u8,
 
     pub fn init(
@@ -169,6 +170,7 @@ pub const DiskFpIdStore = struct {
             .bloom_bit_mask = st.bloom_bit_mask,
             .cache = st.cache,
             .cache_mask = st.cache_mask,
+            .fd_pool = st.fd_pool,
             .raw_buf = try gpa.create([fp_chunk_size]u8),
         };
     }
@@ -176,34 +178,61 @@ pub const DiskFpIdStore = struct {
     pub fn deinit(self: *DiskFpIdStore, gpa: Allocator) void {
         assert(self.dir_path.len > 0);
         assert(self.cache.len == self.cache_mask + 1);
-        Engine.deinit_parts(self.io, gpa, self.dir_path, &self.parts, null);
+        Engine.deinit_parts(self.io, gpa, self.dir_path, &self.parts, &self.fd_pool, null);
         gpa.destroy(self.raw_buf);
         gpa.free(self.cache);
         gpa.free(self.dir_path);
         self.* = undefined;
     }
 
+    pub fn set_open_fd_cap(self: *DiskFpIdStore, new_cap: u32) void {
+        assert(self.dir_path.len > 0);
+        assert(new_cap <= fp_num_partitions * disk_store_format.fp_max_levels);
+        self.fd_pool.set_cap(self.io, &self.parts, new_cap);
+    }
+
     fn load_chunk(
         self: *DiskFpIdStore,
         gpa: Allocator,
         part: u8,
-        run: *const Engine.RunMeta,
+        run: *Engine.RunMeta,
         cidx: u32,
     ) StoreError!*const Engine.CacheSlot {
         assert(part < fp_num_partitions);
         assert(run.count > 0);
         const key = (@as(u64, part) << 56) ^ (run.gen *% 0x9E37_79B9_7F4A_7C15) ^ cidx;
         const sl = &self.cache[@intCast(key & self.cache_mask)];
-        return Engine.load_chunk_into(
+        return Engine.load_chunk_cached(
             self.io,
             gpa,
             self.dir_path,
+            &self.parts,
+            &self.fd_pool,
             self.raw_buf,
             sl,
             part,
             run,
             cidx,
         );
+    }
+
+    fn next_candidate_run(
+        self: *DiskFpIdStore,
+        p: u8,
+        mask: *u16,
+        fp: value.Fp128,
+    ) ?*Engine.RunMeta {
+        assert(p < fp_num_partitions);
+        assert(self.dir_path.len > 0);
+        const part = &self.parts[p];
+        while (mask.* != 0) {
+            const lvl: usize = @intCast(15 - @clz(mask.*));
+            mask.* &= ~(@as(u16, 1) << @intCast(lvl));
+            const run = &part.runs[lvl];
+            if (fp_lt(fp, run.min_fp) or fp_lt(run.max_fp, fp)) continue;
+            return run;
+        }
+        return null;
     }
 
     /// Returns the first stored ID matching `fp` (for FP-only ID-bearing liveness mode).
@@ -218,13 +247,8 @@ pub const DiskFpIdStore = struct {
             return null;
         }
         const p = fp_partition(fp);
-        const part = &self.parts[p];
-        var mask = part.active_mask;
-        while (mask != 0) {
-            const lvl: usize = @intCast(@ctz(mask));
-            mask &= mask - 1;
-            const run = &part.runs[lvl];
-            if (fp_lt(fp, run.min_fp) or fp_lt(run.max_fp, fp)) continue;
+        var mask = self.parts[p].active_mask;
+        while (self.next_candidate_run(p, &mask, fp)) |run| {
             const start_c = bsearch_first_chunk_ge(run.chunk_maxs.items, fp);
             if (start_c >= run.chunk_mins.items.len) continue;
             if (fp_lt(fp, run.chunk_mins.items[start_c])) continue;
@@ -248,13 +272,8 @@ pub const DiskFpIdStore = struct {
             return;
         }
         const p = fp_partition(fp);
-        const part = &self.parts[p];
-        var mask = part.active_mask;
-        while (mask != 0) {
-            const lvl: usize = @intCast(@ctz(mask));
-            mask &= mask - 1;
-            const run = &part.runs[lvl];
-            if (fp_lt(fp, run.min_fp) or fp_lt(run.max_fp, fp)) continue;
+        var mask = self.parts[p].active_mask;
+        while (self.next_candidate_run(p, &mask, fp)) |run| {
             var ci = bsearch_first_chunk_ge(run.chunk_maxs.items, fp);
             while (ci < run.chunk_mins.items.len) : (ci += 1) {
                 if (fp_lt(fp, run.chunk_mins.items[ci])) break;
@@ -277,17 +296,16 @@ pub const DiskFpIdStore = struct {
         if (incoming.len == 0) return;
         var obsolete: std.ArrayList(ObsoleteRun) = .empty;
         defer obsolete.deinit(gpa);
-        try Engine.spill_buckets(
-            self.io,
-            gpa,
-            self.dir_path,
-            &self.parts,
-            self.bloom_bit_mask,
-            &self.next_gen,
-            &self.on_disk_count,
-            incoming,
-            &obsolete,
-        );
+        try Engine.spill_buckets(.{
+            .io = self.io,
+            .dir_path = self.dir_path,
+            .parts = &self.parts,
+            .bloom_bit_mask = self.bloom_bit_mask,
+            .next_gen = &self.next_gen,
+            .on_disk_count = &self.on_disk_count,
+            .fd_pool = &self.fd_pool,
+            .durable = false,
+        }, gpa, incoming, &obsolete);
         Engine.cleanup_obsolete(
             self.io,
             gpa,
@@ -349,6 +367,27 @@ test "disk_store_fp_id: spills, binary-carry merges, >204 multi-chunk collisions
     for (0..260) |k| {
         try testing.expectEqual(@as(u32, 1000 + @as(u32, @intCast(k))), matched.items[k]);
     }
+
+    // Exercise bounded open-FD LRU eviction (cap=2) and cap=0 fallback path on DiskFpIdStore.
+    store.set_open_fd_cap(2);
+    try testing.expect(store.fd_pool.open_count <= 2);
+    for (store.cache) |*sl| sl.valid = false;
+    var check_lru: u32 = 0;
+    while (check_lru < 192) : (check_lru += 1) {
+        const fp: value.Fp128 = .{
+            .lo = @as(u64, check_lru) *% 0x9E37_79B9_7F4A_7C15 +% 1,
+            .hi = check_lru + 1,
+        };
+        try testing.expectEqual(@as(?u32, check_lru), try store.lookup_first_id(gpa, fp));
+        try testing.expect(store.fd_pool.open_count <= 2);
+    }
+    store.set_open_fd_cap(0);
+    try testing.expectEqual(@as(u32, 0), store.fd_pool.open_count);
+    for (store.cache) |*sl| sl.valid = false;
+    matched.clearRetainingCapacity();
+    try store.collect_matching_ids(gpa, value.Fp128.zero, &matched);
+    try testing.expectEqual(@as(usize, 260), matched.items.len);
+    store.set_open_fd_cap(4);
 
     const p0 = &store.parts[0];
     const lvl: usize = @intCast(@ctz(p0.active_mask));

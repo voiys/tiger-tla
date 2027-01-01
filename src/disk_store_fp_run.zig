@@ -58,8 +58,13 @@ pub fn RunEngine(Spec: type) type {
             max_fp: value.Fp128 = .zero,
             chunk_mins: std.ArrayList(value.Fp128) = .empty,
             chunk_maxs: std.ArrayList(value.Fp128) = .empty,
+            file: ?std.Io.File = null,
+            eof_verified: bool = false,
+            synced: bool = false,
+            lru_tick: u64 = 0,
 
             pub fn deinit(self: *RunMeta, gpa: Allocator) void {
+                assert(self.file == null);
                 assert(self.count == 0 or self.chunk_mins.items.len > 0);
                 assert(self.gen > 0 or self.count == 0);
                 self.chunk_mins.deinit(gpa);
@@ -90,13 +95,156 @@ pub fn RunEngine(Spec: type) type {
             bloom: []u64 = &.{},
         };
 
-        pub const RunWriter = struct {
+        /// Bounded LRU pool tracking open run-file fds across all 64 × 12 partition slots.
+        pub const FdPool = struct {
+            open_count: u32 = 0,
+            cap: u32 = 0,
+            clock: u64 = 0,
+
+            pub fn init() FdPool {
+                const c = util.compute_open_fd_cap();
+                assert(c <= fp_num_partitions * fp_max_levels);
+                assert(fp_num_partitions == 64);
+                return .{ .cap = c };
+            }
+
+            pub fn next_tick(self: *FdPool) u64 {
+                assert(self.open_count <= self.cap);
+                self.clock +%= 1;
+                if (self.clock == 0) self.clock = 1;
+                assert(self.clock > 0);
+                return self.clock;
+            }
+
+            pub fn evict_lru(
+                self: *FdPool,
+                io: std.Io,
+                parts: *[fp_num_partitions]Partition,
+            ) void {
+                assert(self.open_count > 0);
+                assert(self.open_count <= fp_num_partitions * fp_max_levels);
+                var best: ?*RunMeta = null;
+                var best_tick: u64 = std.math.maxInt(u64);
+                for (parts) |*p| {
+                    var mask = p.active_mask;
+                    while (mask != 0) {
+                        const lvl: usize = @intCast(@ctz(mask));
+                        mask &= mask - 1;
+                        const r = &p.runs[lvl];
+                        if (r.file != null and r.lru_tick <= best_tick) {
+                            best_tick = r.lru_tick;
+                            best = r;
+                        }
+                    }
+                }
+                if (best) |victim| {
+                    victim.file.?.close(io);
+                    victim.file = null;
+                    self.open_count -= 1;
+                }
+            }
+
+            pub fn install_fd(
+                self: *FdPool,
+                io: std.Io,
+                parts: *[fp_num_partitions]Partition,
+                run: *RunMeta,
+                file: std.Io.File,
+            ) void {
+                assert(run.file == null);
+                assert(run.count > 0);
+                if (self.cap == 0) {
+                    file.close(io);
+                    return;
+                }
+                if (self.open_count >= self.cap) self.evict_lru(io, parts);
+                run.file = file;
+                run.lru_tick = self.next_tick();
+                self.open_count += 1;
+                assert(self.open_count <= self.cap);
+            }
+
+            pub fn release_fd(self: *FdPool, io: std.Io, run: *RunMeta) void {
+                assert(self.open_count <= fp_num_partitions * fp_max_levels);
+                if (run.file) |f| {
+                    assert(self.open_count > 0);
+                    f.close(io);
+                    run.file = null;
+                    self.open_count -= 1;
+                }
+                assert(run.file == null);
+            }
+
+            pub fn set_cap(
+                self: *FdPool,
+                io: std.Io,
+                parts: *[fp_num_partitions]Partition,
+                new_cap: u32,
+            ) void {
+                assert(new_cap <= fp_num_partitions * fp_max_levels);
+                while (self.open_count > new_cap) self.evict_lru(io, parts);
+                self.cap = new_cap;
+                assert(self.open_count <= self.cap);
+            }
+
+            pub fn acquire_fd(
+                self: *FdPool,
+                io: std.Io,
+                gpa: Allocator,
+                dir_path: []const u8,
+                parts: *[fp_num_partitions]Partition,
+                part_id: u8,
+                run: *RunMeta,
+            ) StoreError!std.Io.File {
+                assert(part_id < fp_num_partitions);
+                assert(run.count > 0);
+                if (run.file) |f| {
+                    run.lru_tick = self.next_tick();
+                    return f;
+                }
+                assert(self.cap > 0);
+                if (self.open_count >= self.cap) self.evict_lru(io, parts);
+                var nb: [36]u8 = undefined;
+                const full = try io_mod.join_path(
+                    gpa,
+                    dir_path,
+                    Spec.run_filename(&nb, part_id, run.gen),
+                );
+                defer gpa.free(full);
+                const file = try util.open_verified_run_file(
+                    io,
+                    full,
+                    file_kind,
+                    per_chunk,
+                    rec_bytes,
+                    run.count,
+                    run.num_chunks(),
+                    run.eof_verified,
+                );
+                run.eof_verified = true;
+                run.file = file;
+                run.lru_tick = self.next_tick();
+                self.open_count += 1;
+                return file;
+            }
+        };
+
+        pub const SpillCtx = struct {
             io: std.Io,
-            file: std.Io.File,
-            tmp_path: []u8,
+            dir_path: []const u8,
+            parts: *[fp_num_partitions]Partition,
+            bloom_bit_mask: u64,
+            next_gen: *u64,
+            on_disk_count: *u64,
+            fd_pool: *FdPool,
+            durable: bool,
+        };
+
+        pub const RunWriter = struct {
+            bw: util.BufferedFileWriter,
+            tmp_path: ?[]u8,
             final_path: []u8,
             raw_buf: *[fp_chunk_size]u8,
-            file_off: u64 = fmt.file_header_len,
             chunk_idx: u32 = 0,
             buf_count: u16 = 0,
             count: u64 = 0,
@@ -104,7 +252,8 @@ pub fn RunEngine(Spec: type) type {
             last_item: Entry = Spec.zero_entry,
             chunk_mins: std.ArrayList(value.Fp128) = .empty,
             chunk_maxs: std.ArrayList(value.Fp128) = .empty,
-            open: bool = false,
+            durable: bool,
+            finished: bool = false,
 
             pub fn init(
                 gpa: Allocator,
@@ -112,12 +261,11 @@ pub fn RunEngine(Spec: type) type {
                 dir_path: []const u8,
                 part: u8,
                 gen: u64,
+                durable: bool,
             ) StoreError!RunWriter {
                 assert(dir_path.len > 0);
                 assert(part < fp_num_partitions);
                 assert(gen > 0);
-                const cwd = std.Io.Dir.cwd();
-                mem_util.ensure_dir_path(io, dir_path) catch return error.IoError;
                 var nb: [36]u8 = undefined;
                 const final_path = try io_mod.join_path(
                     gpa,
@@ -125,44 +273,48 @@ pub fn RunEngine(Spec: type) type {
                     Spec.run_filename(&nb, part, gen),
                 );
                 errdefer gpa.free(final_path);
-                const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp", .{final_path});
-                errdefer gpa.free(tmp_path);
+                const tmp_path: ?[]u8 = if (durable)
+                    try std.fmt.allocPrint(gpa, "{s}.tmp", .{final_path})
+                else
+                    null;
+                errdefer if (tmp_path) |tp| gpa.free(tp);
                 const raw_buf = try gpa.create([fp_chunk_size]u8);
                 errdefer gpa.destroy(raw_buf);
-                var file = cwd.createFile(io, tmp_path, .{ .truncate = true }) catch
-                    return error.IoError;
-                const hdr = fmt.format_file_header(file_kind);
-                file.writePositionalAll(io, &hdr, 0) catch {
-                    file.close(io);
-                    return error.IoError;
-                };
+                const target_path = tmp_path orelse final_path;
+                const bw = try util.BufferedFileWriter.init(
+                    gpa,
+                    io,
+                    target_path,
+                    file_kind,
+                    !durable,
+                );
                 return .{
-                    .io = io,
-                    .file = file,
+                    .bw = bw,
                     .tmp_path = tmp_path,
                     .final_path = final_path,
                     .raw_buf = raw_buf,
-                    .open = true,
+                    .durable = durable,
                 };
             }
 
             pub fn deinit(self: *RunWriter, gpa: Allocator) void {
-                assert(self.tmp_path.len > 0);
-                if (self.open) {
-                    self.file.close(self.io);
-                    std.Io.Dir.cwd().deleteFile(self.io, self.tmp_path) catch {};
-                    self.open = false;
+                assert(self.final_path.len > 0);
+                if (!self.finished) {
+                    self.bw.close();
+                    const clean = self.tmp_path orelse self.final_path;
+                    std.Io.Dir.cwd().deleteFile(self.bw.io, clean) catch {};
                 }
+                self.bw.deinit(gpa);
                 self.chunk_mins.deinit(gpa);
                 self.chunk_maxs.deinit(gpa);
                 gpa.destroy(self.raw_buf);
-                gpa.free(self.tmp_path);
+                if (self.tmp_path) |tp| gpa.free(tp);
                 gpa.free(self.final_path);
-                assert(!self.open);
+                assert(!self.bw.open);
             }
 
             pub fn push(self: *RunWriter, gpa: Allocator, item: Entry) StoreError!void {
-                assert(self.open);
+                assert(!self.finished);
                 if (self.count > 0) {
                     if (Spec.entry_eql(self.last_item, item)) return;
                     assert(Spec.entry_lt(self.last_item, item));
@@ -178,7 +330,7 @@ pub fn RunEngine(Spec: type) type {
             }
 
             pub fn flush_chunk(self: *RunWriter, gpa: Allocator) StoreError!void {
-                assert(self.open);
+                assert(!self.finished);
                 assert(self.buf_count > 0);
                 assert(self.buf_count <= per_chunk);
                 if (comptime track_maxs) {
@@ -193,15 +345,18 @@ pub fn RunEngine(Spec: type) type {
                 );
                 @memcpy(self.raw_buf[0..fmt.chunk_header_len], &ch);
                 const total = fmt.chunk_header_len + n_bytes;
-                self.file.writePositionalAll(self.io, self.raw_buf[0..total], self.file_off) catch
-                    return error.IoError;
-                self.file_off += total;
+                try self.bw.write_bytes(self.raw_buf[0..total]);
                 self.chunk_idx += 1;
                 self.buf_count = 0;
             }
 
-            pub fn finish(self: *RunWriter, gpa: Allocator, gen: u64) StoreError!RunMeta {
-                assert(self.open);
+            pub fn finish(
+                self: *RunWriter,
+                gpa: Allocator,
+                gen: u64,
+                keep_open_fd: bool,
+            ) StoreError!RunMeta {
+                assert(!self.finished);
                 assert(self.count > 0);
                 assert(gen > 0);
                 if (self.buf_count > 0) try self.flush_chunk(gpa);
@@ -210,15 +365,29 @@ pub fn RunEngine(Spec: type) type {
                     self.chunk_idx,
                     fmt.eof_checksum(self.chunk_idx),
                 );
-                self.file.writePositionalAll(self.io, &eof, self.file_off) catch
-                    return error.IoError;
-                self.file_off += eof.len;
-                self.file.sync(self.io) catch return error.IoError;
-                self.file.close(self.io);
-                self.open = false;
-                const cwd = std.Io.Dir.cwd();
-                std.Io.Dir.rename(cwd, self.tmp_path, cwd, self.final_path, self.io) catch
-                    return error.IoError;
+                try self.bw.write_bytes(&eof);
+                try self.bw.flush();
+                var kept: ?std.Io.File = null;
+                if (self.durable) {
+                    self.bw.file.sync(self.bw.io) catch return error.IoError;
+                    self.bw.close();
+                    const cwd = std.Io.Dir.cwd();
+                    std.Io.Dir.rename(cwd, self.tmp_path.?, cwd, self.final_path, self.bw.io) catch
+                        return error.IoError;
+                    self.finished = true;
+                    if (keep_open_fd) {
+                        if (cwd.openFile(self.bw.io, self.final_path, .{})) |f| {
+                            kept = f;
+                        } else |_| {}
+                    }
+                } else {
+                    self.finished = true;
+                    if (keep_open_fd) {
+                        kept = self.bw.take_file();
+                    } else {
+                        self.bw.close();
+                    }
+                }
                 const mins = self.chunk_mins;
                 const maxs = self.chunk_maxs;
                 self.chunk_mins = .empty;
@@ -230,21 +399,39 @@ pub fn RunEngine(Spec: type) type {
                     .max_fp = Spec.entry_fp(self.last_item),
                     .chunk_mins = mins,
                     .chunk_maxs = maxs,
+                    .file = kept,
+                    .eof_verified = true,
+                    .synced = self.durable,
                 };
             }
         };
 
         pub const RunReader = struct {
-            io: std.Io,
-            file: std.Io.File,
+            br: util.BufferedFileReader,
             raw_buf: *[fp_chunk_payload_max]u8,
             items_buf: *[per_chunk]Entry,
-            file_off: u64 = fmt.file_header_len,
             chunk_idx: u32 = 0,
             pos: u16 = 0,
             len: u16 = 0,
             eof: bool = false,
-            open: bool = false,
+
+            fn finish_init(gpa: Allocator, br_in: util.BufferedFileReader) StoreError!RunReader {
+                var br = br_in;
+                errdefer br.deinit(gpa);
+                assert(br.open);
+                assert(per_chunk > 0);
+                const raw_buf = try gpa.create([fp_chunk_payload_max]u8);
+                errdefer gpa.destroy(raw_buf);
+                const items_buf = try gpa.create([per_chunk]Entry);
+                errdefer gpa.destroy(items_buf);
+                var r: RunReader = .{
+                    .br = br,
+                    .raw_buf = raw_buf,
+                    .items_buf = items_buf,
+                };
+                _ = try r.pull_chunk();
+                return r;
+            }
 
             pub fn init(
                 gpa: Allocator,
@@ -259,42 +446,41 @@ pub fn RunEngine(Spec: type) type {
                 var nb: [36]u8 = undefined;
                 const full = try io_mod.join_path(gpa, dir_path, Spec.run_filename(&nb, part, gen));
                 defer gpa.free(full);
-                var file = try util.open_verified_file(io, full, file_kind);
-                errdefer file.close(io);
-                const raw_buf = try gpa.create([fp_chunk_payload_max]u8);
-                errdefer gpa.destroy(raw_buf);
-                const items_buf = try gpa.create([per_chunk]Entry);
-                errdefer gpa.destroy(items_buf);
-                var r: RunReader = .{
-                    .io = io,
-                    .file = file,
-                    .raw_buf = raw_buf,
-                    .items_buf = items_buf,
-                    .open = true,
-                };
-                _ = try r.pull_chunk();
-                return r;
+                const br = try util.BufferedFileReader.init_open(gpa, io, full, file_kind);
+                return finish_init(gpa, br);
+            }
+
+            pub fn init_borrowed(
+                gpa: Allocator,
+                io: std.Io,
+                file: std.Io.File,
+            ) StoreError!RunReader {
+                assert(per_chunk > 0);
+                assert(rec_bytes >= 16);
+                const br = try util.BufferedFileReader.init_borrowed(gpa, io, file);
+                return finish_init(gpa, br);
+            }
+
+            pub fn take_file(self: *RunReader) ?std.Io.File {
+                assert(self.pos <= self.len);
+                assert(self.len <= per_chunk);
+                return self.br.take_file();
             }
 
             pub fn deinit(self: *RunReader, gpa: Allocator) void {
                 assert(self.pos <= self.len);
-                if (self.open) {
-                    self.file.close(self.io);
-                    self.open = false;
-                }
+                self.br.deinit(gpa);
                 gpa.destroy(self.raw_buf);
                 gpa.destroy(self.items_buf);
-                assert(!self.open);
+                assert(!self.br.open);
             }
 
             pub fn pull_chunk(self: *RunReader) StoreError!bool {
-                assert(self.open);
+                assert(self.br.open);
                 if (self.eof) return false;
                 var ch: [fmt.chunk_header_len]u8 = undefined;
-                const got = self.file.readPositionalAll(self.io, &ch, self.file_off) catch
-                    return error.IoError;
+                const got = try self.br.read_exact(&ch);
                 if (got < fmt.chunk_header_len) return error.TruncatedStream;
-                self.file_off += fmt.chunk_header_len;
                 const blen = std.mem.readInt(u32, ch[0..4], .little);
                 const idx = std.mem.readInt(u32, ch[4..8], .little);
                 const want = std.mem.readInt(u64, ch[8..16], .little);
@@ -305,20 +491,15 @@ pub fn RunEngine(Spec: type) type {
                 }
                 if (blen == 0) {
                     if (want != fmt.eof_checksum(self.chunk_idx)) return error.CorruptChunk;
-                    var extra: [1]u8 = undefined;
-                    const tail = self.file.readPositionalAll(self.io, &extra, self.file_off) catch
-                        return error.IoError;
-                    if (tail != 0) return error.CorruptChunk;
+                    if (!try self.br.at_eof()) return error.CorruptChunk;
                     self.eof = true;
                     self.pos = 0;
                     self.len = 0;
                     return false;
                 }
                 const payload = self.raw_buf[0..blen];
-                const rlen = self.file.readPositionalAll(self.io, payload, self.file_off) catch
-                    return error.IoError;
+                const rlen = try self.br.read_exact(payload);
                 if (rlen < blen) return error.TruncatedStream;
-                self.file_off += blen;
                 if (fmt.chunk_checksum(idx, payload) != want) return error.CorruptChunk;
                 const cnt: u16 = @intCast(blen / rec_bytes);
                 Spec.decode_payload(payload, self.items_buf[0..cnt]);
@@ -352,6 +533,10 @@ pub fn RunEngine(Spec: type) type {
         ) StoreError!void {
             assert(sorted_in.len > 0);
             assert(readers.len <= fp_max_levels);
+            if (readers.len == 0) {
+                for (sorted_in) |item| try writer.push(gpa, item);
+                return;
+            }
             var in_pos: usize = 0;
             while (true) {
                 var have = false;
@@ -381,14 +566,16 @@ pub fn RunEngine(Spec: type) type {
             }
         }
 
-        pub fn load_chunk_into(
+        pub fn load_chunk_cached(
             io: std.Io,
             gpa: Allocator,
             dir_path: []const u8,
+            parts: *[fp_num_partitions]Partition,
+            fd_pool: *FdPool,
             raw_buf: *[fp_chunk_size]u8,
             sl: *CacheSlot,
             part: u8,
-            run: *const RunMeta,
+            run: *RunMeta,
             cidx: u32,
         ) StoreError!*const CacheSlot {
             assert(part < fp_num_partitions);
@@ -396,21 +583,61 @@ pub fn RunEngine(Spec: type) type {
             if (sl.valid and sl.part == part and sl.gen == run.gen and sl.chunk_idx == cidx) {
                 return sl;
             }
-            var nb: [36]u8 = undefined;
-            const full = try io_mod.join_path(gpa, dir_path, Spec.run_filename(&nb, part, run.gen));
-            defer gpa.free(full);
-            var file = try util.open_verified_file(io, full, file_kind);
-            defer file.close(io);
+            var temp_file: ?std.Io.File = null;
+            defer if (temp_file) |f| f.close(io);
+            const file = if (fd_pool.cap > 0)
+                try fd_pool.acquire_fd(io, gpa, dir_path, parts, part, run)
+            else blk: {
+                var nb: [36]u8 = undefined;
+                const full = try io_mod.join_path(
+                    gpa,
+                    dir_path,
+                    Spec.run_filename(&nb, part, run.gen),
+                );
+                defer gpa.free(full);
+                const f = try util.open_verified_run_file(
+                    io,
+                    full,
+                    file_kind,
+                    per_chunk,
+                    rec_bytes,
+                    run.count,
+                    run.num_chunks(),
+                    run.eof_verified,
+                );
+                run.eof_verified = true;
+                temp_file = f;
+                break :blk f;
+            };
+            return load_chunk_into(io, file, raw_buf, sl, part, run, cidx, !run.eof_verified);
+        }
+
+        pub fn load_chunk_into(
+            io: std.Io,
+            file: std.Io.File,
+            raw_buf: *[fp_chunk_size]u8,
+            sl: *CacheSlot,
+            part: u8,
+            run: *const RunMeta,
+            cidx: u32,
+            verify_eof: bool,
+        ) StoreError!*const CacheSlot {
+            assert(part < fp_num_partitions);
+            assert(run.count > 0);
+            if (sl.valid and sl.part == part and sl.gen == run.gen and sl.chunk_idx == cidx) {
+                return sl;
+            }
             const n_chunks = run.num_chunks();
             const expect_n = util.chunk_item_count(per_chunk, run.count, cidx, n_chunks);
             sl.valid = false;
-            const payload = try util.read_verified_chunk_payload(
+            const payload = try util.read_verified_chunk_payload_mode(
                 io,
                 file,
                 cidx,
                 n_chunks,
                 @as(usize, expect_n) * rec_bytes,
                 raw_buf,
+                verify_eof,
             );
             Spec.decode_payload(payload, sl.items[0..expect_n]);
             sl.part = part;
@@ -422,20 +649,18 @@ pub fn RunEngine(Spec: type) type {
         }
 
         pub fn merge_partition(
-            io: std.Io,
+            ctx: SpillCtx,
             gpa: Allocator,
-            dir_path: []const u8,
-            part: *Partition,
             part_id: u8,
-            bloom_bit_mask: u64,
-            next_gen: *u64,
-            on_disk_count: *u64,
             sorted_in: []const Entry,
             obsolete: *std.ArrayList(ObsoleteRun),
         ) StoreError!void {
             assert(part_id < fp_num_partitions);
             assert(sorted_in.len > 0);
-            for (sorted_in) |item| util.bloom_set(part.bloom, Spec.entry_fp(item), bloom_bit_mask);
+            const part = &ctx.parts[part_id];
+            for (sorted_in) |item| {
+                util.bloom_set(part.bloom, Spec.entry_fp(item), ctx.bloom_bit_mask);
+            }
             var target: usize = 0;
             while (target + 1 < fp_max_levels and
                 (part.active_mask & (@as(u16, 1) << @intCast(target))) != 0) : (target += 1)
@@ -445,52 +670,59 @@ pub fn RunEngine(Spec: type) type {
             var readers: [fp_max_levels]RunReader = undefined;
             var reader_count: usize = 0;
             defer for (readers[0..reader_count]) |*rd| rd.deinit(gpa);
-            var merged_levels: [fp_max_levels]u8 = undefined;
             for (0..merge_limit) |lvl| {
                 if ((part.active_mask & (@as(u16, 1) << @intCast(lvl))) == 0) continue;
-                readers[reader_count] = try RunReader.init(
-                    gpa,
-                    io,
-                    dir_path,
-                    part_id,
-                    part.runs[lvl].gen,
-                );
-                merged_levels[reader_count] = @intCast(lvl);
+                const r = &part.runs[lvl];
+                readers[reader_count] = if (r.file) |f|
+                    try RunReader.init_borrowed(gpa, ctx.io, f)
+                else
+                    try RunReader.init(gpa, ctx.io, ctx.dir_path, part_id, r.gen);
                 reader_count += 1;
             }
-            const new_gen = next_gen.*;
-            next_gen.* += 1;
-            var writer = try RunWriter.init(gpa, io, dir_path, part_id, new_gen);
+            try obsolete.ensureUnusedCapacity(gpa, reader_count);
+            const new_gen = ctx.next_gen.*;
+            ctx.next_gen.* += 1;
+            var writer = try RunWriter.init(
+                gpa,
+                ctx.io,
+                ctx.dir_path,
+                part_id,
+                new_gen,
+                ctx.durable,
+            );
             defer writer.deinit(gpa);
             try kway_merge(gpa, sorted_in, readers[0..reader_count], &writer);
-            const new_meta = try writer.finish(gpa, new_gen);
-            for (merged_levels[0..reader_count]) |lvl| {
-                const old = &part.runs[lvl];
-                try obsolete.append(gpa, .{ .part = part_id, .gen = old.gen });
+            var new_meta = try writer.finish(gpa, new_gen, ctx.fd_pool.cap > 0);
+            const new_file = new_meta.file;
+            new_meta.file = null;
+            for (readers[0..reader_count]) |*rd| rd.deinit(gpa);
+            reader_count = 0;
+            var mi: usize = 0;
+            while (mi < merge_limit) : (mi += 1) {
+                if ((part.active_mask & (@as(u16, 1) << @intCast(mi))) == 0) continue;
+                const old = &part.runs[mi];
+                ctx.fd_pool.release_fd(ctx.io, old);
+                obsolete.appendAssumeCapacity(.{ .part = part_id, .gen = old.gen });
                 part.count -= old.count;
-                on_disk_count.* -= old.count;
-                part.active_mask &= ~(@as(u16, 1) << @intCast(lvl));
+                ctx.on_disk_count.* -= old.count;
+                part.active_mask &= ~(@as(u16, 1) << @intCast(mi));
                 old.deinit(gpa);
             }
             assert(part.runs[target].count == 0);
             part.runs[target] = new_meta;
             part.active_mask |= @as(u16, 1) << @intCast(target);
             part.count += new_meta.count;
-            on_disk_count.* += new_meta.count;
+            ctx.on_disk_count.* += new_meta.count;
+            if (new_file) |f| ctx.fd_pool.install_fd(ctx.io, ctx.parts, &part.runs[target], f);
         }
 
         pub fn spill_buckets(
-            io: std.Io,
+            ctx: SpillCtx,
             gpa: Allocator,
-            dir_path: []const u8,
-            parts: *[fp_num_partitions]Partition,
-            bloom_bit_mask: u64,
-            next_gen: *u64,
-            on_disk_count: *u64,
             incoming: []const Entry,
             obsolete: *std.ArrayList(ObsoleteRun),
         ) StoreError!void {
-            assert(dir_path.len > 0);
+            assert(ctx.dir_path.len > 0);
             assert(incoming.len > 0);
             var counts: [fp_num_partitions]u32 = @splat(0);
             for (incoming) |item| counts[util.fp_partition(Spec.entry_fp(item))] += 1;
@@ -510,18 +742,7 @@ pub fn RunEngine(Spec: type) type {
                 const slice = bucketed[starts[p]..starts[p + 1]];
                 if (slice.len == 0) continue;
                 std.sort.heap(Entry, slice, {}, Spec.less_ctx);
-                try merge_partition(
-                    io,
-                    gpa,
-                    dir_path,
-                    &parts[p],
-                    @intCast(p),
-                    bloom_bit_mask,
-                    next_gen,
-                    on_disk_count,
-                    slice,
-                    obsolete,
-                );
+                try merge_partition(ctx, gpa, @intCast(p), slice, obsolete);
             }
         }
 
@@ -544,6 +765,7 @@ pub fn RunEngine(Spec: type) type {
             cache: []CacheSlot,
             cache_mask: usize,
             bloom_bit_mask: u64,
+            fd_pool: FdPool,
             parts: [fp_num_partitions]Partition = @splat(.{}),
 
             pub fn free_on_err(self: *Storage, gpa: Allocator) void {
@@ -567,15 +789,18 @@ pub fn RunEngine(Spec: type) type {
             mem_util.ensure_dir_path(io, dir_path) catch return error.IoError;
             const owned_dir = try gpa.dupe(u8, dir_path);
             errdefer gpa.free(owned_dir);
-            const cache = try gpa.alloc(CacheSlot, budget.cache_slots);
+            const cache_len = @max(budget.cache_slots, fp_num_partitions * 4);
+            assert(std.math.isPowerOfTwo(cache_len));
+            const cache = try gpa.alloc(CacheSlot, cache_len);
             errdefer gpa.free(cache);
             for (cache) |*sl| sl.valid = false;
             var st: Storage = .{
                 .io = io,
                 .dir_path = owned_dir,
                 .cache = cache,
-                .cache_mask = budget.cache_slots - 1,
+                .cache_mask = cache_len - 1,
                 .bloom_bit_mask = @as(u64, budget.bloom_words_per_part) * 64 - 1,
+                .fd_pool = FdPool.init(),
             };
             try alloc_part_blooms(gpa, &st.parts, budget.bloom_words_per_part);
             return st;
@@ -586,12 +811,14 @@ pub fn RunEngine(Spec: type) type {
             gpa: Allocator,
             dir_path: []const u8,
             parts: *[fp_num_partitions]Partition,
+            fd_pool: *FdPool,
             pinned_gens: ?*const std.AutoHashMapUnmanaged(u64, u8),
         ) void {
             assert(dir_path.len > 0);
             if (comptime fmt.is_wasm) return;
             for (parts, 0..) |*p, pi| {
                 for (&p.runs) |*r| {
+                    fd_pool.release_fd(io, r);
                     const pinned = if (pinned_gens) |pg| pg.contains(r.gen) else false;
                     if (r.count > 0 and !pinned) {
                         var nb: [36]u8 = undefined;
@@ -602,6 +829,7 @@ pub fn RunEngine(Spec: type) type {
                 }
                 if (p.bloom.len > 0) gpa.free(p.bloom);
             }
+            assert(fd_pool.open_count == 0);
         }
 
         pub fn cleanup_obsolete(

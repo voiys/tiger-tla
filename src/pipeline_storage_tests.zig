@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const testing = std.testing;
 const core_tests = @import("pipeline_core_tests.zig");
+const disk_store = @import("disk_store.zig");
 const test_support = @import("test_support.zig");
 const types = @import("types.zig");
 
@@ -664,8 +665,39 @@ test "boolean config overrides replace parameterized definitions in ASSUME and I
     }
 }
 
+const disk_live_tla =
+    \\---- MODULE DiskLive ----
+    \\EXTENDS Naturals
+    \\VARIABLES x, y
+    \\Init == x = 0 /\ y = 0
+    \\Step ==
+    \\  \/ (x < 9 /\ x' = x + 1 /\ y' = y)
+    \\  \/ (x = 9 /\ y < 4 /\ x' = 0 /\ y' = y + 1)
+    \\  \/ (x = 9 /\ y = 4 /\ x' = 0 /\ y' = 0)
+    \\Spec == Init /\ [][Step]_<<x, y>> /\ WF_<<x, y>>(Step)
+    \\LiveOk == []<>(x = 9 /\ y = 4)
+    \\LiveBad == []<>(x = 9 /\ y = 9)
+    \\SafeBad == [](x < 5)
+    \\InvBad == x < 7
+    \\====
+;
+
+fn expect_disk_parity(ram: *const types.CheckResult, disk: *const types.CheckResult) !void {
+    std.debug.assert(ram.distinct <= ram.generated);
+    std.debug.assert(disk.distinct <= disk.generated);
+    try testing.expectEqual(ram.status, disk.status);
+    try testing.expectEqual(ram.distinct, disk.distinct);
+    try testing.expectEqual(ram.generated, disk.generated);
+    try testing.expectEqual(ram.depth, disk.depth);
+    try testing.expectEqual(ram.loop_to, disk.loop_to);
+    if (ram.trace_text) |rt| {
+        try testing.expect(disk.trace_text != null);
+        try testing.expectEqualStrings(rt, disk.trace_text.?);
+    }
+}
+
 test "Step 5B: ID-bearing external state store and disk-backed liveness match RAM BFS" {
-    if (comptime @import("disk_store.zig").is_wasm) return;
+    if (comptime disk_store.is_wasm) return;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root_dir = try std.fmt.allocPrint(
@@ -675,22 +707,6 @@ test "Step 5B: ID-bearing external state store and disk-backed liveness match RA
     );
     defer testing.allocator.free(root_dir);
 
-    const live_tla =
-        \\---- MODULE DiskLive ----
-        \\EXTENDS Naturals
-        \\VARIABLES x, y
-        \\Init == x = 0 /\ y = 0
-        \\Step ==
-        \\  \/ (x < 9 /\ x' = x + 1 /\ y' = y)
-        \\  \/ (x = 9 /\ y < 4 /\ x' = 0 /\ y' = y + 1)
-        \\  \/ (x = 9 /\ y = 4 /\ x' = 0 /\ y' = 0)
-        \\Spec == Init /\ [][Step]_<<x, y>> /\ WF_<<x, y>>(Step)
-        \\LiveOk == []<>(x = 9 /\ y = 4)
-        \\LiveBad == []<>(x = 9 /\ y = 9)
-        \\SafeBad == [](x < 5)
-        \\InvBad == x < 7
-        \\====
-    ;
     const cases = [_]struct {
         tag: []const u8,
         cfg: []const u8,
@@ -730,7 +746,7 @@ test "Step 5B: ID-bearing external state store and disk-backed liveness match RA
     };
 
     for (cases) |tc| {
-        var ram = check_text(live_tla, tc.cfg, .{
+        var ram = check_text(disk_live_tla, tc.cfg, .{
             .tier_mode = .force_general,
             .workers = 1,
             .exact_keys = tc.exact_zero,
@@ -746,7 +762,7 @@ test "Step 5B: ID-bearing external state store and disk-backed liveness match RA
                 .{ root_dir, tc.tag, w },
             );
             defer testing.allocator.free(sdir);
-            var disk = check_text(live_tla, tc.cfg, .{
+            var disk = check_text(disk_live_tla, tc.cfg, .{
                 .tier_mode = .force_general,
                 .workers = w,
                 .store_dir = sdir,
@@ -755,15 +771,148 @@ test "Step 5B: ID-bearing external state store and disk-backed liveness match RA
                 .force_zero_fp = tc.exact_zero,
             });
             defer disk.deinit(testing.allocator);
-            try testing.expectEqual(ram.status, disk.status);
-            try testing.expectEqual(ram.distinct, disk.distinct);
-            try testing.expectEqual(ram.generated, disk.generated);
-            try testing.expectEqual(ram.depth, disk.depth);
-            try testing.expectEqual(ram.loop_to, disk.loop_to);
-            if (ram.trace_text) |rt| {
-                try testing.expect(disk.trace_text != null);
-                try testing.expectEqualStrings(rt, disk.trace_text.?);
-            }
+            try expect_disk_parity(&ram, &disk);
         }
     }
+}
+
+test "T1701: -store with checkpoint_dir == store_dir engages disk liveness" {
+    if (comptime disk_store.is_wasm) return;
+    const gpa = testing.allocator;
+    const th = @import("general_bfs_test_helpers.zig");
+    var tio = test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const sdir = try tio.join(gpa, "t1701_store");
+    defer gpa.free(sdir);
+
+    const cfg_ok = "SPECIFICATION Spec\nPROPERTY LiveOk\n";
+    const cfg_bad = "SPECIFICATION Spec\nPROPERTY LiveBad\n";
+
+    // Simulate exact CliOptions.check_options() output for `-store sdir -fpmem 1`.
+    var m: th.Model = undefined;
+    try th.open_model(&m, disk_live_tla, cfg_ok);
+    defer m.deinit();
+    m.env.ctx.io = tio.io();
+    var ck = try @import("general_bfs.zig").Checker.init(gpa, &m.env, .{
+        .store_dir = sdir,
+        .checkpoint_dir = sdir,
+        .fp_mem_mib = 1,
+        .fp_spill_threshold = 6,
+    }, true, true, null);
+    defer ck.deinit();
+    var c_res = try ck.result(try ck.run());
+    defer c_res.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, c_res.status);
+    try testing.expect(ck.disk_rows != null);
+    try testing.expect(ck.disk_fp_id != null);
+    try testing.expect(ck.disk_fp_id.?.on_disk_count > 0);
+    const rows_path = try std.fs.path.join(gpa, &.{ sdir, "rows.tgrd" });
+    defer gpa.free(rows_path);
+    var rf = try std.Io.Dir.cwd().openFile(tio.io(), rows_path, .{});
+    rf.close(tio.io());
+
+    // Confirm at least one fpid_p*.tgrd run file exists on disk before deinit.
+    var found_fpid = false;
+    for (ck.disk_fp_id.?.parts, 0..) |p, pi| {
+        const mask = p.active_mask;
+        if (mask == 0) continue;
+        const lvl: usize = @intCast(@ctz(mask));
+        var nb: [36]u8 = undefined;
+        const name = std.fmt.bufPrint(&nb, "fpid_p{d:0>2}_g{d:0>8}.tgrd", .{
+            pi,
+            p.runs[lvl].gen,
+        }) catch unreachable;
+        const fp_path = try std.fs.path.join(gpa, &.{ sdir, name });
+        defer gpa.free(fp_path);
+        var f = try std.Io.Dir.cwd().openFile(tio.io(), fp_path, .{});
+        f.close(tio.io());
+        found_fpid = true;
+        break;
+    }
+    try testing.expect(found_fpid);
+
+    for ([_][]const u8{ cfg_ok, cfg_bad }) |cfg| {
+        var ram = check_text(disk_live_tla, cfg, .{ .tier_mode = .force_general });
+        defer ram.deinit(gpa);
+        const pdir = try tio.join(gpa, "t1701_pipe");
+        defer gpa.free(pdir);
+        var disk = check_text(disk_live_tla, cfg, .{
+            .tier_mode = .force_general,
+            .store_dir = pdir,
+            .checkpoint_dir = pdir,
+            .fp_mem_mib = 1,
+            .fp_spill_threshold = 6,
+        });
+        defer disk.deinit(gpa);
+        try expect_disk_parity(&ram, &disk);
+    }
+}
+
+test "T1703: deep-narrow -store avoids level files and recovers cleanly across RAM-held levels" {
+    if (comptime builtin.target.os.tag == .freestanding) return;
+    const gpa = testing.allocator;
+    const tla =
+        \\---- MODULE DeepNarrowStore ----
+        \\EXTENDS Naturals
+        \\VARIABLES step, lane
+        \\Init == step = 0 /\ lane \in 0..3
+        \\Next == step < 120 /\ step' = step + 1 /\ lane' \in {lane, (lane + 1) % 4}
+        \\InvBad == step < 90
+        \\====
+    ;
+    const cfg_ok = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    var ram = check_text(tla, cfg_ok, .{ .tier_mode = .force_general });
+    defer ram.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, ram.status);
+    try testing.expectEqual(@as(u64, 484), ram.distinct);
+    try testing.expectEqual(@as(u32, 121), ram.depth);
+
+    var tio = test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const sdir = try tio.join(gpa, "narrow_store");
+    defer gpa.free(sdir);
+    var disk = check_text(tla, cfg_ok, .{
+        .tier_mode = .force_general,
+        .store_dir = sdir,
+    });
+    defer disk.deinit(gpa);
+    try testing.expectEqual(ram.status, disk.status);
+    try testing.expectEqual(ram.distinct, disk.distinct);
+    try testing.expectEqual(ram.generated, disk.generated);
+    try testing.expectEqual(ram.depth, disk.depth);
+    // Tiny levels stayed in RAM so the store directory was never even created on disk.
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().openDir(tio.io(), sdir, .{}),
+    );
+
+    // Checkpoint/recover across a RAM-held tiny frontier level reproduces exact counts & trace.
+    const cfg_bad = "INIT Init\nNEXT Next\nINVARIANT InvBad\nCHECK_DEADLOCK FALSE\n";
+    var bad_ram = check_text(tla, cfg_bad, .{ .tier_mode = .force_general });
+    defer bad_ram.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, bad_ram.status);
+
+    const cdir = try tio.join(gpa, "narrow_ckpt");
+    defer gpa.free(cdir);
+    var part = check_text(tla, cfg_bad, .{
+        .tier_mode = .force_general,
+        .store_dir = cdir,
+        .checkpoint_dir = cdir,
+        .checkpoint_levels = 5,
+        .dfid_depth = 20,
+    });
+    defer part.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, part.status);
+    try testing.expect(part.distinct < bad_ram.distinct);
+
+    var resumed = check_text(tla, cfg_bad, .{
+        .tier_mode = .force_general,
+        .store_dir = cdir,
+        .recover_dir = cdir,
+    });
+    defer resumed.deinit(gpa);
+    try testing.expectEqual(bad_ram.status, resumed.status);
+    try testing.expectEqual(bad_ram.distinct, resumed.distinct);
+    try testing.expectEqual(bad_ram.generated, resumed.generated);
+    try testing.expectEqualStrings(bad_ram.trace_text.?, resumed.trace_text.?);
 }

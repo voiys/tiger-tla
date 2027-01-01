@@ -50,6 +50,48 @@ pub const EncWork = struct {
     depth: u16,
 };
 
+fn encode_scalar(
+    gpa: std.mem.Allocator,
+    pool: *const ValuePool,
+    id: ValueId,
+    out: *std.ArrayList(u8),
+) StoreError!bool {
+    assert(pool.consistent());
+    assert(id != none);
+    const e = pool.get(id);
+    switch (e.tag) {
+        .int_v => {
+            try put_u8(gpa, out, @backingInt(ValTag.int_v));
+            try put_i64(gpa, out, e.i);
+        },
+        .bool_v => {
+            try put_u8(gpa, out, @backingInt(ValTag.bool_v));
+            try put_u8(gpa, out, @intFromBool(e.i != 0));
+        },
+        .str_v => {
+            try put_u8(gpa, out, @backingInt(ValTag.str_v));
+            try put_bytes(gpa, out, pool.strings.get(e.a));
+        },
+        .model_v => {
+            try put_u8(gpa, out, @backingInt(ValTag.model_v));
+            try put_u8(gpa, out, @intFromBool(e.b != 0));
+            try put_bytes(gpa, out, pool.strings.get(e.a));
+        },
+        .interval => {
+            try put_u8(gpa, out, @backingInt(ValTag.interval));
+            try put_i64(gpa, out, e.i);
+            try put_i64(gpa, out, pool.interval_hi(id));
+        },
+        .inf_nat => try put_u8(gpa, out, @backingInt(ValTag.inf_nat)),
+        .inf_int => try put_u8(gpa, out, @backingInt(ValTag.inf_int)),
+        .inf_real => try put_u8(gpa, out, @backingInt(ValTag.inf_real)),
+        .inf_string => try put_u8(gpa, out, @backingInt(ValTag.inf_string)),
+        .any_set => try put_u8(gpa, out, @backingInt(ValTag.any_set)),
+        else => return false,
+    }
+    return true;
+}
+
 /// Encodes one TLA+ value iteratively (zero recursion) into `out`.
 pub fn encode_value(
     gpa: std.mem.Allocator,
@@ -59,6 +101,7 @@ pub fn encode_value(
 ) StoreError!void {
     assert(pool.consistent());
     assert(root != none);
+    if (try encode_scalar(gpa, pool, root, out)) return;
     var stack: std.ArrayList(EncWork) = .empty;
     defer stack.deinit(gpa);
     try stack.append(gpa, .{ .id = root, .depth = 0 });
@@ -95,37 +138,8 @@ pub fn encode_one(
     out: *std.ArrayList(u8),
 ) StoreError!void {
     assert(w.id != none);
-    const e = pool.get(w.id);
-    switch (e.tag) {
-        .int_v => {
-            try put_u8(gpa, out, @backingInt(ValTag.int_v));
-            try put_i64(gpa, out, e.i);
-        },
-        .bool_v => {
-            try put_u8(gpa, out, @backingInt(ValTag.bool_v));
-            try put_u8(gpa, out, @intFromBool(e.i != 0));
-        },
-        .str_v => {
-            try put_u8(gpa, out, @backingInt(ValTag.str_v));
-            try put_bytes(gpa, out, pool.strings.get(e.a));
-        },
-        .model_v => {
-            try put_u8(gpa, out, @backingInt(ValTag.model_v));
-            try put_u8(gpa, out, @intFromBool(e.b != 0));
-            try put_bytes(gpa, out, pool.strings.get(e.a));
-        },
-        .interval => {
-            try put_u8(gpa, out, @backingInt(ValTag.interval));
-            try put_i64(gpa, out, e.i);
-            try put_i64(gpa, out, pool.interval_hi(w.id));
-        },
-        .inf_nat => try put_u8(gpa, out, @backingInt(ValTag.inf_nat)),
-        .inf_int => try put_u8(gpa, out, @backingInt(ValTag.inf_int)),
-        .inf_real => try put_u8(gpa, out, @backingInt(ValTag.inf_real)),
-        .inf_string => try put_u8(gpa, out, @backingInt(ValTag.inf_string)),
-        .any_set => try put_u8(gpa, out, @backingInt(ValTag.any_set)),
-        else => try encode_compound(gpa, pool, w, e, stack, out),
-    }
+    if (try encode_scalar(gpa, pool, w.id, out)) return;
+    try encode_compound(gpa, pool, w, pool.get(w.id), stack, out);
 }
 
 pub fn encode_compound(
@@ -204,6 +218,45 @@ pub const DecFrame = struct {
     name_base: usize = 0,
 };
 
+fn read_val_tag(cur: *Cursor) StoreError!ValTag {
+    assert(cur.pos <= cur.data.len);
+    const raw_tag = try cur.read_u8();
+    const tag = std.enums.fromInt(ValTag, raw_tag) orelse return error.CorruptData;
+    assert(@backingInt(tag) >= 1);
+    return tag;
+}
+
+fn decode_scalar(pool: *ValuePool, cur: *Cursor, tag: ValTag) StoreError!?ValueId {
+    assert(pool.consistent());
+    assert(cur.pos <= cur.data.len);
+    return switch (tag) {
+        .int_v => pool.mk_int(try cur.read_i64()) catch return error.OutOfMemory,
+        .bool_v => blk: {
+            const b = try cur.read_u8();
+            if (b > 1) return error.CorruptData;
+            break :blk pool.mk_bool(b != 0);
+        },
+        .str_v => pool.mk_str_text(try cur.read_bytes()) catch return error.OutOfMemory,
+        .model_v => blk: {
+            const typed = try cur.read_u8();
+            if (typed > 1) return error.CorruptData;
+            const sid = try intern_str(pool, try cur.read_bytes());
+            break :blk pool.mk_model(sid) catch return error.OutOfMemory;
+        },
+        .interval => blk: {
+            const lo = try cur.read_i64();
+            const hi = try cur.read_i64();
+            break :blk pool.mk_interval(lo, hi) catch return error.OutOfMemory;
+        },
+        .inf_nat => pool.inf_ids[0],
+        .inf_int => pool.inf_ids[1],
+        .inf_real => pool.inf_ids[2],
+        .inf_string => pool.inf_ids[3],
+        .any_set => pool.inf_ids[4],
+        else => null,
+    };
+}
+
 /// Decodes one TLA+ value iteratively (zero recursion) from `cur` into `pool` scratch.
 pub fn decode_value(
     gpa: std.mem.Allocator,
@@ -212,13 +265,15 @@ pub fn decode_value(
 ) StoreError!ValueId {
     assert(pool.consistent());
     assert(cur.pos <= cur.data.len);
+    const first_tag = try read_val_tag(cur);
+    if (try decode_scalar(pool, cur, first_tag)) |v| return v;
     var frames: std.ArrayList(DecFrame) = .empty;
     defer frames.deinit(gpa);
     var vals: std.ArrayList(ValueId) = .empty;
     defer vals.deinit(gpa);
     var names: std.ArrayList(intern.StrId) = .empty;
     defer names.deinit(gpa);
-    try decode_push_next(gpa, pool, cur, &frames, &vals, &names);
+    try decode_push_compound(gpa, pool, cur, first_tag, &frames, &vals, &names);
     while (frames.items.len > 0) {
         const top = frames.items[frames.items.len - 1];
         const have = vals.items.len - top.val_base;
@@ -260,43 +315,11 @@ pub fn decode_push_next(
     names: *std.ArrayList(intern.StrId),
 ) StoreError!void {
     if (frames.items.len >= max_codec_depth) return error.CorruptData;
-    const raw_tag = try cur.read_u8();
-    const tag = std.enums.fromInt(ValTag, raw_tag) orelse return error.CorruptData;
-    switch (tag) {
-        .int_v => {
-            const v = pool.mk_int(try cur.read_i64()) catch return error.OutOfMemory;
-            try vals.append(gpa, v);
-        },
-        .bool_v => {
-            const b = try cur.read_u8();
-            if (b > 1) return error.CorruptData;
-            try vals.append(gpa, pool.mk_bool(b != 0));
-        },
-        .str_v => {
-            const txt = try cur.read_bytes();
-            const v = pool.mk_str_text(txt) catch return error.OutOfMemory;
-            try vals.append(gpa, v);
-        },
-        .model_v => {
-            const typed = try cur.read_u8();
-            if (typed > 1) return error.CorruptData;
-            const txt = try cur.read_bytes();
-            const sid = try intern_str(pool, txt);
-            const v = pool.mk_model(sid) catch return error.OutOfMemory;
-            try vals.append(gpa, v);
-        },
-        .interval => {
-            const lo = try cur.read_i64();
-            const hi = try cur.read_i64();
-            const v = pool.mk_interval(lo, hi) catch return error.OutOfMemory;
-            try vals.append(gpa, v);
-        },
-        .inf_nat => try vals.append(gpa, pool.inf_ids[0]),
-        .inf_int => try vals.append(gpa, pool.inf_ids[1]),
-        .inf_real => try vals.append(gpa, pool.inf_ids[2]),
-        .inf_string => try vals.append(gpa, pool.inf_ids[3]),
-        .any_set => try vals.append(gpa, pool.inf_ids[4]),
-        else => try decode_push_compound(gpa, pool, cur, tag, frames, vals, names),
+    const tag = try read_val_tag(cur);
+    if (try decode_scalar(pool, cur, tag)) |v| {
+        try vals.append(gpa, v);
+    } else {
+        try decode_push_compound(gpa, pool, cur, tag, frames, vals, names);
     }
     assert(frames.items.len <= max_codec_depth);
 }

@@ -262,3 +262,72 @@ pub fn resolve_paths(gpa: std.mem.Allocator, spec: []const u8, config: ?[]const 
         .module_name = file[0 .. file.len - ".tla".len],
     };
 }
+
+test "cli_opts: -store -fpmem engages DiskRowStore and DiskFpIdStore on temporal specs" {
+    if (comptime tiger_tla.disk_store.is_wasm) return;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cli_parse = @import("cli_parse.zig");
+    var tio = tiger_tla.test_support.TmpIo.init(gpa);
+    defer tio.deinit();
+    const sdir = try tio.join(gpa, "cli_live_store");
+    defer gpa.free(sdir);
+
+    var diag: Diagnostic = .{};
+    const argv = [_][]const u8{ "-store", sdir, "-fpmem", "1", "Ring.tla" };
+    const parsed = try cli_parse.parse_args(&argv, 4, &diag);
+    var opts = parsed.check_options();
+    try testing.expectEqualStrings(sdir, opts.store_dir.?);
+    try testing.expectEqualStrings(sdir, opts.checkpoint_dir.?);
+    try testing.expectEqual(@as(u32, 0), opts.checkpoint_mins);
+    try testing.expectEqual(@as(u32, 0), opts.checkpoint_levels);
+    try testing.expectEqual(@as(u32, 1), opts.fp_mem_mib);
+
+    const ring_tla =
+        \\---- MODULE CliRingLive ----
+        \\EXTENDS Naturals
+        \\VARIABLE p
+        \\Init == p = 0
+        \\Hop == p' = (p + 1) % 24
+        \\Spec == Init /\ [][Hop]_p /\ WF_p(Hop)
+        \\ReachesEnd == []<>(p = 23)
+        \\====
+    ;
+    const cfg = "SPECIFICATION Spec\nPROPERTY ReachesEnd\n";
+    var model: tiger_tla.general_bfs_test_helpers.Model = undefined;
+    try tiger_tla.general_bfs_test_helpers.open_model(&model, ring_tla, cfg);
+    defer model.deinit();
+    model.env.ctx.io = tio.io();
+
+    opts.fp_spill_threshold = 4;
+    const fp_cfg = try tiger_tla.general_bfs_ck_init.init_fp_cfg(gpa, &model.env, opts, true, true);
+    defer {
+        if (fp_cfg.disk_rows) |dr| {
+            dr.deinit(gpa);
+            gpa.destroy(dr);
+        }
+    }
+    try testing.expect(fp_cfg.use_fp_id);
+    try testing.expect(fp_cfg.disk_rows != null);
+    try testing.expect(fp_cfg.spill_limit == 4);
+
+    var ram = tiger_tla.pipeline.check_text(gpa, tio.io(), ring_tla, cfg, .{});
+    defer ram.deinit(gpa);
+    var disk = tiger_tla.pipeline.check_text(gpa, tio.io(), ring_tla, cfg, parsed.check_options());
+    defer disk.deinit(gpa);
+    try testing.expectEqual(ram.status, disk.status);
+    try testing.expectEqual(ram.distinct, disk.distinct);
+    try testing.expectEqual(ram.generated, disk.generated);
+
+    const ck_argv = [_][]const u8{ "-store", sdir, "-fpmem", "1", "-checkpoint", "1", "Ring.tla" };
+    const ck_parsed = try cli_parse.parse_args(&ck_argv, 4, &diag);
+    var refused = tiger_tla.pipeline.check_text(
+        gpa,
+        tio.io(),
+        ring_tla,
+        cfg,
+        ck_parsed.check_options(),
+    );
+    defer refused.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.config_error, refused.status);
+}

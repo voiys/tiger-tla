@@ -53,6 +53,7 @@ pub const write_atomic_file = disk_store_io.write_atomic_file;
 pub const read_verified_file = disk_store_io.read_verified_file;
 pub const level_filename = disk_store_io.level_filename;
 pub const delete_level_file = disk_store_io.delete_level_file;
+pub const small_level_cached = disk_store_io.small_level_cached;
 pub const DiskLevelWriter = disk_store_io.DiskLevelWriter;
 pub const DiskLevelReader = disk_store_io.DiskLevelReader;
 pub const FpBudget = disk_store_fp_util.FpBudget;
@@ -471,4 +472,159 @@ test "disk_store: DiskTraceLog spans 64 KiB chunks, round-trips checkpoints, det
             total,
         ),
     );
+}
+
+test "disk_store: small frontier levels stay in RAM without creating level files" {
+    if (comptime is_wasm) return;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var tmp = test_support.TmpIo.init(gpa);
+    defer tmp.deinit();
+    const io = tmp.io();
+    const dir = try tmp.dir_path(gpa);
+    defer gpa.free(dir);
+
+    var strings: intern.StringPool = undefined;
+    try strings.init_in_place(gpa);
+    defer strings.deinit(gpa);
+    var pool: ValuePool = undefined;
+    try pool.init_in_place(gpa, &strings);
+    defer pool.deinit();
+
+    const lvl: u32 = 7;
+    var writer = try DiskLevelWriter.init(gpa, io, dir, lvl);
+    errdefer writer.deinit(gpa);
+    var i: u32 = 0;
+    while (i < 12) : (i += 1) {
+        const row = [_]ValueId{ try pool.mk_int(@intCast(i)), pool.mk_bool((i & 1) != 0) };
+        try writer.append_row(gpa, &pool, &row);
+    }
+    try writer.finish();
+    try testing.expectEqual(@as(u32, 0), writer.chunk_idx);
+    writer.deinit(gpa);
+
+    try testing.expect(small_level_cached(dir, lvl));
+    var nb: [32]u8 = undefined;
+    const fpath = try join_path(gpa, dir, level_filename(&nb, lvl));
+    defer gpa.free(fpath);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, fpath, .{}));
+
+    // Dual concurrent readers (BFS reader + checkpoint snapshot reader) both read identically.
+    var r1 = try DiskLevelReader.init(gpa, io, dir, lvl);
+    defer r1.deinit(gpa);
+    var r2 = try DiskLevelReader.init(gpa, io, dir, lvl);
+    defer r2.deinit(gpa);
+    try testing.expect(r1.in_memory);
+    try testing.expect(r2.in_memory);
+    var cnt1: u32 = 0;
+    var out1: [2]ValueId = undefined;
+    while (try r1.next_row(gpa, &pool, 2, &out1)) : (cnt1 += 1) {
+        try testing.expectEqual(@as(i64, @intCast(cnt1)), pool.int_of(out1[0]));
+    }
+    var cnt2: u32 = 0;
+    var out2: [2]ValueId = undefined;
+    while (try r2.next_row(gpa, &pool, 2, &out2)) : (cnt2 += 1) {
+        try testing.expectEqual(@as(i64, @intCast(cnt2)), pool.int_of(out2[0]));
+    }
+    try testing.expectEqual(@as(u32, 12), cnt1);
+    try testing.expectEqual(@as(u32, 12), cnt2);
+
+    delete_level_file(gpa, io, dir, lvl);
+    try testing.expect(!small_level_cached(dir, lvl));
+}
+
+test "disk_store: DiskFpStore bounded open-FD LRU cap, no dead fp_manifest, checkpoint sync" {
+    if (comptime is_wasm) return;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var ctx = try TestDirStore.init(gpa, 32);
+    defer ctx.deinit_all(gpa, false);
+    const io = ctx.tmp.io();
+    const dir = ctx.dir;
+    const budget = ctx.store.budget;
+    const store = &ctx.store;
+
+    var all: std.ArrayList(value.Fp128) = .empty;
+    defer all.deinit(gpa);
+    var prng = std.Random.DefaultPrng.init(0x1702_cafe);
+    const rng = prng.random();
+
+    // Populate all 64 partitions across 3 spills (triggers merges + >64 active runs).
+    for (0..3) |_| {
+        var batch: [256]value.Fp128 = undefined;
+        for (&batch, 0..) |*slot, k| {
+            const p: u64 = @intCast(k % fp_num_partitions);
+            const fp: value.Fp128 = .{
+                .lo = rng.int(u64),
+                .hi = (p << 58) | (rng.int(u64) & ((@as(u64, 1) << 58) - 1)),
+            };
+            slot.* = fp;
+            try all.append(gpa, fp);
+        }
+        try store.spill_unsorted(gpa, &batch);
+    }
+
+    // Dead per-spill fp_manifest.tgrd is no longer written.
+    const dead_mf = try join_path(gpa, dir, "fp_manifest.tgrd");
+    defer gpa.free(dead_mf);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, dead_mf, .{}));
+
+    // Bound open run fds to 4 and exercise serial contains + batch lookup + another spill.
+    try testing.expect(store.fd_pool.open_count > 4);
+    store.set_open_fd_cap(4);
+    try testing.expectEqual(@as(u32, 4), store.fd_pool.open_count);
+    store.clear_cache();
+    for (all.items) |fp| {
+        try testing.expect(try store.contains(gpa, fp));
+        try testing.expect(store.fd_pool.open_count <= 4);
+    }
+    const queries = try gpa.alloc(BatchQuery, all.items.len);
+    defer gpa.free(queries);
+    const hits = try gpa.alloc(bool, all.items.len);
+    defer gpa.free(hits);
+    @memset(hits, false);
+    for (all.items, 0..) |fp, idx| queries[idx] = .{ .fp = fp, .out_idx = @intCast(idx) };
+    store.clear_cache();
+    try store.lookup_batch(gpa, queries, hits);
+    for (hits) |h| try testing.expect(h);
+    try testing.expect(store.fd_pool.open_count <= 4);
+
+    // Also test cap == 0 fallback open/close path and durable_runs == true.
+    store.set_open_fd_cap(0);
+    try testing.expectEqual(@as(u32, 0), store.fd_pool.open_count);
+    store.durable_runs = true;
+    var extra: [64]value.Fp128 = undefined;
+    for (&extra, 0..) |*slot, k| {
+        const p: u64 = @intCast(k % fp_num_partitions);
+        const mask58: u64 = (@as(u64, 1) << 58) - 1;
+        slot.* = .{ .lo = rng.int(u64), .hi = (p << 58) | (rng.int(u64) & mask58) };
+        try all.append(gpa, slot.*);
+    }
+    try store.spill_unsorted(gpa, &extra);
+    try testing.expectEqual(@as(u32, 0), store.fd_pool.open_count);
+    try testing.expect(try store.contains(gpa, extra[0]));
+
+    // save_checkpoint syncs every active run before writing ckpt_fp_manifest.tgrd.
+    try store.save_checkpoint(gpa, dir);
+    for (store.parts) |p| {
+        var mask = p.active_mask;
+        while (mask != 0) {
+            const lvl: usize = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            try testing.expect(p.runs[lvl].synced);
+        }
+    }
+    store.deinit(gpa);
+
+    var rec = try DiskFpStore.open_from_manifest(
+        gpa,
+        io,
+        dir,
+        "ckpt_fp_manifest.tgrd",
+        dir,
+        budget,
+        true,
+    );
+    defer rec.deinit(gpa);
+    for (all.items) |fp| try testing.expect(try rec.contains(gpa, fp));
 }

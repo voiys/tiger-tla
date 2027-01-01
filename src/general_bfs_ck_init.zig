@@ -42,6 +42,13 @@ const sat_factorial = gb_sym_util.sat_factorial;
 const InitFpCfg = Checker.InitFpCfg;
 const SymSetNode = Checker.SymSetNode;
 
+fn has_active_checkpoint(opts: types.CheckOptions) bool {
+    assert(opts.workers >= 1);
+    assert(opts.fp_index < 131);
+    return opts.checkpoint_dir != null and
+        (opts.checkpoint_mins > 0 or opts.checkpoint_levels > 0);
+}
+
 pub fn init_fp_cfg(
     gpa: std.mem.Allocator,
     env: *const ModelEnv,
@@ -72,7 +79,7 @@ pub fn init_fp_cfg(
         };
     }
     const want_id_store = retain_rows and !opts.iterate_depths() and !opts.por and
-        opts.checkpoint_dir == null and opts.recover_dir == null and
+        !has_active_checkpoint(opts) and opts.recover_dir == null and
         env.view == null and env.var_count() <= packed_row.max_vars;
     if (!want_id_store) return .{};
     const dr = try gpa.create(disk_store.DiskRowStore);
@@ -190,7 +197,7 @@ pub fn init_in_place(
         needs_retained_trace(env);
     var fp_cfg = try init_fp_cfg(gpa, env, opts, retain_rows, save_ids);
     errdefer deinit_fp_cfg(gpa, &fp_cfg);
-    const want_sig = opts.checkpoint_dir != null or opts.recover_dir != null;
+    const want_sig = has_active_checkpoint(opts) or opts.recover_dir != null;
     const ms = general_ir.VmExec.memo_shift_for_workers(@max(opts.workers, 1), opts.fp_mem_mib > 0);
     self.* = .{
         .gpa = gpa,
@@ -365,6 +372,7 @@ pub fn spill_hot_fps(self: *Checker) disk_store.StoreError!void {
                 self.disk_fp_dir.?,
                 self.fp_budget.?,
             );
+            self.disk_fp.?.durable_runs = has_active_checkpoint(self.opts);
         }
         self.spill_buf.clearRetainingCapacity();
         try self.fps.collect_all(self.gpa, &self.spill_buf);

@@ -27,6 +27,8 @@ pub const DiskFpStore = struct {
     bloom_bit_mask: u64 = 0,
     cache: []FpRuns.CacheSlot = &.{},
     cache_mask: usize = 0,
+    fd_pool: FpRuns.FdPool = .{},
+    durable_runs: bool = false,
     pinned_gens: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     scratch: LookupScratch,
 
@@ -46,6 +48,7 @@ pub const DiskFpStore = struct {
             .bloom_bit_mask = st.bloom_bit_mask,
             .cache = st.cache,
             .cache_mask = st.cache_mask,
+            .fd_pool = st.fd_pool,
             .scratch = try LookupScratch.init(gpa),
         };
     }
@@ -54,14 +57,26 @@ pub const DiskFpStore = struct {
         assert(self.dir_path.len > 0);
         assert(self.cache.len == self.cache_mask + 1);
         if (comptime !fmt.is_wasm) {
-            run_mod.delete_dir_file(self.io, gpa, self.dir_path, "fp_manifest.tgrd");
-            FpRuns.deinit_parts(self.io, gpa, self.dir_path, &self.parts, &self.pinned_gens);
+            FpRuns.deinit_parts(
+                self.io,
+                gpa,
+                self.dir_path,
+                &self.parts,
+                &self.fd_pool,
+                &self.pinned_gens,
+            );
         }
         self.pinned_gens.deinit(gpa);
         self.scratch.deinit(gpa);
         gpa.free(self.cache);
         gpa.free(self.dir_path);
         self.* = undefined;
+    }
+
+    pub fn set_open_fd_cap(self: *DiskFpStore, new_cap: u32) void {
+        assert(self.dir_path.len > 0);
+        assert(new_cap <= fp_num_partitions * fp_max_levels);
+        self.fd_pool.set_cap(self.io, &self.parts, new_cap);
     }
 
     pub fn clear_cache(self: *DiskFpStore) void {
@@ -74,25 +89,33 @@ pub const DiskFpStore = struct {
         return FpRuns.bloom_may_contain(&self.parts, self.on_disk_count, self.bloom_bit_mask, fp);
     }
 
-    fn cache_index(self: *const DiskFpStore, part: u8, gen: u64, cidx: u32) usize {
+    fn cache_index(self: *const DiskFpStore, part: u8, lvl: usize, cidx: u32) usize {
         assert(self.cache.len == self.cache_mask + 1);
         assert(part < fp_num_partitions);
-        const key = (@as(u64, part) << 56) ^ (gen *% 0x9E37_79B9_7F4A_7C15) ^ cidx;
-        return @intCast(key & self.cache_mask);
+        assert(self.cache.len >= fp_num_partitions);
+        const bank_len = self.cache.len / fp_num_partitions;
+        const bank_mask = bank_len - 1;
+        const h: usize = (lvl *% 3) ^ @as(usize, cidx);
+        return @as(usize, part) * bank_len + (h & bank_mask);
     }
 
     fn load_chunk_cached(
         self: *DiskFpStore,
         gpa: std.mem.Allocator,
         part: u8,
-        run: *const FpRuns.RunMeta,
+        lvl: usize,
+        run: *FpRuns.RunMeta,
         cidx: u32,
     ) StoreError!*const FpRuns.CacheSlot {
-        const si = self.cache_index(part, run.gen, cidx);
-        return FpRuns.load_chunk_into(
+        assert(part < fp_num_partitions);
+        assert(run.count > 0);
+        const si = self.cache_index(part, lvl, cidx);
+        return FpRuns.load_chunk_cached(
             self.io,
             gpa,
             self.dir_path,
+            &self.parts,
+            &self.fd_pool,
             self.scratch.raw,
             &self.cache[si],
             part,
@@ -110,13 +133,14 @@ pub const DiskFpStore = struct {
         const part = &self.parts[p];
         var mask = part.active_mask;
         assert(mask != 0);
+        // Probe largest runs first so duplicate hits short-circuit on the first run probe.
         while (mask != 0) {
-            const lvl: usize = @intCast(@ctz(mask));
-            mask &= mask - 1;
+            const lvl: usize = @intCast(15 - @clz(mask));
+            mask &= ~(@as(u16, 1) << @intCast(lvl));
             const run = &part.runs[lvl];
             if (util.fp_lt(fp, run.min_fp) or util.fp_lt(run.max_fp, fp)) continue;
             const cidx = util.bsearch_chunk_min(run.chunk_mins.items, fp);
-            const sl = try self.load_chunk_cached(gpa, p, run, cidx);
+            const sl = try self.load_chunk_cached(gpa, p, lvl, run, cidx);
             if (util.bsearch_fp_slice(sl.items[0..sl.count], fp)) return true;
         }
         return false;
@@ -141,11 +165,11 @@ pub const DiskFpStore = struct {
         const q_max = sorted_queries[sorted_queries.len - 1].fp;
         assert(!util.fp_lt(q_max, q_min));
         while (mask != 0) {
-            const lvl: usize = @intCast(@ctz(mask));
-            mask &= mask - 1;
+            const lvl: usize = @intCast(15 - @clz(mask));
+            mask &= ~(@as(u16, 1) << @intCast(lvl));
             const run = &part.runs[lvl];
             if (util.fp_lt(q_max, run.min_fp) or util.fp_lt(run.max_fp, q_min)) continue;
-            try self.probe_run_sorted(gpa, part_id, run, sorted_queries, hits, scratch);
+            try self.probe_run_sorted(gpa, part_id, lvl, run, sorted_queries, hits, scratch);
         }
     }
 
@@ -153,6 +177,7 @@ pub const DiskFpStore = struct {
         self: *const DiskFpStore,
         gpa: std.mem.Allocator,
         part_id: u8,
+        lvl: usize,
         run: *const FpRuns.RunMeta,
         sorted_queries: []const BatchQuery,
         hits: []bool,
@@ -160,38 +185,50 @@ pub const DiskFpStore = struct {
     ) StoreError!void {
         assert(run.count > 0);
         assert(sorted_queries.len > 0);
-        var nb: [32]u8 = undefined;
-        const full = try io_mod.join_path(
-            gpa,
-            self.dir_path,
-            util.fp_run_filename(&nb, part_id, run.gen),
-        );
-        defer gpa.free(full);
-        var file = try util.open_verified_file(self.io, full, .fp_partition);
-        defer file.close(self.io);
+        var owned_file: ?std.Io.File = null;
+        defer if (owned_file) |f| f.close(self.io);
+        const file = run.file orelse blk: {
+            var nb: [32]u8 = undefined;
+            const full = try io_mod.join_path(
+                gpa,
+                self.dir_path,
+                util.fp_run_filename(&nb, part_id, run.gen),
+            );
+            defer gpa.free(full);
+            const f = try util.open_verified_file(self.io, full, .fp_partition);
+            owned_file = f;
+            break :blk f;
+        };
         const n_chunks = run.num_chunks();
+        const mins = run.chunk_mins.items;
         var loaded_chunk: u32 = fmt.invalid_chunk_idx;
-        var loaded_cnt: u16 = 0;
+        var loaded_sl: ?*const FpRuns.CacheSlot = null;
         for (sorted_queries) |q| {
             assert(q.out_idx < hits.len);
             if (hits[q.out_idx]) continue;
             if (util.fp_lt(q.fp, run.min_fp)) continue;
             if (util.fp_lt(run.max_fp, q.fp)) break;
-            const cidx = util.bsearch_chunk_min(run.chunk_mins.items, q.fp);
+            const cidx = if (loaded_chunk != fmt.invalid_chunk_idx and
+                (loaded_chunk + 1 == n_chunks or util.fp_lt(q.fp, mins[loaded_chunk + 1])))
+                loaded_chunk
+            else
+                util.bsearch_chunk_min(mins, q.fp);
             if (cidx != loaded_chunk) {
-                loaded_cnt = util.run_chunk_count(run.count, cidx, n_chunks);
-                try util.read_verified_fp_chunk(
+                const si = self.cache_index(part_id, lvl, cidx);
+                loaded_sl = try FpRuns.load_chunk_into(
                     self.io,
                     file,
-                    cidx,
-                    n_chunks,
-                    loaded_cnt,
                     scratch.raw,
-                    scratch.fps,
+                    &self.cache[si],
+                    part_id,
+                    run,
+                    cidx,
+                    !run.eof_verified,
                 );
                 loaded_chunk = cidx;
             }
-            if (util.bsearch_fp_slice(scratch.fps[0..loaded_cnt], q.fp)) hits[q.out_idx] = true;
+            const sl = loaded_sl.?;
+            if (util.bsearch_fp_slice(sl.items[0..sl.count], q.fp)) hits[q.out_idx] = true;
         }
     }
 
@@ -228,18 +265,16 @@ pub const DiskFpStore = struct {
         if (incoming.len == 0) return;
         var obsolete: std.ArrayList(run_mod.ObsoleteRun) = .empty;
         defer obsolete.deinit(gpa);
-        try FpRuns.spill_buckets(
-            self.io,
-            gpa,
-            self.dir_path,
-            &self.parts,
-            self.bloom_bit_mask,
-            &self.next_gen,
-            &self.on_disk_count,
-            incoming,
-            &obsolete,
-        );
-        try self.write_manifest_file(gpa, self.dir_path, "fp_manifest.tgrd");
+        try FpRuns.spill_buckets(.{
+            .io = self.io,
+            .dir_path = self.dir_path,
+            .parts = &self.parts,
+            .bloom_bit_mask = self.bloom_bit_mask,
+            .next_gen = &self.next_gen,
+            .on_disk_count = &self.on_disk_count,
+            .fd_pool = &self.fd_pool,
+            .durable = self.durable_runs,
+        }, gpa, incoming, &obsolete);
         FpRuns.cleanup_obsolete(
             self.io,
             gpa,
@@ -288,6 +323,28 @@ pub const DiskFpStore = struct {
         try io_mod.write_atomic_file(gpa, self.io, dir_path, file_name, .fp_manifest, out.items);
     }
 
+    fn sync_active_runs(self: *DiskFpStore, gpa: std.mem.Allocator) StoreError!void {
+        assert(self.dir_path.len > 0);
+        assert(self.cache.len >= fp_num_partitions);
+        for (&self.parts, 0..) |*p, pi| {
+            var mask = p.active_mask;
+            while (mask != 0) {
+                const lvl: usize = @intCast(@ctz(mask));
+                mask &= mask - 1;
+                const r = &p.runs[lvl];
+                if (r.synced) continue;
+                if (r.file) |f| {
+                    f.sync(self.io) catch return error.IoError;
+                } else {
+                    var nb: [32]u8 = undefined;
+                    const fname = util.fp_run_filename(&nb, @intCast(pi), r.gen);
+                    try util.sync_file_at(gpa, self.io, self.dir_path, fname);
+                }
+                r.synced = true;
+            }
+        }
+    }
+
     /// Saves atomic `ckpt_fp_manifest.tgrd` and pins or copies active run files into `ckpt_dir`.
     pub fn save_checkpoint(
         self: *DiskFpStore,
@@ -298,6 +355,7 @@ pub const DiskFpStore = struct {
         if (comptime fmt.is_wasm) return error.Unsupported;
         const same_dir = std.mem.eql(u8, ckpt_dir, self.dir_path);
         if (same_dir) {
+            try self.sync_active_runs(gpa);
             try self.repin_active_runs(gpa);
         } else {
             for (self.parts, 0..) |p, pi| {
@@ -426,11 +484,16 @@ pub const DiskFpStore = struct {
                     self.scratch.raw,
                 );
             }
-            const meta = try self.verify_and_index_run(gpa, p, gen, cnt, min_fp, max_fp);
+            var meta = try self.verify_and_index_run(gpa, p, gen, cnt, min_fp, max_fp);
+            const open_file = meta.file;
+            meta.file = null;
             self.parts[p].runs[lvl] = meta;
             self.parts[p].active_mask |= @as(u16, 1) << @intCast(lvl);
             self.parts[p].count += cnt;
             self.on_disk_count += cnt;
+            if (open_file) |f| {
+                self.fd_pool.install_fd(self.io, &self.parts, &self.parts[p].runs[lvl], f);
+            }
             if (gen >= self.next_gen) self.next_gen = gen + 1;
             if (pin_loaded) try self.pinned_gens.put(gpa, gen, p);
         }
@@ -483,6 +546,9 @@ pub const DiskFpStore = struct {
             .min_fp = first,
             .max_fp = prev,
             .chunk_mins = mins,
+            .file = if (self.fd_pool.cap > 0) rd.take_file() else null,
+            .eof_verified = true,
+            .synced = true,
         };
     }
 
