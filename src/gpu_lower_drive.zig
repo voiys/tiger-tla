@@ -9,6 +9,7 @@ const max_fold_univ = ctx_mod.max_fold_univ;
 const gpu_ir = @import("gpu_ir.zig");
 const GpuOp = gpu_ir.GpuOp;
 const host_lower = @import("gpu_host_lower.zig");
+const bitset_mod = @import("gpu_lower_bitset.zig");
 const layout_mod = @import("gpu_lower_layout.zig");
 const any_int_kind = layout_mod.any_int_kind;
 const branch_eval_hint = layout_mod.branch_eval_hint;
@@ -455,6 +456,11 @@ pub fn run_expr_task_ext(
             last_kind,
         ),
         .member_in_narrow_test => |univ| try self.emit_member_in_narrow_test(univ, last_kind),
+        .member_in_narrow_local,
+        .in_set_bin_after_elem,
+        .in_set_bin_after_a,
+        .in_set_bin_finish,
+        => try bitset_mod.step_in_set_bin_task(self, work, task, last_kind),
         .ctx_restore => |cr| {
             self.prime_depth = cr.prime_depth;
             self.at_place = cr.at_place;

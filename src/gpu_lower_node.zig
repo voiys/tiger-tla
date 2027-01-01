@@ -317,6 +317,7 @@ pub fn compile_op_node_ext(
             try work.append(self.ctx.gpa, eval_t);
         },
         .set_enum => try self.compile_set_enum_node(work, t, xs, hint, last_kind),
+        .big_union => try compile_big_union_node(self, work, t, xs, hint, last_kind),
         .tuple => try self.compile_dyn_tuple(work, t, xs, hint),
         else => return error.Bail,
     }
@@ -344,6 +345,73 @@ pub fn compile_dyn_tuple(
     };
     try work.append(self.ctx.gpa, .{ .dyn_rec_idx = dr });
     assert(work.items.len > 0);
+}
+
+fn compile_big_union_node(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    t: Term,
+    xs: []const ExprId,
+    hint: ?ValKind,
+    last_kind: *ValKind,
+) Err!void {
+    assert(xs.len == 1);
+    assert(t.env < self.ctx.cell_count());
+    const arg = try self.ctx.expand(t.with(xs[0]));
+    const an = self.ctx.expr(arg);
+    if (an == .set_map and an.set_map.bound.set_node != none) {
+        const sm = an.set_map;
+        const elems = (try self.resolve_const_set_elems(
+            arg.with(sm.bound.set_node),
+            max_items,
+        )) orelse return error.Bail;
+        if (elems.len == 0) {
+            try self.emit(.{ .push = 0 });
+            last_kind.* = if (hint != null and hint.? == .narrow_set)
+                hint.?
+            else
+                .{ .narrow_set = &.{} };
+            return;
+        }
+        if (hint == null or hint.? != .narrow_set) return error.Bail;
+        const want = hint.?;
+        try self.emit(.{ .push = 0 });
+        var prog = try self.new_prog();
+        for (elems) |el| {
+            const bt = try self.ctx.bind_bound(arg, sm.bound, el);
+            try prog.sub(bt.with(sm.elem), want, want);
+            try prog.op(.set_union);
+        }
+        try prog.add(.{ .set_kind = want });
+        last_kind.* = want;
+        try self.push_prog(work, &prog);
+        return;
+    }
+    if (an == .op and an.op.kind == .set_enum) {
+        if (an.op.args.len == 0) {
+            try self.emit(.{ .push = 0 });
+            last_kind.* = if (hint != null and hint.? == .narrow_set)
+                hint.?
+            else
+                .{ .narrow_set = &.{} };
+            return;
+        }
+        if (an.op.args.len > max_items or hint == null or hint.? != .narrow_set) {
+            return error.Bail;
+        }
+        const want = hint.?;
+        try self.emit(.{ .push = 0 });
+        var prog = try self.new_prog();
+        for (an.op.args) |el_node| {
+            try prog.sub(arg.with(el_node), want, want);
+            try prog.op(.set_union);
+        }
+        try prog.add(.{ .set_kind = want });
+        last_kind.* = want;
+        try self.push_prog(work, &prog);
+        return;
+    }
+    return error.Bail;
 }
 
 pub fn compile_set_enum_node(
@@ -427,11 +495,21 @@ pub fn compile_eq_node(
         try work.append(self.ctx.gpa, .{ .eval = .{ .term = rhs, .hint = null } });
         return;
     }
+    var lhs_hint: ?ValKind = null;
+    const ln = self.ctx.expr(lhs);
+    if (ln == .op and ln.op.kind == .big_union) {
+        if (try self.resolve_place(rhs)) |rpl| {
+            const rd = self.pool.nodes.items[rpl.dom];
+            if (rd.kind == .subset and rd.kind.subset.len <= 64) {
+                lhs_hint = .{ .narrow_set = rd.kind.subset };
+            }
+        }
+    }
     try work.append(self.ctx.gpa, if (neg)
         .{ .ne_cmp = .{ .rhs = rhs } }
     else
         .{ .eq_cmp = .{ .rhs = rhs } });
-    try work.append(self.ctx.gpa, .{ .eval = .{ .term = lhs, .hint = null } });
+    try work.append(self.ctx.gpa, .{ .eval = .{ .term = lhs, .hint = lhs_hint } });
     assert(work.items.len >= 2);
 }
 

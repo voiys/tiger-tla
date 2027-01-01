@@ -5,13 +5,17 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const core_ir = @import("core_ir.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const intern = @import("intern.zig");
 const coerce_mod = @import("gpu_lower_coerce.zig");
+const dompool_mod = @import("gpu_lower_dompool.zig");
 const lower = @import("gpu_lower.zig");
 const lower_types = @import("gpu_lower_types.zig");
+const node_mod = @import("gpu_lower_node.zig");
 const value = @import("value.zig");
 
+const ExprWork = std.ArrayList(lower_types.ExprTask);
 const ExtCompiler = lower.ExtCompiler;
 const BitItem = lower_types.BitItem;
 const Err = lower_types.Err;
@@ -276,4 +280,263 @@ fn emit_bit_items_eq_body(
         try self.emit(.{ .push = 0 });
         self.patch_jump(end_j);
     }
+}
+
+fn is_set_bin_op(k: core_ir.CoreOp) bool {
+    const ok = k == .set_diff or k == .cup or k == .cap;
+    assert(@backingInt(k) <= 255);
+    return ok;
+}
+
+fn is_total_set_term(self: *ExtCompiler, raw: Term) Err!bool {
+    assert(raw.node < self.ctx.node_count());
+    assert(raw.env < self.ctx.cell_count());
+    const t = try self.ctx.expand(raw);
+    if (try self.ctx.eval_const(t)) |sv| return self.ctx.pool.is_set(sv);
+    if (try self.resolve_bit_set(t)) |items| {
+        return self.prime_depth == 0 and !bitems_have_next(items);
+    }
+    if (try self.resolve_place(t)) |pl| {
+        const dn = self.pool.nodes.items[pl.dom];
+        return dn.kind == .subset and pl.source == .current and self.prime_depth == 0;
+    }
+    if (!try node_mod.term_is_total_ext(self, t, 8)) return false;
+    return switch (self.ctx.expr(t)) {
+        .set_filter, .set_map => true,
+        .op => |o| o.kind == .set_enum or o.kind == .cup or o.kind == .cap or
+            o.kind == .set_diff or o.kind == .dot_dot or o.kind == .cross or
+            o.kind == .powerset or o.kind == .domain,
+        else => false,
+    };
+}
+
+fn try_emit_const_in_set_leaf(self: *ExtCompiler, ev: Id, set_raw: Term) Err!bool {
+    assert(ev != none);
+    assert(set_raw.node < self.ctx.node_count());
+    const set_t = try self.ctx.expand(set_raw);
+    if (try self.ctx.eval_const(set_t)) |sv| {
+        if (!self.ctx.pool.is_set(sv)) return false;
+        const hit = self.ctx.pool.contains(sv, ev) catch |err|
+            return dompool_mod.map_eval_err(err);
+        try self.emit(.{ .push = @intFromBool(hit) });
+        return true;
+    }
+    if (try self.resolve_bit_set(set_t)) |items| {
+        if (try self.find_bit_item(items, ev)) |it| {
+            try self.emit(self.read_bit_item_op(it));
+            return true;
+        }
+        if (self.prime_depth > 0 or bitems_have_next(items)) return false;
+        try self.emit(.{ .push = 0 });
+        return true;
+    }
+    var dummy: ValKind = .boolean;
+    return try_compile_in_bit_set_map(self, ev, set_t, &dummy);
+}
+
+/// Lowers `const_ev \in (A op B)` for `op \in {\, \cup, \cap}` when both `A` and `B` are
+/// total sets and each leaf lowers directly (e.g. `p \in Pairs \ mergeSeen` -> `read_bit; not`).
+pub fn try_compile_const_in_set_bin(
+    self: *ExtCompiler,
+    ev: Id,
+    set_t: Term,
+    last_kind: *ValKind,
+) Err!bool {
+    assert(ev != none);
+    assert(set_t.node < self.ctx.node_count());
+    const sn = self.ctx.expr(set_t);
+    if (sn != .op or !is_set_bin_op(sn.op.kind) or sn.op.args.len != 2) return false;
+    const op = sn.op.kind;
+    const a_t = try self.ctx.expand(set_t.with(sn.op.args[0]));
+    const b_t = try self.ctx.expand(set_t.with(sn.op.args[1]));
+    if (!try is_total_set_term(self, a_t) or !try is_total_set_term(self, b_t)) return false;
+    const saved = self.ops.items.len;
+    if (try self.ctx.eval_const(a_t)) |av| {
+        const in_a = self.ctx.pool.contains(av, ev) catch |err|
+            return dompool_mod.map_eval_err(err);
+        if ((op != .cup and !in_a) or (op == .cup and in_a)) {
+            try self.emit(.{ .push = @intFromBool(op == .cup) });
+            last_kind.* = .boolean;
+            return true;
+        }
+        if (!try try_emit_const_in_set_leaf(self, ev, b_t)) {
+            self.ops.shrinkRetainingCapacity(saved);
+            return false;
+        }
+        if (op == .set_diff) try self.emit(.bool_not);
+        last_kind.* = .boolean;
+        return true;
+    }
+    if (!try try_emit_const_in_set_leaf(self, ev, a_t)) {
+        self.ops.shrinkRetainingCapacity(saved);
+        return false;
+    }
+    const j_short = try self.emit_jump(if (op == .cup)
+        .{ .jump_if_true = 0 }
+    else
+        .{ .jump_if_false = 0 });
+    if (!try try_emit_const_in_set_leaf(self, ev, b_t)) {
+        self.ops.shrinkRetainingCapacity(saved);
+        return false;
+    }
+    if (op == .set_diff) try self.emit(.bool_not);
+    try self.emit_else_push(j_short, @intFromBool(op == .cup));
+    last_kind.* = .boolean;
+    return true;
+}
+
+/// Decomposes dynamic `x \in (A op B)` by evaluating `x` once into a local slot and testing
+/// `slot \in A` / `slot \in B` with short-circuiting.
+pub fn try_compile_dyn_in_set_bin(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    elem_t: Term,
+    set_t: Term,
+) Err!bool {
+    assert(elem_t.node < self.ctx.node_count());
+    assert(set_t.node < self.ctx.node_count());
+    const sn = self.ctx.expr(set_t);
+    if (sn != .op or !is_set_bin_op(sn.op.kind) or sn.op.args.len != 2) return false;
+    if (self.next_local >= 15) return false;
+    const a_t = try self.ctx.expand(set_t.with(sn.op.args[0]));
+    const b_t = try self.ctx.expand(set_t.with(sn.op.args[1]));
+    if (!try is_total_set_term(self, a_t) or !try is_total_set_term(self, b_t)) return false;
+    try work.append(self.ctx.gpa, .{ .in_set_bin_after_elem = .{
+        .op = sn.op.kind,
+        .a = a_t,
+        .b = b_t,
+    } });
+    try work.append(self.ctx.gpa, .{ .eval = .{ .term = elem_t, .hint = null } });
+    return true;
+}
+
+fn push_local_in_set(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    slot: u4,
+    ek: ValKind,
+    set_t: Term,
+    last_kind: *ValKind,
+) Err!void {
+    assert(slot < 15);
+    assert(set_t.node < self.ctx.node_count());
+    if (try self.ctx.eval_const(set_t) != null or
+        try self.resolve_const_set_elems(set_t, lower.max_items) != null)
+    {
+        try self.emit(.{ .load_local = slot });
+        last_kind.* = ek;
+        try work.append(self.ctx.gpa, .{ .member_in_set = .{ .set_term = set_t } });
+        return;
+    }
+    try work.append(self.ctx.gpa, .{ .member_in_narrow_local = .{ .slot = slot, .ek = ek } });
+    try work.append(self.ctx.gpa, .{ .eval = .{ .term = set_t, .hint = null } });
+}
+
+pub fn step_in_set_bin_after_elem(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    op: core_ir.CoreOp,
+    a: Term,
+    b: Term,
+    last_kind: *ValKind,
+) Err!void {
+    assert(is_set_bin_op(op));
+    if (self.next_local >= 15) return error.Bail;
+    const slot = self.next_local;
+    self.next_local += 1;
+    const ek = last_kind.*;
+    try self.emit(.{ .store_local = slot });
+    try work.append(self.ctx.gpa, .{ .in_set_bin_after_a = .{
+        .op = op,
+        .b = b,
+        .slot = slot,
+        .ek = ek,
+    } });
+    try push_local_in_set(self, work, slot, ek, a, last_kind);
+}
+
+pub fn step_in_set_bin_after_a(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    op: core_ir.CoreOp,
+    b: Term,
+    slot: u4,
+    ek: ValKind,
+    last_kind: *ValKind,
+) Err!void {
+    assert(is_set_bin_op(op));
+    assert(slot < self.next_local);
+    const j_short = try self.emit_jump(if (op == .cup)
+        .{ .jump_if_true = 0 }
+    else
+        .{ .jump_if_false = 0 });
+    try work.append(self.ctx.gpa, .{ .in_set_bin_finish = .{
+        .op = op,
+        .j_short = j_short,
+        .short_val = @intFromBool(op == .cup),
+        .slot = slot,
+    } });
+    try push_local_in_set(self, work, slot, ek, b, last_kind);
+}
+
+pub fn step_in_set_bin_finish(
+    self: *ExtCompiler,
+    op: core_ir.CoreOp,
+    j_short: u32,
+    short_val: u64,
+    slot: u4,
+    last_kind: *ValKind,
+) Err!void {
+    assert(is_set_bin_op(op));
+    assert(self.next_local == slot + 1);
+    if (op == .set_diff) try self.emit(.bool_not);
+    try self.emit_else_push(j_short, short_val);
+    self.next_local -= 1;
+    last_kind.* = .boolean;
+}
+
+pub fn step_in_set_bin_task(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    task: lower_types.ExprTask,
+    last_kind: *ValKind,
+) Err!void {
+    assert(self.tape_start <= self.ops.items.len);
+    assert(self.prime_depth <= 8);
+    switch (task) {
+        .member_in_narrow_local => |ml| {
+            try step_member_in_narrow_local(self, ml.slot, ml.ek, last_kind);
+        },
+        .in_set_bin_after_elem => |ib| {
+            try step_in_set_bin_after_elem(self, work, ib.op, ib.a, ib.b, last_kind);
+        },
+        .in_set_bin_after_a => |ib| {
+            try step_in_set_bin_after_a(self, work, ib.op, ib.b, ib.slot, ib.ek, last_kind);
+        },
+        .in_set_bin_finish => |ib| {
+            try step_in_set_bin_finish(self, ib.op, ib.j_short, ib.short_val, ib.slot, last_kind);
+        },
+        else => unreachable,
+    }
+}
+
+pub fn step_member_in_narrow_local(
+    self: *ExtCompiler,
+    slot: u4,
+    ek: ValKind,
+    last_kind: *ValKind,
+) Err!void {
+    assert(slot < self.next_local);
+    if (last_kind.* != .narrow_set) return error.Bail;
+    const univ = last_kind.narrow_set;
+    assert(univ.len <= 64);
+    if (univ.len == 0) {
+        try self.emit(.drop);
+        try self.emit(.{ .push = 0 });
+        last_kind.* = .boolean;
+        return;
+    }
+    try self.emit(.{ .load_local = slot });
+    last_kind.* = ek;
+    try self.emit_member_in_narrow_test(univ, last_kind);
 }

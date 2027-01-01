@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const BranchWork = std.ArrayList(ActionBranch);
 const ExprWork = std.ArrayList(ExprTask);
 const assign_mod = @import("gpu_lower_assign.zig");
+const split_mod = @import("gpu_lower_split.zig");
 const intern = @import("intern.zig");
 const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
@@ -358,6 +359,11 @@ pub fn compile_flat_branch(self: *ExtCompiler, br: ActionBranch) Err!void {
             if (try self.has_bare_case(tm)) ordered_bare_case = true;
             assigned_so_far |= try self.assigned_vars_mask(tm);
             try ordered.append(self.ctx.gpa, at);
+        } else if (!at.negated and !at.no_weight and self.ctx.expr(tm) == .if_expr and
+            (try split_mod.inline_action_if_mask(self, tm)) != null)
+        {
+            assigned_so_far |= (try split_mod.inline_action_if_mask(self, tm)).?;
+            try ordered.append(self.ctx.gpa, at);
         } else if (try self.has_prime_in_term(tm)) {
             if (try self.has_bare_case(tm)) ordered_bare_case = true;
             try ordered.append(self.ctx.gpa, at);
@@ -383,6 +389,63 @@ pub fn compile_flat_branch(self: *ExtCompiler, br: ActionBranch) Err!void {
     try self.finish_flat_branch(br.action_id, mult_slot);
 }
 
+fn compile_inline_action_if(
+    self: *ExtCompiler,
+    root_tm: Term,
+    assigned_mask: *u64,
+) Err!void {
+    assert(root_tm.node < self.ctx.node_count());
+    assert(self.tape_start <= self.ops.items.len);
+    const InlineTask = union(enum) {
+        eval: Term,
+        after_then: struct { else_tm: Term, j_false: u32 },
+        patch_end: u32,
+    };
+    var stack: std.ArrayList(InlineTask) = .empty;
+    defer stack.deinit(self.ctx.gpa);
+    var conjs: std.ArrayList(Term) = .empty;
+    defer conjs.deinit(self.ctx.gpa);
+    try stack.append(self.ctx.gpa, .{ .eval = root_tm });
+    const base_mask = assigned_mask.*;
+    var arm_union: u64 = 0;
+    var steps: u32 = 0;
+    while (stack.pop()) |task| {
+        steps += 1;
+        if (steps > 256) return error.Bail;
+        switch (task) {
+            .eval => |raw| {
+                const cur = try self.ctx.expand(raw);
+                const n = self.ctx.expr(cur);
+                if (n == .if_expr) {
+                    try self.compile_bool_expr(cur.with(n.if_expr.cond));
+                    const jf = try self.emit_jump(.{ .jump_if_false = 0 });
+                    try stack.append(self.ctx.gpa, .{ .after_then = .{
+                        .else_tm = cur.with(n.if_expr.else_br),
+                        .j_false = jf,
+                    } });
+                    try stack.append(self.ctx.gpa, .{ .eval = cur.with(n.if_expr.then_br) });
+                } else {
+                    conjs.clearRetainingCapacity();
+                    try self.ctx.flatten_conj(cur, &conjs);
+                    var arm_mask = base_mask;
+                    for (conjs.items) |ct| {
+                        try assign_mod.compile_assignment_masked(self, ct, &arm_mask);
+                    }
+                    arm_union |= arm_mask & ~base_mask;
+                }
+            },
+            .after_then => |at| {
+                const jend = try self.emit_jump(.{ .jump = 0 });
+                self.patch_jump(at.j_false);
+                try stack.append(self.ctx.gpa, .{ .patch_end = jend });
+                try stack.append(self.ctx.gpa, .{ .eval = at.else_tm });
+            },
+            .patch_end => |jend| self.patch_jump(jend),
+        }
+    }
+    assigned_mask.* |= arm_union;
+}
+
 pub fn compile_ordered_terms(self: *ExtCompiler, ordered: []const ActionTerm) Err!void {
     assert(self.tape_start <= self.ops.items.len);
     assert(ordered.len <= max_work);
@@ -397,6 +460,10 @@ pub fn compile_ordered_terms(self: *ExtCompiler, ordered: []const ActionTerm) Er
             );
         } else if (!at.negated and try self.is_assignment_term(at.term)) {
             try assign_mod.compile_assignment_masked(self, at.term, &assigned_mask);
+        } else if (!at.negated and !at.no_weight and self.ctx.expr(at.term) == .if_expr and
+            (try split_mod.inline_action_if_mask(self, at.term)) != null)
+        {
+            try compile_inline_action_if(self, at.term, &assigned_mask);
         } else {
             try self.compile_bool_expr(at.term);
             if (at.negated) try self.emit(.bool_not);

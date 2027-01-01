@@ -292,7 +292,9 @@ pub fn compile_in_set(
             return;
         }
         if (try bitset_mod.try_compile_in_bit_set_map(self, ev, set_t, last_kind)) return;
+        if (try bitset_mod.try_compile_const_in_set_bin(self, ev, set_t, last_kind)) return;
     }
+    if (try bitset_mod.try_compile_dyn_in_set_bin(self, work, elem_t, set_t)) return;
     if (self.prime_depth == 0) {
         if (try self.resolve_place(elem_t)) |pl| {
             if (pl.source == .current) {

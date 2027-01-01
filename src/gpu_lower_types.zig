@@ -149,6 +149,10 @@ pub const ExprTask = union(enum) {
     member_in_set: struct { set_term: Term },
     member_in_narrow_after: struct { elem_term: Term },
     member_in_narrow_test: []const Id,
+    member_in_narrow_local: struct { slot: u4, ek: ValKind },
+    in_set_bin_after_elem: struct { op: core_ir.CoreOp, a: Term, b: Term },
+    in_set_bin_after_a: struct { op: core_ir.CoreOp, b: Term, slot: u4, ek: ValKind },
+    in_set_bin_finish: struct { op: core_ir.CoreOp, j_short: u32, short_val: u64, slot: u4 },
     field_proj: StrId,
     fcn_idx_after: struct {
         layout: u32,

@@ -56,6 +56,7 @@ pub fn split_branch(
             }
         }
         if (n == .if_expr) {
+            if (try can_inline_action_if(self, flat.items, idx, tm, n.if_expr.cond)) continue;
             try self.split_if_branch(
                 br,
                 flat.items,
@@ -183,6 +184,92 @@ fn else_is_trap(ctx: lower.ExtCtx, root: ExprId) bool {
         return false;
     }
     return false;
+}
+
+/// Returns the non-zero variable mask assigned by `root_tm` if `root_tm` is a pure
+/// deterministic `IF / ELSE IF` tree whose every leaf arm assigns the exact same variables
+/// with no primes in conditions, no `CASE` traps, and no guards/disjunctions inside arms.
+pub fn inline_action_if_mask(self: *ExtCompiler, root_tm: Term) Err!?u64 {
+    assert(root_tm.node < self.ctx.node_count());
+    assert(self.vars.len <= 64);
+    var stack: [64]Term = undefined;
+    stack[0] = root_tm;
+    var sp: usize = 1;
+    var conjs: std.ArrayList(Term) = .empty;
+    defer conjs.deinit(self.ctx.gpa);
+    var expected_mask: ?u64 = null;
+    var arms: u32 = 0;
+    var steps: u32 = 0;
+    while (sp > 0) {
+        steps += 1;
+        if (steps > 64) return null;
+        sp -= 1;
+        const cur = try self.ctx.expand(stack[sp]);
+        const n = self.ctx.expr(cur);
+        if (n == .if_expr) {
+            const ie = n.if_expr;
+            if (else_is_trap(self.ctx, ie.else_br)) return null;
+            const cond_t = cur.with(ie.cond);
+            if (try self.has_prime_in_term(cond_t)) return null;
+            if (try self.has_bare_case(cond_t)) return null;
+            if (try self.eval_static_filter(cond_t) != null) return null;
+            if (sp + 2 > stack.len) return null;
+            stack[sp] = cur.with(ie.else_br);
+            stack[sp + 1] = cur.with(ie.then_br);
+            sp += 2;
+            continue;
+        }
+        arms += 1;
+        if (arms > 32) return null;
+        conjs.clearRetainingCapacity();
+        try self.ctx.flatten_conj(cur, &conjs);
+        if (conjs.items.len == 0) return null;
+        var arm_mask: u64 = 0;
+        for (conjs.items) |ct| {
+            if (!try self.is_assignment_term(ct)) return null;
+            if (try self.has_bare_case(ct)) return null;
+            const vm = try self.assigned_vars_mask(ct);
+            if (vm == 0 or (arm_mask & vm) != 0) return null;
+            arm_mask |= vm;
+        }
+        if (expected_mask) |em| {
+            if (em != arm_mask) return null;
+        } else {
+            expected_mask = arm_mask;
+        }
+    }
+    if (arms < 2) return null;
+    return expected_mask;
+}
+
+fn can_inline_action_if(
+    self: *ExtCompiler,
+    flat: []const ActionTerm,
+    idx: usize,
+    tm: Term,
+    cond: ExprId,
+) Err!bool {
+    assert(idx < flat.len);
+    if (try self.eval_static_filter(tm.with(cond)) != null) return false;
+    const mask = (try inline_action_if_mask(self, tm)) orelse return false;
+    for (flat, 0..) |other, j| {
+        if (j == idx or other.is_bail) continue;
+        if (other.assign_const) |ac| {
+            if ((mask & (@as(u64, 1) << @intCast(ac.var_idx))) != 0) return false;
+            continue;
+        }
+        if (other.negated or other.no_weight) continue;
+        if (try self.is_assignment_term(other.term)) {
+            if ((try self.assigned_vars_mask(other.term) & mask) != 0) return false;
+            continue;
+        }
+        if (self.ctx.expr(other.term) == .if_expr) {
+            const om = (try inline_action_if_mask(self, other.term)) orelse return false;
+            if ((om & mask) != 0) return false;
+        }
+    }
+    assert(mask != 0);
+    return true;
 }
 
 pub fn split_if_branch(
@@ -586,4 +673,77 @@ pub fn split_multi_exists(
             try work.append(self.ctx.gpa, br.with_terms(nt));
         }
     }
+}
+
+test "gpu_lower_split: big_union, x in A \\ B, and inline IF/ELSE IF chains" {
+    const testing = std.testing;
+    const gpu_ir = @import("gpu_ir.zig");
+    const gpu_sim = @import("gpu_sim.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tla =
+        \\---- MODULE InlineIfBigUnion ----
+        \\EXTENDS Integers
+        \\VARIABLES ver, x, rows, idx, seen
+        \\Pairs == {0, 1} \X {1, 2}
+        \\PairFor(r, v) == IF v = 0 THEN {} ELSE {<<r, v>>}
+        \\Expected == UNION {PairFor(r, rows[r]) : r \in {0, 1}}
+        \\Init == ver = 0 /\ x = 0 /\ rows = [r \in {0, 1} |-> 0] /\ idx = {} /\ seen = {}
+        \\Step ==
+        \\  /\ ver < 3
+        \\  /\ ver' = ver + 1
+        \\  /\ IF ver = 0 THEN /\ x' = 1 /\ rows' = [rows EXCEPT ![0] = 1]
+        \\     ELSE IF ver = 1 THEN /\ x' = 2 /\ rows' = [rows EXCEPT ![1] = 2]
+        \\     ELSE /\ x' = 3 /\ rows' = rows
+        \\  /\ idx' = idx /\ seen' = seen
+        \\Merge ==
+        \\  \E p \in Pairs :
+        \\    /\ p \in Pairs \ seen
+        \\    /\ x \in {0, 1, 2, 3} \ {0}
+        \\    /\ seen' = seen \cup {p}
+        \\    /\ idx' = idx \cup {p}
+        \\    /\ UNCHANGED <<ver, x, rows>>
+        \\Next == Step \/ Merge
+        \\TypeOK ==
+        \\  /\ ver \in 0..3 /\ x \in 0..3 /\ rows \in [{0, 1} -> 0..2]
+        \\  /\ idx \subseteq Pairs /\ seen \subseteq Pairs
+        \\Inv == (idx = Expected) \/ (idx # Expected)
+        \\====
+    ;
+    var env: gpu_ir.LoadedEnv = undefined;
+    try env.load_buffers(gpa, io, tla, "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\n");
+    defer env.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog = try lower.try_lower_extended(gpa, &env.env, .{}, &diag);
+    defer prog.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), prog.host_regions.len);
+    // Step has a 3-way deterministic IF/ELSE IF compiled inline -> 1 branch + 4 Merge = 5 total.
+    try testing.expectEqual(@as(usize, 5), prog.action_count());
+    try testing.expect(prog.exact_generated);
+    const res = try gpu_sim.run_sim(gpa, &prog, .{ .check_deadlock = false });
+    try testing.expectEqual(gpu_sim.GpuViolationKind.none, res.violation);
+    try testing.expectEqual(@as(u64, 49), res.distinct);
+
+    // Mismatched-mask IF must still split into 2 branches, and dynamic x \in A \ B preserves errs.
+    const err_tla =
+        \\---- MODULE SplitMismatchAndErr ----
+        \\EXTENDS Integers
+        \\VARIABLES x, a, b, s
+        \\Init == x = 0 /\ a = 0 /\ b = 0 /\ s = {}
+        \\Next ==
+        \\  /\ IF x = 0 THEN (a' = 1 /\ b' = b) ELSE (b' = 1)
+        \\  /\ IF x = 0 THEN x' = 1 ELSE (x' = 1 /\ a' = a)
+        \\  /\ s' = s
+        \\TypeOK == x \in 0..1 /\ a \in 0..1 /\ b \in 0..1 /\ s \subseteq {1, 2}
+        \\BadInv == (1 \div x) \in {1, 2} \ s
+        \\====
+    ;
+    var env2: gpu_ir.LoadedEnv = undefined;
+    try env2.load_buffers(gpa, io, err_tla, "INIT Init\nNEXT Next\nINVARIANTS TypeOK BadInv\n");
+    defer env2.deinit(gpa);
+    var p2 = try lower.try_lower_extended(gpa, &env2.env, .{}, &diag);
+    defer p2.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), p2.action_count());
+    const r2 = try gpu_sim.run_sim(gpa, &p2, .{ .check_deadlock = false });
+    try testing.expectEqual(gpu_sim.GpuViolationKind.runtime_bail, r2.violation);
 }
