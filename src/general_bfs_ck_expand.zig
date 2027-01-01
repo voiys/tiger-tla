@@ -26,7 +26,6 @@ const BfsError = general_bfs.BfsError;
 const TemporalHit = general_bfs.TemporalHit;
 const Failure = gb_sym_util.Failure;
 
-const PorC3Result = Checker.PorC3Result;
 const Succ = Checker.Succ;
 
 fn temporal_eval_failure(fault: types.EvalFault, message: []const u8, is_init: bool) Failure {
@@ -378,136 +377,10 @@ fn stream_one_unpacked(sctx: *UnpackedStreamCtx, row: []const ValueId, ai: u32) 
     return ck.successor(step, ord, sctx.fresh);
 }
 
-pub fn check_por_c3(
-    self: *Checker,
-    sid: u32,
-    lvl: u32,
-    level_end: u32,
-    cur: []const ValueId,
-) BfsError!PorC3Result {
-    assert(self.por_plan.active());
-    assert(self.acts.items.len > 0);
-    const n = self.n;
-    self.por_keys.clearRetainingCapacity();
-    var k: usize = 0;
-    while (k < self.acts.items.len) : (k += 1) {
-        const t = self.rows.items[k * n .. (k + 1) * n];
-        const ai: i32 = @intCast(self.acts.items[k]);
-        const x: Succ = .{ .sid = sid, .lvl = lvl, .s = cur, .t = t, .ai = ai };
-        const key = self.fingerprint_succ(x) catch |err| {
-            return .{ .failure = try self.spec_eval_failure(err, "", sid, t, ai) };
-        };
-        const existing = if (self.exact_keys_active())
-            self.find_existing_exact(t, key) catch |err| {
-                return .{ .failure = try self.spec_eval_failure(err, "", sid, t, ai) };
-            }
-        else
-            self.fps.get(key.fp);
-        if (existing != null and existing.? < level_end) return .fail_c3;
-        try self.por_keys.append(self.gpa, key);
-    }
-    return .pass;
-}
-
-pub fn commit_por_ample(
-    self: *Checker,
-    sid: u32,
-    lvl: u32,
-    level_end: u32,
-    cur: []const ValueId,
-) BfsError!?Failure {
-    assert(self.por_plan.active());
-    assert(self.por_keys.items.len == self.acts.items.len);
-    const n = self.n;
-    var fresh: u32 = 0;
-    var k: usize = 0;
-    while (k < self.acts.items.len) : (k += 1) {
-        const t = self.rows.items[k * n .. (k + 1) * n];
-        const ai: i32 = @intCast(self.acts.items[k]);
-        const key = self.por_keys.items[k];
-        self.generated += 1;
-        const existing = if (self.exact_keys_active())
-            self.find_existing_exact(t, key) catch |err| {
-                return try self.spec_eval_failure(err, "", sid, t, ai);
-            }
-        else
-            try self.fps.put(self.gpa, key.fp, self.count());
-        var unseen = true;
-        var id: u32 = no_parent;
-        if (existing) |eid| {
-            assert(eid >= level_end);
-            unseen = false;
-            id = eid;
-        } else {
-            const ord = self.por_ords.items[k];
-            id = self.store_state(t, sid, lvl + 1, ai, ord, key) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EvalFailed => return try self.spec_eval_failure(
-                    error.EvalFailed,
-                    "",
-                    sid,
-                    t,
-                    ai,
-                ),
-                else => |se| return try self.store_failure("Disk store write failed", se),
-            };
-            if (self.exact_keys_active()) {
-                try self.fps.insert_new(self.gpa, key.fp, id);
-                if (self.fp_spill_limit > 0 and self.fps.size >= self.fp_spill_limit) {
-                    self.spill_hot_fps() catch |err| {
-                        return try self.store_failure("Disk fingerprint store failed", err);
-                    };
-                }
-            }
-            fresh += 1;
-        }
-        const x: Succ = .{ .sid = sid, .lvl = lvl, .s = cur, .t = t, .ai = ai };
-        if (try self.successor_checks(x, id, true, unseen)) |f| return f;
-    }
-    try self.record_outdegree(fresh);
-    assert(self.outdeg_count == self.head);
-    return null;
-}
-
-pub fn expand_por(self: *Checker, sid: u32, lvl: u32, level_end: u32) BfsError!?Failure {
-    assert(self.por_plan.active());
-    assert(sid < level_end);
-    assert(level_end <= self.count());
-    const n = self.n;
-    const cur = self.prepare_expand_cur(sid) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return try self.store_failure("Disk row store read failed", err),
-    };
-    for (self.por_plan.ample_order) |comp_idx| {
-        self.rows.clearRetainingCapacity();
-        self.acts.clearRetainingCapacity();
-        self.por_ords.clearRetainingCapacity();
-        for (self.por_plan.component_actions(comp_idx)) |ai| {
-            self.expand_one_action(ai, cur, true) catch |err| {
-                return try self.spec_eval_failure(err, "", sid, null, -1);
-            };
-        }
-        if (self.acts.items.len == 0) continue;
-        switch (try self.check_por_c3(sid, lvl, level_end, cur)) {
-            .pass => {
-                self.por_ample_commits += 1;
-                return self.commit_por_ample(sid, lvl, level_end, cur);
-            },
-            .fail_c3 => {},
-            .failure => |f| return f,
-        }
-    }
-    value.truncate_list(&self.rows, 0);
-    value.truncate_list(&self.acts, 0);
-    value.truncate_list(&self.por_ords, 0);
-    for (self.env.actions.items, 0..) |_, ai| {
-        self.expand_one_action(@intCast(ai), cur, true) catch |err| {
-            return try self.spec_eval_failure(err, "", sid, null, -1);
-        };
-    }
-    _ = n;
-    return self.commit_unpacked_succs(sid, lvl, cur, true);
-}
+const gb_ck_por = @import("general_bfs_ck_por.zig");
+pub const check_por_c3 = gb_ck_por.check_por_c3;
+pub const commit_por_ample = gb_ck_por.commit_por_ample;
+pub const expand_por = gb_ck_por.expand_por;
 
 pub fn successor_constraints(self: *Checker, x: Succ) value.Error!bool {
     assert(x.sid < self.count());
@@ -794,14 +667,8 @@ pub fn result(self: *Checker, f: Failure) BfsError!types.CheckResult {
             self.por_plan.fallback_reason
         else
             null,
-        .por_components = if (self.por_plan.active())
-            @intCast(self.por_plan.components.len)
-        else
-            0,
-        .por_invisible = if (self.por_plan.active())
-            @intCast(self.por_plan.ample_order.len)
-        else
-            0,
+        .por_components = self.por_plan.report_components(),
+        .por_invisible = self.por_plan.report_invisible(),
         .por_ample_commits = self.por_ample_commits,
         .perf = self.collect_perf_stats(),
     };

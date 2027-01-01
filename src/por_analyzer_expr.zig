@@ -64,7 +64,7 @@ pub fn step_expr(self: anytype, id: ExprId) error{OutOfMemory}!void {
                 self.push(.{ .kind = .expr, .expr = arg });
             }
         },
-        .op_call => self.step_op_call(id, false),
+        .op_call => try self.step_op_call(id, false),
         .fcn_apply => try self.step_fcn_apply(ir.a[id], ir.ids_slice(ir.b[id], ir.c[id])),
         .field_get => try self.step_field_access(ir.a[id], ir.b[id]),
         .tuple_proj => {
@@ -286,7 +286,7 @@ pub fn step_let(self: anytype, sym: SymId, val_expr: ExprId, body: ExprId, is_ac
     self.push(.{ .kind = .expr, .expr = val_expr });
 }
 
-pub fn step_op_call(self: anytype, id: ExprId, is_action: bool) void {
+pub fn step_op_call(self: anytype, id: ExprId, is_action: bool) Oom!void {
     const model = self.ec.model;
     const ir = &model.ir;
     assert(id < ir.tags.len);
@@ -319,22 +319,79 @@ pub fn step_op_call(self: anytype, id: ExprId, is_action: bool) void {
         }
     }
     var doms: [16]ValueId = @splat(none);
+    var vals: [16]ValueId = @splat(none);
     for (args, 0..) |arg, idx| {
         if (ir.tags[arg] == .local_ref) doms[idx] = self.bound_dom_of(ir.a[arg]);
+        vals[idx] = (try self.eval_const_key(arg)) orelse none;
     }
     self.depth += 1;
     self.push(.{ .kind = .pop_depth });
-    if (prms.len == 0 or self.push_bound_many(prms, doms[0..prms.len])) {
+    if (prms.len == 0 or self.push_bound_many(prms, doms[0..prms.len], vals[0..prms.len])) {
         self.push(.{ .kind = if (is_action) .action else .expr, .expr = def.body });
     }
     for (args) |arg| self.push(.{ .kind = .expr, .expr = arg });
 }
 
+fn eval_const_leaf(self: anytype, id: ExprId) Oom!?ValueId {
+    const ir = &self.ec.model.ir;
+    assert(id < ir.tags.len);
+    assert(self.bsp <= self.bound.len);
+    if (!self.expr_uses_bound(id)) return try eval_const_pure(self.ec, id);
+    if (ir.tags[id] == .local_ref) {
+        if (self.bound_entry_of(ir.a[id])) |be| {
+            return if (be.val != none) be.val else null;
+        }
+    }
+    return null;
+}
+
+fn eval_const_record(self: anytype, root: ExprId) Oom!?ValueId {
+    const ir = &self.ec.model.ir;
+    assert(root < ir.tags.len);
+    assert(ir.tags[root] == .record);
+    const fds = ir.fields_slice(ir.a[root], ir.b[root]);
+    if (fds.len > 16) return null;
+    var names: [16]StrId = undefined;
+    var vs: [16]ValueId = undefined;
+    for (fds, 0..) |fd, i| {
+        names[i] = fd.name;
+        vs[i] = (try eval_const_leaf(self, fd.expr)) orelse return null;
+    }
+    return try por_domains.soft_val(
+        self.ec.pool,
+        self.ec.pool.mk_record(names[0..fds.len], vs[0..fds.len]),
+    );
+}
+
+fn eval_const_bound_compound(self: anytype, root: ExprId) Oom!?ValueId {
+    const ir = &self.ec.model.ir;
+    assert(root < ir.tags.len);
+    assert(self.bsp <= self.bound.len);
+    switch (ir.tags[root]) {
+        .local_ref => return try eval_const_leaf(self, root),
+        .record => return try eval_const_record(self, root),
+        .op => if (ir.op_of(root) == .set_enum) {
+            const args = ir.ids_slice(ir.b[root], ir.c[root]);
+            if (args.len > 16) return null;
+            var vs: [16]ValueId = undefined;
+            for (args, 0..) |arg, i| {
+                const v = if (ir.tags[arg] == .record)
+                    try eval_const_record(self, arg)
+                else
+                    try eval_const_leaf(self, arg);
+                vs[i] = v orelse return null;
+            }
+            return try por_domains.soft_val(self.ec.pool, self.ec.pool.mk_set(vs[0..args.len]));
+        } else return null,
+        else => return null,
+    }
+}
+
 pub fn eval_const_key(self: anytype, root: ExprId) Oom!?ValueId {
     assert(root < self.ec.model.ir.tags.len);
     assert(self.bsp <= self.bound.len);
-    if (self.expr_uses_bound(root)) return null;
-    return try eval_const_pure(self.ec, root);
+    if (!self.expr_uses_bound(root)) return try eval_const_pure(self.ec, root);
+    return try eval_const_bound_compound(self, root);
 }
 
 pub fn expr_uses_bound(self: anytype, root: ExprId) bool {

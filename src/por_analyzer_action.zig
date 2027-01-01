@@ -63,7 +63,7 @@ pub fn step_action(self: anytype, id: ExprId) error{OutOfMemory}!void {
             }
             self.push(.{ .kind = .expr, .expr = set_e });
         },
-        .op_call => self.step_op_call(id, true),
+        .op_call => try self.step_op_call(id, true),
         .trap => self.has_fallible_op = true,
         else => {
             self.has_fallible_op = true;
@@ -123,7 +123,8 @@ pub fn step_action_op(
             self.closed = false;
         },
         .eq => try self.step_action_eq(id, args),
-        .in_set, .subseteq => step_action_member(self, id, args),
+        .in_set => step_action_member(self, id, args, true),
+        .subseteq => step_action_member(self, id, args, false),
         else => {
             if (expr_val_kind(ir, self.ec.pool, id, self.var_domains, .unknown) != .bool_) {
                 self.has_fallible_op = true;
@@ -133,7 +134,7 @@ pub fn step_action_op(
     }
 }
 
-fn step_action_member(self: anytype, id: ExprId, args: []const ExprId) void {
+fn step_action_member(self: anytype, id: ExprId, args: []const ExprId, is_in: bool) void {
     const ir = &self.ec.model.ir;
     assert(id < ir.tags.len);
     assert(self.wsp <= self.work.len);
@@ -143,9 +144,43 @@ fn step_action_member(self: anytype, id: ExprId, args: []const ExprId) void {
             self.push(.{ .kind = .expr, .expr = args[1] });
             return;
         }
+        if (is_in) {
+            if (state_var_with_phase(ir, args[1], .cur)) |vi| {
+                self.has_fallible_op = true;
+                self.mark_var_mono_read(vi);
+                self.push(.{ .kind = .expr, .expr = args[0] });
+                return;
+            }
+        }
     }
     self.has_fallible_op = true;
     self.push(.{ .kind = .expr, .expr = id });
+}
+
+fn try_append_cup_rhs(self: anytype, vi: u32, rhs: ExprId) error{OutOfMemory}!bool {
+    const ir = &self.ec.model.ir;
+    assert(vi < self.slots.n_vars);
+    assert(rhs < ir.tags.len);
+    if (ir.tags[rhs] != .op or ir.op_of(rhs) != .cup) return false;
+    const cargs = ir.ids_slice(ir.b[rhs], ir.c[rhs]);
+    if (cargs.len != 2) return false;
+    const elem_e: ExprId = if (state_var_with_phase(ir, cargs[0], .cur) == vi)
+        cargs[1]
+    else if (state_var_with_phase(ir, cargs[1], .cur) == vi)
+        cargs[0]
+    else
+        return false;
+    const const_set: ?value.ValueId = if (!self.discover_only)
+        try self.eval_const_key(elem_e)
+    else
+        null;
+    const valid_set: ?value.ValueId = if (const_set) |sv|
+        if (self.ec.pool.is_set(sv) and self.ec.pool.get(sv).fin) sv else null
+    else
+        null;
+    self.mark_var_append_write(vi, valid_set);
+    self.push(.{ .kind = .expr, .expr = elem_e });
+    return true;
 }
 
 pub fn step_action_eq(self: anytype, id: ExprId, args: []const ExprId) error{OutOfMemory}!void {
@@ -192,6 +227,7 @@ pub fn step_action_eq(self: anytype, id: ExprId, args: []const ExprId) error{Out
         try self.step_var_except_write(vi, rhs);
         return;
     }
+    if (try try_append_cup_rhs(self, vi, rhs)) return;
     self.mark_var_write(vi);
     self.push(.{ .kind = .expr, .expr = rhs });
 }
@@ -243,8 +279,11 @@ pub fn record_except_head(self: anytype, vi: u32, es: ExceptStep) error{OutOfMem
             self.slots.register_key(self.ec.pool, vi, kv);
         } else {
             const mask = self.slots.key_mask(self.ec.pool, vi, kv);
+            const bit = @as(u64, 1) << @intCast(vi);
             self.write |= mask;
             self.read_cur |= mask;
+            self.write_other_vars |= bit;
+            self.read_non_mono_vars |= bit;
         }
         return;
     }

@@ -50,6 +50,13 @@ pub const Analyzer = struct {
     read_cur: u128 = 0,
     read_nxt: u128 = 0,
     write: u128 = 0,
+    append_write_vars: u64 = 0,
+    write_other_vars: u64 = 0,
+    mono_read_vars: u64 = 0,
+    read_non_mono_vars: u64 = 0,
+    append_const_count: u8 = 0,
+    append_const_overflow: u64 = 0,
+    append_consts: [por_types.max_append_consts]por_types.AppendConst = undefined,
     closed: bool = true,
     has_enabled: bool = false,
     has_fallible_op: bool = false,
@@ -109,14 +116,39 @@ pub const Analyzer = struct {
         const total_write = a.write | a.read_nxt;
         const pure_stutter = is_action and a.closed and total_write == 0 and
             !a.has_fallible_op and a.conj_unchanged == all_vars;
-        return .{
+        const aw_vars = if (is_action and a.closed)
+            a.append_write_vars & ~a.write_other_vars & ~a.read_non_mono_vars
+        else
+            0;
+        const mr_vars = if (is_action and a.closed)
+            a.mono_read_vars & ~a.read_non_mono_vars
+        else
+            0;
+        const out: ActionMask = .{
             .read = a.read_cur | a.read_nxt,
             .write = total_write,
+            .append_write = vars_bits_to_slot_mask(slots, aw_vars),
+            .mono_read = vars_bits_to_slot_mask(slots, mr_vars),
             .unchanged = a.conj_unchanged,
             .closed = a.closed,
             .has_enabled = a.has_enabled,
             .pure_stutter = pure_stutter,
+            .append_const_count = a.append_const_count,
+            .append_const_overflow = a.append_const_overflow,
+            .append_consts = a.append_consts,
         };
+        return out;
+    }
+
+    fn vars_bits_to_slot_mask(slots: *const SlotTable, vbits: u64) u128 {
+        assert(slots.n_vars >= 1);
+        assert(slots.n_vars <= max_por_vars);
+        var mask: u128 = 0;
+        var vi: u32 = 0;
+        while (vi < slots.n_vars) : (vi += 1) {
+            if (((vbits >> @intCast(vi)) & 1) != 0) mask |= slots.var_all_mask[vi];
+        }
+        return mask;
     }
 
     pub fn begin_branch(self: *Analyzer) bool {
@@ -198,27 +230,36 @@ pub const Analyzer = struct {
     }
 
     pub fn push_bound_one(self: *Analyzer, sym: SymId, dom: ValueId) bool {
+        return self.push_bound_val(sym, dom, none);
+    }
+
+    pub fn push_bound_val(self: *Analyzer, sym: SymId, dom: ValueId, val: ValueId) bool {
         assert(sym != invalid);
         assert(self.bsp <= self.bound.len);
         if (self.bsp + 1 > self.bound.len or self.wsp + 1 >= self.work.len) {
             self.closed = false;
             return false;
         }
-        self.bound[self.bsp] = .{ .sym = sym, .dom = dom };
+        self.bound[self.bsp] = .{ .sym = sym, .dom = dom, .val = val };
         self.bsp += 1;
         self.push(.{ .kind = .pop_bound, .count = 1 });
         return true;
     }
 
-    pub fn push_bound_many(self: *Analyzer, syms: []const SymId, doms: []const ValueId) bool {
+    pub fn push_bound_many(
+        self: *Analyzer,
+        syms: []const SymId,
+        doms: []const ValueId,
+        vals: []const ValueId,
+    ) bool {
         assert(syms.len == doms.len);
-        assert(self.bsp <= self.bound.len);
+        assert(syms.len == vals.len);
         if (self.bsp + syms.len > self.bound.len or self.wsp + 1 >= self.work.len) {
             self.closed = false;
             return false;
         }
-        for (syms, doms) |s, d| {
-            self.bound[self.bsp] = .{ .sym = s, .dom = d };
+        for (syms, doms, vals) |s, d, v| {
+            self.bound[self.bsp] = .{ .sym = s, .dom = d, .val = v };
             self.bsp += 1;
         }
         self.push(.{ .kind = .pop_bound, .count = @intCast(syms.len) });
@@ -229,21 +270,56 @@ pub const Analyzer = struct {
         assert(vi < self.slots.n_vars);
         assert(self.wsp <= self.work.len);
         const mask = self.slots.var_all_mask[vi];
+        self.read_non_mono_vars |= @as(u64, 1) << @intCast(vi);
         if (primed) self.read_nxt |= mask else self.read_cur |= mask;
+    }
+
+    pub fn mark_var_mono_read(self: *Analyzer, vi: u32) void {
+        assert(vi < self.slots.n_vars);
+        assert(self.wsp <= self.work.len);
+        self.read_cur |= self.slots.var_all_mask[vi];
+        self.mono_read_vars |= @as(u64, 1) << @intCast(vi);
     }
 
     pub fn mark_var_write(self: *Analyzer, vi: u32) void {
         assert(vi < self.slots.n_vars);
         assert(self.wsp <= self.work.len);
         self.write |= self.slots.var_all_mask[vi];
+        self.write_other_vars |= @as(u64, 1) << @intCast(vi);
+    }
+
+    pub fn mark_var_append_write(self: *Analyzer, vi: u32, const_set: ?ValueId) void {
+        assert(vi < self.slots.n_vars);
+        assert(self.wsp <= self.work.len);
+        const mask = self.slots.var_all_mask[vi];
+        const bit = @as(u64, 1) << @intCast(vi);
+        self.write |= mask;
+        self.read_cur |= mask;
+        self.append_write_vars |= bit;
+        if (const_set) |sv| {
+            if (self.append_const_count < por_types.max_append_consts) {
+                self.append_consts[self.append_const_count] = .{
+                    .var_idx = @intCast(vi),
+                    .elem_set = sv,
+                };
+                self.append_const_count += 1;
+            } else {
+                self.append_const_overflow |= bit;
+            }
+        } else {
+            self.append_const_overflow |= bit;
+        }
     }
 
     pub fn mark_var_full_rw(self: *Analyzer, vi: u32) void {
         assert(vi < self.slots.n_vars);
         assert(self.wsp <= self.work.len);
         const mask = self.slots.var_all_mask[vi];
+        const bit = @as(u64, 1) << @intCast(vi);
         self.read_cur |= mask;
         self.write |= mask;
+        self.write_other_vars |= bit;
+        self.read_non_mono_vars |= bit;
     }
 
     pub fn touch_nxt_var(self: *Analyzer, vi: u32) bool {
@@ -258,6 +334,7 @@ pub const Analyzer = struct {
     pub fn read_key_slot(self: *Analyzer, vi: u32, kv: ValueId, primed: bool) void {
         assert(vi < self.slots.n_vars);
         assert(self.wsp <= self.work.len);
+        self.read_non_mono_vars |= @as(u64, 1) << @intCast(vi);
         if (self.discover_only) {
             self.slots.register_key(self.ec.pool, vi, kv);
             return;

@@ -6,6 +6,7 @@ const frontier_mod = @import("general_bfs_frontier.zig");
 const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
 const packed_row = @import("packed_row.zig");
+const por = @import("por.zig");
 const value = @import("value.zig");
 const ValueId = value.ValueId;
 const none = value.none;
@@ -23,27 +24,15 @@ const GeneralWorker = gb_worker.GeneralWorker;
 const WorkerPorAttempt = GeneralWorker.WorkerPorAttempt;
 const WorkerInternCtx = GeneralWorker.WorkerInternCtx;
 
-pub fn try_worker_por_component(
+fn finish_worker_por_candidate(
     self: *GeneralWorker,
     ck: *const Checker,
     sid: u32,
     full_level_end: u32,
     cur: []const ValueId,
-    comp_idx: u16,
 ) value.Error!WorkerPorAttempt {
     assert(cur.len == self.n);
-    assert(ck.por_plan.active());
-    value.truncate_list(&self.rows, 0);
-    value.truncate_list(&self.acts, 0);
-    value.truncate_list(&self.por_ords, 0);
-    value.truncate_list(&self.por_keys, 0);
-    for (ck.por_plan.component_actions(comp_idx)) |ai| {
-        self.expand_one_action(ai, cur, true) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.EvalFailed => return .failed_parent,
-        };
-    }
-    if (self.acts.items.len == 0) return .empty_or_c3_fail;
+    assert(self.acts.items.len > 0);
     const n = self.n;
     var k: usize = 0;
     while (k < self.acts.items.len) : (k += 1) {
@@ -83,6 +72,78 @@ pub fn try_worker_por_component(
         .por_ample = true,
     });
     return .committed;
+}
+
+pub fn try_worker_por_component(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    sid: u32,
+    full_level_end: u32,
+    cur: []const ValueId,
+    comp_idx: u16,
+) value.Error!WorkerPorAttempt {
+    assert(cur.len == self.n);
+    assert(ck.por_plan.active());
+    value.truncate_list(&self.rows, 0);
+    value.truncate_list(&self.acts, 0);
+    value.truncate_list(&self.por_ords, 0);
+    value.truncate_list(&self.por_keys, 0);
+    for (ck.por_plan.component_actions(comp_idx)) |ai| {
+        self.expand_one_action(ai, cur, true) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return .failed_parent,
+        };
+    }
+    if (self.acts.items.len == 0) return .empty_or_c3_fail;
+    return finish_worker_por_candidate(self, ck, sid, full_level_end, cur);
+}
+
+fn try_worker_por_stubborn(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    sid: u32,
+    full_level_end: u32,
+    cur: []const ValueId,
+) value.Error!WorkerPorAttempt {
+    assert(cur.len == self.n);
+    assert(ck.por_plan.mode == .stubborn);
+    const sctx = ck.por_plan.stubborn_ctx();
+    var tried: por.ActSet = .empty;
+    var c3_tries: u8 = 0;
+    for (ck.por_plan.stubborn_seeds) |seed| {
+        if (tried.has(seed)) continue;
+        const sres = por.compute_stubborn_set(sctx, &self.env.pool, cur, seed) orelse continue;
+        value.truncate_list(&self.rows, 0);
+        value.truncate_list(&self.acts, 0);
+        value.truncate_list(&self.por_ords, 0);
+        value.truncate_list(&self.por_keys, 0);
+        var rem = sres.maybe_en;
+        var mono_violated = false;
+        while (rem.pop_first()) |ai| {
+            const before = self.acts.items.len;
+            self.expand_one_action(ai, cur, true) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => return .failed_parent,
+            };
+            if (self.acts.items.len == before and ck.por_plan.action_has_mono_read[ai]) {
+                if (!ck.por_plan.read_writers[ai].is_subset_of(sres.t_set)) {
+                    mono_violated = true;
+                    break;
+                }
+            }
+        }
+        tried.union_with(sres.maybe_en);
+        if (mono_violated or self.acts.items.len == 0) continue;
+        switch (try finish_worker_por_candidate(self, ck, sid, full_level_end, cur)) {
+            .empty_or_c3_fail => {
+                c3_tries += 1;
+                if (c3_tries >= 2) break;
+            },
+            .committed => return .committed,
+            .failed_parent => return .failed_parent,
+        }
+    }
+    return .empty_or_c3_fail;
 }
 
 pub inline fn process_staged_succs(
@@ -138,11 +199,19 @@ pub fn process_parent_por(
 ) value.Error!bool {
     assert(cur.len == self.n);
     assert(ck.por_plan.active());
-    for (ck.por_plan.ample_order) |comp_idx| {
-        switch (try self.try_worker_por_component(ck, sid, full_level_end, cur, comp_idx)) {
+    if (ck.por_plan.mode == .stubborn) {
+        switch (try try_worker_por_stubborn(self, ck, sid, full_level_end, cur)) {
             .empty_or_c3_fail => {},
             .committed => return true,
             .failed_parent => return false,
+        }
+    } else {
+        for (ck.por_plan.ample_order) |comp_idx| {
+            switch (try self.try_worker_por_component(ck, sid, full_level_end, cur, comp_idx)) {
+                .empty_or_c3_fail => {},
+                .committed => return true,
+                .failed_parent => return false,
+            }
         }
     }
     value.truncate_list(&self.rows, 0);

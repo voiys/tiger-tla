@@ -6,12 +6,17 @@ const std = @import("std");
 const assert = std.debug.assert;
 const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
+const por_const = @import("por_const.zig");
 const value = @import("value.zig");
 const ExprId = core_ir.ExprId;
 const SymId = core_ir.SymId;
 const ValueId = value.ValueId;
 const invalid = intern.invalid_id;
 const none = value.none;
+
+pub const ActSet = por_const.ActSet;
+pub const ConstArena = por_const.ConstArena;
+pub const PorConst = por_const.PorConst;
 
 pub const max_por_actions: usize = 256;
 pub const max_por_slots: usize = 128;
@@ -100,13 +105,66 @@ pub const SlotTable = struct {
     }
 };
 
+pub const max_append_consts: usize = 4;
+
+pub const AppendConst = struct {
+    var_idx: u8,
+    elem_set: ValueId,
+};
+
 pub const ActionMask = struct {
     read: u128 = 0,
     write: u128 = 0,
+    append_write: u128 = 0,
+    mono_read: u128 = 0,
     unchanged: u64 = 0,
     closed: bool = true,
     has_enabled: bool = false,
     pure_stutter: bool = false,
+    append_const_count: u8 = 0,
+    append_const_overflow: u64 = 0,
+    append_consts: [max_append_consts]AppendConst = undefined,
+};
+
+pub const GuardOp = enum(u8) {
+    var_eq,
+    var_ne,
+    var_in,
+    const_in_var,
+    var_lt,
+    var_le,
+    var_gt,
+    var_ge,
+    key_eq,
+    key_ne,
+    key_in,
+    key_lt,
+    key_le,
+    key_gt,
+    key_ge,
+    key2_eq,
+    key2_ne,
+};
+
+pub const PorGuardAtom = struct {
+    op: GuardOp,
+    var_idx: u8,
+    key1_cid: u32 = invalid,
+    key2_cid: u32 = invalid,
+    val_cid: u32 = invalid,
+    cmp_val: i64 = 0,
+    nes_writers: ActSet = .empty,
+};
+
+pub const GuardBranch = struct {
+    atom_start: u32,
+    atom_len: u16,
+};
+
+pub const ActionGuards = struct {
+    branch_start: u32 = 0,
+    branch_len: u16 = 0,
+    has_guards: bool = false,
 };
 
 pub const WorkKind = enum(u8) {
@@ -127,6 +185,7 @@ pub const WorkItem = struct {
 pub const BoundEntry = struct {
     sym: SymId,
     dom: ValueId = none,
+    val: ValueId = none,
 };
 
 pub const BranchFrame = struct {
@@ -148,3 +207,106 @@ pub const VarDomain = struct {
 };
 
 pub const empty_var_domains: [max_por_vars]VarDomain = @splat(VarDomain{});
+
+pub const ScalarBounds = struct {
+    has_lt: bool = false,
+    lt_val: i64 = 0,
+    has_le: bool = false,
+    le_val: i64 = 0,
+    has_gt: bool = false,
+    gt_val: i64 = 0,
+    has_ge: bool = false,
+    ge_val: i64 = 0,
+
+    pub fn note_cmp(self: *ScalarBounds, op: core_ir.CoreOp, c: i64) void {
+        assert(op == .lt or op == .le or op == .gt or op == .ge);
+        assert(c >= value.tlc_int_min or c < 0);
+        switch (op) {
+            .lt => if (!self.has_lt or c < self.lt_val) {
+                self.has_lt = true;
+                self.lt_val = c;
+            },
+            .le => if (!self.has_le or c < self.le_val) {
+                self.has_le = true;
+                self.le_val = c;
+            },
+            .gt => if (!self.has_gt or c > self.gt_val) {
+                self.has_gt = true;
+                self.gt_val = c;
+            },
+            .ge => if (!self.has_ge or c > self.ge_val) {
+                self.has_ge = true;
+                self.ge_val = c;
+            },
+            else => unreachable,
+        }
+    }
+
+    pub fn allows_add(self: ScalarBounds, delta: i64, lo: i64, hi: i64) bool {
+        assert(lo <= hi);
+        assert(delta != 0);
+        if (delta > 0) {
+            const sub = @subWithOverflow(hi, delta);
+            if (sub[1] != 0) return false;
+            const max_pre = sub[0];
+            if (self.has_lt and self.lt_val > std.math.minInt(i64) and
+                self.lt_val - 1 <= max_pre) return true;
+            return self.has_le and self.le_val <= max_pre;
+        }
+        const sub = @subWithOverflow(lo, delta);
+        if (sub[1] != 0) return false;
+        const min_pre = sub[0];
+        if (self.has_gt and self.gt_val < std.math.maxInt(i64) and
+            self.gt_val + 1 >= min_pre) return true;
+        return self.has_ge and self.ge_val >= min_pre;
+    }
+};
+
+pub const GuardBounds = struct {
+    scalar: ScalarBounds = .{},
+    key_len: u8 = 0,
+    keys: [4]ExprId = @splat(invalid),
+    key_gb: [4]ScalarBounds = @splat(.{}),
+
+    fn same_key(ir: *const core_ir.CoreIr, a: ExprId, b: ExprId) bool {
+        assert(a < ir.tags.len);
+        assert(b < ir.tags.len);
+        if (a == b) return true;
+        if (ir.tags[a] != ir.tags[b]) return false;
+        return switch (ir.tags[a]) {
+            .local_ref, .const_val => ir.a[a] == ir.a[b],
+            else => false,
+        };
+    }
+
+    pub fn note_key_cmp(
+        self: *GuardBounds,
+        ir: *const core_ir.CoreIr,
+        key: ExprId,
+        op: core_ir.CoreOp,
+        c: i64,
+    ) void {
+        assert(key < ir.tags.len);
+        assert(self.key_len <= self.keys.len);
+        for (0..self.key_len) |i| {
+            if (same_key(ir, self.keys[i], key)) {
+                self.key_gb[i].note_cmp(op, c);
+                return;
+            }
+        }
+        if (self.key_len >= self.keys.len) return;
+        const idx = self.key_len;
+        self.keys[idx] = key;
+        self.key_gb[idx].note_cmp(op, c);
+        self.key_len += 1;
+    }
+
+    pub fn for_key(self: GuardBounds, ir: *const core_ir.CoreIr, key: ExprId) ?ScalarBounds {
+        assert(key < ir.tags.len);
+        assert(self.key_len <= self.keys.len);
+        for (0..self.key_len) |i| {
+            if (same_key(ir, self.keys[i], key)) return self.key_gb[i];
+        }
+        return null;
+    }
+};
