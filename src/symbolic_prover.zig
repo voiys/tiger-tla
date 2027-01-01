@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const core_ir = @import("core_ir.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const prover_types = @import("symbolic_prover_types.zig");
@@ -26,7 +27,6 @@ const SchemaPool = schema_mod.SchemaPool;
 const CoreRuntime = schema_mod.CoreRuntime;
 const ConcreteWitness = replay_mod.ConcreteWitness;
 const verify_preds_concrete = replay_mod.verify_preds_concrete;
-const first_failing_inv_concrete = replay_mod.first_failing_inv_concrete;
 const CtiTriage = prover_types.CtiTriage;
 const ProveOptions = prover_types.ProveOptions;
 const CtiResult = prover_types.CtiResult;
@@ -124,6 +124,43 @@ pub const Prover = struct {
         assert(st.len == self.rt.model.var_count);
         assert(self.rt.ready);
         return Driver.conj_pred_pair(self.gpa, low, self.rt.groups.init, st, null, true);
+    }
+
+    pub fn encode_init_def_step(
+        self: *Prover,
+        low: *Lowerer,
+        st: []const SymValId,
+        step: u32,
+    ) SymError!Driver.LitDef {
+        assert(st.len == self.rt.model.var_count);
+        assert(self.rt.ready);
+        if (self.rt.groups.init.len == 0) return .{ .lit = smt.lit_true, .def = smt.lit_true };
+        var conj: std.ArrayList(smt.Lit) = .empty;
+        defer conj.deinit(self.gpa);
+        var def_acc: smt.Lit = smt.lit_true;
+        for (self.rt.groups.init) |p| {
+            const lit = try low.lower_pred(p.root, st, null, .pos, step, true);
+            def_acc = try Driver.conj_def_pair(low, def_acc, low.last_def);
+            try conj.append(self.gpa, lit);
+        }
+        return .{ .lit = try low.solver.mk_and(conj.items), .def = def_acc };
+    }
+
+    pub fn encode_states_eq(
+        self: *Prover,
+        low: *Lowerer,
+        a: []const SymValId,
+        b: []const SymValId,
+    ) SymError!smt.Lit {
+        assert(a.len == self.rt.model.var_count);
+        assert(b.len == a.len);
+        assert(a.len > 0);
+        var conj: std.ArrayList(smt.Lit) = .empty;
+        defer conj.deinit(self.gpa);
+        for (a, b) |va, vb| {
+            try conj.append(self.gpa, try low.encode_eq(va, vb));
+        }
+        return low.solver.mk_and(conj.items);
     }
 
     pub fn encode_constraints(self: *Prover, low: *Lowerer, st: []const SymValId) SymError!smt.Lit {
@@ -312,20 +349,18 @@ pub const Prover = struct {
         return null;
     }
 
-    fn verify_init_violation(
+    pub fn verify_init_step_concrete(
         self: *Prover,
         low: *Lowerer,
+        step_id: u32,
         s0_vals: []const ValueId,
-        inv_lits: []const smt.Lit,
-    ) SymError!?StrId {
+    ) SymError!bool {
         assert(low.solver.has_model);
         assert(s0_vals.len == self.rt.model.var_count);
-        assert(inv_lits.len == self.rt.groups.invariants.len);
-        if (self.sym_const_ids.items.len > 0) return self.first_model_viol_inv(low, inv_lits);
         var step_ws: std.ArrayList(ConcreteWitness) = .empty;
         defer step_ws.deinit(self.gpa);
-        try collect_lowerer_witnesses(self.gpa, low, 0, &step_ws);
-        if (!try verify_preds_concrete(
+        try collect_lowerer_witnesses(self.gpa, low, step_id, &step_ws);
+        return verify_preds_concrete(
             self.gpa,
             &self.rt.model,
             self.rt.pool.?,
@@ -334,15 +369,145 @@ pub const Prover = struct {
             s0_vals,
             null,
             step_ws.items,
-        )) return null;
-        return first_failing_inv_concrete(
-            self.gpa,
-            &self.rt.model,
-            self.rt.pool.?,
-            &self.rt.std_ctx,
-            self.rt.groups.invariants,
-            s0_vals,
         );
+    }
+
+    fn verify_init_violation(
+        self: *Prover,
+        low: *Lowerer,
+        s0_vals: []const ValueId,
+        inv_lits: []const smt.Lit,
+    ) SymError!?StrId {
+        assert(low.solver.has_model);
+        assert(s0_vals.len == self.rt.model.var_count);
+        if (self.sym_const_ids.items.len == 0) {
+            if (!try self.verify_init_step_concrete(low, 0, s0_vals)) return null;
+        }
+        return self.find_bmc_viol_inv(low, s0_vals, inv_lits);
+    }
+
+    /// True iff `inv`'s `read_cur` mask is a sound over-approximation of all state variables
+    /// `inv` can observe (closed wrt non-recursive CoreIR definitions and `<= 64` variables).
+    fn inv_read_mask_reliable(self: *const Prover, inv: core_ir.PinsGroup) bool {
+        assert(self.rt.ready);
+        assert(inv.root < self.rt.model.ir.tags.len);
+        if (self.rt.model.var_count > 64 or self.rt.model.defs.len > 30) return false;
+        if (inv.impure or inv.read_nxt != 0) return false;
+        const ir = &self.rt.model.ir;
+        var stk: schema_mod.BoundedStack(core_ir.ExprId, 256) = .{};
+        var visited_defs: u64 = 0;
+        _ = stk.push(inv.root);
+        var steps: u32 = 0;
+        while (stk.len > 0) : (steps += 1) {
+            if (steps >= 4096) return false;
+            const e = stk.pop();
+            if (!push_reliable_children(&self.rt.model, ir, e, &stk, &visited_defs)) return false;
+        }
+        return true;
+    }
+
+    fn push_reliable_children(
+        model: *const core_ir.CoreModel,
+        ir: *const core_ir.CoreIr,
+        e: core_ir.ExprId,
+        stk: *schema_mod.BoundedStack(core_ir.ExprId, 256),
+        visited_defs: *u64,
+    ) bool {
+        assert(e < ir.tags.len);
+        assert(model.defs.len <= 64);
+        switch (ir.tags[e]) {
+            .bool_lit, .int_lit, .str_lit, .const_val, .state_var, .local_ref, .trap => {
+                return true;
+            },
+            .apply_expr, .lambda, .temporal_quant => return false,
+            .op, .builtin_call => {
+                for (ir.ids_slice(ir.b[e], ir.c[e])) |c| if (!stk.push(c)) return false;
+                return true;
+            },
+            .op_call => {
+                const si = ir.syms[ir.a[e]];
+                if (si.def_idx >= model.defs.len) return false;
+                const def = model.defs[si.def_idx];
+                if (def.is_recursive or def.impure) return false;
+                for (ir.ids_slice(ir.b[e], ir.c[e])) |c| if (!stk.push(c)) return false;
+                const bit = @as(u64, 1) << @intCast(si.def_idx);
+                if ((visited_defs.* & bit) == 0) {
+                    visited_defs.* |= bit;
+                    if (!stk.push(def.body)) return false;
+                }
+                return true;
+            },
+            .fcn_apply => {
+                if (!stk.push(ir.a[e])) return false;
+                for (ir.ids_slice(ir.b[e], ir.c[e])) |c| if (!stk.push(c)) return false;
+                return true;
+            },
+            .field_get, .tuple_proj => return stk.push(ir.a[e]),
+            .if_expr => return stk.push(ir.a[e]) and stk.push(ir.b[e]) and stk.push(ir.c[e]),
+            .let_bind, .quant_all, .quant_ex, .choose, .set_filter, .set_map => {
+                return stk.push(ir.b[e]) and stk.push(ir.c[e]);
+            },
+            .fcn_def => {
+                const fd = ir.fcn_defs[ir.a[e]];
+                return fd.rec_sym == core_ir.invalid_id and
+                    stk.push(fd.set_expr) and stk.push(fd.body);
+            },
+            .record, .record_set => {
+                for (ir.fields_slice(ir.a[e], ir.b[e])) |f| if (!stk.push(f.expr)) return false;
+                return true;
+            },
+            .except_one => {
+                const es = ir.except_steps[ir.a[e]];
+                if (!stk.push(es.base) or !stk.push(es.val_expr)) return false;
+                return es.is_field or stk.push(es.key_or_field);
+            },
+        }
+    }
+
+    fn lower_consecution_bad(
+        self: *Prover,
+        low: *Lowerer,
+        s1: []const SymValId,
+        act_lits: []const smt.Lit,
+        act_disj: smt.Lit,
+        post_def: smt.Lit,
+        inv_lits: []smt.Lit,
+    ) SymError!smt.Lit {
+        assert(s1.len == self.rt.model.var_count);
+        assert(inv_lits.len == self.rt.groups.invariants.len);
+        var step_bad_disj: std.ArrayList(smt.Lit) = .empty;
+        defer step_bad_disj.deinit(self.gpa);
+        if (post_def != smt.lit_true) {
+            try step_bad_disj.append(
+                self.gpa,
+                try low.solver.mk_and(&.{ act_disj, smt.neg(post_def) }),
+            );
+        }
+        var rel_acts: std.ArrayList(smt.Lit) = .empty;
+        defer rel_acts.deinit(self.gpa);
+        for (self.rt.groups.invariants, 0..) |inv, ii| {
+            rel_acts.clearRetainingCapacity();
+            const reliable = self.inv_read_mask_reliable(inv);
+            for (self.rt.groups.actions, act_lits) |a, al| {
+                if (!reliable or (inv.read_cur & ~a.copy_mask) != 0) {
+                    try rel_acts.append(self.gpa, al);
+                }
+            }
+            if (rel_acts.items.len == 0) {
+                inv_lits[ii] = smt.lit_true;
+                continue;
+            }
+            const lit = try low.lower_pred(inv.root, s1, null, .neg, 0, false);
+            const eff = try low.solver.mk_and(&.{ lit, low.last_def });
+            inv_lits[ii] = eff;
+            const a_disj = if (rel_acts.items.len == act_lits.len)
+                act_disj
+            else
+                try low.solver.mk_or(rel_acts.items);
+            try step_bad_disj.append(self.gpa, try low.solver.mk_and(&.{ a_disj, smt.neg(eff) }));
+        }
+        if (step_bad_disj.items.len == 0) return smt.lit_false;
+        return low.solver.mk_or(step_bad_disj.items);
     }
 
     fn check_consecution(self: *Prover) SymError!ProveResult {
@@ -373,21 +538,19 @@ pub const Prover = struct {
 
         const inv_lits = try self.gpa.alloc(smt.Lit, self.rt.groups.invariants.len);
         defer self.gpa.free(inv_lits);
-        var post_bad_disj: std.ArrayList(smt.Lit) = .empty;
-        defer post_bad_disj.deinit(self.gpa);
-        if (post_def != smt.lit_true) try post_bad_disj.append(self.gpa, smt.neg(post_def));
-        for (self.rt.groups.invariants, 0..) |inv, ii| {
-            const lit = try low.lower_pred(inv.root, s1, null, .neg, 0, false);
-            const eff = try low.solver.mk_and(&.{ lit, low.last_def });
-            inv_lits[ii] = eff;
-            try post_bad_disj.append(self.gpa, smt.neg(eff));
-        }
-        const bad_post = try low.solver.mk_or(post_bad_disj.items);
-        const step_bad = try low.solver.mk_and(&.{ act_disj, bad_post });
+        const step_bad = try self.lower_consecution_bad(
+            &low,
+            s1,
+            act_lits,
+            act_disj,
+            post_def,
+            inv_lits,
+        );
         const bad1 = if (act_def != smt.lit_true)
             try low.solver.mk_or(&.{ smt.neg(act_def), step_bad })
         else
             step_bad;
+        if (bad1 == smt.lit_false) return self.make_proved();
 
         return switch (try low.solver.solve(&.{bad1})) {
             .unsat => try self.make_proved(),
@@ -396,47 +559,54 @@ pub const Prover = struct {
                 "Consecution check returned unknown ({s}).",
                 .{@tagName(low.solver.last_unknown)},
             ),
-            .sat => try self.finish_consecution_sat(
-                &low,
-                s0,
-                s1,
-                act_def,
-                post_def,
-                act_lits,
-                inv_lits,
-            ),
+            .sat => try self.finish_consecution_sat(&low, .{
+                .s0 = s0,
+                .s1 = s1,
+                .act_def = act_def,
+                .post_def = post_def,
+                .bad1 = bad1,
+                .ac_s1_lit = ac_s1.lit,
+                .act_lits = act_lits,
+                .inv_lits = inv_lits,
+            }),
         };
     }
 
-    fn finish_consecution_sat(
-        self: *Prover,
-        low: *Lowerer,
+    pub const ConsecutionCtx = struct {
         s0: []const SymValId,
         s1: []const SymValId,
         act_def: smt.Lit,
         post_def: smt.Lit,
+        bad1: smt.Lit,
+        ac_s1_lit: smt.Lit,
         act_lits: []const smt.Lit,
         inv_lits: []const smt.Lit,
+    };
+
+    fn finish_consecution_sat(
+        self: *Prover,
+        low: *Lowerer,
+        cctx: ConsecutionCtx,
     ) SymError!ProveResult {
         assert(low.solver.has_model);
-        assert(s0.len == self.rt.model.var_count);
-        assert(s1.len == s0.len);
-        assert(inv_lits.len == self.rt.groups.invariants.len);
-        if (act_def != smt.lit_true and !low.solver.model_bool(act_def)) {
+        assert(cctx.s0.len == self.rt.model.var_count);
+        assert(cctx.s1.len == cctx.s0.len);
+        assert(cctx.inv_lits.len == self.rt.groups.invariants.len);
+        if (cctx.act_def != smt.lit_true and !low.solver.model_bool(cctx.act_def)) {
             return self.make_unknown(
                 true,
                 "Consecution encountered an undefined partial expression in Next.",
                 .{},
             );
         }
-        if (post_def != smt.lit_true and !low.solver.model_bool(post_def)) {
+        if (cctx.post_def != smt.lit_true and !low.solver.model_bool(cctx.post_def)) {
             return self.make_unknown(
                 true,
                 "Consecution encountered an undefined partial expression in constraints.",
                 .{},
             );
         }
-        return self.handle_cti(low, s0, s1, act_lits, inv_lits);
+        return self.handle_cti(low, cctx);
     }
 
     pub const VerifiedCti = struct {
@@ -451,16 +621,17 @@ pub const Prover = struct {
     pub const verify_cti_concrete = prover_cti.verify_cti_concrete;
     pub const find_concrete_action = prover_cti.find_concrete_action;
     pub const triage_cti = prover_cti.triage_cti;
-    pub const unroll_triage_step = prover_cti.unroll_triage_step;
+    pub const unroll_backward_step = prover_cti.unroll_backward_step;
+    pub const unroll_forward_step = prover_cti.unroll_forward_step;
     pub const check_triage_bmc_bug = prover_cti.check_triage_bmc_bug;
     pub const find_bmc_viol_inv = prover_cti.find_bmc_viol_inv;
 
-    pub const decode_and_verify_reach = prover_reach.decode_and_verify_reach;
+    pub const decode_and_verify_reach_bidir = prover_reach.decode_and_verify_reach_bidir;
     pub const finish_bmc_reachable = prover_reach.finish_bmc_reachable;
+    pub const finish_reachable_zero_concrete = prover_reach.finish_reachable_zero_concrete;
+    pub const finish_reachable_bidir = prover_reach.finish_reachable_bidir;
     pub const wrap_reachable_result = prover_reach.wrap_reachable_result;
-    pub const check_garden_of_eden = prover_reach.check_garden_of_eden;
-    pub const finish_reachable = prover_reach.finish_reachable;
-    pub const verify_reach_prefix = prover_reach.verify_reach_prefix;
+    pub const verify_reach_prefix_bidir = prover_reach.verify_reach_prefix_bidir;
     pub const finish_unreachable = prover_reach.finish_unreachable;
     pub const finish_triage_unknown = prover_reach.finish_triage_unknown;
     pub const make_proved = prover_reach.make_proved;
@@ -474,3 +645,7 @@ pub const Prover = struct {
     pub const build_diff_vars = prover_reach.build_diff_vars;
     pub const format_param_bindings = prover_reach.format_param_bindings;
 };
+
+test {
+    _ = @import("symbolic_prover_frame.zig");
+}

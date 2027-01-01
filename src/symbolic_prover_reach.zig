@@ -27,23 +27,32 @@ const ProveResult = prover_types.ProveResult;
 const ReachTrace = Prover.ReachTrace;
 const VerifiedCti = Prover.VerifiedCti;
 
-pub fn decode_and_verify_reach(
+const fwd_step_base = @import("symbolic_prover_cti.zig").fwd_step_base;
+
+pub fn decode_and_verify_reach_bidir(
     self: *Prover,
-    tlow: *Lowerer,
-    states: []const []SymValId,
-    d: u32,
+    blow: *Lowerer,
+    fstates: []const []SymValId,
+    bstates: []const []SymValId,
+    f_len: u32,
+    b_len: u32,
     extra_row: ?[]const ValueId,
     last_act: ?i32,
+    init_step: u32,
 ) SymError!?ReachTrace {
     const n = self.rt.model.var_count;
-    assert(tlow.solver.has_model);
-    assert(states.len == d + 1);
+    const d: u32 = f_len + b_len;
+    assert(blow.solver.has_model);
     assert((extra_row == null) == (last_act == null));
     const trace_len: usize = @as(usize, d) + 1 + @intFromBool(extra_row != null);
     const rows = try self.gpa.alloc(ValueId, trace_len * n);
     errdefer self.gpa.free(rows);
     for (0..d + 1) |t| {
-        for (0..n) |v| rows[t * n + v] = try tlow.decode_sym_val(states[t][v]);
+        const st = if (t <= f_len and fstates.len > t)
+            fstates[t]
+        else
+            bstates[d - t];
+        for (0..n) |v| rows[t * n + v] = try blow.decode_sym_val(st[v]);
     }
     if (extra_row) |er| {
         assert(er.len == n);
@@ -54,7 +63,7 @@ pub fn decode_and_verify_reach(
     acts[0] = -1;
     if (last_act) |la| acts[d + 1] = la;
     if (self.sym_const_ids.items.len == 0) {
-        if (!try self.verify_reach_prefix(tlow, d, rows, acts)) {
+        if (!try self.verify_reach_prefix_bidir(blow, f_len, b_len, rows, acts, init_step)) {
             self.gpa.free(acts);
             self.gpa.free(rows);
             return null;
@@ -68,29 +77,37 @@ pub fn decode_and_verify_reach(
 pub fn finish_bmc_reachable(
     self: *Prover,
     old_cti: *CtiResult,
-    tlow: *Lowerer,
-    states: []const []SymValId,
-    d: u32,
+    blow: *Lowerer,
+    fstates: []const []SymValId,
+    f: u32,
     inv_lits: []const smt.Lit,
 ) SymError!ProveResult {
-    assert(tlow.solver.has_model);
-    assert(d >= 1);
-    assert(states.len == d + 1);
+    assert(blow.solver.has_model);
+    assert(f >= 1);
+    assert(fstates.len == f + 1);
     assert(inv_lits.len == self.rt.groups.invariants.len);
     const n = self.rt.model.var_count;
-    const rt = (try self.decode_and_verify_reach(tlow, states, d, null, null)) orelse
-        return self.finish_triage_unknown(old_cti, d, .verify_failed);
+    const rt = (try self.decode_and_verify_reach_bidir(
+        blow,
+        fstates,
+        &.{},
+        f,
+        0,
+        null,
+        null,
+        0,
+    )) orelse return self.finish_triage_unknown(old_cti, f, .verify_failed);
     defer self.gpa.free(rt.rows);
     defer self.gpa.free(rt.acts);
-    const s0_vals = rt.rows[(d - 1) * n .. d * n];
-    const s1_vals = rt.rows[d * n .. (d + 1) * n];
-    const vname = (try self.find_bmc_viol_inv(tlow, s1_vals, inv_lits)) orelse
-        return self.finish_triage_unknown(old_cti, d, .verify_failed);
-    const vc: VerifiedCti = .{ .violated_inv = vname, .act_idx = rt.acts[d] };
-    var new_cti = try self.build_cti_two_state(tlow, vc, s0_vals, s1_vals);
+    const s0_vals = rt.rows[(f - 1) * n .. f * n];
+    const s1_vals = rt.rows[f * n .. (f + 1) * n];
+    const vname = (try self.find_bmc_viol_inv(blow, s1_vals, inv_lits)) orelse
+        return self.finish_triage_unknown(old_cti, f, .verify_failed);
+    const vc: VerifiedCti = .{ .violated_inv = vname, .act_idx = rt.acts[f] };
+    var new_cti = try self.build_cti_two_state(blow, vc, s0_vals, s1_vals);
     errdefer if (new_cti.violated_invariant.len > 0) new_cti.deinit(self.gpa);
-    new_cti.reach_depth = d - 1;
-    new_cti.triage_depth_explored = d;
+    new_cti.reach_depth = f - 1;
+    new_cti.triage_depth_explored = f;
     if (self.opts.include_reach_trace) {
         new_cti.reach_trace_text = try format_trace_from_pool(
             self.gpa,
@@ -103,7 +120,38 @@ pub fn finish_bmc_reachable(
     }
     old_cti.deinit(self.gpa);
     old_cti.* = .{ .violated_invariant = &.{} };
-    return self.wrap_reachable_result(&new_cti, d - 1);
+    return self.wrap_reachable_result(&new_cti, f - 1);
+}
+
+pub fn finish_reachable_zero_concrete(
+    self: *Prover,
+    cti: *CtiResult,
+    s0_vals: []const ValueId,
+    cti_act: i32,
+    s1_vals: []const ValueId,
+    explored: u32,
+) SymError!ProveResult {
+    const n = self.rt.model.var_count;
+    assert(s0_vals.len == n);
+    assert(s1_vals.len == n);
+    cti.reach_depth = 0;
+    cti.triage_depth_explored = explored;
+    if (self.opts.include_reach_trace) {
+        const rows = try self.gpa.alloc(ValueId, 2 * n);
+        defer self.gpa.free(rows);
+        @memcpy(rows[0..n], s0_vals);
+        @memcpy(rows[n .. 2 * n], s1_vals);
+        const acts = [_]i32{ -1, cti_act };
+        cti.reach_trace_text = try format_trace_from_pool(
+            self.gpa,
+            self.env,
+            self.rt.pool.?,
+            rows,
+            &acts,
+            self.opts.diff_trace,
+        );
+    }
+    return self.wrap_reachable_result(cti, 0);
 }
 
 pub fn wrap_reachable_result(self: *Prover, cti: *CtiResult, reach_d: u32) SymError!ProveResult {
@@ -117,47 +165,31 @@ pub fn wrap_reachable_result(self: *Prover, cti: *CtiResult, reach_d: u32) SymEr
     return self.finish_with_msg(.reachable_bug, true, false, msg, cti);
 }
 
-pub fn check_garden_of_eden(
-    self: *Prover,
-    s0_vals: []const ValueId,
-    param_ints: []const i128,
-) SymError!bool {
-    assert(s0_vals.len == self.rt.model.var_count);
-    assert(param_ints.len == self.sym_const_ids.items.len);
-    var plow = try self.make_lowerer();
-    defer plow.deinit();
-    try self.pin_sym_consts(&plow, param_ints);
-    const prev = try plow.alloc_state(self.var_schemas);
-    defer self.gpa.free(prev);
-    const tgt = try self.gpa.alloc(SymValId, s0_vals.len);
-    defer self.gpa.free(tgt);
-    for (s0_vals, 0..) |cv, i| tgt[i] = try plow.sym_from_const_value(cv);
-    try plow.solver.assert_lit(try self.encode_constraints(&plow, prev));
-    var disj: std.ArrayList(smt.Lit) = .empty;
-    defer disj.deinit(self.gpa);
-    for (self.rt.groups.actions) |a| {
-        const al = try plow.lower_pred(a.root, prev, tgt, .pos, 1, false);
-        try disj.append(self.gpa, al);
-    }
-    try plow.solver.assert_lit(try plow.solver.mk_or(disj.items));
-    try plow.solver.assert_lit(try self.encode_action_constraints(&plow, prev, tgt));
-    return (try plow.solver.solve(&.{})) == .unsat;
-}
-
-pub fn finish_reachable(
+pub fn finish_reachable_bidir(
     self: *Prover,
     cti: *CtiResult,
-    tlow: *Lowerer,
-    states: []const []SymValId,
-    d: u32,
+    blow: *Lowerer,
+    fstates: []const []SymValId,
+    bstates: []const []SymValId,
+    f_len: u32,
+    b_len: u32,
     cti_act: i32,
     s1_vals: []const ValueId,
+    init_step: u32,
 ) SymError!ProveResult {
-    assert(tlow.solver.has_model);
-    assert(states.len == d + 1);
+    const d: u32 = f_len + b_len;
+    assert(blow.solver.has_model);
     assert(s1_vals.len == self.rt.model.var_count);
-    const rt = (try self.decode_and_verify_reach(tlow, states, d, s1_vals, cti_act)) orelse
-        return self.finish_triage_unknown(cti, d, .verify_failed);
+    const rt = (try self.decode_and_verify_reach_bidir(
+        blow,
+        fstates,
+        bstates,
+        f_len,
+        b_len,
+        s1_vals,
+        cti_act,
+        init_step,
+    )) orelse return self.finish_triage_unknown(cti, d, .verify_failed);
     defer self.gpa.free(rt.rows);
     defer self.gpa.free(rt.acts);
     cti.reach_depth = d;
@@ -175,20 +207,23 @@ pub fn finish_reachable(
     return self.wrap_reachable_result(cti, d);
 }
 
-pub fn verify_reach_prefix(
+pub fn verify_reach_prefix_bidir(
     self: *Prover,
-    tlow: *Lowerer,
-    d: u32,
+    blow: *Lowerer,
+    f_len: u32,
+    b_len: u32,
     rows: []const ValueId,
     acts: []i32,
+    init_step: u32,
 ) SymError!bool {
     const n = self.rt.model.var_count;
+    const d: u32 = f_len + b_len;
     assert(rows.len >= (d + 1) * n);
     assert(acts.len >= d + 1);
-    assert(tlow.solver.has_model);
+    assert(blow.solver.has_model);
     var step_ws: std.ArrayList(ConcreteWitness) = .empty;
     defer step_ws.deinit(self.gpa);
-    try collect_lowerer_witnesses(self.gpa, tlow, 0, &step_ws);
+    try collect_lowerer_witnesses(self.gpa, blow, init_step, &step_ws);
     if (!try verify_preds_concrete(
         self.gpa,
         &self.rt.model,
@@ -202,7 +237,11 @@ pub fn verify_reach_prefix(
     for (0..d) |t| {
         const cur = rows[t * n .. (t + 1) * n];
         const nxt = rows[(t + 1) * n .. (t + 2) * n];
-        const matched = try self.find_concrete_action(tlow, cur, nxt, @intCast(t + 1));
+        const step_id: u32 = if (t < f_len)
+            fwd_step_base + @as(u32, @intCast(t)) + 1
+        else
+            d - @as(u32, @intCast(t));
+        const matched = try self.find_concrete_action(blow, cur, nxt, step_id);
         if (matched < 0) return false;
         acts[t + 1] = matched;
     }
