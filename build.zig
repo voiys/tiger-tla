@@ -83,8 +83,8 @@ fn parse_build_cfg(b: *std.Build) BuildCfg {
     const wasm_optimize = b.option(
         std.lang.Optimize,
         "wasm-optimize",
-        "Optimization mode for WASM artifacts (default: fast)",
-    ) orelse .fast;
+        "Optimization mode for WASM artifacts (default: small)",
+    ) orelse .small;
     const test_filter = b.option(
         []const u8,
         "test-filter",
