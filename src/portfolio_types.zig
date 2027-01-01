@@ -7,8 +7,8 @@ const Allocator = std.mem.Allocator;
 
 pub const max_hunters: u32 = 16;
 const default_hunter_depth: u32 = 128;
-const default_hunter_traces: u64 = 4096;
-const default_hunter_states: u64 = 250_000;
+const default_hunter_traces: u64 = 65_536;
+const default_hunter_states: u64 = 4_000_000;
 
 pub const WinnerKind = enum(u8) {
     none,

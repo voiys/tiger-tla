@@ -126,28 +126,47 @@ pub const NoveltyScorer = struct {
     ) u32 {
         assert(row.len == env.var_count());
         assert(act < self.action_visits.len);
-        const fp = row_hash(env, row);
+        const res = self.hash_and_score(env, row, depth, prev_act, act, rng);
+        return res.score;
+    }
+
+    pub fn hash_and_score(
+        self: *const NoveltyScorer,
+        env: *ModelEnv,
+        row: []const ValueId,
+        depth: u32,
+        prev_act: i32,
+        act: u32,
+        rng: *simulate.Rng,
+    ) struct { fp: u64, score: u32 } {
+        assert(row.len == env.var_count());
+        assert(act < self.action_visits.len);
+        var h: u64 = 0x9E37_79B9_7F4A_7C15;
         var pts: u32 = @intCast(rng.below(96));
-        if (!self.probe_seen(fp)) pts += 1000;
         const dbucket: u64 = @min(depth / 2, 63);
         const limit = @min(row.len, 64);
-        for (0..limit) |vi| {
-            const vfp = env.pool.value_fp(row[vi]) catch value.Fp128{ .lo = row[vi], .hi = 1 };
-            const fh = mix64(vfp.fold64() ^ (dbucket << 32) ^ (@as(u64, vi) << 48));
+        for (row, 0..) |v, vi| {
+            const vfp = env.pool.value_fp(v) catch value.Fp128{ .lo = v, .hi = vi + 1 };
+            const folded = vfp.fold64();
+            h = mix64(h ^ folded ^ (@as(u64, vi) *% 0xBF58_476D_1CE4_E5B9));
+            if (vi >= limit) continue;
+            const fh = mix64(folded ^ (dbucket << 32) ^ (@as(u64, vi) << 48));
             if (!bloom_has(&self.depth_bloom, fh)) pts += self.weight_novelty;
-            if (env.pool.tag(row[vi]) == .int_v) {
-                const iv = env.pool.int_of(row[vi]);
+            if (env.pool.tag(v) == .int_v) {
+                const iv = env.pool.int_of(v);
                 if (!self.int_seen[vi] or iv < self.int_min[vi] or iv > self.int_max[vi]) {
                     pts += self.weight_extremum;
                 }
             }
         }
+        const fp = if (h == 0) 1 else h;
+        if (!self.probe_seen(fp)) pts += 1000;
         pts += self.weight_action / (1 + self.action_visits[act]);
         if (prev_act >= 0) {
             const bh = mix64((@as(u64, @intCast(prev_act)) << 32) | act);
             if (!bloom_has(&self.bigram_bloom, bh)) pts += 180;
         }
-        return pts;
+        return .{ .fp = fp, .score = pts };
     }
 
     pub fn record(
@@ -160,7 +179,23 @@ pub const NoveltyScorer = struct {
     ) void {
         assert(row.len == env.var_count());
         assert(act < self.action_visits.len);
-        self.insert_seen(row_hash(env, row));
+        const fp = row_hash(env, row);
+        self.record_with_fp(env, row, fp, depth, prev_act, act);
+    }
+
+    pub fn record_with_fp(
+        self: *NoveltyScorer,
+        env: *ModelEnv,
+        row: []const ValueId,
+        fp: u64,
+        depth: u32,
+        prev_act: i32,
+        act: u32,
+    ) void {
+        assert(row.len == env.var_count());
+        assert(act < self.action_visits.len);
+        assert(fp != 0);
+        self.insert_seen(fp);
         self.action_visits[act] +|= 1;
         if (prev_act >= 0) {
             const bh = mix64((@as(u64, @intCast(prev_act)) << 32) | act);

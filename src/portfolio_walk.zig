@@ -1,12 +1,14 @@
-//! Hunter 1: novelty-scored random walks with a frontier-seed ring.
+//! Hunter 1: novelty-scored random walks with a frontier-seed ring on General IR VM.
 const std = @import("std");
 const assert = std.debug.assert;
 const eval = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
 const mem_util = @import("mem_util.zig");
 const pc = @import("portfolio_coord.zig");
 const pk = @import("portfolio_check.zig");
 const pn = @import("portfolio_novelty.zig");
 const pt = @import("portfolio_types.zig");
+const sim_comp = @import("simulate_compiled.zig");
 const simulate = @import("simulate.zig");
 const value = @import("value.zig");
 
@@ -17,12 +19,10 @@ const PortfolioOptions = pt.PortfolioOptions;
 const RaceCoord = pc.RaceCoord;
 const NoveltyScorer = pn.NoveltyScorer;
 const HitKind = pk.HitKind;
-const check_init_preds = pk.check_init_preds;
-const check_step_preds = pk.check_step_preds;
-const state_admissible = pk.state_admissible;
+const check_step_preds_vm = pk.check_step_preds_vm;
+const state_admissible_vm = pk.state_admissible_vm;
 const verify_and_build_result = pk.verify_and_build_result;
 const promote_row = pk.promote_row;
-const promote_row_soft = pk.promote_row_soft;
 const frontier_ring_cap: usize = 32;
 
 const FrontierSeed = struct {
@@ -38,6 +38,7 @@ pub const WalkHunter = struct {
     hunter_id: u32,
     rng: simulate.Rng,
     scorer: *NoveltyScorer,
+    vm: general_ir.VmExec = .{},
     starts: std.ArrayList(ValueId) = .empty,
     trace: std.ArrayList(ValueId) = .empty,
     trace_act: std.ArrayList(i32) = .empty,
@@ -47,6 +48,7 @@ pub const WalkHunter = struct {
     seed_cursor: usize = 0,
     seed_count: usize = 0,
     generated: u64 = 0,
+    pending_states: u64 = 0,
     traces_done: u64 = 0,
 
     pub fn run(
@@ -91,6 +93,7 @@ pub const WalkHunter = struct {
     fn deinit(self: *WalkHunter) void {
         assert(self.env.frozen);
         assert(self.seed_count <= frontier_ring_cap);
+        pk.flush_hunter_stats(self.coord, self.generated, &self.pending_states);
         for (&self.seeds) |*slot| {
             if (slot.*) |fs| {
                 self.gpa.free(fs.rows);
@@ -98,38 +101,27 @@ pub const WalkHunter = struct {
                 slot.* = null;
             }
         }
+        self.vm.deinit(self.gpa);
         mem_util.deinit_fields(self, self.gpa);
         self.scorer.deinit(self.gpa);
     }
 
     fn collect_inits(self: *WalkHunter) error{OutOfMemory}!bool {
-        const n = self.env.var_count();
-        assert(n > 0);
-        self.rows.clearRetainingCapacity();
-        self.env.eval_init(&self.rows) catch {
-            self.env.reset_scratch();
-            return true;
-        };
+        assert(self.env.frozen);
+        assert(self.env.var_count() > 0);
         defer self.env.reset_scratch();
-        const total = self.rows.items.len / n;
-        for (0..total) |k| {
-            if (self.coord.is_done()) return true;
-            const r = self.rows.items[k * n .. (k + 1) * n];
-            self.generated += 1;
-            _ = self.coord.hunter_states.fetchAdd(1, .monotonic);
-            if (try check_init_preds(self.gpa, self.env, r)) |hit| {
-                return try self.publish_hit(r, -1, hit);
-            }
-            if (!try state_admissible(self.env, null, r)) continue;
-            try promote_row_soft(self.gpa, self.env, &self.starts, r);
-        }
-        return false;
+        defer pk.flush_hunter_stats(self.coord, self.generated, &self.pending_states);
+        var hit_row: []const ValueId = &.{};
+        const hit = (try pk.collect_hunter_inits(self, &hit_row)) orelse
+            return self.coord.is_done();
+        return try self.publish_hit(hit_row, -1, hit);
     }
 
     fn run_one_walk(self: *WalkHunter, start_cnt: usize) error{OutOfMemory}!bool {
         const n = self.env.var_count();
         assert(start_cnt >= 1);
         assert(n > 0);
+        defer pk.flush_hunter_stats(self.coord, self.generated, &self.pending_states);
         self.trace.clearRetainingCapacity();
         self.trace_act.clearRetainingCapacity();
         if (self.seed_count > 0 and self.rng.below(100) < 35) {
@@ -149,6 +141,7 @@ pub const WalkHunter = struct {
         while (steps < max_d and self.trace_act.items.len <= max_d and
             self.generated < self.opts.hunter_max_states and !self.coord.is_done()) : (steps += 1)
         {
+            try pk.maybe_tier_up_hunter_jit(self.gpa, self.env, &self.vm);
             const status = try self.step_once();
             self.env.reset_scratch();
             switch (status) {
@@ -162,6 +155,56 @@ pub const WalkHunter = struct {
 
     const WalkStep = enum { moved, ended, won };
 
+    const WalkPick = union(enum) {
+        won,
+        ended,
+        pick: struct { k: usize, fp: u64, best_score: u32 },
+    };
+
+    fn select_walk_succ(
+        self: *WalkHunter,
+        cur: []const ValueId,
+        tlen: u32,
+        prev_act: i32,
+    ) error{OutOfMemory}!WalkPick {
+        const n = self.env.var_count();
+        assert(cur.len == n);
+        assert(self.acts.items.len > 0);
+        var best_idx: ?usize = null;
+        var second_idx: ?usize = null;
+        var best_score: u32 = 0;
+        var second_score: u32 = 0;
+        var best_fp: u64 = 1;
+        var second_fp: u64 = 1;
+        for (self.acts.items, 0..) |ai, k| {
+            const nxt = self.rows.items[k * n .. (k + 1) * n];
+            self.generated += 1;
+            self.pending_states += 1;
+            if (try check_step_preds_vm(self.gpa, &self.vm, self.env, cur, nxt, ai)) |hit| {
+                if (try self.publish_hit(nxt, @intCast(ai), hit)) return .won;
+                return .ended;
+            }
+            if (!try state_admissible_vm(&self.vm, self.env, cur, nxt)) continue;
+            const hs = self.scorer.hash_and_score(self.env, nxt, tlen, prev_act, ai, &self.rng);
+            if (best_idx == null or hs.score > best_score) {
+                second_idx = best_idx;
+                second_score = best_score;
+                second_fp = best_fp;
+                best_idx = k;
+                best_score = hs.score;
+                best_fp = hs.fp;
+            } else if (second_idx == null or hs.score > second_score) {
+                second_idx = k;
+                second_score = hs.score;
+                second_fp = hs.fp;
+            }
+        }
+        const pick_second = second_idx != null and self.rng.below(100) < 15;
+        const chosen_k = if (pick_second) second_idx.? else (best_idx orelse return .ended);
+        const chosen_fp = if (pick_second) second_fp else best_fp;
+        return .{ .pick = .{ .k = chosen_k, .fp = chosen_fp, .best_score = best_score } };
+    }
+
     fn step_once(self: *WalkHunter) error{OutOfMemory}!WalkStep {
         const n = self.env.var_count();
         const tlen = self.trace_act.items.len;
@@ -171,7 +214,14 @@ pub const WalkHunter = struct {
         const prev_act = self.trace_act.items[tlen - 1];
         self.rows.clearRetainingCapacity();
         self.acts.clearRetainingCapacity();
-        self.env.eval_next(cur, &self.rows, &self.acts) catch return .ended;
+        sim_comp.expand_all_unpacked(&self.vm, self.env, cur, &self.rows, &self.acts) catch |e|
+            switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => {
+                    self.env.pool.err_msg.clearRetainingCapacity();
+                    return .ended;
+                },
+            };
         const dead = self.opts.check_opts.check_deadlock and self.env.check_deadlock;
         if (self.acts.items.len == 0) {
             if (dead) {
@@ -181,40 +231,24 @@ pub const WalkHunter = struct {
             }
             return .ended;
         }
-        var best_idx: ?usize = null;
-        var second_idx: ?usize = null;
-        var best_score: u32 = 0;
-        var second_score: u32 = 0;
-        for (self.acts.items, 0..) |ai, k| {
-            const nxt = self.rows.items[k * n .. (k + 1) * n];
-            self.generated += 1;
-            _ = self.coord.hunter_states.fetchAdd(1, .monotonic);
-            if (try check_step_preds(self.gpa, self.env, cur, nxt)) |hit| {
-                if (try self.publish_hit(nxt, @intCast(ai), hit)) return .won;
-                return .ended;
-            }
-            if (!try state_admissible(self.env, cur, nxt)) continue;
-            const sc = self.scorer.score(self.env, nxt, @intCast(tlen), prev_act, ai, &self.rng);
-            if (best_idx == null or sc > best_score) {
-                second_idx = best_idx;
-                second_score = best_score;
-                best_idx = k;
-                best_score = sc;
-            } else if (second_idx == null or sc > second_score) {
-                second_idx = k;
-                second_score = sc;
-            }
-        }
-        const chosen_k = if (second_idx != null and self.rng.below(100) < 15)
-            second_idx.?
-        else
-            (best_idx orelse return .ended);
-        const chosen_row = self.rows.items[chosen_k * n .. (chosen_k + 1) * n];
-        const chosen_act = self.acts.items[chosen_k];
-        self.scorer.record(self.env, chosen_row, @intCast(tlen), prev_act, chosen_act);
+        const picked = switch (try self.select_walk_succ(cur, @intCast(tlen), prev_act)) {
+            .won => return .won,
+            .ended => return .ended,
+            .pick => |p| p,
+        };
+        const chosen_row = self.rows.items[picked.k * n .. (picked.k + 1) * n];
+        const chosen_act = self.acts.items[picked.k];
+        self.scorer.record_with_fp(
+            self.env,
+            chosen_row,
+            picked.fp,
+            @intCast(tlen),
+            prev_act,
+            chosen_act,
+        );
         promote_row(self.gpa, self.env, &self.trace, chosen_row) catch return .ended;
         try self.trace_act.append(self.gpa, @intCast(chosen_act));
-        if (best_score >= 1200 and self.trace_act.items.len >= 3) {
+        if (picked.best_score >= 1200 and self.trace_act.items.len >= 3) {
             try self.save_frontier_seed();
         }
         return .moved;
@@ -255,6 +289,7 @@ pub const WalkHunter = struct {
     fn publish_trace_hit(self: *WalkHunter, hit: HitKind) !bool {
         assert(hit.status != .ok);
         assert(self.trace_act.items.len >= 1);
+        pk.flush_hunter_stats(self.coord, self.generated, &self.pending_states);
         const res_opt = try verify_and_build_result(
             self.gpa,
             self.env,

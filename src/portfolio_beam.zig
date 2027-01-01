@@ -1,13 +1,15 @@
-//! Hunter 2: bounded diversity beam search guided by the novelty scorer.
+//! Hunter 2: bounded diversity beam search guided by novelty scorer on General IR VM.
 const std = @import("std");
 const assert = std.debug.assert;
 const eval = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
 const mem_util = @import("mem_util.zig");
 const pc = @import("portfolio_coord.zig");
 const pk = @import("portfolio_check.zig");
 const pn = @import("portfolio_novelty.zig");
 const pt = @import("portfolio_types.zig");
+const sim_comp = @import("simulate_compiled.zig");
 const simulate = @import("simulate.zig");
 const value = @import("value.zig");
 
@@ -19,14 +21,14 @@ const PortfolioOptions = pt.PortfolioOptions;
 const RaceCoord = pc.RaceCoord;
 const NoveltyScorer = pn.NoveltyScorer;
 const HitKind = pk.HitKind;
-const check_init_preds = pk.check_init_preds;
-const check_step_preds = pk.check_step_preds;
-const state_admissible = pk.state_admissible;
+const check_step_preds_vm = pk.check_step_preds_vm;
+const state_admissible_vm = pk.state_admissible_vm;
 const verify_and_build_result = pk.verify_and_build_result;
 const promote_row = pk.promote_row;
 const promote_row_soft = pk.promote_row_soft;
 const beam_width: usize = 16;
 const beam_slab_cap: usize = 4096;
+const beam_scratch_cap: usize = 131_072;
 
 comptime {
     assert(beam_width >= 4);
@@ -57,6 +59,7 @@ pub const BeamHunter = struct {
     hunter_id: u32,
     rng: simulate.Rng,
     scorer: *NoveltyScorer,
+    vm: general_ir.VmExec = .{},
     starts: std.ArrayList(ValueId) = .empty,
     slab_rows: std.ArrayList(ValueId) = .empty,
     slab_nodes: std.ArrayList(BeamNode) = .empty,
@@ -64,9 +67,11 @@ pub const BeamHunter = struct {
     next_frontier: std.ArrayList(u32) = .empty,
     cand_rows: std.ArrayList(ValueId) = .empty,
     cands: std.ArrayList(BeamCand) = .empty,
+    cand_fps: std.AutoHashMapUnmanaged(u64, void) = .empty,
     rows: std.ArrayList(ValueId) = .empty,
     acts: std.ArrayList(u32) = .empty,
     generated: u64 = 0,
+    pending_states: u64 = 0,
     rounds_done: u64 = 0,
 
     pub fn run(
@@ -112,31 +117,22 @@ pub const BeamHunter = struct {
     fn deinit(self: *BeamHunter) void {
         assert(self.env.frozen);
         assert(self.scorer.action_visits.len >= 1);
+        pk.flush_hunter_stats(self.coord, self.generated, &self.pending_states);
+        self.vm.deinit(self.gpa);
         mem_util.deinit_fields(self, self.gpa);
         self.scorer.deinit(self.gpa);
     }
 
     fn collect_inits(self: *BeamHunter) error{OutOfMemory}!bool {
-        const n = self.env.var_count();
-        assert(n > 0);
-        self.rows.clearRetainingCapacity();
-        self.env.eval_init(&self.rows) catch {
-            self.env.reset_scratch();
-            return true;
-        };
+        assert(self.env.frozen);
+        assert(self.env.var_count() > 0);
+        defer pk.flush_hunter_stats(self.coord, self.generated, &self.pending_states);
         defer self.env.reset_scratch();
-        for (0..self.rows.items.len / n) |k| {
-            if (self.coord.is_done()) return true;
-            const r = self.rows.items[k * n .. (k + 1) * n];
-            self.generated += 1;
-            _ = self.coord.hunter_states.fetchAdd(1, .monotonic);
-            if (try check_init_preds(self.gpa, self.env, r)) |hit| {
-                return try self.publish_init_hit(r, hit);
-            }
-            if (!try state_admissible(self.env, null, r)) continue;
-            try promote_row_soft(self.gpa, self.env, &self.starts, r);
+        var hit_row: []const ValueId = &.{};
+        if (try pk.collect_hunter_inits(self, &hit_row)) |hit| {
+            return try self.publish_init_hit(hit_row, hit);
         }
-        return false;
+        return self.coord.is_done();
     }
 
     fn run_one_beam(self: *BeamHunter, start_cnt: usize) error{OutOfMemory}!bool {
@@ -171,62 +167,87 @@ pub const BeamHunter = struct {
         return false;
     }
 
+    const ExpandStatus = enum { ok, won, abort_level };
+
+    fn process_node_succs(
+        self: *BeamHunter,
+        fnid: u32,
+        node: BeamNode,
+        cur: []const ValueId,
+        depth: u32,
+    ) error{OutOfMemory}!ExpandStatus {
+        const n = self.env.var_count();
+        assert(cur.len == n);
+        assert(fnid < self.slab_nodes.items.len);
+        for (self.acts.items, 0..) |ai, k| {
+            const nxt = self.rows.items[k * n .. (k + 1) * n];
+            self.generated += 1;
+            self.pending_states += 1;
+            if (try check_step_preds_vm(self.gpa, &self.vm, self.env, cur, nxt, ai)) |hit| {
+                if (try self.publish_node_hit(fnid, nxt, @intCast(ai), hit)) return .won;
+                return .abort_level;
+            }
+            if (!try state_admissible_vm(&self.vm, self.env, cur, nxt)) continue;
+            const hs = self.scorer.hash_and_score(self.env, nxt, depth, node.act, ai, &self.rng);
+            const gop = try self.cand_fps.getOrPut(self.gpa, hs.fp);
+            if (gop.found_existing) continue;
+            const rstart: u32 = @intCast(self.cand_rows.items.len);
+            try self.cand_rows.appendSlice(self.gpa, nxt);
+            try self.cands.append(self.gpa, .{
+                .parent_node = fnid,
+                .row_start = rstart,
+                .act = ai,
+                .fp = hs.fp,
+                .score = hs.score,
+            });
+        }
+        return .ok;
+    }
+
     fn expand_beam_level(self: *BeamHunter, depth: u32) error{OutOfMemory}!bool {
         const n = self.env.var_count();
         assert(self.frontier.items.len > 0);
         assert(n > 0);
+        try pk.maybe_tier_up_hunter_jit(self.gpa, self.env, &self.vm);
         self.cand_rows.clearRetainingCapacity();
         self.cands.clearRetainingCapacity();
+        self.cand_fps.clearRetainingCapacity();
+        defer {
+            self.env.reset_scratch();
+            pk.flush_hunter_stats(self.coord, self.generated, &self.pending_states);
+        }
         const dead = self.opts.check_opts.check_deadlock and self.env.check_deadlock;
 
         for (self.frontier.items) |fnid| {
             if (self.coord.is_done() or self.generated >= self.opts.hunter_max_states) return false;
+            if (self.env.pool.arenas[1].entries.items.len >= beam_scratch_cap) break;
             const node = self.slab_nodes.items[fnid];
             const cur = self.slab_rows.items[node.row_off .. node.row_off + n];
             self.rows.clearRetainingCapacity();
             self.acts.clearRetainingCapacity();
-            self.env.eval_next(cur, &self.rows, &self.acts) catch |err| {
-                self.env.reset_scratch();
-                switch (err) {
+            sim_comp.expand_all_unpacked(&self.vm, self.env, cur, &self.rows, &self.acts) catch |e|
+                switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.EvalFailed => continue,
-                }
-            };
+                    error.EvalFailed => {
+                        self.env.pool.err_msg.clearRetainingCapacity();
+                        continue;
+                    },
+                };
             if (self.acts.items.len == 0 and dead) {
                 const msg = try self.gpa.dupe(u8, "Deadlock reached.");
                 const dl_hit: HitKind = .{ .status = .deadlock, .msg = msg };
-                const won = try self.publish_node_hit(fnid, null, -1, dl_hit);
-                self.env.reset_scratch();
-                if (won) return true;
-                continue;
+                if (try self.publish_node_hit(fnid, null, -1, dl_hit)) return true;
+                self.frontier.clearRetainingCapacity();
+                return false;
             }
-            for (self.acts.items, 0..) |ai, k| {
-                const nxt = self.rows.items[k * n .. (k + 1) * n];
-                self.generated += 1;
-                _ = self.coord.hunter_states.fetchAdd(1, .monotonic);
-                if (try check_step_preds(self.gpa, self.env, cur, nxt)) |hit| {
-                    const won = try self.publish_node_hit(fnid, nxt, @intCast(ai), hit);
-                    self.env.reset_scratch();
-                    if (won) return true;
-                    continue;
-                }
-                if (!try state_admissible(self.env, cur, nxt)) continue;
-                const fp = NoveltyScorer.row_hash(self.env, nxt);
-                if (has_cand_fp(self.cands.items, fp)) continue;
-                const sc = self.scorer.score(self.env, nxt, depth, node.act, ai, &self.rng);
-                const rstart: u32 = @intCast(self.cand_rows.items.len);
-                const before = self.cand_rows.items.len;
-                try promote_row_soft(self.gpa, self.env, &self.cand_rows, nxt);
-                if (self.cand_rows.items.len == before and nxt.len > 0) continue;
-                try self.cands.append(self.gpa, .{
-                    .parent_node = fnid,
-                    .row_start = rstart,
-                    .act = ai,
-                    .fp = fp,
-                    .score = sc,
-                });
+            switch (try self.process_node_succs(fnid, node, cur, depth)) {
+                .ok => {},
+                .won => return true,
+                .abort_level => {
+                    self.frontier.clearRetainingCapacity();
+                    return false;
+                },
             }
-            self.env.reset_scratch();
         }
         try self.select_next_beam(depth);
         return false;
@@ -255,12 +276,17 @@ pub const BeamHunter = struct {
                 if (pass == 0 and c.act < act_picked.len and act_picked[c.act] >= per_act_cap) {
                     continue;
                 }
-                const row = self.cand_rows.items[c.row_start .. c.row_start + n];
+                const raw_row = self.cand_rows.items[c.row_start .. c.row_start + n];
                 const off: u32 = @intCast(self.slab_rows.items.len);
-                try self.slab_rows.appendSlice(self.gpa, row);
+                try promote_row_soft(self.gpa, self.env, &self.slab_rows, raw_row);
+                if (self.slab_rows.items.len == off) {
+                    c.fp = 0;
+                    continue;
+                }
+                const row = self.slab_rows.items[off .. off + n];
                 const nid: u32 = @intCast(self.slab_nodes.items.len);
                 const p_act = self.slab_nodes.items[c.parent_node].act;
-                self.scorer.record(self.env, row, depth, p_act, c.act);
+                self.scorer.record_with_fp(self.env, row, c.fp, depth, p_act, c.act);
                 try self.slab_nodes.append(self.gpa, .{
                     .row_off = off,
                     .parent = c.parent_node,
@@ -280,6 +306,7 @@ pub const BeamHunter = struct {
     fn publish_init_hit(self: *BeamHunter, row: []const ValueId, hit: HitKind) !bool {
         assert(row.len == self.env.var_count());
         assert(hit.status != .ok);
+        pk.flush_hunter_stats(self.coord, self.generated, &self.pending_states);
         var t_rows: std.ArrayList(ValueId) = .empty;
         defer t_rows.deinit(self.gpa);
         promote_row(self.gpa, self.env, &t_rows, row) catch {
@@ -310,6 +337,7 @@ pub const BeamHunter = struct {
         const n = self.env.var_count();
         assert(leaf_id < self.slab_nodes.items.len);
         assert(hit.status != .ok);
+        pk.flush_hunter_stats(self.coord, self.generated, &self.pending_states);
         var chain: std.ArrayList(u32) = .empty;
         defer chain.deinit(self.gpa);
         var cur = leaf_id;
@@ -349,12 +377,3 @@ pub const BeamHunter = struct {
         return self.coord.try_claim_bug(self.gpa, .hunter_beam, self.hunter_id, &res);
     }
 };
-
-fn has_cand_fp(cands: []const BeamCand, fp: u64) bool {
-    assert(fp != 0);
-    assert(cands.len <= 65_536);
-    for (cands) |c| {
-        if (c.fp == fp) return true;
-    }
-    return false;
-}

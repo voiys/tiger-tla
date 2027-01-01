@@ -43,8 +43,8 @@ const RaceCoord = pc.RaceCoord;
 const spin_lock = pc.spin_lock;
 const spin_unlock = pc.spin_unlock;
 const SpecSource = pl.SpecSource;
-const IsolatedModel = pl.IsolatedModel;
-const load_isolated = pl.load_isolated;
+const SharedParsed = pl.SharedParsed;
+const WorkerModel = pl.WorkerModel;
 const WalkHunter = pw.WalkHunter;
 const BeamHunter = pb.BeamHunter;
 
@@ -54,7 +54,7 @@ const wasm_hunter_states: u64 = 2048;
 const WorkerCtx = struct {
     gpa: Allocator,
     io: std.Io,
-    src: SpecSource,
+    shared: *const SharedParsed,
     opts: PortfolioOptions,
     coord: *RaceCoord,
     hunter_id: u32,
@@ -63,9 +63,9 @@ const WorkerCtx = struct {
 fn hunter_thread_main(ctx: *WorkerCtx) void {
     assert(ctx.hunter_id < max_hunters);
     assert(ctx.opts.hunter_max_depth >= 1);
-    const model = IsolatedModel.create(ctx.gpa) catch return;
+    const model = WorkerModel.create(ctx.gpa) catch return;
     defer model.destroy(ctx.gpa);
-    const loaded = load_isolated(model, ctx.gpa, ctx.io, ctx.src, ctx.opts.check_opts);
+    const loaded = model.init_from_shared(ctx.gpa, ctx.io, ctx.shared, ctx.opts.check_opts);
     if (loaded catch return) |setup_err| {
         var r = setup_err;
         r.deinit(ctx.gpa);
@@ -81,9 +81,9 @@ fn hunter_thread_main(ctx: *WorkerCtx) void {
 
 fn ic3_thread_main(ctx: *WorkerCtx) void {
     assert(ctx.opts.enable_ic3);
-    const model = IsolatedModel.create(ctx.gpa) catch return;
+    const model = WorkerModel.create(ctx.gpa) catch return;
     defer model.destroy(ctx.gpa);
-    const loaded = load_isolated(model, ctx.gpa, ctx.io, ctx.src, ctx.opts.check_opts);
+    const loaded = model.init_from_shared(ctx.gpa, ctx.io, ctx.shared, ctx.opts.check_opts);
     if (loaded catch return) |setup_err| {
         var r = setup_err;
         r.deinit(ctx.gpa);
@@ -108,7 +108,7 @@ fn ic3_thread_main(ctx: *WorkerCtx) void {
 fn run_exhaustive_bfs(
     gpa: Allocator,
     io: std.Io,
-    bfs_model: *IsolatedModel,
+    bfs_model: *WorkerModel,
     src: SpecSource,
     opts: PortfolioOptions,
     coord: *RaceCoord,
@@ -150,24 +150,30 @@ fn run_portfolio_core(
 ) error{OutOfMemory}!PortfolioOutcome {
     assert(opts.check_opts.workers >= 1);
     assert(opts.hunter_max_depth >= 1);
-    const bfs_model = try IsolatedModel.create(gpa);
+    var shared = switch (try SharedParsed.parse_once(gpa, io, src)) {
+        .ok => |sp| sp,
+        .fail => |err_res| return .{ .result = err_res, .winner = .bfs },
+    };
+    defer shared.deinit(gpa);
+    const bfs_model = try WorkerModel.create(gpa);
     defer bfs_model.destroy(gpa);
-    if (try load_isolated(bfs_model, gpa, io, src, opts.check_opts)) |setup_err| {
+    if (try bfs_model.init_from_shared(gpa, io, &shared, opts.check_opts)) |setup_err| {
         return .{ .result = setup_err, .winner = .bfs };
     }
-    if (bfs_model.cfg.spec_name == invalid and bfs_model.cfg.init_name == invalid) {
+    if (shared.cfg.spec_name == invalid and shared.cfg.init_name == invalid) {
         return .{ .result = run_pipeline_fallback(gpa, io, src, opts.check_opts), .winner = .bfs };
     }
     if (comptime builtin.target.os.tag == .freestanding or builtin.single_threaded) {
-        return run_portfolio_single_threaded(gpa, io, bfs_model, src, opts);
+        return run_portfolio_single_threaded(gpa, io, &shared, bfs_model, src, opts);
     }
-    return run_portfolio_threaded(gpa, io, bfs_model, src, opts);
+    return run_portfolio_threaded(gpa, io, &shared, bfs_model, src, opts);
 }
 
 fn run_portfolio_single_threaded(
     gpa: Allocator,
     io: std.Io,
-    bfs_model: *IsolatedModel,
+    shared: *const SharedParsed,
+    bfs_model: *WorkerModel,
     src: SpecSource,
     opts: PortfolioOptions,
 ) error{OutOfMemory}!PortfolioOutcome {
@@ -181,9 +187,9 @@ fn run_portfolio_single_threaded(
     var probe_opts = opts;
     probe_opts.hunter_max_traces = @min(opts.hunter_max_traces, wasm_hunter_traces);
     probe_opts.hunter_max_states = @min(opts.hunter_max_states, wasm_hunter_states);
-    const probe_model = try IsolatedModel.create(gpa);
+    const probe_model = try WorkerModel.create(gpa);
     defer probe_model.destroy(gpa);
-    if (try load_isolated(probe_model, gpa, io, src, opts.check_opts)) |err_r| {
+    if (try probe_model.init_from_shared(gpa, io, shared, opts.check_opts)) |err_r| {
         var r = err_r;
         r.deinit(gpa);
     } else {
@@ -198,7 +204,8 @@ fn run_portfolio_single_threaded(
 fn run_portfolio_threaded(
     gpa: Allocator,
     io: std.Io,
-    bfs_model: *IsolatedModel,
+    shared: *const SharedParsed,
+    bfs_model: *WorkerModel,
     src: SpecSource,
     opts: PortfolioOptions,
 ) error{OutOfMemory}!PortfolioOutcome {
@@ -220,7 +227,7 @@ fn run_portfolio_threaded(
         ctxs[i] = .{
             .gpa = gpa,
             .io = io,
-            .src = src,
+            .shared = shared,
             .opts = opts,
             .coord = &coord,
             .hunter_id = @intCast(i),
@@ -237,7 +244,7 @@ fn run_portfolio_threaded(
     var ic3_ctx: WorkerCtx = .{
         .gpa = gpa,
         .io = io,
-        .src = src,
+        .shared = shared,
         .opts = opts,
         .coord = &coord,
         .hunter_id = 0,

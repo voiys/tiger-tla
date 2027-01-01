@@ -2,7 +2,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const eval = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
+const pc = @import("portfolio_coord.zig");
+const sim_comp = @import("simulate_compiled.zig");
 const spec_load = @import("spec_load.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
@@ -94,6 +97,223 @@ pub fn state_admissible(
             const ok = env.eval_pred(ac, prev, t) catch |err|
                 return oom_or_false(err);
             if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+fn first_violated_vm(
+    gpa: Allocator,
+    vm: *general_ir.VmExec,
+    env: *ModelEnv,
+    preds: []const eval.Pred,
+    compiled: []const general_ir.CompiledPred,
+    status: types.CheckStatus,
+    label: []const u8,
+    cur: []const ValueId,
+    nxt: ?[]const ValueId,
+    s_row: ?[]const ValueId,
+    pins_action: ?general_ir.CompiledAction,
+) error{OutOfMemory}!?HitKind {
+    assert(cur.len == env.var_count());
+    assert(status == .invariant or status == .property or status == .action_property);
+    if (preds.len == 0) return null;
+    var which: usize = 0;
+    const bad = sim_comp.first_false_unpacked(
+        vm,
+        env,
+        preds,
+        compiled,
+        cur,
+        nxt,
+        s_row,
+        pins_action,
+        &which,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => {
+            env.pool.err_msg.clearRetainingCapacity();
+            return null;
+        },
+    };
+    if (!bad) return null;
+    const pname = env.name_text(preds[which].name);
+    return .{
+        .status = status,
+        .pred_idx = @intCast(which),
+        .name = pname,
+        .msg = try std.fmt.allocPrint(gpa, "{s} {s} is violated.", .{ label, pname }),
+    };
+}
+
+pub fn check_init_preds_vm(
+    gpa: Allocator,
+    vm: *general_ir.VmExec,
+    env: *ModelEnv,
+    row: []const ValueId,
+) error{OutOfMemory}!?HitKind {
+    assert(row.len == env.var_count());
+    assert(env.frozen);
+    if (try first_violated_vm(
+        gpa,
+        vm,
+        env,
+        env.invariants.items,
+        env.compiled.invariants,
+        .invariant,
+        "Invariant",
+        row,
+        null,
+        null,
+        null,
+    )) |hit| return hit;
+    return first_violated_vm(
+        gpa,
+        vm,
+        env,
+        env.implied_inits.items,
+        &.{},
+        .property,
+        "Property",
+        row,
+        null,
+        null,
+        null,
+    );
+}
+
+pub fn check_step_preds_vm(
+    gpa: Allocator,
+    vm: *general_ir.VmExec,
+    env: *ModelEnv,
+    s: []const ValueId,
+    t: []const ValueId,
+    ai: u32,
+) error{OutOfMemory}!?HitKind {
+    assert(s.len == env.var_count());
+    assert(t.len == s.len);
+    assert(env.frozen);
+    const pins: ?general_ir.CompiledAction = if (ai < env.compiled.actions.len)
+        env.compiled.actions[ai]
+    else
+        null;
+    if (try first_violated_vm(
+        gpa,
+        vm,
+        env,
+        env.invariants.items,
+        env.compiled.invariants,
+        .invariant,
+        "Invariant",
+        t,
+        null,
+        s,
+        pins,
+    )) |hit| return hit;
+    return first_violated_vm(
+        gpa,
+        vm,
+        env,
+        env.implied_actions.items,
+        env.compiled.implied_actions,
+        .action_property,
+        "Action property",
+        s,
+        t,
+        null,
+        null,
+    );
+}
+
+pub const hunter_jit_thresh: u64 = 2000;
+
+pub fn flush_hunter_stats(coord: *pc.RaceCoord, generated: u64, pending: *u64) void {
+    assert(pending.* <= generated);
+    assert(pending.* <= 1 << 40);
+    if (pending.* == 0) return;
+    _ = coord.hunter_states.fetchAdd(pending.*, .monotonic);
+    pending.* = 0;
+}
+
+pub fn maybe_tier_up_hunter_jit(
+    gpa: Allocator,
+    env: *ModelEnv,
+    vm: *const general_ir.VmExec,
+) error{OutOfMemory}!void {
+    assert(env.frozen);
+    assert(env.var_count() > 0);
+    if (env.compiled.jit_tried or vm.interp_steps < hunter_jit_thresh) return;
+    try env.compiled.ensure_jit(gpa, &env.pool);
+}
+
+pub fn collect_hunter_inits(
+    hunter: anytype,
+    hit_row_out: *[]const ValueId,
+) error{OutOfMemory}!?HitKind {
+    const env = hunter.env;
+    const n = env.var_count();
+    assert(n > 0);
+    assert(env.frozen);
+    hunter.rows.clearRetainingCapacity();
+    env.eval_init(&hunter.rows) catch {
+        env.reset_scratch();
+        return null;
+    };
+    const total = hunter.rows.items.len / n;
+    for (0..total) |k| {
+        if (hunter.coord.is_done()) return null;
+        const r = hunter.rows.items[k * n .. (k + 1) * n];
+        hunter.generated += 1;
+        hunter.pending_states += 1;
+        if (try check_init_preds_vm(hunter.gpa, &hunter.vm, env, r)) |hit| {
+            hit_row_out.* = r;
+            return hit;
+        }
+        if (!try state_admissible_vm(&hunter.vm, env, null, r)) continue;
+        try promote_row_soft(hunter.gpa, env, &hunter.starts, r);
+    }
+    return null;
+}
+
+pub fn state_admissible_vm(
+    vm: *general_ir.VmExec,
+    env: *ModelEnv,
+    s: ?[]const ValueId,
+    t: []const ValueId,
+) error{OutOfMemory}!bool {
+    assert(t.len == env.var_count());
+    assert(env.frozen);
+    if (env.constraints.items.len > 0) {
+        const ok = sim_comp.all_hold_unpacked(
+            vm,
+            env,
+            env.constraints.items,
+            env.compiled.constraints,
+            t,
+            null,
+            s,
+        ) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            env.pool.err_msg.clearRetainingCapacity();
+            return false;
+        };
+        if (!ok) return false;
+    }
+    if (s) |prev| {
+        if (env.action_constraints.items.len > 0) {
+            return sim_comp.all_hold_unpacked(
+                vm,
+                env,
+                env.action_constraints.items,
+                env.compiled.action_constraints,
+                prev,
+                t,
+                null,
+            ) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                env.pool.err_msg.clearRetainingCapacity();
+                return false;
+            };
         }
     }
     return true;
