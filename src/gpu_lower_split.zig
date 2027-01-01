@@ -50,6 +50,11 @@ pub fn split_branch(
                 return true;
             }
         }
+        if (at.assign_const == null and n == .op and n.op.kind == .in_set) {
+            if (try try_split_primed_in_set(self, br, flat.items, idx, tm, n.op.args, work)) {
+                return true;
+            }
+        }
         if (n == .if_expr) {
             try self.split_if_branch(
                 br,
@@ -97,6 +102,50 @@ pub fn split_disj_branch(
         try work.append(self.ctx.gpa, br.with_terms(nt));
     }
     assert(work.items.len >= alts.len);
+}
+
+fn try_split_primed_in_set(
+    self: *ExtCompiler,
+    br: ActionBranch,
+    flat: []const ActionTerm,
+    idx: usize,
+    tm: Term,
+    xs: []const ExprId,
+    work: *BranchWork,
+) Err!bool {
+    assert(idx < flat.len);
+    assert(self.vars.len <= 64);
+    if (xs.len != 2) return false;
+    const lhs = try self.ctx.expand_lhs(tm.with(xs[0]));
+    const ln = self.ctx.expr(lhs);
+    if (ln != .state_var or !ln.state_var.primed or !self.ctx.is_assignable_var(lhs)) {
+        return false;
+    }
+    const vi = ln.state_var.idx;
+    if (self.pool.scalar_field(self.vars[vi].dom, self.vars[vi].offset, null) == null) {
+        return false;
+    }
+    const bit = @as(u64, 1) << @intCast(vi);
+    for (flat[0..idx]) |prev| {
+        if (prev.assign_const) |ac| {
+            if (ac.var_idx == vi) return false;
+        } else if (!prev.negated and try self.is_assignment_term(prev.term)) {
+            if ((try self.assigned_vars_mask(prev.term) & bit) != 0) return false;
+        }
+    }
+    const elems = (try self.resolve_const_set_elems(tm.with(xs[1]), max_items)) orelse
+        return false;
+    var i = elems.len;
+    while (i > 0) {
+        i -= 1;
+        const rep: ActionTerm = .{
+            .term = tm,
+            .assign_const = .{ .var_idx = vi, .val = elems[i] },
+        };
+        const nt = try replace_at(self.ctx.gpa, flat, idx, rep);
+        try work.append(self.ctx.gpa, br.with_terms(nt));
+    }
+    return true;
 }
 
 pub fn try_split_imp_branch(

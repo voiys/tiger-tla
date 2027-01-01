@@ -106,7 +106,7 @@ pub fn flatten_action_terms(
     var tmp: std.ArrayList(Term) = .empty;
     defer tmp.deinit(self.ctx.gpa);
     for (src) |at| {
-        if (at.negated or at.no_weight or at.is_bail) {
+        if (at.negated or at.no_weight or at.is_bail or at.assign_const != null) {
             try out.append(self.ctx.gpa, at);
         } else {
             tmp.clearRetainingCapacity();
@@ -163,6 +163,7 @@ pub fn branch_is_unsat(self: *ExtCompiler, flat: []const ActionTerm) Err!bool {
     var count: usize = 0;
     for (flat) |at| {
         if (at.is_bail) break;
+        if (at.assign_const != null) continue;
         if (try self.has_bare_case(at.term)) break;
         const c = (try self.extract_int_bound(at)) orelse continue;
         var slot: ?usize = null;
@@ -350,7 +351,10 @@ pub fn compile_flat_branch(self: *ExtCompiler, br: ActionBranch) Err!void {
             return;
         }
         const tm = at.term;
-        if (!at.negated and try self.is_assignment_term(tm)) {
+        if (at.assign_const) |ac| {
+            assigned_so_far |= @as(u64, 1) << @intCast(ac.var_idx);
+            try ordered.append(self.ctx.gpa, at);
+        } else if (!at.negated and try self.is_assignment_term(tm)) {
             if (try self.has_bare_case(tm)) ordered_bare_case = true;
             assigned_so_far |= try self.assigned_vars_mask(tm);
             try ordered.append(self.ctx.gpa, at);
@@ -384,7 +388,14 @@ pub fn compile_ordered_terms(self: *ExtCompiler, ordered: []const ActionTerm) Er
     assert(ordered.len <= max_work);
     var assigned_mask: u64 = 0;
     for (ordered) |at| {
-        if (!at.negated and try self.is_assignment_term(at.term)) {
+        if (at.assign_const) |ac| {
+            try assign_mod.compile_const_var_assign_masked(
+                self,
+                ac.var_idx,
+                ac.val,
+                &assigned_mask,
+            );
+        } else if (!at.negated and try self.is_assignment_term(at.term)) {
             try assign_mod.compile_assignment_masked(self, at.term, &assigned_mask);
         } else {
             try self.compile_bool_expr(at.term);

@@ -368,45 +368,73 @@ pub const DomPool = struct {
         }
     }
 
+    fn try_compute_node_bits(self: *DomPool, i: usize, done: []const bool) Err!bool {
+        assert(i < self.nodes.items.len);
+        assert(done.len == self.nodes.items.len);
+        const node = &self.nodes.items[i];
+        const b: u32 = switch (node.kind) {
+            .boolean => 1,
+            .integer => |r| bit_width_u64(@intCast(@as(i64, r.hi) - r.lo)),
+            .enumeration => |xs| bit_width_u64(xs.len - 1),
+            .subset => |xs| @intCast(xs.len),
+            .record => |fields| blk: {
+                for (fields) |f| if (!done[f.dom]) return false;
+                var off: u32 = 0;
+                for (fields) |*f| {
+                    const fw = self.nodes.items[f.dom].bits;
+                    f.rel_off = @intCast(off);
+                    f.width = fw;
+                    off += fw;
+                }
+                break :blk off;
+            },
+            .function => |*f| blk: {
+                if (!done[f.elem]) return false;
+                const ew = self.nodes.items[f.elem].bits;
+                f.elem_bits = ew;
+                break :blk @as(u32, @intCast(f.keys.len)) * ew;
+            },
+            .sequence => |*s| blk: {
+                if (!done[s.elem]) return false;
+                if (s.capacity == 0 or s.capacity > 64) return error.Bail;
+                const ew = self.nodes.items[s.elem].bits;
+                if (ew > 64) return error.Bail;
+                s.elem_bits = ew;
+                s.len_bits = bit_width_u64(s.capacity);
+                break :blk @as(u32, s.len_bits) + @as(u32, s.capacity) * ew;
+            },
+        };
+        if (b >= 512) return error.Bail;
+        node.bits = @intCast(b);
+        return true;
+    }
+
     pub fn compute_bits(self: *DomPool) Err!void {
         assert(self.nodes.items.len <= max_work);
-        var i = self.nodes.items.len;
-        while (i > 0) {
-            i -= 1;
-            const node = &self.nodes.items[i];
-            const b: u32 = switch (node.kind) {
-                .boolean => 1,
-                .integer => |r| bit_width_u64(@intCast(@as(i64, r.hi) - r.lo)),
-                .enumeration => |xs| bit_width_u64(xs.len - 1),
-                .subset => |xs| @intCast(xs.len),
-                .record => |fields| blk: {
-                    var off: u32 = 0;
-                    for (fields) |*f| {
-                        const fw = self.nodes.items[f.dom].bits;
-                        f.rel_off = @intCast(off);
-                        f.width = fw;
-                        off += fw;
-                    }
-                    break :blk off;
-                },
-                .function => |*f| blk: {
-                    const ew = self.nodes.items[f.elem].bits;
-                    f.elem_bits = ew;
-                    break :blk @as(u32, @intCast(f.keys.len)) * ew;
-                },
-                .sequence => |*s| blk: {
-                    if (s.capacity == 0 or s.capacity > 64) return error.Bail;
-                    const ew = self.nodes.items[s.elem].bits;
-                    if (ew > 64) return error.Bail;
-                    s.elem_bits = ew;
-                    s.len_bits = bit_width_u64(s.capacity);
-                    break :blk @as(u32, s.len_bits) + @as(u32, s.capacity) * ew;
-                },
-            };
-            if (b >= 512) return error.Bail;
-            node.bits = @intCast(b);
+        const n = self.nodes.items.len;
+        if (n == 0) return;
+        const done = try self.gpa.alloc(bool, n);
+        defer self.gpa.free(done);
+        @memset(done, false);
+        var rem = n;
+        var passes: u32 = 0;
+        while (rem > 0) {
+            passes += 1;
+            if (passes > 64) return error.Bail;
+            var progressed = false;
+            var i = n;
+            while (i > 0) {
+                i -= 1;
+                if (done[i]) continue;
+                if (try self.try_compute_node_bits(i, done)) {
+                    done[i] = true;
+                    rem -= 1;
+                    progressed = true;
+                }
+            }
+            if (!progressed) return error.Bail;
         }
-        assert(self.nodes.items.len == 0 or self.nodes.items[0].bits < 512);
+        assert(self.nodes.items[0].bits < 512);
     }
 
     pub fn scalar_field(self: *const DomPool, id: DomId, off: u16, slot: ?u6) ?ir.Field {

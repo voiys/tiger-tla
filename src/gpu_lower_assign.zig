@@ -60,6 +60,42 @@ pub fn is_assignment_term(self: *ExtCompiler, tm: Term) Err!bool {
     return (try unchanged_tuple_eq_mask(self, l, r)) != null;
 }
 
+pub fn compile_const_var_assign_masked(
+    self: *ExtCompiler,
+    vi: u32,
+    val: Id,
+    assigned_mask: *u64,
+) Err!void {
+    assert(vi < self.vars.len);
+    assert(val != none);
+    const pl: Place = .{
+        .dom = self.vars[vi].dom,
+        .off = self.vars[vi].offset,
+        .source = .next,
+        .var_idx = @intCast(vi),
+    };
+    const field = self.pool.scalar_field(pl.dom, pl.off, null) orelse return error.Bail;
+    const vk = try self.val_kind_of_dom(pl.dom);
+    const encoded = self.encode_const_for_kind(val, vk) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bail => {
+            try self.emit(.bail);
+            return;
+        },
+    };
+    const bit = @as(u64, 1) << @intCast(vi);
+    if ((assigned_mask.* & bit) != 0) {
+        try self.emit(.{ .read_field = .{ .field = field, .source = .next } });
+        try self.emit(.{ .push = encoded });
+        try self.emit(.eq);
+        try self.emit(.guard_bail_if_false);
+        return;
+    }
+    try self.emit(.{ .push = encoded });
+    try self.emit_write_field(field, false);
+    assigned_mask.* |= bit;
+}
+
 pub fn compile_assignment(self: *ExtCompiler, tm: Term) Err!void {
     var assigned: u64 = 0;
     try compile_assignment_masked(self, tm, &assigned);

@@ -458,11 +458,17 @@ pub const QuantFrame = struct {
     negate_bits: bool = false,
 };
 
+pub const ConstVarAssign = struct {
+    var_idx: u32,
+    val: Id,
+};
+
 pub const ActionTerm = struct {
     term: Term,
     negated: bool = false,
     no_weight: bool = false,
     is_bail: bool = false,
+    assign_const: ?ConstVarAssign = null,
 };
 
 pub const ActionBranch = struct {

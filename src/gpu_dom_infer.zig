@@ -17,6 +17,7 @@ const core_ir = @import("core_ir.zig");
 const eval = @import("eval.zig");
 const intern = @import("intern.zig");
 const lower = @import("gpu_lower.zig");
+const lower_types = @import("gpu_lower_types.zig");
 const obs_mod = @import("gpu_dom_infer_obs.zig");
 const scan = @import("gpu_dom_infer_scan.zig");
 const unions = @import("gpu_dom_infer_union.zig");
@@ -112,6 +113,7 @@ pub fn infer_domains_mode(
     if (!has_unresolved(pool, vars)) return .resolved;
 
     var extra: ExtraBounds = .{};
+    defer extra.deinit(ctx.gpa);
     try scan_extra_constraints(ctx, pool, vars, &extra);
     if (!has_unresolved(pool, vars)) return .resolved;
 
@@ -128,6 +130,7 @@ pub fn infer_domains_mode(
         dst.* = try ctx.import_val(&env.pool, rid);
     }
 
+    try scan.materialize_record_field_doms(ctx, pool, vars, &extra, init_rows);
     try unions.infer_static_unions(ctx, pool, vars, init_rows);
     try scan.materialize_bounded_ints(ctx, pool, vars, init_rows);
     if (!has_unresolved(pool, vars)) return .resolved;
@@ -385,8 +388,34 @@ const WasmPrerun = if (is_wasm_or_freestanding) struct {
     }
 } else struct {};
 
-/// Enriches unresolved function/scalar observed shapes with static constant literals assigned
-/// via `[v EXCEPT ![...] = CONST]` in `Next` (e.g., terminal PlusCal `pc` labels like `"Done"`).
+fn push_if_or_let(
+    ctx: ExtCtx,
+    work: *std.ArrayList(Term),
+    cur: Term,
+    n: lower_types.CoreExpr,
+) error{OutOfMemory}!bool {
+    assert(cur.node < ctx.node_count());
+    assert(cur.env < ctx.cell_count());
+    switch (n) {
+        .if_expr => |ie| {
+            try work.append(ctx.gpa, cur.with(ie.then_br));
+            try work.append(ctx.gpa, cur.with(ie.else_br));
+            return true;
+        },
+        .let_bind => |lb| {
+            const le = ctx.emit_cell(cur.env, lb.sym, .thunk, lb.val, cur.env) catch |e| {
+                try oom_only(e);
+                return true;
+            };
+            try work.append(ctx.gpa, .{ .node = lb.body, .env = le });
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// Enriches unresolved function/scalar/record observed shapes with static constant literals
+/// assigned in `Next` (e.g., terminal PlusCal `pc` labels, record EXCEPT fields, primed in_set).
 pub fn collect_static_except_literals(
     ctx: ExtCtx,
     vars: []const VarLayoutInfo,
@@ -407,24 +436,14 @@ pub fn collect_static_except_literals(
             continue;
         };
         const n = ctx.expr(t);
+        if (try push_if_or_let(ctx, &work, t, n)) continue;
         switch (n) {
             .op => |o| {
                 if (o.kind == .and_ or o.kind == .or_) {
                     for (o.args) |a| try work.append(ctx.gpa, t.with(a));
-                } else if (o.kind == .eq) {
-                    try record_except_rhs_consts(ctx, vars, obs, t, o.args);
+                } else if (o.kind == .eq or o.kind == .in_set) {
+                    try record_primed_rhs_consts(ctx, vars, obs, t, o.args, o.kind == .in_set);
                 }
-            },
-            .if_expr => |ie| {
-                try work.append(ctx.gpa, t.with(ie.then_br));
-                try work.append(ctx.gpa, t.with(ie.else_br));
-            },
-            .let_bind => |lb| {
-                const le = ctx.emit_cell(t.env, lb.sym, .thunk, lb.val, t.env) catch |err| {
-                    try oom_only(err);
-                    continue;
-                };
-                try work.append(ctx.gpa, .{ .node = lb.body, .env = le });
             },
             .quant => |q| if (!q.is_forall) try work.append(ctx.gpa, t.with(q.body)),
             else => {},
@@ -440,12 +459,51 @@ fn oom_only(err: Err) error{OutOfMemory}!void {
     };
 }
 
-fn record_except_rhs_consts(
+fn observe_rhs_const_leaves(
+    ctx: ExtCtx,
+    shape: *ObsShape,
+    root_rhs: Term,
+    as_set_elems: bool,
+) Err!void {
+    assert(root_rhs.node < ctx.node_count());
+    assert(shape.* != .empty);
+    var work: std.ArrayList(Term) = .empty;
+    defer work.deinit(ctx.gpa);
+    try work.append(ctx.gpa, root_rhs);
+    var steps: u32 = 0;
+    while (work.pop()) |raw| {
+        steps += 1;
+        if (steps > 64) break;
+        const cur = ctx.expand(raw) catch |e| {
+            try oom_only(e);
+            continue;
+        };
+        if (try push_if_or_let(ctx, &work, cur, ctx.expr(cur))) continue;
+        const cv = (ctx.eval_const(cur) catch |e| blk: {
+            try oom_only(e);
+            break :blk null;
+        }) orelse continue;
+        if (as_set_elems) {
+            const es = ctx.enumerate_set(cv, 64) catch |e| {
+                try oom_only(e);
+                continue;
+            };
+            for (es) |el| {
+                _ = observe_val(ctx.gpa, ctx.pool, shape, el) catch |e| try oom_only(e);
+            }
+        } else {
+            _ = observe_val(ctx.gpa, ctx.pool, shape, cv) catch |e| try oom_only(e);
+        }
+    }
+}
+
+fn record_primed_rhs_consts(
     ctx: ExtCtx,
     vars: []const VarLayoutInfo,
     obs: []*ObsShape,
     t: Term,
     xs: []const ExprId,
+    is_in_set: bool,
 ) Err!void {
     assert(vars.len == obs.len);
     if (xs.len != 2) return;
@@ -453,33 +511,48 @@ fn record_except_rhs_consts(
     const ln = ctx.expr(lhs);
     if (ln != .state_var or !ln.state_var.primed) return;
     const vi = ln.state_var.idx;
+    assert(vi < vars.len);
     if (vars[vi].dom != none) return;
+    if (is_in_set) {
+        if (obs[vi].* == .enumeration) {
+            try observe_rhs_const_leaves(ctx, obs[vi], t.with(xs[1]), true);
+        }
+        return;
+    }
     const rhs = ctx.expand(t.with(xs[1])) catch |e| return oom_only(e);
     const rn = ctx.expr(rhs);
-    if (rn == .except_one and obs[vi].* == .function) {
+    if (rn == .except_one and (obs[vi].* == .function or obs[vi].* == .record)) {
         var cur_t = rhs;
         var cur_n = rn;
         var hops: u32 = 0;
         while (cur_n == .except_one and hops < 32) : (hops += 1) {
             const st = cur_n.except_one;
-            if (!st.is_field) {
-                const maybe = ctx.eval_const(cur_t.with(st.val_expr)) catch |e| blk: {
-                    try oom_only(e);
-                    break :blk null;
-                };
-                if (maybe) |cv| {
-                    const ob = observe_val(ctx.gpa, ctx.pool, obs[vi].function.elem, cv);
-                    _ = ob catch |e| try oom_only(e);
+            if (!st.is_field and obs[vi].* == .function and obs[vi].function.elem.* != .empty) {
+                try observe_rhs_const_leaves(
+                    ctx,
+                    obs[vi].function.elem,
+                    cur_t.with(st.val_expr),
+                    false,
+                );
+            } else if (st.is_field and obs[vi].* == .record) {
+                for (obs[vi].record) |rf| {
+                    if (rf.name == st.key_or_field and rf.shape.* == .enumeration) {
+                        try observe_rhs_const_leaves(
+                            ctx,
+                            rf.shape,
+                            cur_t.with(st.val_expr),
+                            false,
+                        );
+                        break;
+                    }
                 }
             }
             cur_t = ctx.expand(cur_t.with(st.base)) catch |e| return oom_only(e);
             cur_n = ctx.expr(cur_t);
         }
     } else if (obs[vi].* == .enumeration) {
-        const cv = (ctx.eval_const(rhs) catch |e| return oom_only(e)) orelse return;
-        _ = observe_val(ctx.gpa, ctx.pool, obs[vi], cv) catch |e| return oom_only(e);
+        try observe_rhs_const_leaves(ctx, obs[vi], rhs, false);
     }
-    assert(vi < vars.len);
 }
 
 fn find_matching_universe(

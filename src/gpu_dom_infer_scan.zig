@@ -32,9 +32,63 @@ const FieldBound = struct {
     exact: bool = false,
 };
 
+pub const FieldDomEntry = struct {
+    var_idx: u32,
+    field: intern.StrId,
+    dom: DomId,
+    quant_keys: ?[]const Id = null,
+    from_inv: bool = false,
+};
+
 pub const ExtraBounds = struct {
     fields: std.ArrayList(FieldBound) = .empty,
+    field_doms: std.ArrayList(FieldDomEntry) = .empty,
     seq_elem: [64]Id = @splat(none),
+
+    pub fn deinit(self: *ExtraBounds, gpa: Allocator) void {
+        assert(self.fields.items.len <= 1024);
+        assert(self.field_doms.items.len <= 1024);
+        self.fields.deinit(gpa);
+        self.field_doms.deinit(gpa);
+    }
+
+    fn record_field_dom(
+        self: *ExtraBounds,
+        gpa: Allocator,
+        entry: FieldDomEntry,
+    ) Allocator.Error!void {
+        assert(entry.var_idx < 64);
+        assert(entry.dom != none);
+        const is_quant = entry.quant_keys != null;
+        for (self.field_doms.items) |*fd| {
+            if (fd.var_idx == entry.var_idx and fd.field == entry.field and
+                (fd.quant_keys != null) == is_quant)
+            {
+                if (!fd.from_inv and entry.from_inv) fd.* = entry;
+                return;
+            }
+        }
+        if (self.field_doms.items.len >= 1024) return;
+        try self.field_doms.append(gpa, entry);
+    }
+
+    fn lookup_field_dom(
+        self: *const ExtraBounds,
+        vi: u32,
+        field: intern.StrId,
+        is_quant: bool,
+    ) ?FieldDomEntry {
+        assert(vi < 64);
+        assert(self.field_doms.items.len <= 1024);
+        for (self.field_doms.items) |fd| {
+            if (fd.var_idx == vi and fd.field == field and
+                (fd.quant_keys != null) == is_quant)
+            {
+                return fd;
+            }
+        }
+        return null;
+    }
 
     fn record_field(
         self: *ExtraBounds,
@@ -121,7 +175,14 @@ pub fn scan_extra_constraints(
     assert(vars.len == ctx.var_count());
     for (ctx.model.groups) |g| {
         if (g.kind == .invariant or g.kind == .constraint) {
-            try scan_extra_term(ctx, pool, vars, extra, .{ .node = g.root, .env = 0 });
+            try scan_extra_term(
+                ctx,
+                pool,
+                vars,
+                extra,
+                .{ .node = g.root, .env = 0 },
+                g.kind == .invariant,
+            );
         }
     }
     if (has_unresolved(pool, vars)) try scan_extra_type_ok(ctx, pool, vars, extra);
@@ -140,7 +201,7 @@ fn scan_extra_type_ok(
     const root = (try lower.unconfigured_type_ok(ctx)) orelse return;
     var before: [64]DomId = undefined;
     for (vars, 0..) |v, i| before[i] = v.dom;
-    try scan_extra_term(ctx, pool, vars, extra, root);
+    try scan_extra_term(ctx, pool, vars, extra, root, false);
     for (vars, 0..) |*v, i| {
         if (v.dom != before[i]) v.speculative = true;
     }
@@ -158,6 +219,7 @@ fn scan_extra_term(
     vars: []VarLayoutInfo,
     extra: *ExtraBounds,
     root: Term,
+    from_inv: bool,
 ) Err!void {
     assert(root.node < ctx.node_count());
     var work: std.ArrayList(ExtraWork) = .empty;
@@ -184,8 +246,18 @@ fn scan_extra_term(
             try step_extra_forall(ctx, &work, t, n.quant.bound, n.quant.body);
             continue;
         }
-        if (n == .op and n.op.kind == .in_set) {
-            try step_extra_in(ctx, pool, vars, extra, t, n.op.args, item);
+        if (n == .op and (n.op.kind == .in_set or n.op.kind == .subseteq)) {
+            try step_extra_in(
+                ctx,
+                pool,
+                vars,
+                extra,
+                t,
+                n.op.args,
+                item,
+                n.op.kind == .subseteq,
+                from_inv,
+            );
             continue;
         }
         if (n == .op and is_bound_cmp(n.op.kind)) {
@@ -321,6 +393,78 @@ fn step_extra_forall(
     assert(keys.len <= lower.max_items);
 }
 
+fn build_member_dom(
+    ctx: ExtCtx,
+    pool: *DomPool,
+    rhs_v: Id,
+    is_subseteq: bool,
+) Err!?DomId {
+    assert(rhs_v != none);
+    assert(pool.nodes.items.len < lower.max_work);
+    if (is_subseteq) {
+        const elems = ctx.enumerate_set(rhs_v, lower.max_subset_elems) catch |err|
+            return oom_or(?DomId, err, null);
+        return try pool.add(.{ .subset = elems });
+    }
+    const before = pool.nodes.items.len;
+    return pool.build_from_val(ctx, rhs_v) catch |err| switch (err) {
+        error.Bail => blk: {
+            pool.nodes.shrinkRetainingCapacity(before);
+            break :blk null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+fn step_extra_field_in(
+    ctx: ExtCtx,
+    pool: *DomPool,
+    vars: []VarLayoutInfo,
+    extra: *ExtraBounds,
+    lhs: Term,
+    field: intern.StrId,
+    rec_expr: ExprId,
+    rhs_expr: ExprId,
+    t: Term,
+    item: ExtraWork,
+    is_subseteq: bool,
+    from_inv: bool,
+) Err!void {
+    assert(vars.len == ctx.var_count());
+    assert(rec_expr < ctx.node_count());
+    const rec = try ctx.expand(lhs.with(rec_expr));
+    var vi_opt: ?u32 = null;
+    var qk_opt: ?[]const Id = null;
+    if (item.quant_keys == null) {
+        vi_opt = ctx.variable_of(rec);
+    } else {
+        const rn = ctx.expr(rec);
+        if (rn == .fcn_apply and rn.fcn_apply.args.len == 1) {
+            const arg_n = ctx.expr(rec.with(rn.fcn_apply.args[0]));
+            if (arg_n == .local_ref and arg_n.local_ref == item.quant_sym) {
+                const base = try ctx.expand(rec.with(rn.fcn_apply.fcn));
+                vi_opt = ctx.variable_of(base);
+                qk_opt = item.quant_keys;
+            }
+        }
+    }
+    const vi = vi_opt orelse return;
+    if (vars[vi].dom != none) return;
+    const rhs_v = (try ctx.eval_const(t.with(rhs_expr))) orelse return;
+    if (!is_subseteq and ctx.pool.tag(rhs_v) == .inf_nat) {
+        if (qk_opt == null) try extra.record_field(ctx.gpa, vi, field, 0, null, false);
+        return;
+    }
+    const fdom = (try build_member_dom(ctx, pool, rhs_v, is_subseteq)) orelse return;
+    try extra.record_field_dom(ctx.gpa, .{
+        .var_idx = vi,
+        .field = field,
+        .dom = fdom,
+        .quant_keys = qk_opt,
+        .from_inv = from_inv,
+    });
+}
+
 fn step_extra_in(
     ctx: ExtCtx,
     pool: *DomPool,
@@ -329,20 +473,39 @@ fn step_extra_in(
     t: Term,
     xs: []const ExprId,
     item: ExtraWork,
+    is_subseteq: bool,
+    from_inv: bool,
 ) Err!void {
     assert(vars.len == ctx.var_count());
     if (xs.len != 2) return;
     const lhs = try ctx.expand(t.with(xs[0]));
     const ln = ctx.expr(lhs);
     if (ctx.variable_of(lhs)) |vi| {
-        if (vars[vi].dom == none) {
+        if (!is_subseteq and vars[vi].dom == none) {
             if (try ctx.eval_const(t.with(xs[1]))) |rhs_v| {
                 try record_type_set_bounds(ctx, vars, extra, vi, rhs_v);
             }
         }
         return;
     }
-    // Check `\A k \in D : v[k] \in CONST_SET`.
+    if (ln == .field_get) {
+        try step_extra_field_in(
+            ctx,
+            pool,
+            vars,
+            extra,
+            lhs,
+            ln.field_get.field,
+            ln.field_get.rec,
+            xs[1],
+            t,
+            item,
+            is_subseteq,
+            from_inv,
+        );
+        return;
+    }
+    // Check `\A k \in D : v[k] \in CONST_SET` (or `\subseteq`).
     const qk = item.quant_keys orelse return;
     if (ln != .fcn_apply) return;
     const fargs = ln.fcn_apply.args;
@@ -353,22 +516,175 @@ fn step_extra_in(
     const vi = ctx.variable_of(base) orelse return;
     if (vars[vi].dom != none) return;
     const rhs_v = (try ctx.eval_const(t.with(xs[1]))) orelse return;
-    if (ctx.pool.tag(rhs_v) == .inf_nat) {
+    if (!is_subseteq and ctx.pool.tag(rhs_v) == .inf_nat) {
         vars[vi].int_lo = @max(vars[vi].int_lo, 0);
         return;
     }
-    const fid = try pool.add(.{ .function = .{ .keys = qk, .elem = none } });
-    assert(fid < pool.nodes.items.len);
-    const elem_dom = pool.build_from_val(ctx, rhs_v) catch |err| switch (err) {
-        error.Bail => {
-            pool.nodes.shrinkRetainingCapacity(fid);
-            return;
-        },
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    pool.nodes.items[fid].kind.function.elem = elem_dom;
-    vars[vi].dom = fid;
+    const elem_dom = (try build_member_dom(ctx, pool, rhs_v, is_subseteq)) orelse return;
+    vars[vi].dom = try pool.add(.{ .function = .{ .keys = qk, .elem = elem_dom } });
     assert(vars[vi].dom < pool.nodes.items.len);
+}
+
+fn same_key_slice(ctx: ExtCtx, a: []const Id, b: []const Id) Err!bool {
+    assert(a.len <= lower.max_items);
+    assert(b.len <= lower.max_items);
+    if (a.len != b.len) return false;
+    for (a, b) |ka, kb| {
+        if (!try ctx.same(ka, kb)) return false;
+    }
+    return true;
+}
+
+fn same_rec_shape(p: *const value.ValuePool, rec0: Id, val: Id) bool {
+    assert(p.tag(rec0) == .record);
+    assert(val != none);
+    if (p.tag(val) != .record) return false;
+    const e0 = p.get(rec0);
+    const e = p.get(val);
+    if (e.n != e0.n) return false;
+    for (0..e0.n) |i| {
+        if (p.kid(val, @intCast(i)) != p.kid(rec0, @intCast(i))) return false;
+    }
+    return true;
+}
+
+const RecBuildResult = struct { dom: DomId, all_from_inv: bool };
+
+fn build_record_dom_from_fields(
+    ctx: ExtCtx,
+    pool: *DomPool,
+    rec0: Id,
+    vi: u32,
+    extra: *const ExtraBounds,
+    qk: ?[]const Id,
+) Err!?RecBuildResult {
+    const p = ctx.pool;
+    assert(p.tag(rec0) == .record);
+    assert(vi < 64);
+    const e0 = p.get(rec0);
+    if (e0.n == 0 or e0.n > lower.max_items) return null;
+    const is_quant = qk != null;
+    var all_from_inv = true;
+    for (0..e0.n) |i| {
+        const fd = extra.lookup_field_dom(vi, p.kid(rec0, @intCast(i)), is_quant) orelse
+            return null;
+        if (qk) |keys| {
+            if (!try same_key_slice(ctx, fd.quant_keys.?, keys)) return null;
+        }
+        all_from_inv = all_from_inv and fd.from_inv;
+    }
+    const rf = try pool.gpa.alloc(lower.RecFieldDom, e0.n);
+    for (0..e0.n) |i| {
+        const fname = p.kid(rec0, @intCast(i));
+        rf[i] = .{ .name = fname, .dom = extra.lookup_field_dom(vi, fname, is_quant).?.dom };
+    }
+    return .{ .dom = try pool.add(.{ .record = rf }), .all_from_inv = all_from_inv };
+}
+
+fn materialize_one_record_var(
+    ctx: ExtCtx,
+    pool: *DomPool,
+    v: *VarLayoutInfo,
+    vi: u32,
+    extra: *const ExtraBounds,
+    init_rows: []const Id,
+    nvars: usize,
+) Err!void {
+    const p = ctx.pool;
+    assert(vi < nvars);
+    assert(init_rows.len % nvars == 0);
+    const n_init = init_rows.len / nvars;
+    const rec0 = init_rows[vi];
+    for (1..n_init) |ri| {
+        if (!same_rec_shape(p, rec0, init_rows[ri * nvars + vi])) return;
+    }
+    const built = (try build_record_dom_from_fields(ctx, pool, rec0, vi, extra, null)) orelse
+        return;
+    v.dom = built.dom;
+    if (!built.all_from_inv) v.speculative = true;
+}
+
+fn init_fcn_rec_matches(
+    ctx: ExtCtx,
+    fv: Id,
+    rec0: Id,
+    qk: []const Id,
+    is_tuple: bool,
+) Err!bool {
+    const p = ctx.pool;
+    assert(qk.len > 0);
+    assert(p.tag(rec0) == .record);
+    if (is_tuple) {
+        if (p.tag(fv) != .tuple or p.get(fv).n != qk.len) return false;
+        for (0..qk.len) |ki| {
+            if (!same_rec_shape(p, rec0, p.kid(fv, @intCast(ki)))) return false;
+        }
+        return true;
+    }
+    if (p.tag(fv) != .fcn or p.get(fv).n != qk.len) return false;
+    for (0..qk.len) |ki| {
+        if (!try ctx.same(p.kid(fv, @intCast(ki)), qk[ki])) return false;
+        if (!same_rec_shape(p, rec0, p.kid(fv, @intCast(qk.len + ki)))) return false;
+    }
+    return true;
+}
+
+fn materialize_one_fcn_rec_var(
+    ctx: ExtCtx,
+    pool: *DomPool,
+    v: *VarLayoutInfo,
+    vi: u32,
+    extra: *const ExtraBounds,
+    init_rows: []const Id,
+    nvars: usize,
+) Err!void {
+    const p = ctx.pool;
+    assert(vi < nvars);
+    assert(init_rows.len % nvars == 0);
+    const n_init = init_rows.len / nvars;
+    const f0 = init_rows[vi];
+    const is_tuple = p.tag(f0) == .tuple;
+    const fe0 = p.get(f0);
+    if (fe0.n == 0 or fe0.n > lower.max_items) return;
+    const rec0 = if (is_tuple) p.kid(f0, 0) else p.kid(f0, @intCast(fe0.n));
+    if (p.tag(rec0) != .record or p.get(rec0).n == 0) return;
+    const first_fd = extra.lookup_field_dom(vi, p.kid(rec0, 0), true) orelse return;
+    const qk = first_fd.quant_keys.?;
+    if (qk.len != fe0.n) return;
+    if (is_tuple) {
+        const r = @import("gpu_lower_dompool.zig").range_of_ints(p, qk) orelse return;
+        if (r.lo != 1 or r.hi != @as(i32, @intCast(fe0.n))) return;
+    }
+    for (0..n_init) |ri| {
+        if (!try init_fcn_rec_matches(ctx, init_rows[ri * nvars + vi], rec0, qk, is_tuple)) return;
+    }
+    const built = (try build_record_dom_from_fields(ctx, pool, rec0, vi, extra, qk)) orelse
+        return;
+    v.dom = try pool.add(.{ .function = .{ .keys = qk, .elem = built.dom } });
+    if (!built.all_from_inv) v.speculative = true;
+}
+
+pub fn materialize_record_field_doms(
+    ctx: ExtCtx,
+    pool: *DomPool,
+    vars: []VarLayoutInfo,
+    extra: *const ExtraBounds,
+    init_rows: []const Id,
+) Err!void {
+    const nvars = vars.len;
+    assert(nvars > 0);
+    assert(init_rows.len % nvars == 0);
+    if (extra.field_doms.items.len == 0) return;
+    const p = ctx.pool;
+    for (vars, 0..) |*v, vi| {
+        if (v.dom != none) continue;
+        const tag0 = p.tag(init_rows[vi]);
+        if (tag0 == .record) {
+            try materialize_one_record_var(ctx, pool, v, @intCast(vi), extra, init_rows, nvars);
+        } else if (tag0 == .fcn or tag0 == .tuple) {
+            try materialize_one_fcn_rec_var(ctx, pool, v, @intCast(vi), extra, init_rows, nvars);
+        }
+    }
 }
 
 fn record_type_set_bounds(
@@ -552,8 +868,107 @@ test "gpu_dom_infer: mixed Int union sentinel observation and bounded UNION Seq 
     var prog_u = try lower.try_lower_extended(gpa, &env_u.env, .{}, &d1);
     defer prog_u.deinit(gpa);
     try testing.expect(!prog_u.trusted_domains);
+    const res_u = try test_sim_prog(gpa, &prog_u, true);
+    try testing.expectEqual(@as(u64, 2), res_u);
+}
+
+fn test_sim_prog(gpa: Allocator, prog: *const gpu_ir.GpuProgram, deadlock: bool) !u64 {
+    assert(prog.init_states.len > 0);
+    assert(prog.action_count() > 0);
     const gpu_sim = @import("gpu_sim.zig");
-    const res_u = try gpu_sim.run_sim(gpa, &prog_u, .{});
-    try testing.expectEqual(gpu_sim.GpuViolationKind.none, res_u.violation);
-    try testing.expectEqual(@as(u64, 2), res_u.distinct);
+    const res = try gpu_sim.run_sim(gpa, prog, .{ .check_deadlock = deadlock });
+    try std.testing.expectEqual(gpu_sim.GpuViolationKind.none, res.violation);
+    return res.distinct;
+}
+
+fn test_lower_static_prog(
+    gpa: Allocator,
+    io: std.Io,
+    tla: []const u8,
+    cfg: []const u8,
+) !gpu_ir.GpuProgram {
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
+    var env: gpu_ir.LoadedEnv = undefined;
+    try env.load_buffers(gpa, io, tla, cfg);
+    defer env.deinit(gpa);
+    var d: gpu_ir.LowerDiag = .{};
+    const out = try lower.try_lower_extended_mode(gpa, &env.env, .{}, &d, .{});
+    return switch (out) {
+        .ok => |p| p,
+        .needs_obs => error.TestUnexpectedResult,
+    };
+}
+
+test "gpu_dom_infer: fieldwise record and fcn-of-record TypeOK lower statically" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const rec_tla =
+        \\---- MODULE FieldwiseRec ----
+        \\EXTENDS Integers
+        \\VARIABLES s, f
+        \\Init == s = [a |-> 0, b |-> "x", c |-> {}] /\ f = [k \in 1..2 |-> [x |-> 0, y |-> FALSE]]
+        \\Next ==
+        \\  \/ (s.a < 2 /\ s' = [s EXCEPT !.a = @ + 1, !.b = "y", !.c = @ \cup {1}] /\ f' = f)
+        \\  \/ (f' = [f EXCEPT ![1].x = 1, ![2].y = TRUE] /\ s' = s)
+        \\TypeOK ==
+        \\  /\ s.a \in 0..2 /\ s.b \in {"x", "y"} /\ s.c \subseteq 1..2
+        \\  /\ \A k \in 1..2 : f[k].x \in 0..1 /\ f[k].y \in BOOLEAN
+        \\====
+    ;
+    const cfg1 = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    var p1 = try test_lower_static_prog(gpa, io, rec_tla, cfg1);
+    defer p1.deinit(gpa);
+    try testing.expect(p1.trusted_domains);
+    try testing.expectEqual(@as(u64, 6), try test_sim_prog(gpa, &p1, false));
+
+    // Unconfigured TypeOK must still lower statically, but marked speculative.
+    var p2 = try test_lower_static_prog(gpa, io, rec_tla, "INIT Init\nNEXT Next\n");
+    defer p2.deinit(gpa);
+    try testing.expect(!p2.trusted_domains);
+}
+
+test "gpu_dom_infer: Next record EXCEPT, IF, and primed in_set enrich observed enums" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const obs_mod = @import("gpu_dom_infer_obs.zig");
+    const tla =
+        \\---- MODULE NextEnumLits ----
+        \\VARIABLES g, ph, r
+        \\Init == g = "none" /\ ph = "idle" /\ r = [st |-> "a", flag |-> FALSE]
+        \\Next ==
+        \\  \/ (g = "none" /\ g' \in {"agent", "denied"} /\ r' = r /\
+        \\      ph' = IF g' = "denied" THEN "refused" ELSE "marked")
+        \\  \/ (ph = "marked" /\ ph' = "done" /\ g' = g /\
+        \\      r' = [r EXCEPT !.st = IF r.flag THEN "c" ELSE "b", !.flag = TRUE])
+        \\====
+    ;
+    var env: gpu_ir.LoadedEnv = undefined;
+    try env.load_buffers(gpa, io, tla, "INIT Init\nNEXT Next\n");
+    defer env.deinit(gpa);
+    var init_rows: std.ArrayList(Id) = .empty;
+    defer init_rows.deinit(gpa);
+    try env.env.eval_init(&init_rows);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const agpa = arena.allocator();
+    const obs = try agpa.alloc(*obs_mod.ObsShape, 3);
+    const seq_lens = try agpa.alloc(u16, 3);
+    @memset(seq_lens, 0);
+    for (0..3) |i| {
+        obs[i] = try obs_mod.new_obs(agpa);
+        _ = try obs_mod.observe_val(agpa, &env.env.pool, obs[i], init_rows.items[i]);
+    }
+    var diag: gpu_ir.LowerDiag = .{};
+    const out = try lower.try_lower_extended_mode(gpa, &env.env, .{}, &diag, .{
+        .obs_in = .{ .obs = obs, .seq_lens = seq_lens },
+    });
+    var prog = switch (out) {
+        .ok => |p| p,
+        .needs_obs => return error.TestUnexpectedResult,
+    };
+    defer prog.deinit(gpa);
+    try testing.expectEqual(@as(u64, 4), try test_sim_prog(gpa, &prog, false));
 }
