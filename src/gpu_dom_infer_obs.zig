@@ -625,3 +625,81 @@ fn push_seq_len_record(
         }
     }
 }
+
+test "gpu_dom_infer_obs: static seq length inference and lane-boundary headroom tightening" {
+    const testing = std.testing;
+    const gpu_ir = @import("gpu_ir.zig");
+    const gpu_sim = @import("gpu_sim.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // (1) BlankLog + SubSeq + prefix-splice lowers statically to exact cap=3 (speculative).
+    const static_tla =
+        \\---- MODULE StaticSeqCap ----
+        \\EXTENDS Naturals, Sequences
+        \\VARIABLES logs, cp
+        \\LogIdx == 1..3
+        \\Blank == [i \in LogIdx |-> 0]
+        \\Init == logs = [n \in 1..2 |-> Blank] /\ cp = [log |-> Blank, cnt |-> 1]
+        \\Next ==
+        \\  \/ (logs' = [logs EXCEPT ![1] = [[i \in LogIdx |-> 1] EXCEPT ![2] = 0]] /\ cp' = cp)
+        \\  \/ (cp' = [log |-> SubSeq(logs[1], 1, cp.cnt), cnt |-> 2] /\ logs' = logs)
+        \\  \/ (logs' = [logs EXCEPT ![2] =
+        \\        SubSeq(cp.log, 1, cp.cnt - 1) \o SubSeq(@, cp.cnt, Len(@))]
+        \\      /\ cp' = cp)
+        \\TypeOK == logs \in [1..2 -> Seq(0..1)] /\ cp \in [log : Seq(0..1), cnt : 1..3]
+        \\====
+    ;
+    var env1: gpu_ir.LoadedEnv = undefined;
+    try env1.load_buffers(gpa, io, static_tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
+    defer env1.deinit(gpa);
+    var d1: gpu_ir.LowerDiag = .{};
+    const out1 = try lower.try_lower_extended_mode(gpa, &env1.env, .{}, &d1, .{});
+    var p1 = switch (out1) {
+        .ok => |p| p,
+        .needs_obs => return error.TestUnexpectedResult,
+    };
+    defer p1.deinit(gpa);
+    try testing.expect(!p1.trusted_domains);
+    try testing.expectEqual(@as(usize, 3), p1.sequences.len);
+    for (p1.sequences) |sq| try testing.expectEqual(@as(u16, 3), sq.capacity);
+    const r1 = try gpu_sim.run_sim(gpa, &p1, .{ .check_deadlock = false });
+    try testing.expectEqual(gpu_sim.GpuViolationKind.none, r1.violation);
+
+    // (2) Observed seqs crossing w64 at +6 tighten to fit w64, and overflow bails cleanly.
+    const grow_tla =
+        \\---- MODULE ObsSeqTighten ----
+        \\EXTENDS Naturals, Sequences
+        \\VARIABLES s, pad
+        \\Init == s = [k \in 1..3 |-> <<1, 2, 3>>] /\ pad = 0
+        \\Next == (Len(s[1]) < 8 /\ s' = [s EXCEPT ![1] = Append(@, 1)] /\ pad' = pad)
+        \\TypeOK == s \in [1..3 -> Seq(0..3)] /\ pad \in 0..255
+        \\====
+    ;
+    var env2: gpu_ir.LoadedEnv = undefined;
+    try env2.load_buffers(gpa, io, grow_tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
+    defer env2.deinit(gpa);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const agpa = arena.allocator();
+    const obs = try agpa.alloc(*ObsShape, 2);
+    for (0..2) |i| obs[i] = try new_obs(agpa);
+    const seq_lens = try agpa.alloc(u16, 2);
+    seq_lens[0] = 3;
+    seq_lens[1] = 0;
+    var d2: gpu_ir.LowerDiag = .{};
+    const out2 = try lower.try_lower_extended_mode(gpa, &env2.env, .{}, &d2, .{
+        .obs_in = .{ .obs = obs, .seq_lens = seq_lens },
+    });
+    var p2 = switch (out2) {
+        .ok => |p| p,
+        .needs_obs => return error.TestUnexpectedResult,
+    };
+    defer p2.deinit(gpa);
+    try testing.expect(!p2.trusted_domains);
+    // At +6 (cap=9): 3*(4+18)+8 = 74 bits (>63). Tightening picks h=4 (cap=7: 59 <= 63) -> w64.
+    try testing.expectEqual(gpu_ir.WordKind.w64, p2.word_kind);
+    try testing.expectEqual(@as(u16, 7), p2.sequences[0].capacity);
+    // Growing past tightened cap=7 triggers clean runtime_bail (never silent truncation).
+    const r2 = try gpu_sim.run_sim(gpa, &p2, .{ .check_deadlock = false });
+    try testing.expectEqual(gpu_sim.GpuViolationKind.runtime_bail, r2.violation);
+}

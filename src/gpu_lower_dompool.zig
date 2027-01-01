@@ -295,6 +295,15 @@ pub const DomPool = struct {
     }
 
     pub fn min_dom_bits(self: *const DomPool, root: DomId, seq_cap_override: u16) u32 {
+        return self.min_dom_bits_with_cap(root, seq_cap_override, false);
+    }
+
+    pub fn min_dom_bits_with_cap(
+        self: *const DomPool,
+        root: DomId,
+        seq_cap_override: u16,
+        force_override: bool,
+    ) u32 {
         assert(root < self.nodes.items.len);
         assert(self.nodes.items.len <= max_work);
         const Item = struct { id: DomId, mult: u32 };
@@ -326,7 +335,10 @@ pub const DomPool = struct {
                     }
                 },
                 .sequence => |s| {
-                    const cap = if (s.capacity > 0) s.capacity else seq_cap_override;
+                    const cap = if (!force_override and s.capacity > 0)
+                        s.capacity
+                    else
+                        seq_cap_override;
                     total +|= cur.mult *| if (cap > 0) bit_width_u64(cap) else @as(u32, 1);
                     if (cap > 0 and sp < stack.len) {
                         stack[sp] = .{ .id = s.elem, .mult = cur.mult *| cap };

@@ -20,6 +20,7 @@ const lower = @import("gpu_lower.zig");
 const lower_types = @import("gpu_lower_types.zig");
 const obs_mod = @import("gpu_dom_infer_obs.zig");
 const scan = @import("gpu_dom_infer_scan.zig");
+const seq_infer = @import("gpu_dom_infer_seq.zig");
 const unions = @import("gpu_dom_infer_union.zig");
 const value = @import("value.zig");
 
@@ -133,6 +134,7 @@ pub fn infer_domains_mode(
     try scan.materialize_record_field_doms(ctx, pool, vars, &extra, init_rows);
     try unions.infer_static_unions(ctx, pool, vars, init_rows);
     try scan.materialize_bounded_ints(ctx, pool, vars, init_rows);
+    try seq_infer.infer_static_seq_caps(ctx, pool, vars, init_rows);
     if (!has_unresolved(pool, vars)) return .resolved;
 
     const known = known_static_bits(pool, vars);
@@ -606,16 +608,25 @@ pub fn materialize_obs_domains(
 ) Err!void {
     assert(vars.len == obs.len);
     assert(vars.len == seq_lens.len);
+    var obs_seq_flag: [64]bool = @splat(false);
+    var obs_seq_len: [64]u16 = @splat(0);
     for (vars, 0..) |*v, vi| {
         if (v.dom == none) {
             v.dom = try obs_to_dom(ctx, pool, vars, extra, @intCast(vi), none, obs[vi]);
             v.speculative = true;
+            if (seq_infer.obs_max_seq_len(obs[vi])) |ml| {
+                obs_seq_flag[vi] = true;
+                obs_seq_len[vi] = ml;
+            }
         } else if (var_needs_seq_cap(pool, v.*)) {
             const cap: u16 = @min(@as(u16, 64), @max(seq_lens[vi] + seq_headroom, 4));
             v.seq_cap = cap;
             v.speculative = true;
+            obs_seq_flag[vi] = true;
+            obs_seq_len[vi] = seq_lens[vi];
         }
     }
+    try seq_infer.tighten_obs_seq_headroom(pool, vars, &obs_seq_flag, &obs_seq_len);
     assert(!has_unresolved(pool, vars));
 }
 
