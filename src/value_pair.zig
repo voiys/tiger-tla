@@ -132,10 +132,13 @@ inline fn scan_kids_eq_simd(kids: []const u32, v: ValueId) ?u32 {
 
 const BsearchPos = struct { pos: u32, found: bool };
 
-fn bsearch_perm_tuple2_pos(
+fn bsearch_tuple2_pos(
+    comptime is_perm: bool,
     self: *ValuePool,
     kids: []const u32,
     v: ValueId,
+    ev: Entry,
+    vk: []const u32,
     pk: PairScalarKey,
 ) Error!BsearchPos {
     assert(v != none);
@@ -149,8 +152,11 @@ fn bsearch_perm_tuple2_pos(
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const kv = kids[mid];
-        const c = cmp_perm_tuple2_key(pe, pi, kv, v, pk) orelse
-            try self.core_cmp(kv, v);
+        if (!is_perm and kv == v) return .{ .pos = mid, .found = true };
+        const c = if (is_perm or (kv & scratch_bit) == 0)
+            cmp_perm_tuple2_key(pe, pi, kv, v, pk) orelse try self.core_cmp(kv, v)
+        else
+            try_cmp_shallow_rhs(self, kv, v, ev, vk) orelse try self.core_cmp(kv, v);
         switch (c) {
             .eq => return .{ .pos = mid, .found = true },
             .lt => lo = mid + 1,
@@ -161,7 +167,8 @@ fn bsearch_perm_tuple2_pos(
     return .{ .pos = lo, .found = false };
 }
 
-fn bsearch_perm_scalar_pos(
+fn bsearch_scalar_pos(
+    comptime is_perm: bool,
     self: *ValuePool,
     kids: []const u32,
     v: ValueId,
@@ -171,16 +178,18 @@ fn bsearch_perm_scalar_pos(
     assert(is_scalar_tag(ev.tag));
     const perm_ar = self.shared_perm orelse &self.arenas[0];
     const pe = perm_ar.entries.items;
+    const se = self.arenas[1].entries.items;
     var lo: u32 = 0;
     var hi: u32 = @intCast(kids.len);
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const kv = kids[mid];
         if (kv == v) return .{ .pos = mid, .found = true };
+        const ekv = if (is_perm or (kv & scratch_bit) == 0) pe[kv] else se[kv & ~scratch_bit];
         const c = if (is_small_int(kv) and is_small_int(v))
             std.math.order(kv, v)
         else
-            cmp_scalar_entries(pe[kv], ev) orelse try self.core_cmp(kv, v);
+            cmp_scalar_entries(ekv, ev) orelse try self.core_cmp(kv, v);
         switch (c) {
             .eq => return .{ .pos = mid, .found = true },
             .lt => lo = mid + 1,
@@ -206,13 +215,17 @@ pub fn bsearch_slice_pos(
         self.kids_slice(v)[0..ev.n]
     else
         &.{};
-    if (is_perm_set) {
-        if (make_pair_scalar_key(self, ev, vk)) |pk| {
-            return bsearch_perm_tuple2_pos(self, kids, v, pk);
-        }
-        if (is_scalar_tag(ev.tag)) {
-            return bsearch_perm_scalar_pos(self, kids, v, ev);
-        }
+    if (make_pair_scalar_key(self, ev, vk)) |pk| {
+        return if (is_perm_set)
+            bsearch_tuple2_pos(true, self, kids, v, ev, vk, pk)
+        else
+            bsearch_tuple2_pos(false, self, kids, v, ev, vk, pk);
+    }
+    if (is_scalar_tag(ev.tag)) {
+        return if (is_perm_set)
+            bsearch_scalar_pos(true, self, kids, v, ev)
+        else
+            bsearch_scalar_pos(false, self, kids, v, ev);
     }
     var lo: u32 = 0;
     var hi: u32 = @intCast(kids.len);
@@ -305,18 +318,20 @@ pub fn pair_prefix_range(
     else
         &.{};
     const is_perm_set = (c & scratch_bit) == 0;
+    const pk = make_pair_scalar_key(self, ek, kk);
     const err_len = self.err_msg.items.len;
-    const lo = pair_lower_bound(self, kids, is_perm_set, key, ek, kk, err_len) catch |err|
+    const lo = pair_lower_bound(self, kids, is_perm_set, key, ek, kk, pk, err_len) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => return null,
         };
     if (lo >= ec.n) return .{ .set = c, .lo = 0, .hi = 0 };
     const lo_k = self.kid(kids[lo], 0);
-    const lo_ord = cmp_pair_key(self, lo_k, key, ek, kk, err_len) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => return null,
-    };
+    const lo_ord = cmp_pair_key_fast(self, lo_k, key, ek, kk, pk, err_len) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return null,
+        };
     if (lo_ord != .eq) return .{ .set = c, .lo = 0, .hi = 0 };
     const hi = pair_upper_bound(
         self,
@@ -326,6 +341,7 @@ pub fn pair_prefix_range(
         key,
         ek,
         kk,
+        pk,
         err_len,
     ) catch |err|
         switch (err) {
@@ -333,6 +349,47 @@ pub fn pair_prefix_range(
             error.EvalFailed => return null,
         };
     return .{ .set = c, .lo = lo, .hi = hi };
+}
+
+inline fn cmp_pair_key_fast(
+    self: *ValuePool,
+    lhs: ValueId,
+    key: ValueId,
+    ek: Entry,
+    kk: []const u32,
+    pk: ?PairScalarKey,
+    err_len: usize,
+) Error!std.math.Order {
+    assert(lhs != none);
+    assert(key != none);
+    if (pk) |p| {
+        if ((lhs & scratch_bit) == 0) {
+            const perm_ar = self.shared_perm orelse &self.arenas[0];
+            if (cmp_perm_tuple2_key(
+                perm_ar.entries.items,
+                perm_ar.ids.items,
+                lhs,
+                key,
+                p,
+            )) |o| return o;
+        }
+    }
+    return cmp_pair_key(self, lhs, key, ek, kk, err_len);
+}
+
+inline fn pair_elem_first(
+    pe: []const Entry,
+    pi: []const u32,
+    se: []const Entry,
+    si: []const u32,
+    elem: ValueId,
+) ValueId {
+    assert(elem != none);
+    const is_p = (elem & scratch_bit) == 0;
+    const e = if (is_p) pe[elem] else se[elem & ~scratch_bit];
+    assert(e.tag == .tuple);
+    assert(e.n == 2);
+    return if (is_p) pi[e.a] else si[e.a];
 }
 
 /// Zero-allocation test `<<a, b>> \in set_v` for sorted 2-tuple sets (even mixed with `<<>>`).
@@ -366,22 +423,32 @@ pub fn pair_contains_fast(
         self.kids_slice(b)[0..eb.n]
     else
         &.{};
+    const pka = make_pair_scalar_key(self, ea, ak);
+    const pkb = make_pair_scalar_key(self, eb, bk);
+    const perm_ar = self.shared_perm orelse &self.arenas[0];
+    const pe = perm_ar.entries.items;
+    const pi = perm_ar.ids.items;
+    const se = self.arenas[1].entries.items;
+    const si = self.arenas[1].ids.items;
     const err_len = self.err_msg.items.len;
     var lo: usize = 0;
     var hi: usize = ec.n;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const el = kids[mid];
-        const eel = self.get(el);
+        const is_p = (el & scratch_bit) == 0;
+        const eel = if (is_p) pe[el] else se[el & ~scratch_bit];
         if (eel.tag != .tuple) return null;
         const ord: std.math.Order = if (eel.n != 2)
             std.math.order(eel.n, @as(u32, 2))
         else blk: {
-            const o0 = cmp_pair_key(self, self.kid(el, 0), a, ea, ak, err_len) catch |err| {
+            const k0 = if (is_p) pi[eel.a] else si[eel.a];
+            const o0 = cmp_pair_key_fast(self, k0, a, ea, ak, pka, err_len) catch |err| {
                 return if (err == error.OutOfMemory) error.OutOfMemory else null;
             };
             if (o0 != .eq) break :blk o0;
-            break :blk cmp_pair_key(self, self.kid(el, 1), b, eb, bk, err_len) catch |err| {
+            const k1 = if (is_p) pi[eel.a + 1] else si[eel.a + 1];
+            break :blk cmp_pair_key_fast(self, k1, b, eb, bk, pkb, err_len) catch |err| {
                 return if (err == error.OutOfMemory) error.OutOfMemory else null;
             };
         };
@@ -435,6 +502,7 @@ fn pair_lower_bound(
     key: ValueId,
     ek: Entry,
     kk: []const u32,
+    pk: ?PairScalarKey,
     err_len: usize,
 ) Error!u32 {
     assert(kids.len > 0);
@@ -442,26 +510,83 @@ fn pair_lower_bound(
     const perm_ar = self.shared_perm orelse &self.arenas[0];
     const pe = perm_ar.entries.items;
     const pi = perm_ar.ids.items;
+    if (pk) |p| {
+        return if (is_perm_set)
+            pair_lower_bound_tuple2(true, self, kids, pe, pi, key, ek, kk, p, err_len)
+        else
+            pair_lower_bound_tuple2(false, self, kids, pe, pi, key, ek, kk, p, err_len);
+    }
     var lo: u32 = 0;
     var hi: u32 = @intCast(kids.len);
-    if (is_perm_set) {
-        if (make_pair_scalar_key(self, ek, kk)) |pk| {
-            while (lo < hi) {
-                const mid = lo + (hi - lo) / 2;
-                const k0 = pi[pe[kids[mid]].a];
-                const o = cmp_perm_tuple2_key(pe, pi, k0, key, pk) orelse
-                    try cmp_pair_key(self, k0, key, ek, kk, err_len);
-                if (o == .lt) lo = mid + 1 else hi = mid;
-            }
-            assert(lo <= kids.len);
-            return lo;
-        }
-    }
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const elem = kids[mid];
         const k0 = if (is_perm_set) pi[pe[elem].a] else self.kid(elem, 0);
         const o = try cmp_pair_key(self, k0, key, ek, kk, err_len);
+        if (o == .lt) lo = mid + 1 else hi = mid;
+    }
+    assert(lo <= kids.len);
+    return lo;
+}
+
+inline fn pair_cmp_elem_tuple2(
+    comptime is_perm: bool,
+    self: *ValuePool,
+    pe: []const Entry,
+    pi: []const u32,
+    se: []const Entry,
+    si: []const u32,
+    elem: ValueId,
+    key: ValueId,
+    ek: Entry,
+    kk: []const u32,
+    pk: PairScalarKey,
+    err_len: usize,
+) Error!std.math.Order {
+    assert(elem != none);
+    assert(pk.k0 != none);
+    const k0 = if (is_perm) pi[pe[elem].a] else pair_elem_first(pe, pi, se, si, elem);
+    if (is_perm or (k0 & scratch_bit) == 0) {
+        if (cmp_perm_tuple2_key(pe, pi, k0, key, pk)) |o| return o;
+    }
+    return cmp_pair_key(self, k0, key, ek, kk, err_len);
+}
+
+fn pair_lower_bound_tuple2(
+    comptime is_perm: bool,
+    self: *ValuePool,
+    kids: []const u32,
+    pe: []const Entry,
+    pi: []const u32,
+    key: ValueId,
+    ek: Entry,
+    kk: []const u32,
+    pk: PairScalarKey,
+    err_len: usize,
+) Error!u32 {
+    assert(kids.len > 0);
+    assert(pk.k0 != none);
+    assert(pk.k1 != none);
+    const se = self.arenas[1].entries.items;
+    const si = self.arenas[1].ids.items;
+    var lo: u32 = 0;
+    var hi: u32 = @intCast(kids.len);
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const o = try pair_cmp_elem_tuple2(
+            is_perm,
+            self,
+            pe,
+            pi,
+            se,
+            si,
+            kids[mid],
+            key,
+            ek,
+            kk,
+            pk,
+            err_len,
+        );
         if (o == .lt) lo = mid + 1 else hi = mid;
     }
     assert(lo <= kids.len);
@@ -476,6 +601,7 @@ fn pair_upper_bound(
     key: ValueId,
     ek: Entry,
     kk: []const u32,
+    pk: ?PairScalarKey,
     err_len: usize,
 ) Error!u32 {
     assert(start <= kids.len);
@@ -484,21 +610,11 @@ fn pair_upper_bound(
     const pe = perm_ar.entries.items;
     const pi = perm_ar.ids.items;
     const n: u32 = @intCast(kids.len);
-    if (is_perm_set) {
-        if (make_pair_scalar_key(self, ek, kk)) |pk| {
-            return pair_upper_bound_perm_tuple2(
-                self,
-                kids,
-                pe,
-                pi,
-                start,
-                key,
-                ek,
-                kk,
-                pk,
-                err_len,
-            );
-        }
+    if (pk) |p| {
+        return if (is_perm_set)
+            pair_upper_bound_tuple2(true, self, kids, pe, pi, start, key, ek, kk, p, err_len)
+        else
+            pair_upper_bound_tuple2(false, self, kids, pe, pi, start, key, ek, kk, p, err_len);
     }
     const scan_end = @min(n, start + 4);
     var cur = start;
@@ -522,7 +638,8 @@ fn pair_upper_bound(
     return lo;
 }
 
-fn pair_upper_bound_perm_tuple2(
+fn pair_upper_bound_tuple2(
+    comptime is_perm: bool,
     self: *ValuePool,
     kids: []const u32,
     pe: []const Entry,
@@ -537,22 +654,46 @@ fn pair_upper_bound_perm_tuple2(
     assert(start <= kids.len);
     assert(pk.k0 != none);
     assert(pk.k1 != none);
+    const se = self.arenas[1].entries.items;
+    const si = self.arenas[1].ids.items;
     const n: u32 = @intCast(kids.len);
     const scan_end = @min(n, start + 4);
     var cur = start;
     while (cur < scan_end) : (cur += 1) {
-        const k0 = pi[pe[kids[cur]].a];
-        const o = cmp_perm_tuple2_key(pe, pi, k0, key, pk) orelse
-            try cmp_pair_key(self, k0, key, ek, kk, err_len);
+        const o = try pair_cmp_elem_tuple2(
+            is_perm,
+            self,
+            pe,
+            pi,
+            se,
+            si,
+            kids[cur],
+            key,
+            ek,
+            kk,
+            pk,
+            err_len,
+        );
         if (o != .eq) return cur;
     }
     var lo = cur;
     var hi = n;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        const k0 = pi[pe[kids[mid]].a];
-        const o = cmp_perm_tuple2_key(pe, pi, k0, key, pk) orelse
-            try cmp_pair_key(self, k0, key, ek, kk, err_len);
+        const o = try pair_cmp_elem_tuple2(
+            is_perm,
+            self,
+            pe,
+            pi,
+            se,
+            si,
+            kids[mid],
+            key,
+            ek,
+            kk,
+            pk,
+            err_len,
+        );
         if (o == .eq) lo = mid + 1 else hi = mid;
     }
     assert(lo >= start);
