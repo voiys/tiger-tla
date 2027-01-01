@@ -311,9 +311,15 @@ test "cli_opts: -store -fpmem engages DiskRowStore and DiskFpIdStore on temporal
     try testing.expect(fp_cfg.disk_rows != null);
     try testing.expect(fp_cfg.spill_limit == 4);
 
-    var ram = tiger_tla.pipeline.check_text(gpa, tio.io(), ring_tla, cfg, .{});
+    var ram = tiger_tla.pipeline.check_buffers(gpa, tio.io(), ring_tla, cfg, .{});
     defer ram.deinit(gpa);
-    var disk = tiger_tla.pipeline.check_text(gpa, tio.io(), ring_tla, cfg, parsed.check_options());
+    var disk = tiger_tla.pipeline.check_buffers(
+        gpa,
+        tio.io(),
+        ring_tla,
+        cfg,
+        parsed.check_options(),
+    );
     defer disk.deinit(gpa);
     try testing.expectEqual(ram.status, disk.status);
     try testing.expectEqual(ram.distinct, disk.distinct);
@@ -321,7 +327,7 @@ test "cli_opts: -store -fpmem engages DiskRowStore and DiskFpIdStore on temporal
 
     const ck_argv = [_][]const u8{ "-store", sdir, "-fpmem", "1", "-checkpoint", "1", "Ring.tla" };
     const ck_parsed = try cli_parse.parse_args(&ck_argv, 4, &diag);
-    var refused = tiger_tla.pipeline.check_text(
+    var refused = tiger_tla.pipeline.check_buffers(
         gpa,
         tio.io(),
         ring_tla,

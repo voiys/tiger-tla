@@ -369,17 +369,18 @@ test "gpu_jit_x64: compile_sym_canon encodes lanes 1..4, composite ops, |G|=2/6/
         const code = c.a.buf.items[off..];
         try testing.expect(code.len > 32);
         try testing.expectEqual(@as(u8, 0xC3), code[code.len - 1]); // ends with ret
-        // Uses `movzx eax, word [rdx + rax*2 ...]` (`0F B7`) for enum table lookup.
-        try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0xB7 }) != null);
+        // Small enums (width <= 4, domain_len <= 16) use in-register packed LUT (`shr rax, cl`).
+        try testing.expect(std.mem.indexOf(u8, code, &.{ 0x48, 0xD3, 0xE8 }) != null);
         if (tc.lanes == 1) {
             // Single-lane leaf: uses `cmovb r9, r10` (`4D 0F 42 CA`) and zero callee-saved push.
             try testing.expect(std.mem.indexOf(u8, code, &.{ 0x4D, 0x0F, 0x42, 0xCA }) != null);
             try testing.expect(code[0] != 0x53); // no `push rbx`
         } else {
-            // Multi-lane: pushes rbx (`53`) and uses unsigned `jb`/`ja`/`jae`.
+            // Multi-lane: pushes rbx, MSB-first early reject (`ja`), branchless `cmovb`/`cmovne`.
             try testing.expectEqual(@as(u8, 0x53), code[0]);
-            try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x82 }) != null);
-            try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x83 }) != null);
+            try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x87 }) != null);
+            try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x42 }) != null);
+            try testing.expect(std.mem.indexOf(u8, code, &.{ 0x0F, 0x45 }) != null);
         }
     }
 
