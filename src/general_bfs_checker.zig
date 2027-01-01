@@ -1,5 +1,8 @@
 //! Serial BFS checker state; methods live in the `general_bfs_ck_*` siblings.
+const build_options = @import("build_options");
+const builtin = @import("builtin");
 const ast = @import("ast.zig");
+const is_wasm = builtin.target.cpu.arch == .wasm32;
 const disk_store = @import("disk_store.zig");
 const eval = @import("eval.zig");
 const general_ir = @import("general_ir.zig");
@@ -44,6 +47,7 @@ const FlatPerm = gb_sym_util.FlatPerm;
 const PermMap = gb_sym_util.PermMap;
 
 const gb_ck_init = @import("general_bfs_ck_init.zig");
+const gb_ck_wasm = @import("general_bfs_ck_wasm.zig");
 const gb_ck_store = @import("general_bfs_ck_store.zig");
 const gb_ck_run = @import("general_bfs_ck_run.zig");
 const gb_ck_ckpt_save = @import("general_bfs_ck_ckpt_save.zig");
@@ -372,20 +376,26 @@ pub const Checker = struct {
         step_act: u16,
     };
 
-    pub const init_fp_cfg = gb_ck_init.init_fp_cfg;
+    pub const init_fp_cfg = if (is_wasm) gb_ck_wasm.init_fp_cfg else gb_ck_init.init_fp_cfg;
     pub const create = gb_ck_init.create;
     pub const init = gb_ck_init.init;
-    pub const init_in_place = gb_ck_init.init_in_place;
-    pub const deinit = gb_ck_init.deinit;
+    pub const init_in_place = if (is_wasm) gb_ck_wasm.init_in_place else gb_ck_init.init_in_place;
+    pub const deinit = if (is_wasm) gb_ck_wasm.deinit else gb_ck_init.deinit;
     pub const metadata_valid = gb_ck_init.metadata_valid;
     pub const count = gb_ck_init.count;
-    pub const has_spilled_fps = gb_ck_init.has_spilled_fps;
-    pub const spill_hot_fps = gb_ck_init.spill_hot_fps;
-    pub const put_fp = gb_ck_init.put_fp;
-    pub const append_trace_rec = gb_ck_init.append_trace_rec;
-    pub const get_trace_rec = gb_ck_init.get_trace_rec;
+    pub const has_spilled_fps = if (is_wasm)
+        gb_ck_wasm.has_spilled_fps
+    else
+        gb_ck_init.has_spilled_fps;
+    pub const spill_hot_fps = if (is_wasm) gb_ck_wasm.spill_hot_fps else gb_ck_init.spill_hot_fps;
+    pub const put_fp = if (is_wasm) gb_ck_wasm.put_fp else gb_ck_init.put_fp;
+    pub const append_trace_rec = if (is_wasm)
+        gb_ck_wasm.append_trace_rec
+    else
+        gb_ck_init.append_trace_rec;
+    pub const get_trace_rec = if (is_wasm) gb_ck_wasm.get_trace_rec else gb_ck_init.get_trace_rec;
     pub const row = gb_ck_init.row;
-    pub const load_row = gb_ck_init.load_row;
+    pub const load_row = if (is_wasm) gb_ck_wasm.load_row else gb_ck_init.load_row;
     pub const sync_stats = gb_ck_init.sync_stats;
     pub const perm_key = gb_ck_init.perm_key;
     pub const compose_perm = gb_ck_init.compose_perm;
@@ -425,7 +435,10 @@ pub const Checker = struct {
     pub const validate_checkpoint_config = gb_ck_store.validate_checkpoint_config;
     pub const run_once = gb_ck_run.run_once;
     pub const active_jit_tried = gb_ck_run.active_jit_tried;
-    pub const fold_worker_interp_steps = gb_ck_run.fold_worker_interp_steps;
+    pub const fold_worker_interp_steps = if (!build_options.enable_threads)
+        gb_ck_wasm.fold_worker_interp_steps
+    else
+        gb_ck_run.fold_worker_interp_steps;
     pub const maybe_compile_jit = gb_ck_run.maybe_compile_jit;
     pub const maybe_handoff_live_obs = gb_ck_run.maybe_handoff_live_obs;
     pub const advance_packed_level_if_done = gb_ck_run.advance_packed_level_if_done;
@@ -441,10 +454,22 @@ pub const Checker = struct {
     pub const current_batch_end = gb_ck_run.current_batch_end;
     pub const disk_refill_batch = gb_ck_run.disk_refill_batch;
     pub const index_frontier_arena = gb_ck_run.index_frontier_arena;
-    pub const model_signature = gb_ck_ckpt_save.model_signature;
-    pub const maybe_save_checkpoint = gb_ck_ckpt_save.maybe_save_checkpoint;
-    pub const reset_partial_ckpt = gb_ck_ckpt_load.reset_partial_ckpt;
-    pub const load_checkpoint = gb_ck_ckpt_load.load_checkpoint;
+    pub const model_signature = if (is_wasm)
+        gb_ck_wasm.model_signature
+    else
+        gb_ck_ckpt_save.model_signature;
+    pub const maybe_save_checkpoint = if (is_wasm)
+        gb_ck_wasm.maybe_save_checkpoint
+    else
+        gb_ck_ckpt_save.maybe_save_checkpoint;
+    pub const reset_partial_ckpt = if (is_wasm)
+        gb_ck_wasm.reset_partial_ckpt
+    else
+        gb_ck_ckpt_load.reset_partial_ckpt;
+    pub const load_checkpoint = if (is_wasm)
+        gb_ck_wasm.load_checkpoint
+    else
+        gb_ck_ckpt_load.load_checkpoint;
     pub const read_ckpt_header = gb_ck_ckpt_load.read_ckpt_header;
     pub const validate_ckpt_header = gb_ck_ckpt_load.validate_ckpt_header;
     pub const decode_ckpt_all = gb_ck_ckpt_load.decode_ckpt_all;
@@ -458,11 +483,17 @@ pub const Checker = struct {
     pub const decode_ckpt_states = gb_ck_ckpt_load.decode_ckpt_states;
     pub const current_level_end = gb_ck_ckpt_load.current_level_end;
     pub const can_parallel_base = gb_ck_ckpt_load.can_parallel_base;
-    pub const setup_unpacked_pool = gb_ck_ckpt_load.setup_unpacked_pool;
+    pub const setup_unpacked_pool = if (!build_options.enable_threads)
+        gb_ck_wasm.setup_unpacked_pool
+    else
+        gb_ck_ckpt_load.setup_unpacked_pool;
     pub const parallel_work_ready = gb_ck_ckpt_load.parallel_work_ready;
     pub const can_parallel_level = gb_ck_ckpt_load.can_parallel_level;
     pub const can_relaxed_level = gb_ck_ckpt_load.can_relaxed_level;
-    pub const run_relaxed_bfs = gb_ck_relaxed.run_relaxed_bfs;
+    pub const run_relaxed_bfs = if (!build_options.enable_threads)
+        gb_ck_wasm.run_relaxed_bfs
+    else
+        gb_ck_relaxed.run_relaxed_bfs;
     pub const read_packed_row = gb_ck_ckpt_load.read_packed_row;
     pub const advance_record_accs = gb_ck_ckpt_load.advance_record_accs;
     pub const peel_view_node = gb_ck_packed_init.peel_view_node;
@@ -543,7 +574,10 @@ pub const Checker = struct {
     pub const can_use_atomic_record = gb_ck_packed_serial.can_use_atomic_record;
     pub const setup_pool_batch = gb_ck_packed_serial.setup_pool_batch;
     pub const prepare_parallel_packed_pool = gb_ck_par_packed.prepare_parallel_packed_pool;
-    pub const run_parallel_level_packed = gb_ck_par_packed.run_parallel_level_packed;
+    pub const run_parallel_level_packed = if (!build_options.enable_threads)
+        gb_ck_wasm.run_parallel_level_packed
+    else
+        gb_ck_par_packed.run_parallel_level_packed;
     pub const mark_used_worker_leaves = gb_ck_par_packed.mark_used_worker_leaves;
     pub const merge_worker_leaves = gb_ck_par_packed.merge_worker_leaves;
     pub const commit_parallel_packed_level = gb_ck_par_packed.commit_parallel_packed_level;
@@ -563,7 +597,10 @@ pub const Checker = struct {
     pub const append_edge_fast = gb_ck_par_packed.append_edge_fast;
     pub const commit_one_packed_succ_record = gb_ck_par_commit.commit_one_packed_succ_record;
     pub const commit_chunks_packed_record = gb_ck_par_commit.commit_chunks_packed_record;
-    pub const run_parallel_level = gb_ck_par_commit.run_parallel_level;
+    pub const run_parallel_level = if (!build_options.enable_threads)
+        gb_ck_wasm.run_parallel_level
+    else
+        gb_ck_par_commit.run_parallel_level;
     pub const dedup_parallel_batch_on_disk = gb_ck_par_commit.dedup_parallel_batch_on_disk;
     pub const commit_parallel_level = gb_ck_par_commit.commit_parallel_level;
     pub const commit_parallel_chunks_phase = gb_ck_par_commit.commit_parallel_chunks_phase;
@@ -599,9 +636,12 @@ pub const Checker = struct {
     pub const prepare_expand_cur = gb_ck_expand.prepare_expand_cur;
     pub const commit_unpacked_succs = gb_ck_expand.commit_unpacked_succs;
     pub const expand = gb_ck_expand.expand;
-    pub const check_por_c3 = gb_ck_expand.check_por_c3;
-    pub const commit_por_ample = gb_ck_expand.commit_por_ample;
-    pub const expand_por = gb_ck_expand.expand_por;
+    pub const check_por_c3 = if (is_wasm) gb_ck_wasm.check_por_c3 else gb_ck_expand.check_por_c3;
+    pub const commit_por_ample = if (is_wasm)
+        gb_ck_wasm.commit_por_ample
+    else
+        gb_ck_expand.commit_por_ample;
+    pub const expand_por = if (is_wasm) gb_ck_wasm.expand_por else gb_ck_expand.expand_por;
     pub const successor_constraints = gb_ck_expand.successor_constraints;
     pub const successor = gb_ck_expand.successor;
     pub const successor_checks = gb_ck_expand.successor_checks;
@@ -615,7 +655,10 @@ pub const Checker = struct {
     pub const collect_prefix = gb_ck_trace.collect_prefix;
     pub const trace_text = gb_ck_trace.trace_text;
     pub const trace_packed_recorded = gb_ck_trace.trace_packed_recorded;
-    pub const verify_retained_por_trace = gb_ck_trace.verify_retained_por_trace;
+    pub const verify_retained_por_trace = if (is_wasm)
+        gb_ck_wasm.verify_retained_por_trace
+    else
+        gb_ck_trace.verify_retained_por_trace;
     pub const trace_replay = gb_ck_trace.trace_replay;
     pub const emit_replayed_trace = gb_ck_trace.emit_replayed_trace;
     pub const expand_replay_action = gb_ck_trace.expand_replay_action;
@@ -632,9 +675,22 @@ pub const Checker = struct {
     pub const build_graph = gb_ck_trace.build_graph;
     pub const emit_graph = gb_ck_trace.emit_graph;
     pub const graph_slice = gb_ck_trace.graph_slice;
-    pub const release_search_scratch = gb_ck_trace.release_search_scratch;
+    pub const release_search_scratch = if (is_wasm)
+        gb_ck_wasm.release_search_scratch
+    else
+        gb_ck_trace.release_search_scratch;
     pub const take_packed_graph = gb_ck_trace.take_packed_graph;
-    pub const take_disk_row_graph = gb_ck_trace.take_disk_row_graph;
-    pub const materialize_disk_rows_into = gb_ck_trace.materialize_disk_rows_into;
+    pub const take_disk_row_graph = if (is_wasm)
+        gb_ck_wasm.take_disk_row_graph
+    else
+        gb_ck_trace.take_disk_row_graph;
+    pub const materialize_disk_rows_into = if (is_wasm)
+        gb_ck_wasm.materialize_disk_rows_into
+    else
+        gb_ck_trace.materialize_disk_rows_into;
     pub const take_graph = gb_ck_trace.take_graph;
 };
+
+comptime {
+    if (builtin.is_test) _ = gb_ck_wasm;
+}

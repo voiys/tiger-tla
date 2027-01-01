@@ -94,10 +94,10 @@ const Rec0Mru = struct {
     slot_count: u8 = 0,
     is_perm: bool = false,
     slots: [4]packed_row.LeafId = @splat(0),
-    result: ValueId = none,
+    result: ValueId = 0,
     local_epoch: u64 = 0,
     local_pool: ?*const ValuePool = null,
-    local_result: ValueId = none,
+    local_result: ValueId = 0,
 };
 
 pub const InvMemoSlot = struct {
@@ -116,26 +116,38 @@ pub const ImpMemoSlot = struct {
 };
 
 pub const VmExec = struct {
-    stack: [max_vm_stack]ValueId = undefined,
-    locals: [max_vm_locals]ValueId = undefined,
+    // Scratch buffers (`= undefined`) grouped ahead of initialized fields of matching alignment
+    // so comptime default templates keep zero-heavy prefixes compact on wasm32.
     calls: [max_vm_calls]CallFrame = undefined,
-    thunk_ret: [max_vm_thunks]u32 = undefined,
     loops: [max_vm_loops]LoopFrame = undefined,
     builds: [max_vm_loops]BuildFrame = undefined,
     cps: [max_vm_cps]ChoicePoint = undefined,
-    nxt_buf: [max_mask_vars]ValueId = @splat(none),
+    // The filter index on the choice point determines the active cursor representation.
+    ps_cursors: [max_vm_cps]union {
+        bounds: @import("general_ir_subset_interval.zig").Bounds,
+        elem_bits: [16]u16,
+    } = undefined,
+    ps_marks: [max_vm_cps]value.PoolScratchMark = undefined,
+    loop_marks: [max_vm_loops]value.PoolScratchMark = undefined,
+    jit_rc: RunCtx = undefined,
+    stack: [max_vm_stack]ValueId = undefined,
+    locals: [max_vm_locals]ValueId = undefined,
+    thunk_ret: [max_vm_thunks]u32 = undefined,
     mat_cur: [max_mask_vars]ValueId = undefined,
     nxt_packed: [packed_row.max_flat_slots]packed_row.LeafId = undefined,
     except_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined,
+    except_pos: [64]u32 = undefined,
+    call0_vals: [64]ValueId = undefined,
+    call0_primed_vals: [64]ValueId = undefined,
     except_nodes: [16]u16 = undefined,
     except_slots: [16]u16 = undefined,
+    trail: [max_mask_vars]u8 = undefined,
+    nxt_buf: [max_mask_vars]ValueId = @splat(none),
     except_var: u16 = invalid_u16,
     except_packed: bool = false,
     except_direct: bool = false,
     except_leaf_depth: u16 = 0,
     except_leaf_slot: u16 = 0,
-    trail: [max_mask_vars]u8 = undefined,
-    except_pos: [64]u32 = undefined,
     build_buf: std.ArrayList(ValueId) = .empty,
     build_keys: std.ArrayList(ValueId) = .empty,
     build_gpa: ?std.mem.Allocator = null,
@@ -167,18 +179,9 @@ pub const VmExec = struct {
     rec_memo_gpa: ?std.mem.Allocator = null,
     nested_vm: ?*VmExec = null,
     nested_vm_gpa: ?std.mem.Allocator = null,
-    call0_vals: [64]ValueId = undefined,
-    call0_primed_vals: [64]ValueId = undefined,
     jit_call0_primed_mask: u64 = 0,
-    // The filter index on the choice point determines the active cursor representation.
-    ps_cursors: [max_vm_cps]union {
-        bounds: @import("general_ir_subset_interval.zig").Bounds,
-        elem_bits: [16]u16,
-    } = undefined,
-    ps_marks: [max_vm_cps]value.PoolScratchMark = undefined,
     ps_emitted: [max_vm_cps]usize = @splat(0),
     ps_mark_active: [max_vm_cps]bool = @splat(false),
-    loop_marks: [max_vm_loops]value.PoolScratchMark = undefined,
     loop_mark_active: [max_vm_loops]bool = @splat(false),
     loop_mark_tainted: [max_vm_loops]bool = @splat(false),
     loop_mark_count: u8 = 0,
@@ -188,9 +191,8 @@ pub const VmExec = struct {
     skip_top_rec_memo: bool = false,
     memo_scale_shift: u3 = 0,
     interp_steps: u64 = 0,
-    jit_ctx: jit_rt.JitCtx = .{},
+    jit_ctx: jit_rt.JitCtx = if (jit_rt.supported) .{} else undefined,
     jit_st: VmState = .{},
-    jit_rc: RunCtx = undefined,
 
     pub fn memo_shift_for_workers(wcount: u32, fp_mem_limited: bool) u3 {
         assert(wcount >= 1);
@@ -200,6 +202,7 @@ pub const VmExec = struct {
         return 0;
     }
 
+    pub const init_in_place = ir_vm_entry.init_in_place;
     pub const deinit = ir_vm_entry.deinit;
 
     pub const RunCtx = struct {

@@ -55,7 +55,10 @@ pub fn search_with_wasm_jit(run: Run, wasm_jit: ?*pipe_base.WasmJitCache) OomErr
         .force_general => return .{ .result = try general(run) },
         .auto => return .{ .result = try search_auto_wasm(run, wasm_jit) },
         .force_bitpack => return .{ .result = try search_forced_jit(run) },
-        .compare_tiers => return compare(run),
+        .compare_tiers => if (comptime pipe_base.is_wasm_or_freestanding)
+            return .{ .result = try bitpack_err(run.gpa, "the native JIT is not in this build") }
+        else
+            return compare(run),
     }
 }
 
@@ -302,6 +305,13 @@ fn search_auto_wasm(run: Run, wasm_jit: ?*pipe_base.WasmJitCache) OomError!types
 fn search_auto_por(run: Run) OomError!types.CheckResult {
     assert(run.opts.por);
     assert(run.opts.tier_mode == .auto);
+    if (comptime pipe_base.is_wasm_or_freestanding) {
+        var fallback_run = run;
+        fallback_run.opts.por = false;
+        var res = try general(fallback_run);
+        res.por_fallback_reason = "POR is unavailable in WASM";
+        return res;
+    }
     var plan = try por.PorPlan.build(run.gpa, run.env, run.opts);
     const eligible = plan.active();
     const reason = plan.fallback_reason;
@@ -337,6 +347,20 @@ fn general_with_obs(run: Run, live_obs: *aot_handoff.LiveObs) OomError!types.Che
     return finish_general_post(run, &graph, &.{}, r);
 }
 
+fn init_live_hooks_ctx(dst: *LiveHooksCtx, run: Run, low: *Lowered) void {
+    assert(run.env.frozen);
+    assert(run.opts.workers >= 1);
+    dst.run = run;
+    dst.low = low;
+    dst.vm.init_in_place(0);
+    dst.pending_hit = null;
+    dst.pending_state = intern.invalid_id;
+    dst.pending_error = null;
+    dst.ordered = false;
+    dst.stutter_seen = false;
+    dst.par_safety = null;
+}
+
 /// The general tier: pre-BFS temporal lowering, safety search (+ on-the-fly monitors &
 /// periodic liveness), optional state-graph dump, final liveness, and postconditions.
 fn general(run: Run) OomError!types.CheckResult {
@@ -358,7 +382,8 @@ fn general(run: Run) OomError!types.CheckResult {
     defer if (!run.opts.skip_teardown) rows.deinit(run.gpa);
     var packed_graph: general_bfs.PackedGraph = .empty;
     defer if (!run.opts.skip_teardown) packed_graph.deinit(run.gpa);
-    var hooks_ctx: LiveHooksCtx = .{ .run = run, .low = low_ptr orelse &owned_low };
+    var hooks_ctx: LiveHooksCtx = undefined;
+    init_live_hooks_ctx(&hooks_ctx, run, low_ptr orelse &owned_low);
     defer if (!run.opts.skip_teardown) hooks_ctx.deinit();
     if (low_ptr != null) try hooks_ctx.init_par_safety();
     var hooks: ?general_bfs.TemporalHooks = if (low_ptr != null) hooks_ctx.hooks() else null;
@@ -379,7 +404,9 @@ fn general(run: Run) OomError!types.CheckResult {
         &packed_graph
     else
         null;
-    if (run.opts.dump_path) |path| try write_dump(run, path, &graph, rows.items, &r);
+    if (comptime !pipe_base.is_wasm_or_freestanding) {
+        if (run.opts.dump_path) |path| try write_dump(run, path, &graph, rows.items, &r);
+    }
     if (r.hit_state_limit or r.cancelled) return r;
     var final_run = run;
     if (evidence.publish(&r, graph.state_count)) final_run.evidence = &evidence;

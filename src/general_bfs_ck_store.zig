@@ -1,6 +1,9 @@
 //! Checker symmetry loading, fingerprints, state storage and run entry.
+const build_options = @import("build_options");
+const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const is_wasm = builtin.target.cpu.arch == .wasm32;
 const eval = @import("eval.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const general_ir = @import("general_ir.zig");
@@ -397,19 +400,21 @@ pub fn key_matches_stored(
         const stored = self.canon_keys.items[start..][0..self.n];
         return rows_equal(&self.env.pool, key.canon_row, stored);
     }
-    if (self.disk_rows) |dr| {
-        assert(self.n <= packed_row.max_vars);
-        var rbuf: [packed_row.max_vars]ValueId = undefined;
-        dr.read_row(self.gpa, &self.env.pool, stored_id, rbuf[0..self.n]) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => self.env.pool.fail(
-                    "External state store read failed ({s}).",
-                    .{@errorName(err)},
-                ),
+    if (comptime !is_wasm) {
+        if (self.disk_rows) |dr| {
+            assert(self.n <= packed_row.max_vars);
+            var rbuf: [packed_row.max_vars]ValueId = undefined;
+            dr.read_row(self.gpa, &self.env.pool, stored_id, rbuf[0..self.n]) catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => self.env.pool.fail(
+                        "External state store read failed ({s}).",
+                        .{@errorName(err)},
+                    ),
+                };
             };
-        };
-        return rows_equal(&self.env.pool, r, rbuf[0..self.n]);
+            return rows_equal(&self.env.pool, r, rbuf[0..self.n]);
+        }
     }
     return rows_equal(&self.env.pool, r, self.row(stored_id));
 }
@@ -425,19 +430,21 @@ pub fn find_existing_exact(
     while (it.next()) |stored_id| {
         if (try self.key_matches_stored(r, key, stored_id)) return stored_id;
     }
-    if (self.disk_fp_id) |*dfpid| {
-        self.exact_id_buf.clearRetainingCapacity();
-        dfpid.collect_matching_ids(self.gpa, key.fp, &self.exact_id_buf) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => self.env.pool.fail(
-                    "External fingerprint store read failed ({s}).",
-                    .{@errorName(err)},
-                ),
+    if (comptime !is_wasm) {
+        if (self.disk_fp_id) |*dfpid| {
+            self.exact_id_buf.clearRetainingCapacity();
+            dfpid.collect_matching_ids(self.gpa, key.fp, &self.exact_id_buf) catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => self.env.pool.fail(
+                        "External fingerprint store read failed ({s}).",
+                        .{@errorName(err)},
+                    ),
+                };
             };
-        };
-        for (self.exact_id_buf.items) |stored_id| {
-            if (try self.key_matches_stored(r, key, stored_id)) return stored_id;
+            for (self.exact_id_buf.items) |stored_id| {
+                if (try self.key_matches_stored(r, key, stored_id)) return stored_id;
+            }
         }
     }
     return null;
@@ -548,7 +555,9 @@ pub fn store_state(
         } else {
             if (self.trace_log == null) {
                 try self.step.ensureUnusedCapacity(self.gpa, 1);
-                if (self.por_plan.active()) try self.step_act.ensureUnusedCapacity(self.gpa, 1);
+                if (comptime !is_wasm) {
+                    if (self.por_plan.active()) try self.step_act.ensureUnusedCapacity(self.gpa, 1);
+                }
             }
             if (save_acc) try front.next_accs.ensureUnusedCapacity(self.gpa, 1);
             try front.store_row(self.env, self.env.gpa, self.gpa, r);
@@ -558,9 +567,13 @@ pub fn store_state(
         try self.level.ensureUnusedCapacity(self.gpa, 1);
         try self.act.ensureUnusedCapacity(self.gpa, 1);
         if (save_acc) try self.state_accs.ensureUnusedCapacity(self.gpa, 1);
-        if (self.disk_rows) |dr| {
-            const disk_id = try dr.append_row(self.gpa, &self.env.pool, r);
-            assert(disk_id == id);
+        if (comptime !is_wasm) {
+            if (self.disk_rows) |dr| {
+                const disk_id = try dr.append_row(self.gpa, &self.env.pool, r);
+                assert(disk_id == id);
+            } else {
+                try self.store_permanent_row(r);
+            }
         } else {
             try self.store_permanent_row(r);
         }
@@ -572,8 +585,10 @@ pub fn store_state(
     if (parent == no_parent) self.init_distinct += 1;
     if (self.perms.items.len > 0) self.state_perm.appendAssumeCapacity(key.best_perm);
     self.depth = @max(self.depth, lvl);
-    if (self.live_obs) |obs| {
-        if (!try obs.observe_and_store(self.env, r, id)) self.live_obs = null;
+    if (comptime build_options.enable_jit) {
+        if (self.live_obs) |obs| {
+            if (!try obs.observe_and_store(self.env, r, id)) self.live_obs = null;
+        }
     }
     assert(self.count() == id + 1);
     return id;
@@ -680,7 +695,9 @@ pub fn reset_for_retry(self: *Checker) BfsError!void {
     } else {
         fresh.packed_disabled = true;
     }
-    if (self.live_obs) |obs| obs.disable();
+    if (comptime build_options.enable_jit) {
+        if (self.live_obs) |obs| obs.disable();
+    }
     self.deinit();
     self.* = fresh;
     if (self.env.drivers.items.len == 0) self.env.reset_scratch();
@@ -721,27 +738,36 @@ pub fn run_initial_phase(self: *Checker) BfsError!?Failure {
         self.cancelled = true;
         return try self.finish_ok();
     }
-    if (self.opts.recover_dir) |rdir| {
-        if (try self.load_checkpoint(rdir)) |f| return f;
-    } else {
-        switch (try gb_compact_rec.try_run_compact_record(self)) {
-            .not_applicable => {
-                if (try self.initial()) |f| return f;
-                if (self.env.init_preds.items.len == 0) return try self.finish_ok();
-                if (self.frontier) |*front| front.end = self.count();
-                if (self.hooks) |*hooks| {
-                    if (hooks.on_init_done_fn) |cb| cb(hooks);
-                }
-                try self.try_init_packed();
-                if (self.packed_active and self.frontier == null) {
-                    gb_compact_rec.release_scratch_arena(self);
-                }
-            },
-            .finished => |f| return f,
-            .delegated => return null,
+    if (comptime !is_wasm) {
+        if (self.opts.recover_dir) |rdir| {
+            if (try self.load_checkpoint(rdir)) |f| return f;
+            if (self.should_stop_search()) return try self.finish_ok();
+            return check_actions_present(self);
         }
     }
+    switch (try gb_compact_rec.try_run_compact_record(self)) {
+        .not_applicable => {
+            if (try self.initial()) |f| return f;
+            if (self.env.init_preds.items.len == 0) return try self.finish_ok();
+            if (self.frontier) |*front| front.end = self.count();
+            if (self.hooks) |*hooks| {
+                if (hooks.on_init_done_fn) |cb| cb(hooks);
+            }
+            try self.try_init_packed();
+            if (self.packed_active and self.frontier == null) {
+                gb_compact_rec.release_scratch_arena(self);
+            }
+        },
+        .finished => |f| return f,
+        .delegated => return null,
+    }
     if (self.should_stop_search()) return try self.finish_ok();
+    return check_actions_present(self);
+}
+
+fn check_actions_present(self: *Checker) BfsError!?Failure {
+    assert(self.metadata_valid());
+    assert(self.n == self.env.var_count());
     if (self.env.actions.items.len == 0) {
         return .{
             .status = .runtime_error,
@@ -765,6 +791,7 @@ pub inline fn checkpoint_blocked_for_graph(self: *const Checker) bool {
 pub fn validate_checkpoint_config(self: *Checker) error{OutOfMemory}!?Failure {
     assert(self.metadata_valid());
     assert(self.n == self.env.var_count());
+    if (comptime is_wasm) return null;
     const want_save = self.opts.checkpoint_dir != null and
         (self.opts.checkpoint_mins > 0 or self.opts.checkpoint_levels > 0);
     const want_recover = self.opts.recover_dir != null;

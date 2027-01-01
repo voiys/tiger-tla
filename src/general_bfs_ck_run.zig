@@ -50,6 +50,36 @@ fn prepare_symmetry(self: *Checker) BfsError!?Failure {
     return null;
 }
 
+const ParStepOutcome = union(enum) { not_taken, done, stop: Failure };
+
+fn try_parallel_step(
+    self: *Checker,
+    lvl: u32,
+    batch_end: u32,
+    level_end: u32,
+    deadlock: bool,
+) BfsError!ParStepOutcome {
+    assert(batch_end <= level_end);
+    assert(self.head < batch_end);
+    if (comptime !build_options.enable_threads) return .not_taken;
+    if (self.opts.workers > 1) try prepare_narrow_search(self, level_end);
+    if (!self.can_parallel_level(batch_end - self.head)) return .not_taken;
+    const par_f = if (self.packed_active)
+        try self.run_parallel_level_packed(batch_end, level_end, lvl, deadlock)
+    else
+        try self.run_parallel_level(batch_end, level_end, lvl, deadlock);
+    if (par_f) |f| return .{ .stop = f };
+    if (self.need_restart_unpacked) return .{ .stop = try self.finish_ok() };
+    if (self.head == level_end) {
+        if (try self.maybe_level_commit_hook(lvl, level_end)) |f| return .{ .stop = f };
+        if (comptime !disk_store.is_wasm) {
+            if (try self.maybe_save_checkpoint(lvl)) |f| return .{ .stop = f };
+        }
+    }
+    if (try self.maybe_periodic_live()) |f| return .{ .stop = f };
+    return .done;
+}
+
 pub fn run_once(self: *Checker) BfsError!Failure {
     assert(self.metadata_valid());
     assert(self.head == 0);
@@ -61,11 +91,13 @@ pub fn run_once(self: *Checker) BfsError!Failure {
     if (!self.record and self.hooks == null and self.opts.iterate_depths()) {
         return run_depth_iterations(self);
     }
-    if (self.live_obs) |obs| {
-        if (obs.disabled and obs.promoted_declined == null) {
-            self.live_obs = null;
-        } else {
-            obs.record_work(self.vm.interp_steps, self.eval_fallbacks, self.init_generated);
+    if (comptime build_options.enable_jit) {
+        if (self.live_obs) |obs| {
+            if (obs.disabled and obs.promoted_declined == null) {
+                self.live_obs = null;
+            } else {
+                obs.record_work(self.vm.interp_steps, self.eval_fallbacks, self.init_generated);
+            }
         }
     }
     self.last_ckpt_ms = self.now_ms();
@@ -78,34 +110,30 @@ pub fn run_once(self: *Checker) BfsError!Failure {
         if (self.opts.dfid_depth > 0 and lvl >= self.opts.dfid_depth) break;
         const level_end = self.current_level_end(lvl);
         if (self.evidence) |e| try e.reserve(self.gpa, level_end);
-        if (try self.prepare_disk_state()) |f| return f;
+        if (comptime !disk_store.is_wasm) {
+            if (try self.prepare_disk_state()) |f| return f;
+        }
         const batch_end = self.current_batch_end(level_end);
-        if (self.live_obs == null) try self.maybe_compile_jit(batch_end - self.head);
-        if (self.opts.workers > 1) try prepare_narrow_search(self, level_end);
-        if (self.can_parallel_level(batch_end - self.head)) {
-            const par_f = if (self.packed_active)
-                try self.run_parallel_level_packed(batch_end, level_end, lvl, deadlock)
-            else
-                try self.run_parallel_level(batch_end, level_end, lvl, deadlock);
-            if (par_f) |f| return f;
-            if (self.need_restart_unpacked) return self.finish_ok();
-            if (self.head == level_end) {
-                if (try self.maybe_level_commit_hook(lvl, level_end)) |f| return f;
-                if (try self.maybe_save_checkpoint(lvl)) |f| return f;
-            }
-            if (try self.maybe_periodic_live()) |f| return f;
-            continue;
+        if (comptime build_options.enable_jit) {
+            if (self.live_obs == null) try self.maybe_compile_jit(batch_end - self.head);
+        }
+        switch (try try_parallel_step(self, lvl, batch_end, level_end, deadlock)) {
+            .not_taken => {},
+            .done => continue,
+            .stop => |f| return f,
         }
         if (try run_serial_step(self, lvl, level_end, deadlock)) |f| return f;
         if (self.need_restart_unpacked) return self.finish_ok();
         if (self.head == level_end) {
             if (try self.maybe_level_commit_hook(lvl, level_end)) |f| return f;
         }
-        if (self.live_obs) |obs| {
-            if (obs.disabled and obs.promoted_declined == null) {
-                self.live_obs = null;
-            } else if (try self.maybe_handoff_live_obs(obs, level_end)) {
-                return .{ .status = .ok };
+        if (comptime build_options.enable_jit) {
+            if (self.live_obs) |obs| {
+                if (obs.disabled and obs.promoted_declined == null) {
+                    self.live_obs = null;
+                } else if (try self.maybe_handoff_live_obs(obs, level_end)) {
+                    return .{ .status = .ok };
+                }
             }
         }
     }
@@ -295,6 +323,7 @@ pub inline fn advance_packed_level_if_done(self: *Checker, level_end: u32) void 
 }
 
 fn record_obs_delta(self: *Checker, vm0: u64, fb0: u64, gen0: u64) void {
+    if (comptime !build_options.enable_jit) return;
     const obs = self.live_obs orelse return;
     if (obs.disabled and obs.promoted_declined == null) {
         self.live_obs = null;
@@ -363,26 +392,36 @@ pub fn post_expand_step(self: *Checker, lvl: u32, level_end: u32) BfsError!?Fail
     const at_level_end = self.head == level_end;
     if (self.frontier) |*front| {
         front.reset_expansion(self.env);
-        if (try self.advance_or_flush_frontier(front, level_end, level_end, false)) |f| {
-            return f;
+        if (comptime disk_store.is_wasm) {
+            if (at_level_end) {
+                try front.advance(self.env, self.gpa, self.count());
+                self.direct_sym.begin_level();
+            }
+        } else {
+            if (try self.advance_or_flush_frontier(front, level_end, level_end, false)) |f| {
+                return f;
+            }
         }
     } else {
         self.env.reset_scratch();
     }
-    if (at_level_end) {
-        if (try self.maybe_save_checkpoint(lvl)) |f| return f;
+    if (comptime !disk_store.is_wasm) {
+        if (at_level_end) {
+            if (try self.maybe_save_checkpoint(lvl)) |f| return f;
+        }
     }
     return null;
 }
 
-pub fn disk_frontier_active(self: *const Checker) bool {
+pub inline fn disk_frontier_active(self: *const Checker) bool {
     assert(self.metadata_valid());
     assert(self.n == self.env.var_count());
-    return !disk_store.is_wasm and self.opts.store_dir != null and
+    if (comptime disk_store.is_wasm) return false;
+    return self.opts.store_dir != null and
         self.frontier != null and self.env.ctx.io != null;
 }
 
-pub fn now_ms(self: *const Checker) i64 {
+pub inline fn now_ms(self: *const Checker) i64 {
     assert(self.metadata_valid());
     if (comptime disk_store.is_wasm) return 0;
     const io = self.env.ctx.io orelse return 0;
@@ -403,8 +442,9 @@ pub fn store_failure(
     return .{ .status = .runtime_error, .message = msg };
 }
 
-pub fn prepare_disk_state(self: *Checker) BfsError!?Failure {
+pub inline fn prepare_disk_state(self: *Checker) BfsError!?Failure {
     assert(self.head < self.count());
+    if (comptime disk_store.is_wasm) return null;
     const front = &(self.frontier orelse return null);
     if (self.disk_reader == null or front.level <= 1) return null;
     if (self.head < self.disk_batch_end) return null;
@@ -417,6 +457,7 @@ pub fn prepare_disk_state(self: *Checker) BfsError!?Failure {
 
 pub fn disk_flush_next(self: *Checker, front: *Frontier) disk_store.StoreError!void {
     assert(self.disk_frontier_active());
+    if (comptime disk_store.is_wasm) return;
     if (front.next_rows.items.len == 0) return;
     const dir = self.opts.store_dir.?;
     if (self.disk_writer == null) {
@@ -451,6 +492,7 @@ pub fn disk_flush_next(self: *Checker, front: *Frontier) disk_store.StoreError!v
 pub fn disk_advance(self: *Checker, front: *Frontier, end: u32) disk_store.StoreError!void {
     assert(self.disk_frontier_active());
     assert(front.end <= end);
+    if (comptime disk_store.is_wasm) return;
     const dir = self.opts.store_dir.?;
     try self.disk_flush_next(front);
     if (self.disk_writer) |*dw| {
@@ -530,6 +572,7 @@ pub fn current_batch_end(self: *const Checker, level_end: u32) u32 {
 pub fn disk_refill_batch(self: *Checker, front: *Frontier) disk_store.StoreError!void {
     assert(self.disk_reader != null);
     assert(self.head < front.end);
+    if (comptime disk_store.is_wasm) return;
     const arena = &self.env.pool.arenas[1];
     Frontier.release_arena(arena, self.env.gpa);
     self.direct_sym.begin_level();

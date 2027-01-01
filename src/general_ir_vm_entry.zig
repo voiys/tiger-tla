@@ -43,6 +43,67 @@ const VmState = VmExec.VmState;
 const to_jit_status = VmExec.to_jit_status;
 const try_inline_contains = VmExec.try_inline_contains;
 
+/// Initializes `self` in place without emitting a full-struct `.rodata` default template.
+/// Leaves scratch arrays (`stack`, `locals`, `calls`, `loops`, `cps`, etc.) uninitialized.
+pub fn init_in_place(self: *VmExec, memo_scale_shift: u3) void {
+    assert(memo_scale_shift <= 7);
+    @memset(&self.nxt_buf, none);
+    self.except_var = invalid_u16;
+    self.except_packed = false;
+    self.except_direct = false;
+    self.except_leaf_depth = 0;
+    self.except_leaf_slot = 0;
+    self.build_buf = .empty;
+    self.build_keys = .empty;
+    self.build_gpa = null;
+    self.rec_memo = &.{};
+    self.ast_endpoints = .{};
+    self.rec_memo_pool = null;
+    self.rec_memo_perm = null;
+    self.rec_memo_model = null;
+    self.rec_memo_gen = 0;
+    self.rec_memo_promoted = 0;
+    @memset(&self.rec_memo_probes, 0);
+    @memset(&self.rec_memo_hits, 0);
+    @memset(std.mem.asBytes(&self.rec0_mru), 0);
+    self.dyadic_strings = null;
+    self.dyadic_den_str = intern.invalid_id;
+    self.dyadic_num_str = intern.invalid_id;
+    self.inv_memo = &.{};
+    self.inv_memo_gpa = null;
+    self.inv_memo_model = null;
+    self.inv_memo_pcode = null;
+    self.inv_memo_perm = null;
+    self.inv_memo_gen = 0;
+    @memset(&self.inv_memo_probes, 0);
+    @memset(&self.inv_memo_hits, 0);
+    self.imp_memo = &.{};
+    self.imp_memo_gpa = null;
+    @memset(&self.imp_memo_probes, 0);
+    @memset(&self.imp_memo_hits, 0);
+    self.rec_memo_gpa = null;
+    self.nested_vm = null;
+    self.nested_vm_gpa = null;
+    self.jit_call0_primed_mask = 0;
+    @memset(&self.ps_emitted, 0);
+    @memset(&self.ps_mark_active, false);
+    @memset(&self.loop_mark_active, false);
+    @memset(&self.loop_mark_tainted, false);
+    self.loop_mark_count = 0;
+    self.quant_rewind_ok = false;
+    self.err_node = invalid;
+    self.disable_jit = false;
+    self.skip_top_rec_memo = false;
+    self.memo_scale_shift = memo_scale_shift;
+    self.interp_steps = 0;
+    if (comptime jit_rt.supported) {
+        self.jit_ctx = .{};
+    }
+    self.jit_st = .{};
+    assert(self.except_var == invalid_u16);
+    assert(self.nxt_buf[0] == none);
+}
+
 pub fn deinit(self: *VmExec, gpa: std.mem.Allocator) void {
     assert(self.build_buf.items.len <= self.build_buf.capacity);
     assert(self.build_keys.items.len <= self.build_keys.capacity);
@@ -499,6 +560,31 @@ pub inline fn run_jit_unit(self: *const VmExec, rc: *const RunCtx) ?*const jit_b
     return pctx.live_jit;
 }
 
+/// Compact non-threaded bytecode loop for wasm32 (no computed-goto; avoids 124x `br_table` bloat).
+fn run_interp_wasm(
+    self: *VmExec,
+    rc: *const RunCtx,
+    rc_active: *RunCtx,
+    st: *VmState,
+    steps: *u64,
+) error{OutOfMemory}!RunOutcome {
+    assert(st.pc < rc_active.code.len);
+    assert(rc.code.len == rc.spans.len);
+    while (true) {
+        const cur_pc = st.pc;
+        const inst = rc_active.code[cur_pc];
+        st.pc = cur_pc + 1;
+        if (inst.op == .rec_fold_rev_reduce) {
+            const base = self.builds[st.bp - 1].buf_base;
+            steps.* += 5 * (self.build_buf.items.len - base) + 5;
+            if (steps.* >= max_vm_steps) return .fallback;
+        }
+        if (try self.step_one_interp(rc, rc_active, inst, cur_pc, st)) |out| return out;
+        steps.* += 1;
+        if (steps.* >= max_vm_steps) return .fallback;
+    }
+}
+
 pub noinline fn run_interp(
     self: *VmExec,
     rc_ptr: *const RunCtx,
@@ -528,6 +614,9 @@ pub noinline fn run_interp(
     defer self.cleanup_run(&rc, orig_cur_slots, st.n_assigned);
     var steps: u64 = 0;
     defer self.interp_steps += steps + 1;
+    if (comptime builtin.target.cpu.arch == .wasm32) {
+        return run_interp_wasm(self, &rc, &rc_active, &st, &steps);
+    }
     var cur_pc: usize = st.pc;
     var inst: Inst = rc_active.code[cur_pc];
     st.pc = cur_pc + 1;
