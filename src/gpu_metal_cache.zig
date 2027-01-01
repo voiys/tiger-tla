@@ -17,7 +17,7 @@ const is_supported_platform = mabi.is_supported_platform;
 // =========================================================================
 
 /// Bumped whenever the archive contents or host ABI change incompatibly.
-pub const cache_version_tag = "ttla-metal-v4";
+pub const cache_version_tag = "ttla-metal-v5";
 
 /// Environment inputs for the archive location (injected so tests stay hermetic).
 pub const CacheEnv = struct {
@@ -165,6 +165,7 @@ pub fn create_metal_ctx(
     var err_buf: [512]u8 = @splat(0);
     var ctx_opt: ?*MetalCtx = null;
     const rc = MetalBridge.ttla_metal_create(
+        gpa,
         msl_src.ptr,
         msl_src.len,
         "bfs_step",

@@ -181,6 +181,9 @@ pub const HipFns = struct {
         [*]?*anyopaque,
         ?*anyopaque,
     ) callconv(.c) c_int,
+};
+
+pub const HiprtcFns = struct {
     hiprtc_create_program: *const fn (
         *?*anyopaque,
         [*:0]const u8,
@@ -223,6 +226,8 @@ fn snake_to_camel(comptime name: []const u8) [:0]const u8 {
 
 var g_state: std.atomic.Value(u8) = .init(0);
 var g_fns: HipFns = undefined;
+var g_rtc_state: std.atomic.Value(u8) = .init(0);
+var g_rtc_fns: HiprtcFns = undefined;
 
 fn open_any(names: []const []const u8) ?std.DynLib {
     assert(names.len > 0);
@@ -237,25 +242,18 @@ fn load_hip_symbols() bool {
     if (comptime !is_supported_platform) return false;
     var hip_lib = open_any(&.{ "libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so" }) orelse
         return false;
-    var rtc_lib = open_any(&.{ "libhiprtc.so.7", "libhiprtc.so.6", "libhiprtc.so" }) orelse {
-        hip_lib.close();
-        return false;
-    };
     const info = @typeInfo(HipFns).@"struct";
     var loaded: HipFns = undefined;
     inline for (info.field_names, info.field_types) |fname, FType| {
-        const is_rtc = comptime std.mem.startsWith(u8, fname, "hiprtc_");
         const sym = if (comptime std.mem.eql(u8, fname, "hip_get_dev_props"))
             "hipGetDevicePropertiesR0600"
         else
             comptime snake_to_camel(fname);
-        const lib = if (is_rtc) &rtc_lib else &hip_lib;
         if (@typeInfo(FType) == .optional) {
             const Inner = @typeInfo(FType).optional.child;
-            @field(loaded, fname) = lib.lookup(Inner, sym);
+            @field(loaded, fname) = hip_lib.lookup(Inner, sym);
         } else {
-            @field(loaded, fname) = lib.lookup(FType, sym) orelse {
-                rtc_lib.close();
+            @field(loaded, fname) = hip_lib.lookup(FType, sym) orelse {
                 hip_lib.close();
                 return false;
             };
@@ -263,7 +261,6 @@ fn load_hip_symbols() bool {
     }
     var count: c_int = 0;
     if (loaded.hip_get_device_count(&count) != 0 or count <= 0) {
-        rtc_lib.close();
         hip_lib.close();
         return false;
     }
@@ -272,19 +269,54 @@ fn load_hip_symbols() bool {
     return true;
 }
 
-pub fn fns_or_null() ?*const HipFns {
+fn load_hiprtc_symbols() bool {
+    if (comptime !is_supported_platform) return false;
+    var rtc_lib = open_any(&.{ "libhiprtc.so.7", "libhiprtc.so.6", "libhiprtc.so" }) orelse
+        return false;
+    const info = @typeInfo(HiprtcFns).@"struct";
+    var loaded: HiprtcFns = undefined;
+    inline for (info.field_names, info.field_types) |fname, FType| {
+        const sym = comptime snake_to_camel(fname);
+        @field(loaded, fname) = rtc_lib.lookup(FType, sym) orelse {
+            rtc_lib.close();
+            return false;
+        };
+    }
+    g_rtc_fns = loaded;
+    assert(is_supported_platform);
+    return true;
+}
+
+fn lazy_load_fns(
+    T: type,
+    state: *std.atomic.Value(u8),
+    slot: *const T,
+    comptime loader: fn () bool,
+) ?*const T {
     if (comptime !is_supported_platform) return null;
-    while (true) {
-        const st = g_state.load(.acquire);
-        if (st == 2) return &g_fns;
+    var spins: u32 = 0;
+    while (spins < 1_000_000) : (spins += 1) {
+        const st = state.load(.acquire);
+        if (st == 2) return slot;
         if (st == 3) return null;
-        if (st == 0 and g_state.cmpxchgWeak(0, 1, .acq_rel, .acquire) == null) {
-            const ok = load_hip_symbols();
-            g_state.store(if (ok) 2 else 3, .release);
-            return if (ok) &g_fns else null;
+        if (st == 0 and state.cmpxchgWeak(0, 1, .acq_rel, .acquire) == null) {
+            const ok = loader();
+            state.store(if (ok) 2 else 3, .release);
+            assert(state.load(.acquire) >= 2);
+            return if (ok) slot else null;
         }
         std.atomic.spinLoopHint();
     }
+    return null;
+}
+
+pub fn fns_or_null() ?*const HipFns {
+    return lazy_load_fns(HipFns, &g_state, &g_fns, load_hip_symbols);
+}
+
+/// Lazily loads `libhiprtc.so` on first shader compile (HSACO cache hits never touch it).
+pub fn rtc_fns_or_null() ?*const HiprtcFns {
+    return lazy_load_fns(HiprtcFns, &g_rtc_state, &g_rtc_fns, load_hiprtc_symbols);
 }
 
 pub fn is_available() bool {

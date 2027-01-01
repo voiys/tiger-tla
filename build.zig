@@ -70,7 +70,7 @@ fn parse_build_cfg(b: *std.Build) BuildCfg {
     const enable_metal = b.option(
         bool,
         "metal",
-        "Link Apple Silicon Metal.framework runtime bridge into CLI on macOS",
+        "Enable Apple Silicon Metal dlopen runtime bridge in CLI on macOS",
     ) orelse (target.result.os.tag == .macos and
         target.result.cpu.arch == .aarch64 and
         b.graph.host.result.os.tag == .macos);
@@ -285,13 +285,11 @@ fn add_pkgconfig_install(
 ) *std.Build.Step.InstallFile {
     std.debug.assert(pkg_version.len > 0);
     const libs_priv: []const u8 = switch (target.result.os.tag) {
-        .macos => if (sdk_metal)
-            "-lc -framework Metal -framework Foundation"
-        else
-            "-lc",
+        .macos => "-lc",
         .windows => "-lkernel32 -lntdll",
         else => if (sdk_threads) "-lc -lm -lpthread" else "-lc -lm",
     };
+    _ = sdk_metal;
     const pc_text = b.fmt(
         \\prefix=${{pcfiledir}}/../..
         \\exec_prefix=${{prefix}}
@@ -928,24 +926,8 @@ fn attach_metal_bridge(
 ) void {
     std.debug.assert(mod.resolved_target == null or mod.resolved_target.?.result.os.tag == .macos);
     std.debug.assert(b.graph.host.result.os.tag != .freestanding);
+    _ = target;
     mod.link_libc = true;
-    if (!target.query.isNative() and b.graph.host.result.os.tag == .macos) {
-        const sdk = std.mem.trim(u8, b.run(&.{ "xcrun", "--show-sdk-path" }), " \r\n\t");
-        if (sdk.len > 0) {
-            mod.addSystemFrameworkPath(.{
-                .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }),
-            });
-            mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/include" }) });
-            mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
-        }
-    }
-    mod.addIncludePath(b.path("include"));
-    mod.addCSourceFile(.{
-        .file = b.path("src/metal_host.m"),
-        .flags = &.{ "-fobjc-arc", "-Wall", "-Wextra" },
-    });
-    mod.linkFramework("Metal", .{});
-    mod.linkFramework("Foundation", .{});
 }
 
 fn attach_cli_skill_imports(b: *std.Build, mod: *std.Build.Module) void {

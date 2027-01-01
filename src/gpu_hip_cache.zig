@@ -104,13 +104,13 @@ fn write_atomic_hsaco(
 
 fn compile_hiprtc(
     gpa: Allocator,
-    f: *const HipFns,
     src: []const u8,
     gcn_arch: []const u8,
     err_out: ?*[]u8,
 ) HipError![]u8 {
     assert(src.len > 0);
     assert(habi.is_supported_platform);
+    const f = habi.rtc_fns_or_null() orelse return error.HipCompileFailed;
     const src_z = try gpa.allocSentinel(u8, src.len, 0);
     defer gpa.free(src_z);
     @memcpy(src_z, src);
@@ -182,7 +182,7 @@ fn load_or_compile_mod(
             had_corrupt = true;
         } else |_| {}
     }
-    const code = try compile_hiprtc(gpa, f, src, gcn_arch, err_out);
+    const code = try compile_hiprtc(gpa, src, gcn_arch, err_out);
     defer gpa.free(code);
     var mod: ?*anyopaque = null;
     if (f.hip_module_load_data(&mod, code.ptr) != 0 or mod == null) return error.HipCompileFailed;

@@ -214,7 +214,7 @@ pub const k_msl_wide_commit =
     \\
 ;
 
-pub const k_msl_bfs_indirect =
+pub const k_msl_bfs_step_indirect =
     \\struct BfsIndirectState {
     \\    u32 tg_x;
     \\    u32 tg_y;
@@ -254,6 +254,10 @@ pub const k_msl_bfs_indirect =
     \\        tg_stage, tg_count, tg_gen, tg_base, gid, lid, tg_size);
     \\}
     \\
+    \\
+;
+
+pub const k_msl_bfs_advance_indirect =
     \\kernel void bfs_advance_indirect(
     \\    constant BfsParams& params [[buffer(0)]],
     \\    device atomic_uint* out_count [[buffer(3)]],
@@ -290,6 +294,160 @@ pub const k_msl_bfs_indirect =
     \\    atomic_store_explicit(out_count, 0u, memory_order_relaxed);
     \\    u32 tg = st->tg_size;
     \\    st->tg_x = (next_len - 1u) / tg + 1u;
+    \\}
+    \\
+    \\
+;
+
+pub const k_msl_bfs_indirect = k_msl_bfs_step_indirect ++ k_msl_bfs_advance_indirect;
+
+pub const k_msl_wide_batch =
+    \\struct WideBatchState {
+    \\    u32 tg_x;
+    \\    u32 tg_y;
+    \\    u32 tg_z;
+    \\    u32 frontier_in_len;
+    \\    u32 waves_done;
+    \\    u32 peak_frontier;
+    \\    u32 tg_size;
+    \\    u32 cand_cap;
+    \\    u32 frontier_out_cap;
+    \\    u32 frontier_grow_cap;
+    \\    u32 grow_thresh;
+    \\    u32 table_grow_use_cand;
+    \\    u32 table_grow_lo;
+    \\    u32 table_grow_hi;
+    \\    u32 distinct_lo;
+    \\    u32 distinct_hi;
+    \\    u32 gen_latched_lo;
+    \\    u32 gen_latched_hi;
+    \\    u32 bail_reason;
+    \\    u32 residual_len;
+    \\    u32 residual_rounds;
+    \\    u32 _pad0;
+    \\};
+    \\
+    \\static inline void wide_stop_batch(
+    \\    device WideBatchState* st, device CommitIndirectState* cind, u32 reason
+    \\) {
+    \\    st->bail_reason = reason;
+    \\    st->tg_x = 0u;
+    \\    cind->tg_x = 0u;
+    \\    cind->active_len = 0u;
+    \\}
+    \\
+    \\static inline void wide_latch_gen(device WideBatchState* st, device atomic_uint* gen_count) {
+    \\    u64 wg = ((u64)atomic_load_explicit(&gen_count[1], memory_order_relaxed) << 32u) |
+    \\             (u64)atomic_load_explicit(&gen_count[0], memory_order_relaxed);
+    \\    u64 gl = ((u64)st->gen_latched_hi << 32u) | (u64)st->gen_latched_lo;
+    \\    gl += wg;
+    \\    st->gen_latched_lo = (u32)gl;
+    \\    st->gen_latched_hi = (u32)(gl >> 32u);
+    \\    atomic_store_explicit(&gen_count[0], 0u, memory_order_relaxed);
+    \\    atomic_store_explicit(&gen_count[1], 0u, memory_order_relaxed);
+    \\}
+    \\
+    \\static inline u64 wide_record_wave(
+    \\    device WideBatchState* st, device atomic_uint* gen_count,
+    \\    device atomic_uint* out_count, thread u32& next_len_out
+    \\) {
+    \\    wide_latch_gen(st, gen_count);
+    \\    st->waves_done += 1u;
+    \\    if (st->frontier_in_len > st->peak_frontier) st->peak_frontier = st->frontier_in_len;
+    \\    u32 nl = atomic_load_explicit(out_count, memory_order_relaxed);
+    \\    next_len_out = nl;
+    \\    u64 dist = ((u64)st->distinct_hi << 32u) | (u64)st->distinct_lo;
+    \\    dist += (u64)((nl < st->frontier_out_cap) ? nl : st->frontier_out_cap);
+    \\    st->distinct_lo = (u32)dist;
+    \\    st->distinct_hi = (u32)(dist >> 32u);
+    \\    return dist;
+    \\}
+    \\
+    \\kernel void wide_gate_indirect(
+    \\    device CommitIndirectState* cind [[buffer(12)]],
+    \\    device WideBatchState* st [[buffer(13)]],
+    \\    device atomic_uint* cand_count [[buffer(14)]],
+    \\    device atomic_uint* gen_count [[buffer(15)]],
+    \\    device atomic_uint* residual_count [[buffer(16)]],
+    \\    device atomic_uint* out_count [[buffer(17)]],
+    \\    const device atomic_uint* violation_flag [[buffer(18)]]
+    \\) {
+    \\    if (st->tg_x == 0u || st->bail_reason != 0u) {
+    \\        cind->tg_x = 0u; cind->active_len = 0u;
+    \\        return;
+    \\    }
+    \\    u32 clen = atomic_load_explicit(cand_count, memory_order_relaxed);
+    \\    u32 v = atomic_load_explicit(violation_flag, memory_order_relaxed);
+    \\    if (v == TTLA_VIOL_FRONT_OVF && clen > st->cand_cap) {
+    \\        wide_stop_batch(st, cind, 1u);
+    \\        return;
+    \\    }
+    \\    if (v != 0u) {
+    \\        wide_latch_gen(st, gen_count);
+    \\        st->waves_done += 1u;
+    \\        if (st->frontier_in_len > st->peak_frontier) st->peak_frontier = st->frontier_in_len;
+    \\        st->frontier_in_len = 0u;
+    \\        wide_stop_batch(st, cind, 5u);
+    \\        return;
+    \\    }
+    \\    if (clen == 0u) {
+    \\        atomic_store_explicit(out_count, 0u, memory_order_relaxed);
+    \\        atomic_store_explicit(residual_count, 0u, memory_order_relaxed);
+    \\        cind->tg_x = 0u; cind->active_len = 0u; cind->use_active = 0u; cind->rounds_done = 0u;
+    \\        return;
+    \\    }
+    \\    u64 dist = ((u64)st->distinct_hi << 32u) | (u64)st->distinct_lo;
+    \\    u64 tgrow = ((u64)st->table_grow_hi << 32u) | (u64)st->table_grow_lo;
+    \\    if (((st->table_grow_use_cand != 0u) ? (dist + (u64)clen) : dist) >= tgrow) {
+    \\        wide_stop_batch(st, cind, 2u);
+    \\        return;
+    \\    }
+    \\    if (clen > st->frontier_grow_cap) {
+    \\        wide_stop_batch(st, cind, 3u);
+    \\        return;
+    \\    }
+    \\    atomic_store_explicit(out_count, 0u, memory_order_relaxed);
+    \\    atomic_store_explicit(residual_count, 0u, memory_order_relaxed);
+    \\    cind->active_len = clen; cind->use_active = 0u; cind->rounds_done = 0u;
+    \\    u32 tg = st->tg_size;
+    \\    cind->tg_size = tg;
+    \\    cind->tg_x = (clen - 1u) / tg + 1u; cind->tg_y = 1u; cind->tg_z = 1u;
+    \\}
+    \\
+    \\kernel void wide_advance_indirect(
+    \\    device CommitIndirectState* cind [[buffer(12)]],
+    \\    device WideBatchState* st [[buffer(13)]],
+    \\    device atomic_uint* cand_count [[buffer(14)]],
+    \\    device atomic_uint* gen_count [[buffer(15)]],
+    \\    device atomic_uint* out_count [[buffer(17)]],
+    \\    const device atomic_uint* violation_flag [[buffer(18)]]
+    \\) {
+    \\    if (st->tg_x == 0u || st->bail_reason != 0u) return;
+    \\    u32 v = atomic_load_explicit(violation_flag, memory_order_relaxed);
+    \\    u32 rem = cind->active_len;
+    \\    if (v == 0u && rem > 0u) {
+    \\        st->residual_len = rem;
+    \\        st->residual_rounds = cind->rounds_done;
+    \\        wide_stop_batch(st, cind, 4u);
+    \\        return;
+    \\    }
+    \\    u32 next_len = 0u;
+    \\    u64 dist = wide_record_wave(st, gen_count, out_count, next_len);
+    \\    if (v != 0u) {
+    \\        st->frontier_in_len = 0u;
+    \\        wide_stop_batch(st, cind, 5u);
+    \\        return;
+    \\    }
+    \\    st->frontier_in_len = next_len;
+    \\    atomic_store_explicit(cand_count, 0u, memory_order_relaxed);
+    \\    u64 tgrow = ((u64)st->table_grow_hi << 32u) | (u64)st->table_grow_lo;
+    \\    if (next_len == 0u || next_len >= st->grow_thresh ||
+    \\        dist + (u64)next_len * 2ULL >= tgrow) {
+    \\        st->tg_x = 0u;
+    \\        return;
+    \\    }
+    \\    atomic_store_explicit(out_count, 0u, memory_order_relaxed);
+    \\    st->tg_x = (next_len - 1u) / st->tg_size + 1u;
     \\}
     \\
     \\

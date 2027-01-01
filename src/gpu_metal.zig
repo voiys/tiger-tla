@@ -1,9 +1,9 @@
 //! macOS Apple Silicon Metal Runtime Host Driver (`gpu_metal.zig`).
 //!
 //! Comptime-gated on macOS non-wasm (`builtin.target`), so Linux
-//! and WASM builds compile cleanly with zero ObjC/Metal framework dependencies. On macOS
-//! with `src/metal_host.m` linked, compiles emitted MSL 3.1 kernels at runtime via
-//! `newLibraryWithSource` and drives zero-copy unified-memory frontier ping-pong BFS waves.
+//! and WASM builds compile cleanly with zero ObjC/Metal framework dependencies. On macOS,
+//! `gpu_metal_host.zig` lazy-loads Metal via `dlopen`, compiles emitted MSL 3.1/3.2 kernels
+//! via `newLibraryWithSource`, and drives zero-copy unified-memory frontier ping-pong BFS.
 //!
 //! The implementation lives in `gpu_metal_*.zig` siblings; this file re-exports the public
 //! surface and keeps the Metal unit tests.
@@ -41,6 +41,7 @@ pub const run_metal_archive = mrun.run_metal_archive;
 
 const BfsIndirectStateC = mabi.BfsIndirectStateC;
 const CommitIndirectStateC = mabi.CommitIndirectStateC;
+const WideBatchStateC = mabi.WideBatchStateC;
 const MetalBridge = mabi.MetalBridge;
 const MetalBuffers = mbufs.MetalBuffers;
 const MetalCtx = mabi.MetalCtx;
@@ -475,6 +476,12 @@ test "gpu_metal: initial staging caps start at 64k and CommitIndirectStateC ABI 
     try testing.expectEqual(@as(usize, 16), @offsetOf(BfsIndirectStateC, "waves_done"));
     try testing.expectEqual(@as(usize, 40), @offsetOf(BfsIndirectStateC, "distinct_lo"));
     try testing.expectEqual(@as(usize, 44), @offsetOf(BfsIndirectStateC, "distinct_hi"));
+    try testing.expectEqual(@as(usize, 88), @sizeOf(WideBatchStateC));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(WideBatchStateC, "tg_x"));
+    try testing.expectEqual(@as(usize, 12), @offsetOf(WideBatchStateC, "frontier_in_len"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(WideBatchStateC, "waves_done"));
+    try testing.expectEqual(@as(usize, 72), @offsetOf(WideBatchStateC, "bail_reason"));
+    try testing.expectEqual(@as(usize, 76), @offsetOf(WideBatchStateC, "residual_len"));
 }
 
 test "gpu_metal: div-by-zero in invariant reports runtime_bail (not invariant) matching gpu_sim" {
@@ -868,4 +875,36 @@ test "gpu_metal: quotient_u32 bijective mix, GPU rehash_table growth, and hw_pro
     }, .none, null);
     try testing.expectEqual(@as(u64, 5000), gpu.distinct);
     try testing.expect(gpu.table_resizes >= 1);
+}
+
+test "gpu_metal: fresh shared buffers are zero-filled and wide batch matches gpu_sim under stress" {
+    if (comptime !is_supported_platform) return error.SkipZigTest;
+    if (!is_available()) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cut = std.mem.lastIndexOf(u8, test_wide50_tla, "====").?;
+    const wide_viol_tla = try std.fmt.allocPrint(
+        gpa,
+        "{s}Safe == a + b < 15\n====\n",
+        .{test_wide50_tla[0..cut]},
+    );
+    defer gpa.free(wide_viol_tla);
+    try expect_metal_matches_sim(
+        wide_viol_tla,
+        "INIT Init\nNEXT Next\nINVARIANTS TypeOK Safe\nCHECK_DEADLOCK FALSE\n",
+        .hash,
+    );
+    const trivial_msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void bfs_step(device uint* p [[buffer(0)]]) { p[0] = 0u; }
+        \\
+    ;
+    const ctx = try create_metal_ctx(gpa, trivial_msl, .none, null);
+    defer MetalBridge.ttla_metal_destroy(ctx);
+    for ([_]usize{ 4096, 4 * 1024 * 1024 }) |sz| {
+        const b = try MetalBuffers.alloc_one(ctx, sz);
+        defer MetalBridge.ttla_metal_buf_free(b);
+        for (buf_as([*]const u8, b)[0..sz]) |v| try testing.expectEqual(@as(u8, 0), v);
+    }
 }

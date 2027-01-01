@@ -93,6 +93,54 @@ pub const BfsIndirectStateC = extern struct {
     distinct_hi: u32,
 };
 
+pub const WideBatchStateC = extern struct {
+    tg_x: u32,
+    tg_y: u32,
+    tg_z: u32,
+    frontier_in_len: u32,
+    waves_done: u32,
+    peak_frontier: u32,
+    tg_size: u32,
+    cand_cap: u32,
+    frontier_out_cap: u32,
+    frontier_grow_cap: u32,
+    grow_thresh: u32,
+    table_grow_use_cand: u32,
+    table_grow_lo: u32,
+    table_grow_hi: u32,
+    distinct_lo: u32,
+    distinct_hi: u32,
+    gen_latched_lo: u32,
+    gen_latched_hi: u32,
+    bail_reason: u32,
+    residual_len: u32,
+    residual_rounds: u32,
+    _pad0: u32 = 0,
+};
+
+pub const WideBatchArgsC = extern struct {
+    bfs_params: BfsParamsC,
+    commit_params: CommitParamsC,
+    frontier_in: *MetalBuf,
+    frontier_out: *MetalBuf,
+    cand: *MetalBuf,
+    cand_slot: *MetalBuf,
+    active_a: *MetalBuf,
+    active_b: *MetalBuf,
+    cand_count: *MetalBuf,
+    residual_count: *MetalBuf,
+    out_count: *MetalBuf,
+    generated_count: *MetalBuf,
+    violation_flag: *MetalBuf,
+    violation_out: *MetalBuf,
+    visited_primary: *MetalBuf,
+    visited_slots: *MetalBuf,
+    commit_indirect: *MetalBuf,
+    wide_batch: *MetalBuf,
+    threadgroup_size: u32 = 0,
+    _pad0: u32 = 0,
+};
+
 const RehashParamsC = extern struct {
     old_cap: u32,
     new_mask: u32,
@@ -144,46 +192,7 @@ pub const CacheStatus = enum(c_int) {
     _,
 };
 
-pub const MetalBridge = if (is_supported_platform) struct {
-    pub extern fn ttla_metal_is_available() c_int;
-    pub extern fn ttla_metal_device_name(buf: [*]u8, cap: usize) c_int;
-    pub extern fn ttla_metal_hw_profile(out: *HwProfileC) c_int;
-    pub extern fn ttla_metal_get_profile(ctx: *const MetalCtx, out: *MetalProfileC) void;
-    pub extern fn ttla_metal_reset_profile(ctx: *MetalCtx) void;
-    pub extern fn ttla_metal_create(
-        msl_source: [*]const u8,
-        msl_len: usize,
-        kernel_name: [*:0]const u8,
-        archive_path: ?[*:0]const u8,
-        err_buf: [*]u8,
-        err_cap: usize,
-        out_ctx: *?*MetalCtx,
-    ) c_int;
-    pub extern fn ttla_metal_cache_status(ctx: *const MetalCtx) c_int;
-    pub extern fn ttla_metal_destroy(ctx: *MetalCtx) void;
-    pub extern fn ttla_metal_alloc_shared(
-        ctx: *MetalCtx,
-        byte_len: usize,
-        out_buf: *?*MetalBuf,
-    ) c_int;
-    pub extern fn ttla_metal_buf_contents(buf: *MetalBuf) ?*anyopaque;
-    pub extern fn ttla_metal_buf_free(buf: *MetalBuf) void;
-    pub extern fn ttla_metal_dispatch_wave(ctx: *MetalCtx, args: *const WaveArgsC) c_int;
-    pub extern fn ttla_metal_bfs_batch(
-        ctx: *MetalCtx,
-        args: *const WaveArgsC,
-        indirect_buf: *MetalBuf,
-        max_waves: u32,
-    ) c_int;
-    pub extern fn ttla_metal_commit_batch(
-        ctx: *MetalCtx,
-        args: *const CommitArgsC,
-        indirect_buf: *MetalBuf,
-        max_rounds: u32,
-    ) c_int;
-    pub extern fn ttla_metal_fill(ctx: *MetalCtx, buf: *MetalBuf, byte: u32) c_int;
-    pub extern fn ttla_metal_rehash(ctx: *MetalCtx, args: *const RehashArgsC) c_int;
-} else struct {
+pub const MetalBridge = if (is_supported_platform) @import("gpu_metal_host.zig") else struct {
     pub fn ttla_metal_is_available() c_int {
         assert(!is_supported_platform);
         assert(!build_options.enable_metal or builtin.target.os.tag != .macos);
@@ -207,6 +216,7 @@ pub const MetalBridge = if (is_supported_platform) struct {
         assert(!is_supported_platform);
     }
     pub fn ttla_metal_create(
+        _: std.mem.Allocator,
         _: [*]const u8,
         _: usize,
         _: [*:0]const u8,
@@ -261,6 +271,16 @@ pub const MetalBridge = if (is_supported_platform) struct {
         _: *MetalCtx,
         _: *const CommitArgsC,
         _: *MetalBuf,
+        _: u32,
+    ) c_int {
+        assert(!is_supported_platform);
+        assert(!build_options.enable_metal or builtin.target.os.tag != .macos);
+        return 1;
+    }
+    pub fn ttla_metal_wide_batch(
+        _: *MetalCtx,
+        _: *const WideBatchArgsC,
+        _: u32,
         _: u32,
     ) c_int {
         assert(!is_supported_platform);

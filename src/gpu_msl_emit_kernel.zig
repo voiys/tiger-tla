@@ -227,6 +227,10 @@ pub fn emit_msl_aux_kernels(self: *Emitter) Allocator.Error!void {
     } else {
         if (self.trace_parents) try self.str("#define TTLA_TRACE_PARENTS 1\n");
         try self.str(src_wide.k_msl_wide_commit);
+        if (!self.trace_parents) {
+            try self.str(src_wide.k_msl_bfs_step_indirect);
+            try self.str(src_wide.k_msl_wide_batch);
+        }
     }
     if (self.visited_mode == .hash or is_quot) {
         try self.str(src_wide.k_msl_rehash_params);

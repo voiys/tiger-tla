@@ -21,6 +21,8 @@ const MetalBuffers = mbufs.MetalBuffers;
 const MetalCtx = mabi.MetalCtx;
 const MetalError = mabi.MetalError;
 const WaveArgsC = mabi.WaveArgsC;
+const WideBatchArgsC = mabi.WideBatchArgsC;
+const WideBatchStateC = mabi.WideBatchStateC;
 const WideCommitBufs = mbufs.WideCommitBufs;
 const bfs_batch_waves = mbufs.bfs_batch_waves;
 const buf_as = mbufs.buf_as;
@@ -31,6 +33,7 @@ const max_metal_table_pow2 = mbufs.max_metal_table_pow2;
 const maybe_grow_buffers = mbufs.maybe_grow_buffers;
 const seed_init_into_metal = mseed.seed_init_into_metal;
 const table_load_num = mbufs.table_load_num;
+const wide_batch_waves = mbufs.wide_batch_waves;
 const word_bytes = mwords.word_bytes;
 
 fn build_wave_args(
@@ -66,25 +69,29 @@ fn build_wave_args(
     };
 }
 
-fn run_commit_rounds(
+fn run_commit_rounds_from(
     ctx: *MetalCtx,
     bufs: *MetalBuffers,
     wide: *WideCommitBufs,
     frontier_out: *MetalBuf,
-    cand_len: u32,
+    init_active: u32,
+    init_use_active: u32,
+    init_in: *MetalBuf,
+    init_out: *MetalBuf,
+    start_round: u32,
     cfg: GpuRunConfig,
 ) MetalError!void {
-    assert(cand_len > 0);
-    assert(cand_len <= wide.cap);
+    assert(init_active > 0);
+    assert(init_active <= wide.cap);
     assert(bufs.mode == .hash);
     const vflag = buf_as(*u32, bufs.viol_flag);
     const ind = buf_as(*const CommitIndirectStateC, wide.indirect);
     const tmask: u32 = (@as(u32, 1) << @intCast(bufs.table_pow2)) - 1;
-    var active_len: u32 = cand_len;
-    var use_active: u32 = 0;
-    var act_in = wide.active_a;
-    var act_out = wide.active_b;
-    var round: u32 = 0;
+    var active_len: u32 = init_active;
+    var use_active: u32 = init_use_active;
+    var act_in = init_in;
+    var act_out = init_out;
+    var round: u32 = start_round;
     while (active_len > 0 and round < cfg.max_probe) {
         const batch = @min(commit_batch_rounds, cfg.max_probe - round);
         const cargs: CommitArgsC = .{
@@ -126,6 +133,30 @@ fn run_commit_rounds(
     if (active_len > 0 and vflag.* == 0) {
         vflag.* = @backingInt(gpu_sim.GpuViolationKind.table_full);
     }
+}
+
+fn run_commit_rounds(
+    ctx: *MetalCtx,
+    bufs: *MetalBuffers,
+    wide: *WideCommitBufs,
+    frontier_out: *MetalBuf,
+    cand_len: u32,
+    cfg: GpuRunConfig,
+) MetalError!void {
+    assert(cand_len > 0);
+    assert(cand_len <= wide.cap);
+    return run_commit_rounds_from(
+        ctx,
+        bufs,
+        wide,
+        frontier_out,
+        cand_len,
+        0,
+        wide.active_a,
+        wide.active_b,
+        0,
+        cfg,
+    );
 }
 
 /// Commits `cand_len` staged candidates, appending unique states to `cur_out` at `out_base`.
@@ -306,6 +337,252 @@ fn dispatch_bfs_batch(
     return ind.frontier_in_len;
 }
 
+fn handle_wide_cand_ovf(
+    ctx: *MetalCtx,
+    prog: *const GpuProgram,
+    bufs: *MetalBuffers,
+    wide: *WideCommitBufs,
+    wlen: u32,
+    res: *GpuRunResult,
+) MetalError!u32 {
+    assert(wlen > 0);
+    assert(wlen <= bufs.frontier_cap);
+    const vflag = buf_as(*u32, bufs.viol_flag);
+    const clen = buf_as(*const u32, wide.cand_count).*;
+    if (wide.cap < max_metal_frontier_cap) {
+        vflag.* = 0;
+        var next_cap = wide.cap;
+        while (next_cap < clen and next_cap < max_metal_frontier_cap) {
+            next_cap = @min(max_metal_frontier_cap, next_cap * 2);
+        }
+        try wide.grow(ctx, prog, next_cap);
+        return wlen;
+    }
+    if (wlen > 1) {
+        vflag.* = 0;
+        wide.chunk = wlen / 2;
+        return wlen;
+    }
+    res.waves += 1;
+    res.depth += 1;
+    res.peak_frontier = @max(res.peak_frontier, wlen);
+    res.generated += buf_as(*const u64, bufs.gen_count).*;
+    decode_metal_violation(prog, vflag.*, buf_as([*]const u8, bufs.viol_out), res);
+    return 0;
+}
+
+fn handle_wide_bail(
+    ctx: *MetalCtx,
+    prog: *const GpuProgram,
+    bufs: *MetalBuffers,
+    wide: *WideCommitBufs,
+    cur_in: **MetalBuf,
+    cur_out: **MetalBuf,
+    st: *const WideBatchStateC,
+    crounds: u32,
+    cfg: GpuRunConfig,
+    max_pow: u6,
+    res: *GpuRunResult,
+) MetalError!u32 {
+    assert(st.bail_reason >= 1);
+    assert(st.bail_reason <= 5);
+    const vflag = buf_as(*const u32, bufs.viol_flag);
+    const wlen = st.frontier_in_len;
+    if (st.bail_reason == 5) {
+        assert(vflag.* != 0);
+        decode_metal_violation(prog, vflag.*, buf_as([*]const u8, bufs.viol_out), res);
+        return 0;
+    }
+    if (st.bail_reason == 1) return handle_wide_cand_ovf(ctx, prog, bufs, wide, wlen, res);
+    res.waves += 1;
+    res.depth += 1;
+    res.peak_frontier = @max(res.peak_frontier, wlen);
+    res.generated += buf_as(*const u64, bufs.gen_count).*;
+    const next_len = if (st.bail_reason == 4) blk: {
+        const act_in = if ((crounds & 1) != 0) wide.active_b else wide.active_a;
+        const act_out = if ((crounds & 1) != 0) wide.active_a else wide.active_b;
+        try run_commit_rounds_from(
+            ctx,
+            bufs,
+            wide,
+            cur_out.*,
+            st.residual_len,
+            1,
+            act_in,
+            act_out,
+            st.residual_rounds,
+            cfg,
+        );
+        break :blk buf_as(*const u32, bufs.out_count).*;
+    } else try commit_wide_candidates(
+        ctx,
+        prog,
+        bufs,
+        wide,
+        cur_in,
+        cur_out,
+        wlen,
+        0,
+        buf_as(*const u32, wide.cand_count).*,
+        cfg,
+        max_pow,
+        res,
+    );
+    res.distinct += @min(next_len, bufs.frontier_cap);
+    if (vflag.* != 0) {
+        decode_metal_violation(prog, vflag.*, buf_as([*]const u8, bufs.viol_out), res);
+        return 0;
+    }
+    const tmp = cur_in.*;
+    cur_in.* = cur_out.*;
+    cur_out.* = tmp;
+    return next_len;
+}
+
+fn init_wide_batch_state(
+    bufs: *MetalBuffers,
+    wide: *WideCommitBufs,
+    distinct: u64,
+    max_pow: u6,
+) *WideBatchStateC {
+    assert(bufs.table_pow2 >= 8);
+    assert(bufs.table_pow2 <= max_pow);
+    const st = buf_as(*WideBatchStateC, wide.wide_batch);
+    const cap_u64: u64 = @as(u64, 1) << bufs.table_pow2;
+    const use_cand = bufs.table_pow2 < 23;
+    const load_num: u64 = if (use_cand) 6 else 7;
+    const tgrow: u64 = if (bufs.table_pow2 < max_pow)
+        (cap_u64 * load_num + 9) / 10
+    else
+        std.math.maxInt(u64);
+    const f_th = if (bufs.frontier_cap < max_metal_frontier_cap)
+        bufs.frontier_cap / 6
+    else
+        std.math.maxInt(u32);
+    const c_th = if (wide.cap < max_metal_frontier_cap)
+        wide.cap / 8
+    else
+        std.math.maxInt(u32);
+    st.cand_cap = wide.cap;
+    st.frontier_out_cap = bufs.frontier_cap;
+    st.frontier_grow_cap = if (bufs.frontier_cap < max_metal_frontier_cap)
+        bufs.frontier_cap
+    else
+        std.math.maxInt(u32);
+    st.grow_thresh = @min(f_th, c_th);
+    st.table_grow_use_cand = @intFromBool(use_cand);
+    st.table_grow_lo = @truncate(tgrow);
+    st.table_grow_hi = @truncate(tgrow >> 32);
+    st.distinct_lo = @truncate(distinct);
+    st.distinct_hi = @truncate(distinct >> 32);
+    st.gen_latched_lo = 0;
+    st.gen_latched_hi = 0;
+    st.bail_reason = 0;
+    st.residual_len = 0;
+    st.residual_rounds = 0;
+    buf_as(*u64, bufs.gen_count).* = 0;
+    buf_as(*u32, wide.cand_count).* = 0;
+    buf_as(*u32, bufs.out_count).* = 0;
+    buf_as(*u32, wide.residual_count).* = 0;
+    return st;
+}
+
+fn build_wide_batch_args(
+    bufs: *const MetalBuffers,
+    wide: *const WideCommitBufs,
+    cur_in: *MetalBuf,
+    cur_out: *MetalBuf,
+    flen: u32,
+    chk_dl: u32,
+    cfg: GpuRunConfig,
+) WideBatchArgsC {
+    assert(flen > 0);
+    assert(flen <= bufs.frontier_cap);
+    const tmask: u32 = (@as(u32, 1) << @intCast(bufs.table_pow2)) - 1;
+    return .{
+        .bfs_params = .{
+            .frontier_in_len = flen,
+            .frontier_out_cap = wide.cap,
+            .table_mask = tmask,
+            .check_deadlock = chk_dl,
+            .max_probe = cfg.max_probe,
+        },
+        .commit_params = .{
+            .active_len = 0,
+            .frontier_out_cap = bufs.frontier_cap,
+            .table_mask = tmask,
+            .max_probe = cfg.max_probe,
+            .use_active = 0,
+        },
+        .frontier_in = cur_in,
+        .frontier_out = cur_out,
+        .cand = wide.cand,
+        .cand_slot = wide.cand_slot,
+        .active_a = wide.active_a,
+        .active_b = wide.active_b,
+        .cand_count = wide.cand_count,
+        .residual_count = wide.residual_count,
+        .out_count = bufs.out_count,
+        .generated_count = bufs.gen_count,
+        .violation_flag = bufs.viol_flag,
+        .violation_out = bufs.viol_out,
+        .visited_primary = bufs.vis_primary,
+        .visited_slots = bufs.vis_slots,
+        .commit_indirect = wide.indirect,
+        .wide_batch = wide.wide_batch,
+    };
+}
+
+fn dispatch_wide_batch(
+    ctx: *MetalCtx,
+    prog: *const GpuProgram,
+    bufs: *MetalBuffers,
+    wide: *WideCommitBufs,
+    cur_in: **MetalBuf,
+    cur_out: **MetalBuf,
+    flen: u32,
+    chk_dl: u32,
+    cfg: GpuRunConfig,
+    max_pow: u6,
+    res: *GpuRunResult,
+) MetalError!u32 {
+    assert(flen > 0);
+    assert(flen <= bufs.frontier_cap);
+    const st = init_wide_batch_state(bufs, wide, res.distinct, max_pow);
+    const wargs = build_wide_batch_args(bufs, wide, cur_in.*, cur_out.*, flen, chk_dl, cfg);
+    const crounds = @min(commit_batch_rounds, cfg.max_probe);
+    if (MetalBridge.ttla_metal_wide_batch(ctx, &wargs, wide_batch_waves, crounds) != 0) {
+        return error.MetalDispatchFailed;
+    }
+    res.waves += st.waves_done;
+    res.depth += st.waves_done;
+    res.peak_frontier = @max(res.peak_frontier, st.peak_frontier);
+    res.distinct = (@as(u64, st.distinct_hi) << 32) | st.distinct_lo;
+    res.generated += (@as(u64, st.gen_latched_hi) << 32) | st.gen_latched_lo;
+    if ((st.waves_done & 1) != 0) {
+        const tmp = cur_in.*;
+        cur_in.* = cur_out.*;
+        cur_out.* = tmp;
+    }
+    if (st.bail_reason != 0) {
+        return handle_wide_bail(
+            ctx,
+            prog,
+            bufs,
+            wide,
+            cur_in,
+            cur_out,
+            st,
+            crounds,
+            cfg,
+            max_pow,
+            res,
+        );
+    }
+    assert(buf_as(*const u32, bufs.viol_flag).* == 0);
+    return st.frontier_in_len;
+}
+
 fn step_wide_wave(
     ctx: *MetalCtx,
     prog: *const GpuProgram,
@@ -389,8 +666,9 @@ pub fn run_metal_waves(
             max_pow,
             &res.table_resizes,
         );
-        flen = if (wide) |w|
-            try step_wide_wave(
+        flen = if (wide) |w| blk: {
+            const step_fn = if (w.chunk < flen) &step_wide_wave else &dispatch_wide_batch;
+            break :blk try step_fn(
                 ctx,
                 prog,
                 bufs,
@@ -402,20 +680,19 @@ pub fn run_metal_waves(
                 cfg,
                 max_pow,
                 &res,
-            )
-        else
-            try dispatch_bfs_batch(
-                ctx,
-                prog,
-                bufs,
-                &cur_in,
-                &cur_out,
-                flen,
-                chk_dl,
-                cfg,
-                max_pow,
-                &res,
             );
+        } else try dispatch_bfs_batch(
+            ctx,
+            prog,
+            bufs,
+            &cur_in,
+            &cur_out,
+            flen,
+            chk_dl,
+            cfg,
+            max_pow,
+            &res,
+        );
     }
     res.peak_table_bytes = bufs.visited_bytes(prog);
     return res;

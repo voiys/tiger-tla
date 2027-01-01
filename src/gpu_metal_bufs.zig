@@ -10,6 +10,7 @@ const mwords = @import("gpu_metal_words.zig");
 
 const BfsIndirectStateC = mabi.BfsIndirectStateC;
 const CommitIndirectStateC = mabi.CommitIndirectStateC;
+const WideBatchStateC = mabi.WideBatchStateC;
 const MetalBridge = mabi.MetalBridge;
 const MetalBuf = mabi.MetalBuf;
 const MetalCtx = mabi.MetalCtx;
@@ -23,6 +24,7 @@ pub const initial_metal_frontier_cap: u32 = 1 << 16;
 pub const initial_metal_commit_cap: u32 = 1 << 16;
 pub const commit_batch_rounds: u32 = 6;
 pub const bfs_batch_waves: u32 = 16;
+pub const wide_batch_waves: u32 = 8;
 
 /// True iff `mode` uses a single-pass 32-bit atomic visited buffer (no 2-pass wide commit).
 pub fn is_single_pass_mode(prog: *const GpuProgram, mode: VisitedMode) bool {
@@ -124,10 +126,12 @@ pub const MetalBuffers = struct {
         const bi = try alloc_one(ctx, @sizeOf(BfsIndirectStateC));
         errdefer MetalBridge.ttla_metal_buf_free(bi);
         const fill_byte = empty_byte(prog, mode);
-        if (pbytes <= 64 * 1024) {
-            @memset(buf_as([*]u8, vp)[0..pbytes], @intCast(fill_byte));
-        } else if (MetalBridge.ttla_metal_fill(ctx, vp, fill_byte) != 0) {
-            return error.MetalDispatchFailed;
+        if (fill_byte != 0) {
+            if (pbytes <= 64 * 1024) {
+                @memset(buf_as([*]u8, vp)[0..pbytes], @intCast(fill_byte));
+            } else if (MetalBridge.ttla_metal_fill(ctx, vp, fill_byte) != 0) {
+                return error.MetalDispatchFailed;
+            }
         }
         return .{
             .frontier_a = fa,
@@ -291,6 +295,7 @@ pub const WideCommitBufs = struct {
     cand_count: *MetalBuf,
     residual_count: *MetalBuf,
     indirect: *MetalBuf,
+    wide_batch: *MetalBuf,
     cap: u32,
     pair_stride: u32 = 1,
     /// Frontier states expanded per `bfs_step` dispatch; halved whenever the candidate
@@ -350,6 +355,8 @@ pub const WideCommitBufs = struct {
         errdefer MetalBridge.ttla_metal_buf_free(rcnt);
         const ind = try MetalBuffers.alloc_one(ctx, @sizeOf(CommitIndirectStateC));
         errdefer MetalBridge.ttla_metal_buf_free(ind);
+        const wb = try MetalBuffers.alloc_one(ctx, @sizeOf(WideBatchStateC));
+        errdefer MetalBridge.ttla_metal_buf_free(wb);
         return .{
             .cand = arr.cand,
             .cand_slot = arr.cand_slot,
@@ -358,6 +365,7 @@ pub const WideCommitBufs = struct {
             .cand_count = ccnt,
             .residual_count = rcnt,
             .indirect = ind,
+            .wide_batch = wb,
             .cap = cap,
             .pair_stride = stride,
         };
@@ -367,6 +375,7 @@ pub const WideCommitBufs = struct {
         assert(self.cap >= 1024);
         assert(self.cap <= max_metal_frontier_cap);
         assert(MetalBridge.ttla_metal_buf_contents(self.cand) != null);
+        MetalBridge.ttla_metal_buf_free(self.wide_batch);
         MetalBridge.ttla_metal_buf_free(self.indirect);
         MetalBridge.ttla_metal_buf_free(self.residual_count);
         MetalBridge.ttla_metal_buf_free(self.cand_count);
