@@ -66,34 +66,53 @@ pub fn core_cmp(self: *ValuePool, a0: ValueId, b0: ValueId) Error!std.math.Order
     assert(a0 != none);
     assert(b0 != none);
     if (a0 == b0) return .eq;
-    const ea = self.get(a0);
-    const eb = self.get(b0);
+    if ((is_small_int(a0) and is_small_int(b0)) or (is_bool(a0) and is_bool(b0))) {
+        return std.math.order(a0, b0);
+    }
+    const ra = self.read_arena(a0);
+    const rb = self.read_arena(b0);
+    const ea = ra.ar.entries.items[ra.idx];
+    const eb = rb.ar.entries.items[rb.idx];
     if (ea.tag == eb.tag) {
-        if (try same_tag_leaf_order(self, ea, eb)) |o| return o;
         switch (ea.tag) {
+            .int_v, .bool_v => return std.math.order(ea.i, eb.i),
+            .str_v => return std.math.order(ea.a, eb.a),
+            .model_v => if (ea.b == eb.b) return std.math.order(ea.a, eb.a),
             .record => {
                 if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
-                if (self.try_cmp_record_inline(a0, b0, ea.n)) |ord| return ord;
+                const ak = ra.ar.ids.items[ea.a .. ea.a + ea.n * 2];
+                const bk = rb.ar.ids.items[eb.a .. eb.a + eb.n * 2];
+                if (try_cmp_record_slices(self, ak, bk, ea.n)) |ord| return ord;
             },
             .tuple => {
                 if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
-                if (self.try_cmp_slice_inline(a0, 0, b0, 0, ea.n)) |ord| return ord;
+                const ak = ra.ar.ids.items[ea.a .. ea.a + ea.n];
+                const bk = rb.ar.ids.items[eb.a .. eb.a + eb.n];
+                if (try_cmp_kids_shallow(self, ak, bk)) |ord| return ord;
             },
             .fcn => {
                 if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
-                const ak = self.kids_slice(a0);
-                const bk = self.kids_slice(b0);
+                const ak = ra.ar.ids.items[ea.a .. ea.a + ea.n * 2];
+                const bk = rb.ar.ids.items[eb.a .. eb.a + eb.n * 2];
                 if (std.mem.eql(u32, ak[0..ea.n], bk[0..eb.n])) {
-                    if (self.try_cmp_slice_inline(a0, ea.n, b0, eb.n, ea.n)) |ord| return ord;
+                    if (try_cmp_kids_shallow(self, ak[ea.n..], bk[eb.n..])) |ord| return ord;
                 }
             },
             .set_enum => if (ea.b == 0 and eb.b == 0) {
                 if (ea.n != eb.n) return std.math.order(ea.n, eb.n);
-                if (self.try_cmp_slice_inline(a0, 0, b0, 0, ea.n)) |ord| return ord;
+                const ak = ra.ar.ids.items[ea.a .. ea.a + ea.n];
+                const bk = rb.ar.ids.items[eb.a .. eb.a + eb.n];
+                if (try_cmp_kids_shallow(self, ak, bk)) |ord| return ord;
             },
             else => {},
         }
     }
+    return core_cmp_slow(self, a0, b0);
+}
+
+noinline fn core_cmp_slow(self: *ValuePool, a0: ValueId, b0: ValueId) Error!std.math.Order {
+    assert(a0 != none);
+    assert(b0 != none);
     const base = self.cmp_stack.items.len;
     defer truncate_list(&self.cmp_stack, base);
     try self.cmp_stack.ensureUnusedCapacity(self.gpa, 2);
@@ -275,6 +294,20 @@ pub inline fn cmp_shallow_kids(
     }
 }
 
+inline fn try_cmp_kids_shallow(
+    self: *const ValuePool,
+    ak: []const ValueId,
+    bk: []const ValueId,
+) ?std.math.Order {
+    assert(ak.len == bk.len);
+    assert(self.empty_set != none);
+    for (ak, bk) |va, vb| {
+        const o = self.try_cmp_shallow(va, vb) orelse return null;
+        if (o != .eq) return o;
+    }
+    return .eq;
+}
+
 pub inline fn try_cmp_slice_inline(
     self: *const ValuePool,
     a: ValueId,
@@ -287,13 +320,7 @@ pub inline fn try_cmp_slice_inline(
     assert(b != none);
     const ak = self.kids_slice(a)[a_off..][0..count];
     const bk = self.kids_slice(b)[b_off..][0..count];
-    assert(ak.len == count);
-    assert(bk.len == count);
-    for (ak, bk) |va, vb| {
-        const o = self.try_cmp_shallow(va, vb) orelse return null;
-        if (o != .eq) return o;
-    }
-    return .eq;
+    return try_cmp_kids_shallow(self, ak, bk);
 }
 
 pub inline fn try_cmp_record_inline(
@@ -452,6 +479,7 @@ pub inline fn has_lazy_one(self: *const ValuePool, v: ValueId) bool {
     assert(v != none);
     assert(self.empty_set != none);
     if (self.perm_lazy_end == 0 and self.scratch_lazy_end == 0) return false;
+    if (v < value.small_int_end) return false;
     const e = self.get(v);
     return e.tag == .lazy_fcn or
         (e.tag == .filter_set and self.is_enumerable_filter_set(v)) or

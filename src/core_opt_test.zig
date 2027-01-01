@@ -599,3 +599,36 @@ test "core_opt audit A-T435-r2: 5-def PINS chain, big int_lit, copy_mask, compac
         } else |e| try testing.expectEqual(error.OutOfMemory, e);
     }
 }
+
+test "T1675: core_opt field_get(record/if_expr) and scalar_replace preserve errors" {
+    const spec =
+        \\---- MODULE T1675CoreOpt ----
+        \\EXTENDS Integers, Sequences
+        \\VARIABLE x
+        \\ArrSlice(a, s, e) == [elems |-> SubSeq(a.elems, s + 1, e)]
+        \\ArrCat(a, b) == [elems |-> a.elems \o b.elems]
+        \\Init == x = 0
+        \\Next == x' = 1 - x
+        \\InvFold == ([a |-> x + 1, b |-> 2]).a = x + 1
+        \\InvDropErr == ([a |-> x + 1, b |-> 1 \div 0]).a = x + 1
+        \\InvIfRec == (IF x = 0 THEN [elems |-> <<1, 2>>] ELSE [elems |-> <<3>>]).elems[1] >= 1
+        \\InvIfErr == (IF x = 0 THEN [elems |-> <<1>>] ELSE [other |-> 2]).elems[1] = 1
+        \\InvCat ==
+        \\  LET r == [elems |-> <<1, 2>>]
+        \\      c == ArrCat(ArrSlice(r, 0, 1), ArrSlice(r, 1, 2))
+        \\  IN Len(c.elems) = 2 /\ c.elems[2] = 2
+        \\====
+    ;
+    const cfg =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvFold InvDropErr InvIfRec InvIfErr InvCat
+    ;
+    var t0: TripleCtx = undefined;
+    try run_triple(&t0, "T1675CoreOpt", spec, cfg, 0, .{});
+    defer t0.deinit();
+    try testing.expect(t0.stats.inlined > 0);
+    var t1: TripleCtx = undefined;
+    try run_triple(&t1, "T1675CoreOpt", spec, cfg, 1, .{});
+    defer t1.deinit();
+}

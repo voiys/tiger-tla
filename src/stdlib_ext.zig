@@ -4,6 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const community = @import("community.zig");
 const value = @import("value.zig");
+const v_make = @import("value_make.zig");
 const ValuePool = value.ValuePool;
 const ValueId = value.ValueId;
 const Error = value.Error;
@@ -478,6 +479,7 @@ pub fn remove_first(p: *ValuePool, s: ValueId, x: ValueId) Error!ValueId {
 
 pub fn insert_at(p: *ValuePool, s: ValueId, i: i64, x: ValueId, op: []const u8) Error!ValueId {
     assert(p.consistent());
+    assert(x != none);
     const n = try seq_arg(p, s, op, 0);
     if (i < 1 or i > @as(i64, n) + 1) {
         return p.fail(
@@ -486,49 +488,95 @@ pub fn insert_at(p: *ValuePool, s: ValueId, i: i64, x: ValueId, op: []const u8) 
             .{ op, i },
         );
     }
+    const at: u32 = @intCast(i - 1);
+    const total: usize = @as(usize, n) + 1;
+    if (total <= 64 and p.tag(s) == .tuple) {
+        var buf: [64]ValueId = undefined;
+        const src = p.kids_slice(s);
+        @memcpy(buf[0..at], src[0..at]);
+        buf[at] = x;
+        @memcpy(buf[at + 1 .. total], src[at..n]);
+        return tuple_of(p, buf[0..total]);
+    }
     var out: std.ArrayList(ValueId) = .empty;
     defer out.deinit(p.gpa);
-    const at: u32 = @intCast(i - 1);
     try tuple_slice(p, s, 0, at, &out);
     try out.append(p.gpa, x);
     try tuple_slice(p, s, at, n, &out);
-    assert(out.items.len == n + 1);
+    assert(out.items.len == total);
     return tuple_of(p, out.items);
 }
 
 pub fn remove_at(p: *ValuePool, s: ValueId, iv: ValueId) Error!ValueId {
     assert(p.consistent());
+    assert(iv != none);
+    const es = p.get(s);
+    if (es.tag == .tuple) {
+        const i = if (ValuePool.is_small_int(iv))
+            ValuePool.small_int_of(iv)
+        else
+            try int_arg(p, iv, "RemoveAt", 1);
+        if (i >= 1 and i <= es.n) {
+            return v_make.mk_tuple_remove_at(p, s, @intCast(i - 1));
+        }
+        return remove_at_oob(p, s, i);
+    }
     const n = try seq_arg(p, s, "RemoveAt", 0);
     const i = try int_arg(p, iv, "RemoveAt", 1);
-    if (i < 1 or i > n) {
-        p.msg_reset();
-        try p.msg_text(
-            "The second argument of RemoveAt must be in the domain of its first argument:\n",
-        );
-        try p.msg_val(s);
-        try p.msg_print("\n, but instead it is\n{d}", .{i});
-        return error.EvalFailed;
+    if (i < 1 or i > n) return remove_at_oob(p, s, i);
+    const at: u32 = @intCast(i - 1);
+    if (n - 1 <= 64) {
+        var buf: [64]ValueId = undefined;
+        var w: usize = 0;
+        var k: u32 = 0;
+        while (k < n) : (k += 1) {
+            if (k == at) continue;
+            buf[w] = p.fcn_val_at(s, k);
+            w += 1;
+        }
+        assert(w + 1 == n);
+        return tuple_of(p, buf[0..w]);
     }
     var out: std.ArrayList(ValueId) = .empty;
     defer out.deinit(p.gpa);
-    try tuple_slice(p, s, 0, @intCast(i - 1), &out);
-    try tuple_slice(p, s, @intCast(i), n, &out);
+    try tuple_slice(p, s, 0, at, &out);
+    try tuple_slice(p, s, at + 1, n, &out);
     assert(out.items.len + 1 == n);
     return tuple_of(p, out.items);
 }
 
+noinline fn remove_at_oob(p: *ValuePool, s: ValueId, i: i64) Error {
+    assert(p.consistent());
+    assert(s != none);
+    p.msg_reset();
+    try p.msg_text(
+        "The second argument of RemoveAt must be in the domain of its first argument:\n",
+    );
+    try p.msg_val(s);
+    try p.msg_print("\n, but instead it is\n{d}", .{i});
+    return error.EvalFailed;
+}
+
 pub fn replace_at(p: *ValuePool, s: ValueId, iv: ValueId, x: ValueId) Error!ValueId {
     assert(p.consistent());
+    assert(x != none);
     const n = try seq_arg(p, s, "ReplaceAt", 0);
     const i = try int_arg(p, iv, "ReplaceAt", 1);
     if (i < 1 or i > n) return p.fail(
         "The second argument of ReplaceAt is out of the domain: {d}",
         .{i},
     );
+    const at: usize = @intCast(i - 1);
+    if (n <= 64 and p.tag(s) == .tuple) {
+        var buf: [64]ValueId = undefined;
+        @memcpy(buf[0..n], p.kids_slice(s));
+        buf[at] = x;
+        return tuple_of(p, buf[0..n]);
+    }
     var out: std.ArrayList(ValueId) = .empty;
     defer out.deinit(p.gpa);
     try tuple_slice(p, s, 0, n, &out);
-    out.items[@intCast(i - 1)] = x;
+    out.items[at] = x;
     assert(out.items.len == n);
     return tuple_of(p, out.items);
 }
@@ -577,4 +625,36 @@ pub fn bit_not(p: *ValuePool, a: ValueId) Error!ValueId {
     const r = ~x & mask;
     assert(r >= 0);
     return p.mk_int(r);
+}
+
+test "T1663: RemoveAt stack buffer, >64 heap fallback, perm op_cache, and errors" {
+    const testing = std.testing;
+    const TestPools = @import("test_support.zig").TestPools;
+    var tp: TestPools = undefined;
+    try tp.init();
+    defer tp.deinit();
+    const p = &tp.pool;
+    const v1 = try p.mk_int(1);
+    const v2 = try p.mk_int(2);
+    const v3 = try p.mk_int(3);
+    const s3 = try p.promote(try p.mk_tuple(&.{ v1, v2, v3 }));
+    const s13 = try p.promote(try p.mk_tuple(&.{ v1, v3 }));
+    try testing.expectEqual(p.empty_tuple, try remove_at(p, try p.mk_tuple(&.{v1}), v1));
+    try testing.expect(try p.value_eq(try remove_at(p, s3, v1), try p.mk_tuple(&.{ v2, v3 })));
+    try testing.expect(try p.value_eq(try remove_at(p, s3, v2), s13));
+    try testing.expect(try p.value_eq(try remove_at(p, s3, v3), try p.mk_tuple(&.{ v1, v2 })));
+    try testing.expectEqual(s13, try stdlib.call(&tp.ctx, .remove_at, &.{ s3, v2 }));
+    try testing.expectEqual(s13, try stdlib.call(&tp.ctx, .remove_at, &.{ s3, v2 }));
+    try testing.expectError(error.EvalFailed, remove_at(p, s3, try p.mk_int(0)));
+    try testing.expectError(error.EvalFailed, remove_at(p, s3, try p.mk_int(4)));
+    try testing.expectError(error.EvalFailed, remove_at(p, v1, v1));
+    try testing.expectError(error.EvalFailed, remove_at(p, s3, try p.mk_str_text("a")));
+    // >64-element sequence exercises heap fallback cleanly.
+    var elems: [70]ValueId = undefined;
+    for (0..70) |k| elems[k] = try p.mk_int(@intCast(k + 1));
+    const big = try p.mk_tuple(&elems);
+    const out = try remove_at(p, big, try p.mk_int(35));
+    try testing.expectEqual(@as(u32, 69), p.fcn_len(out));
+    try testing.expectEqual(@as(i64, 34), p.int_of(p.kid(out, 33)));
+    try testing.expectEqual(@as(i64, 36), p.int_of(p.kid(out, 34)));
 }

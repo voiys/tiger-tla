@@ -9,6 +9,7 @@ const intern = @import("intern.zig");
 const ir_common = @import("general_ir_common.zig");
 const ir_comp = @import("general_ir_comp.zig");
 const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
+const ir_comp_recshape = @import("general_ir_comp_recshape.zig");
 const ir_total = @import("general_ir_total.zig");
 const ir_types = @import("general_ir_types.zig");
 const mem_util = @import("mem_util.zig");
@@ -66,15 +67,16 @@ pub fn deinit(self: *Compiler) void {
     assert(self.next_local <= ir_common.max_unit_locals);
     if (self.const_cache.len > 0) self.gpa.free(self.const_cache);
     self.const_cache = &.{};
+    self.ctx.deinit();
     inline for (.{
-        "code",          "spans",       "consts",    "def_keys",
-        "field_names",   "tasks",       "binds",     "patches",
-        "thunk_patches", "qf_ctxs",     "ff_ctxs",   "unroll_ctxs",
-        "beta_ctxs",     "ho_ctxs",     "hf_ctxs",   "rf_ctxs",
-        "qh_ctxs",       "op_ctxs",     "mf_ctxs",   "sfp_ctxs",
-        "cf_ctxs",       "flat_except", "ev_ctxs",   "inv_clauses",
-        "range_sets",    "rec_defs",    "rec_exprs", "rec_caps",
-        "ps_filters",    "dead_ranges",
+        "code",          "spans",      "consts",      "def_keys",
+        "field_names",   "tasks",      "binds",       "patches",
+        "thunk_patches", "qf_ctxs",    "ff_ctxs",     "unroll_ctxs",
+        "beta_ctxs",     "ho_ctxs",    "hf_ctxs",     "rf_ctxs",
+        "qh_ctxs",       "op_ctxs",    "mf_ctxs",     "sfp_ctxs",
+        "cf_ctxs",       "uc_ctxs",    "flat_except", "ev_ctxs",
+        "inv_clauses",   "range_sets", "rec_defs",    "rec_exprs",
+        "rec_caps",      "ps_filters", "dead_ranges",
     }) |nm| {
         @field(self, nm).deinit(self.gpa);
     }
@@ -110,6 +112,8 @@ pub fn compile_model(self: *Compiler) error{OutOfMemory}!CompiledModel {
     assert(self.code.items.len == 0);
     assert(self.model.var_names.len == self.model.var_count);
     try ensure_const_cache(self);
+    ir_comp_recshape.compute_fixed_rec_vars(self);
+    ir_comp_recshape.compute_fixed_fcn_rec_vars(self);
     var parallel_safe = self.model.any_shadowed_ops == 0 and
         !has_group(self, .possible) and
         !has_group(self, .postcondition);

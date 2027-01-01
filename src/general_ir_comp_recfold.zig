@@ -6,6 +6,7 @@ const core_ir = @import("core_ir.zig");
 const ir_common = @import("general_ir_common.zig");
 const ir_comp = @import("general_ir_comp.zig");
 const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
+const ir_comp_dyadic = @import("general_ir_comp_dyadic.zig");
 const ir_types = @import("general_ir_types.zig");
 const stdlib = @import("stdlib.zig");
 
@@ -382,6 +383,22 @@ fn match_rec_def_call_diff(
     return true;
 }
 
+fn match_flatten_dyadic_col(
+    self: *Compiler,
+    fc: FoldComb,
+    acc_first: bool,
+    base_expr: ExprId,
+    item_expr: ExprId,
+) error{OutOfMemory}!ExprId {
+    assert(base_expr < self.ir().tags.len);
+    assert(item_expr < self.ir().tags.len);
+    if (!fc.is_builtin or fc.builtin != .dyadic_add or acc_first) return invalid;
+    const fm = ir_comp_dyadic.match_dyadic_fold_fcn(self, item_expr) orelse return invalid;
+    if (!try ir_comp_dyadic.is_dyadic_zero(self, fm.base)) return invalid;
+    if (!try ir_comp_dyadic.is_dyadic_zero(self, base_expr)) return invalid;
+    return fm.col;
+}
+
 fn install_rec_def_fold(
     self: *Compiler,
     ti: usize,
@@ -394,9 +411,12 @@ fn install_rec_def_fold(
     e_sym: SymId,
     fc: FoldComb,
     acc_first: bool,
+    prefix_var: u16,
+    prefix_expr: ExprId,
 ) error{OutOfMemory}!bool {
     const saved = self.next_local;
     const s0 = self.alloc_locals(4) orelse return false;
+    const flatten_col = try match_flatten_dyadic_col(self, fc, acc_first, base_expr, item_expr);
     const bbase: u32 = @intCast(self.binds.items.len);
     var head: u16 = 0;
     for (params, cargs, 0..) |p, a, k| {
@@ -432,6 +452,9 @@ fn install_rec_def_fold(
         .slot0 = s0,
         .bind_base = bbase,
         .param_head = head,
+        .flatten_col = flatten_col,
+        .prefix_var = prefix_var,
+        .prefix_expr = prefix_expr,
     });
     self.inline_depth += 1;
     self.tasks.items[ti] = .{
@@ -520,6 +543,13 @@ pub fn try_compile_rec_body_set_fold(
     const m = match_rec_def_fold_body(self, def_idx, def.sym) orelse return false;
     const saved = self.next_local;
     const s0 = self.alloc_locals(4) orelse return false;
+    const flatten_col = try match_flatten_dyadic_col(
+        self,
+        m.fc,
+        m.acc_first,
+        m.base_expr,
+        m.item_expr,
+    );
     const cidx: u32 = @intCast(self.rf_ctxs.items.len);
     try self.rf_ctxs.append(self.gpa, .{
         .is_def_fold = true,
@@ -539,10 +569,52 @@ pub fn try_compile_rec_body_set_fold(
         .slot0 = s0,
         .bind_base = @intCast(self.binds.items.len),
         .param_head = param_head,
+        .flatten_col = flatten_col,
     });
     self.inline_depth += 1;
     try self.push_task(.{ .kind = .rec_set_fold, .expr = def.body, .primed = false, .aux1 = cidx });
     return true;
+}
+
+pub fn try_compile_dyadic_sum_with_prefix(
+    self: *Compiler,
+    ti: usize,
+    call_expr: ExprId,
+    call_bl: u16,
+    prefix_var: u16,
+    prefix_expr: ExprId,
+) error{OutOfMemory}!bool {
+    const ci = self.ir();
+    assert(ti < self.tasks.items.len);
+    assert(call_expr < ci.tags.len);
+    if (ci.tags[call_expr] != .op_call) return false;
+    if (self.inline_depth >= ir_common.max_inline_depth) return false;
+    const rec_sym = ci.a[call_expr];
+    const sinfo = ci.syms[rec_sym];
+    if (sinfo.def_idx == invalid or sinfo.def_idx >= self.model.defs.len) return false;
+    const params = self.def_params(sinfo.def_idx);
+    const cargs = ci.ids_slice(ci.b[call_expr], ci.c[call_expr]);
+    if (params.len == 0 or params.len > 4 or params.len != cargs.len) return false;
+    const m = match_rec_def_fold_body(self, sinfo.def_idx, rec_sym) orelse return false;
+    if (!m.fc.is_builtin or m.fc.builtin != .dyadic_add or m.acc_first) return false;
+    if (!try ir_comp_dyadic.is_dyadic_zero(self, m.base_expr)) return false;
+    var t_call = self.tasks.items[ti];
+    t_call.bind_limit = call_bl;
+    return install_rec_def_fold(
+        self,
+        ti,
+        t_call,
+        params,
+        cargs,
+        m.set_idx,
+        m.base_expr,
+        m.item_expr,
+        m.e_sym,
+        m.fc,
+        m.acc_first,
+        prefix_var,
+        prefix_expr,
+    );
 }
 
 pub fn try_compile_rec_def_set_fold(self: *Compiler, ti: usize) error{OutOfMemory}!bool {
@@ -569,54 +641,73 @@ pub fn try_compile_rec_def_set_fold(self: *Compiler, ti: usize) error{OutOfMemor
         m.e_sym,
         m.fc,
         m.acc_first,
+        ir_types.invalid_u16,
+        invalid,
     );
 }
 
-fn step_rec_def_fold(
+fn emit_rec_def_prefix_fold(
     self: *Compiler,
-    ti: usize,
+    ctx: RecSetFoldCtx,
+    expr: ExprId,
+) error{OutOfMemory}!void {
+    assert(ctx.prefix_var != ir_types.invalid_u16);
+    assert(ctx.prefix_expr != invalid);
+    const k_slot = ctx.slot0 + 1;
+    const d_slot = ctx.slot0 + 2;
+    const n_slot = ctx.slot0 + 3;
+    _ = try self.emit_loc(.load_cur_var, ctx.prefix_var, ctx.prefix_expr);
+    _ = try self.emit(.{ .op = .build_begin, .flags = 4 }, expr);
+    const ipc = try self.emit(.{ .op = .iter_push, .flags = 0x80, .a = k_slot }, expr);
+    const loop_pc = self.rel_pc();
+    if (!try ir_comp_dyadic.try_emit_dyadic_var_fold_elem(
+        self,
+        ctx.prefix_var,
+        k_slot,
+        d_slot,
+        n_slot,
+        true,
+        expr,
+    )) {
+        _ = try self.emit_loc(.load_local, k_slot, expr);
+        _ = try self.emit(.{ .op = .load_cur_var_idx1, .flags = 0, .a = ctx.prefix_var }, expr);
+        _ = try self.emit(.{ .op = .build_push_val, .flags = 4 }, expr);
+    }
+    _ = try self.emit_loc(.iter_next, loop_pc, expr);
+    self.patch_b(ipc);
+}
+
+fn emit_rec_def_flatten_inner(
+    self: *Compiler,
+    vec_slot: u16,
+    acc_slot: u16,
+    expr: ExprId,
+) error{OutOfMemory}!void {
+    assert(expr < self.ir().tags.len);
+    assert(vec_slot != acc_slot);
+    _ = try self.emit_loc(.store_local, vec_slot, expr);
+    _ = try self.emit_loc(.load_local, vec_slot, expr);
+    const fipc = try self.emit(.{ .op = .iter_push, .flags = 0x80, .a = acc_slot }, expr);
+    const floop = self.rel_pc();
+    _ = try self.emit_loc(.load_local, vec_slot, expr);
+    _ = try self.emit_loc(.load_local, acc_slot, expr);
+    _ = try self.emit(.{ .op = .fcn_apply, .a = 1 }, expr);
+    _ = try self.emit(.{ .op = .build_push_val, .flags = 4 }, expr);
+    _ = try self.emit_loc(.iter_next, floop, expr);
+    self.code.items[fipc].b = self.rel_pc();
+}
+
+fn finish_rec_def_fold(
+    self: *Compiler,
     cidx: usize,
     ctx: RecSetFoldCtx,
     expr: ExprId,
 ) error{OutOfMemory}!void {
-    const t = self.tasks.items[ti];
-    const kind: u8 = if (ctx.comb_is_builtin) 4 else 3;
+    assert(cidx < self.rf_ctxs.items.len);
+    assert(self.inline_depth > 0);
     const vec_slot = ctx.slot0;
     const acc_slot = ctx.slot0 + 1;
     const elem_slot = ctx.slot0 + 2;
-    const x_slot = ctx.slot0 + 3;
-    if (t.step == 0) {
-        self.tasks.items[ti].step = 1;
-        try self.push_expr_lazy(ctx.set_expr, ctx.primed, false, ctx.call_bl);
-        return;
-    }
-    if (t.step == 1) {
-        _ = try self.emit(.{ .op = .check_set }, expr);
-        _ = try self.emit(.{ .op = .build_begin, .flags = kind }, expr);
-        const ipc = try self.emit(.{ .op = .iter_push, .flags = 0, .a = x_slot }, expr);
-        const loop_pc = self.rel_pc();
-        const xb: u32 = @intCast(self.binds.items.len);
-        const xhead = (try self.bind_slot(ctx.x_sym, ctx.param_head, x_slot)) orelse return;
-        self.rf_ctxs.items[cidx].ipc = ipc;
-        self.rf_ctxs.items[cidx].loop_pc = loop_pc;
-        self.rf_ctxs.items[cidx].x_bind_base = xb;
-        self.tasks.items[ti].step = 2;
-        try self.push_expr_lazy(ctx.item_expr, ctx.primed, false, xhead);
-        return;
-    }
-    if (t.step == 2) {
-        self.binds.shrinkRetainingCapacity(ctx.x_bind_base);
-        _ = try self.emit(.{ .op = .build_push_val, .flags = kind }, expr);
-        _ = try self.emit(.{ .op = .iter_next, .a = ctx.loop_pc }, expr);
-        self.code.items[ctx.ipc].b = self.rel_pc();
-        if (!ctx.comb_is_builtin) {
-            _ = try self.emit_op(.build_end, expr);
-            _ = try self.emit_loc(.store_local, vec_slot, expr);
-        }
-        self.tasks.items[ti].step = 3;
-        try self.push_expr_lazy(ctx.base_expr, ctx.primed, false, ctx.param_head);
-        return;
-    }
     self.binds.shrinkRetainingCapacity(ctx.bind_base);
     self.inline_depth -= 1;
     if (ctx.comb_is_builtin) {
@@ -640,6 +731,61 @@ fn step_rec_def_fold(
     self.code.items[sipc].b = self.rel_pc();
     _ = try self.emit_loc(.load_local, acc_slot, expr);
     self.pop_ctx_task(&self.rf_ctxs, cidx, ctx.saved_local);
+}
+
+fn step_rec_def_fold(
+    self: *Compiler,
+    ti: usize,
+    cidx: usize,
+    ctx: RecSetFoldCtx,
+    expr: ExprId,
+) error{OutOfMemory}!void {
+    const t = self.tasks.items[ti];
+    const kind: u8 = if (ctx.comb_is_builtin) 4 else 3;
+    const vec_slot = ctx.slot0;
+    const acc_slot = ctx.slot0 + 1;
+    const x_slot = ctx.slot0 + 3;
+    if (t.step == 0) {
+        if (ctx.prefix_var != ir_types.invalid_u16) try emit_rec_def_prefix_fold(self, ctx, expr);
+        self.tasks.items[ti].step = 1;
+        try self.push_expr_lazy(ctx.set_expr, ctx.primed, false, ctx.call_bl);
+        return;
+    }
+    if (t.step == 1) {
+        _ = try self.emit(.{ .op = .check_set }, expr);
+        if (ctx.prefix_var == ir_types.invalid_u16) {
+            _ = try self.emit(.{ .op = .build_begin, .flags = kind }, expr);
+        }
+        const ipc = try self.emit(.{ .op = .iter_push, .flags = 0, .a = x_slot }, expr);
+        const loop_pc = self.rel_pc();
+        const xb: u32 = @intCast(self.binds.items.len);
+        const xhead = (try self.bind_slot(ctx.x_sym, ctx.param_head, x_slot)) orelse return;
+        self.rf_ctxs.items[cidx].ipc = ipc;
+        self.rf_ctxs.items[cidx].loop_pc = loop_pc;
+        self.rf_ctxs.items[cidx].x_bind_base = xb;
+        self.tasks.items[ti].step = 2;
+        const body_e = if (ctx.flatten_col != invalid) ctx.flatten_col else ctx.item_expr;
+        try self.push_expr_lazy(body_e, ctx.primed, false, xhead);
+        return;
+    }
+    if (t.step == 2) {
+        self.binds.shrinkRetainingCapacity(ctx.x_bind_base);
+        if (ctx.flatten_col != invalid) {
+            try emit_rec_def_flatten_inner(self, vec_slot, acc_slot, expr);
+        } else {
+            _ = try self.emit(.{ .op = .build_push_val, .flags = kind }, expr);
+        }
+        _ = try self.emit(.{ .op = .iter_next, .a = ctx.loop_pc }, expr);
+        self.code.items[ctx.ipc].b = self.rel_pc();
+        if (!ctx.comb_is_builtin) {
+            _ = try self.emit_op(.build_end, expr);
+            _ = try self.emit_loc(.store_local, vec_slot, expr);
+        }
+        self.tasks.items[ti].step = 3;
+        try self.push_expr_lazy(ctx.base_expr, ctx.primed, false, ctx.param_head);
+        return;
+    }
+    try finish_rec_def_fold(self, cidx, ctx, expr);
 }
 
 fn start_rf_locals(

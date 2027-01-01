@@ -224,8 +224,15 @@ pub fn alloc(self: *ValuePool, where: Where, e: Entry, kids: []const u32) Error!
     if (has_kids(e.tag)) {
         assert(kids.len == kid_slots(e));
         assert(ar.ids.items.len + kids.len < std.math.maxInt(u32));
-        entry.a = @intCast(ar.ids.items.len);
-        ar.ids.appendSliceAssumeCapacity(kids);
+        const off = ar.ids.items.len;
+        entry.a = @intCast(off);
+        if (kids.len <= 8) {
+            const dst = ar.ids.items.ptr + off;
+            for (kids, 0..) |v, k| dst[k] = v;
+            ar.ids.items.len = off + kids.len;
+        } else {
+            ar.ids.appendSliceAssumeCapacity(kids);
+        }
     } else {
         assert(kids.len == 0);
     }
@@ -439,10 +446,45 @@ pub inline fn is_deep(self: *const ValuePool, id: ValueId) bool {
 
 pub inline fn all_deep(self: *const ValuePool, items: []const u32) bool {
     assert(items.len <= std.math.maxInt(u32));
+    assert(self.empty_set != none);
     for (items) |x| {
-        if (!self.get(x).deep and !self.task_done(.deep, x)) return false;
+        if (x < small_int_end) continue;
+        if (self.get(x).deep) continue;
+        if (!self.is_readonly_id(x)) return false;
+        const fl = self.worker_flags.get(x) orelse 0;
+        if ((fl & 1) == 0) return false;
     }
     return true;
+}
+
+pub const DeepLazyFlags = struct { deep: bool, has_lazy: bool };
+
+/// Single-pass fused `all_deep` + `any_has_lazy` scan; short-circuits small-int/bool/const IDs.
+pub inline fn scan_deep_lazy(self: *const ValuePool, items: []const u32) DeepLazyFlags {
+    assert(items.len <= std.math.maxInt(u32));
+    assert(self.empty_set != none);
+    if (self.perm_lazy_end == 0 and self.scratch_lazy_end == 0) {
+        return .{ .deep = self.all_deep(items), .has_lazy = false };
+    }
+    var deep = true;
+    var lazy = false;
+    for (items) |x| {
+        if (x < small_int_end) continue;
+        const e = self.get(x);
+        if (deep and !e.deep) {
+            if (!self.is_readonly_id(x) or ((self.worker_flags.get(x) orelse 0) & 1) == 0) {
+                deep = false;
+            }
+        }
+        if (!lazy) {
+            lazy = e.tag == .lazy_fcn or
+                (e.tag == .filter_set and self.is_enumerable_filter_set(x)) or
+                ((e.tag == .tuple or e.tag == .record or e.tag == .fcn or
+                    e.tag == .set_enum) and e.i != 0);
+        }
+        if (!deep and lazy) break;
+    }
+    return .{ .deep = deep, .has_lazy = lazy };
 }
 
 pub fn mk_tuple(self: *ValuePool, items: []const ValueId) Error!ValueId {
@@ -489,14 +531,15 @@ pub fn mk_tuple_tail(self: *ValuePool, s: ValueId) Error!ValueId {
     return self.mk_sub_tuple(s, 1, es.n);
 }
 
-pub fn mk_sub_tuple(self: *ValuePool, s: ValueId, lo: usize, hi: usize) Error!ValueId {
-    const es = self.get(s);
-    assert(es.tag == .tuple);
-    assert(lo <= hi);
-    assert(hi <= es.n);
-    if (lo == hi) return self.empty_tuple;
-    if (lo == 0 and hi == es.n) return s;
-    const rem: usize = hi - lo;
+const ScratchTupleBuf = struct {
+    total_entries: usize,
+    dst_start: u32,
+    dst: []u32,
+};
+
+fn reserve_scratch_tuple(self: *ValuePool, rem: usize) Error!ScratchTupleBuf {
+    assert(rem > 0);
+    assert(rem <= std.math.maxInt(u32));
     const ar = &self.arenas[1];
     const total_entries = try self.entries_used(.scratch);
     try ids_cap_check(self, .scratch, rem);
@@ -504,20 +547,55 @@ pub fn mk_sub_tuple(self: *ValuePool, s: ValueId, lo: usize, hi: usize) Error!Va
     assert(ar.ids.items.len + rem < std.math.maxInt(u32));
     const dst_start: u32 = @intCast(ar.ids.items.len);
     const dst = ar.ids.allocatedSlice()[dst_start..][0..rem];
-    @memcpy(dst, self.kids_slice(s)[lo..hi]);
-    ar.ids.items.len = dst_start + rem;
-    const deep = if (es.deep) true else self.all_deep(dst);
-    const slot_idx: u32 = @intCast(total_entries);
-    const hl: i64 = @intFromBool(es.i != 0 and self.any_has_lazy(dst));
+    return .{ .total_entries = total_entries, .dst_start = dst_start, .dst = dst };
+}
+
+fn finish_scratch_tuple(self: *ValuePool, es: Entry, buf: ScratchTupleBuf) ValueId {
+    assert(buf.dst.len > 0);
+    assert(es.tag == .tuple);
+    const ar = &self.arenas[1];
+    ar.ids.items.len = buf.dst_start + buf.dst.len;
+    const deep = if (es.deep) true else self.all_deep(buf.dst);
+    const slot_idx: u32 = @intCast(buf.total_entries);
+    const hl: i64 = @intFromBool(es.i != 0 and self.any_has_lazy(buf.dst));
     ar.push_entry(.{
         .tag = .tuple,
-        .n = @intCast(rem),
-        .a = dst_start,
+        .n = @intCast(buf.dst.len),
+        .a = buf.dst_start,
         .i = hl,
         .deep = deep,
         .prep = true,
     });
     return slot_idx | scratch_bit;
+}
+
+pub fn mk_sub_tuple(self: *ValuePool, s: ValueId, lo: usize, hi: usize) Error!ValueId {
+    const es = self.get(s);
+    assert(es.tag == .tuple);
+    assert(lo <= hi);
+    assert(hi <= es.n);
+    if (lo == hi) return self.empty_tuple;
+    if (lo == 0 and hi == es.n) return s;
+    const buf = try reserve_scratch_tuple(self, hi - lo);
+    @memcpy(buf.dst, self.kids_slice(s)[lo..hi]);
+    return finish_scratch_tuple(self, es, buf);
+}
+
+/// Returns `RemoveAt(s, at + 1)` for a tuple directly into scratch with zero temp copies.
+pub fn mk_tuple_remove_at(self: *ValuePool, s: ValueId, at: usize) Error!ValueId {
+    const es = self.get(s);
+    assert(es.tag == .tuple);
+    assert(at < es.n);
+    const n: usize = es.n;
+    if (n == 1) return self.empty_tuple;
+    if (at == 0) return self.mk_sub_tuple(s, 1, n);
+    if (at + 1 == n) return self.mk_sub_tuple(s, 0, n - 1);
+    const rem: usize = n - 1;
+    const buf = try reserve_scratch_tuple(self, rem);
+    const src = self.kids_slice(s);
+    @memcpy(buf.dst[0..at], src[0..at]);
+    @memcpy(buf.dst[at..rem], src[at + 1 .. n]);
+    return finish_scratch_tuple(self, es, buf);
 }
 
 pub fn mk_tuple_in(self: *ValuePool, where: Where, items: []const ValueId) Error!ValueId {
@@ -538,7 +616,9 @@ pub fn mk_tuple2_scratch(self: *ValuePool, a: ValueId, b: ValueId) Error!ValueId
     const off: u32 = @intCast(ar.ids.items.len);
     ar.ids.appendAssumeCapacity(a);
     ar.ids.appendAssumeCapacity(b);
-    const deep = self.get(a).deep and self.get(b).deep;
+    const da = a < small_int_end or self.get(a).deep;
+    const db = b < small_int_end or self.get(b).deep;
+    const deep = da and db;
     const s: u32 = @intCast(total);
     const hl: i64 = @intFromBool(self.has_lazy_one(a) or self.has_lazy_one(b));
     ar.push_entry(.{
@@ -561,13 +641,13 @@ pub fn mk_tuple_flags(
     assert(items.len <= std.math.maxInt(u32));
     assert(from_fcn <= 1);
     if (items.len == 0) return self.empty_tuple;
-    const deep = self.all_deep(items);
+    const fl = scan_deep_lazy(self, items);
     const e: Entry = .{
         .tag = .tuple,
         .n = @intCast(items.len),
         .b = from_fcn,
-        .i = @intFromBool(self.any_has_lazy(items)),
-        .deep = deep,
+        .i = @intFromBool(fl.has_lazy),
+        .deep = fl.deep,
         .prep = true,
     };
     const id = try self.alloc(where, e, items);

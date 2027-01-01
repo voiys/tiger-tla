@@ -17,12 +17,15 @@ const ValueId = value.ValueId;
 const Error = value.Error;
 const none = value.none;
 const stdlib_args = @import("stdlib_args.zig");
+const stdlib_bags = @import("stdlib_bags.zig");
+const stdlib_ext = @import("stdlib_ext.zig");
 const stdlib_ho = @import("stdlib_ho.zig");
 const stdlib_json = @import("stdlib_json.zig");
 const stdlib_modules = @import("stdlib_modules.zig");
 const stdlib_seq = @import("stdlib_seq.zig");
 const stdlib_sets = @import("stdlib_sets.zig");
 const stdlib_table = @import("stdlib_table.zig");
+const v_agg = @import("value_agg.zig");
 
 const call_modules = stdlib_seq.call_modules;
 
@@ -111,6 +114,16 @@ pub const Config = struct {
     install: []const u8 = "",
 };
 
+pub const PermOpEntry = struct {
+    a: ValueId = none,
+    b: ValueId = none,
+    res: ValueId = none,
+    op: u8 = 0,
+};
+
+const perm_op_cache_cap: usize = 1024;
+const perm_op_cache_mask: usize = perm_op_cache_cap - 1;
+
 /// Evaluator state the impure builtins read or write.
 pub const Ctx = struct {
     gpa: std.mem.Allocator,
@@ -120,6 +133,10 @@ pub const Ctx = struct {
     echo: bool = false,
     reg_keys: std.ArrayList(ValueId) = .empty,
     reg_vals: std.ArrayList(ValueId) = .empty,
+    /// Lazily allocated per-worker cache for permanent `BagAdd`/`BagRemove`/`RemoveAt`.
+    op_cache: std.ArrayList(PermOpEntry) = .empty,
+    op_cache_pool: usize = 0,
+    op_cache_perm_len: u32 = 0,
     rng: u64 = 0x9E37_79B9_7F4A_7C15,
     /// seconds since the epoch reported by JavaTime (set by the host; 0 by default)
     java_time: i64 = 0,
@@ -156,6 +173,8 @@ pub const Ctx = struct {
         self.print_log.clearRetainingCapacity();
         self.reg_keys.clearRetainingCapacity();
         self.reg_vals.clearRetainingCapacity();
+        if (self.op_cache.items.len > 0) @memset(self.op_cache.items, .{});
+        self.op_cache_perm_len = 0;
         self.rng = base_rng;
         self.stats = .{};
         self.config = base_config;
@@ -179,6 +198,56 @@ pub const Ctx = struct {
 };
 
 // ==================================================================== pure dispatch
+
+inline fn perm_op_slot(op: u8, a: ValueId, b: ValueId) usize {
+    assert(op >= 1);
+    assert(a != none);
+    var h: u64 = (@as(u64, op) *% 0x9E37_79B9_7F4A_7C15) ^
+        (@as(u64, a) *% 0xBF58_476D_1CE4_E5B9) ^
+        (@as(u64, b) *% 0x94D0_49BB_1331_11EB);
+    h ^= h >> 27;
+    return @intCast(h & perm_op_cache_mask);
+}
+
+fn call_perm_op(
+    ctx: *Ctx,
+    comptime op: u8,
+    a: ValueId,
+    b: ValueId,
+    comptime func: fn (*ValuePool, ValueId, ValueId) Error!ValueId,
+) Error!ValueId {
+    const p = ctx.pool;
+    assert(p.consistent());
+    assert(op >= 1);
+    if (ValuePool.is_scratch(a)) return func(p, a, b);
+    const pb = if (ValuePool.is_scratch(b))
+        (v_agg.find_perm_val(p, b) orelse return func(p, a, b))
+    else
+        b;
+    const perm_pool = p.shared_perm_pool orelse p;
+    const perm_len: u32 = @intCast(perm_pool.arenas[0].entries.items.len);
+    const pool_ptr = @intFromPtr(perm_pool);
+    if (ctx.op_cache_pool != pool_ptr or perm_len < ctx.op_cache_perm_len) {
+        if (ctx.op_cache.items.len > 0) @memset(ctx.op_cache.items, .{});
+        ctx.op_cache_pool = pool_ptr;
+    }
+    ctx.op_cache_perm_len = perm_len;
+    const idx = perm_op_slot(op, a, pb);
+    if (ctx.op_cache.items.len == perm_op_cache_cap) {
+        const ent = ctx.op_cache.items[idx];
+        if (ent.op == op and ent.a == a and ent.b == pb) return ent.res;
+    }
+    const raw = try func(p, a, pb);
+    const res = v_agg.find_perm_val(p, raw) orelse raw;
+    if (!ValuePool.is_scratch(res)) {
+        if (ctx.op_cache.items.len == 0) {
+            try ctx.op_cache.resize(ctx.gpa, perm_op_cache_cap);
+            @memset(ctx.op_cache.items, .{});
+        }
+        ctx.op_cache.items[idx] = .{ .a = a, .b = pb, .res = res, .op = op };
+    }
+    return res;
+}
 
 /// Calls a constant, pure or impure builtin. Higher-order builtins go through `ho_step`.
 pub fn call(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
@@ -209,6 +278,9 @@ pub fn call(ctx: *Ctx, id: Fn, args: []const ValueId) Error!ValueId {
         .concat => seq_concat(p, args[0], args[1]),
         .colon_gt => colon_gt(p, args[0], args[1]),
         .at_at => at_at(p, args[0], args[1]),
+        .bag_add => call_perm_op(ctx, 1, args[0], args[1], stdlib_bags.bag_add),
+        .bag_remove => call_perm_op(ctx, 2, args[0], args[1], stdlib_bags.bag_remove),
+        .remove_at => call_perm_op(ctx, 3, args[0], args[1], stdlib_ext.remove_at),
         else => call_modules(ctx, id, args),
     };
 }

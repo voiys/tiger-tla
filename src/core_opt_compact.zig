@@ -27,6 +27,7 @@ const SubstTask = union(enum) {
 const SubstState = struct {
     from_sym: SymId,
     to_expr: ExprId,
+    strip_field: u32 = invalid,
     shadow_depth: u32 = 0,
     renames: std.ArrayList(SymPair) = .empty,
     vals: std.ArrayList(ExprId) = .empty,
@@ -116,6 +117,13 @@ fn subst_push_visit(ctx: anytype, st: *SubstState, id: ExprId) !void {
             }
         },
         .field_get, .tuple_proj => {
+            if (tag == .field_get and st.strip_field != invalid and st.shadow_depth == 0 and
+                bv == st.strip_field and ctx.tags.items[av] == .local_ref and
+                ctx.a.items[av] == st.from_sym)
+            {
+                try st.vals.append(ctx.gpa, st.to_expr);
+                return;
+            }
             try st.work.append(ctx.gpa, .{ .build = id });
             try st.work.append(ctx.gpa, .{ .visit = av });
         },
@@ -267,7 +275,31 @@ pub fn subst_sym_hygienic(
     from_sym: SymId,
     to_expr: ExprId,
 ) !ExprId {
-    var st: SubstState = .{ .from_sym = from_sym, .to_expr = to_expr };
+    return subst_run(ctx, root, .{ .from_sym = from_sym, .to_expr = to_expr });
+}
+
+/// Hygienically clones `root`, replacing every free `field_get(local_ref(from_sym), field_name)`
+/// with `to_expr`.
+pub fn subst_field_hygienic(
+    ctx: anytype,
+    root: ExprId,
+    from_sym: SymId,
+    field_name: u32,
+    to_expr: ExprId,
+) !ExprId {
+    assert(from_sym != invalid);
+    assert(field_name != invalid);
+    return subst_run(ctx, root, .{
+        .from_sym = from_sym,
+        .to_expr = to_expr,
+        .strip_field = field_name,
+    });
+}
+
+fn subst_run(ctx: anytype, root: ExprId, init_st: SubstState) !ExprId {
+    assert(root < ctx.tags.items.len);
+    assert(ctx.tags.items.len == ctx.meta.items.len);
+    var st = init_st;
     defer st.deinit(ctx.gpa);
     try st.work.append(ctx.gpa, .{ .visit = root });
     while (st.work.pop()) |task| {

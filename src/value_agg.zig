@@ -2,6 +2,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
+const v_make = @import("value_make.zig");
 
 const ValuePool = value.ValuePool;
 const truncate_list = value.truncate_list;
@@ -81,9 +82,17 @@ fn alloc_pair(
     try ar.reserve_one(self.gpa, total);
     assert(ar.ids.items.len + total < std.math.maxInt(u32));
     var entry = e;
-    entry.a = @intCast(ar.ids.items.len);
-    ar.ids.appendSliceAssumeCapacity(a_slice);
-    ar.ids.appendSliceAssumeCapacity(b_slice);
+    const off = ar.ids.items.len;
+    entry.a = @intCast(off);
+    if (total <= 8) {
+        const dst = ar.ids.items.ptr + off;
+        for (a_slice, 0..) |v, k| dst[k] = v;
+        for (b_slice, 0..) |v, k| dst[a_slice.len + k] = v;
+        ar.ids.items.len = off + total;
+    } else {
+        ar.ids.appendSliceAssumeCapacity(a_slice);
+        ar.ids.appendSliceAssumeCapacity(b_slice);
+    }
     const s: u32 = @intCast(total_entries);
     ar.push_entry(entry);
     const id: ValueId = if (where == .scratch) s | scratch_bit else s;
@@ -103,15 +112,42 @@ pub fn mk_record_sorted(
     var k: usize = 1;
     while (k < names.len) : (k += 1) assert(names[k - 1] < names[k]);
     const n: u32 = @intCast(names.len);
-    const deep = self.all_deep(vals);
+    const fl = v_make.scan_deep_lazy(self, vals);
     const e: Entry = .{
         .tag = .record,
         .n = n,
-        .i = @intFromBool(self.any_has_lazy(vals)),
-        .deep = deep,
+        .i = @intFromBool(fl.has_lazy),
+        .deep = fl.deep,
         .prep = true,
     };
     return alloc_pair(self, where, e, names, vals);
+}
+
+/// Lock-free lookup of a permanent `.tuple`, `.fcn`, or `.record` matching scratch value `v`.
+pub fn find_perm_val(self: *const ValuePool, v: ValueId) ?ValueId {
+    assert(v != none);
+    assert(self.consistent());
+    if (!is_scratch(v)) return v;
+    const p = self.shared_perm_pool orelse self;
+    if (p.buckets.items.len == 0) return null;
+    const ev = self.get(v);
+    if (ev.tag != .tuple and ev.tag != .fcn and ev.tag != .record) return null;
+    if (!ev.deep or ev.i != 0) return null;
+    const kids = self.kids_slice(v);
+    const r = ValuePool.value_kid_range(ev);
+    for (kids[r[0]..r[1]]) |k| {
+        if (is_scratch(k)) return null;
+    }
+    const e: Entry = .{
+        .tag = ev.tag,
+        .n = ev.n,
+        .b = ev.b,
+        .i = 0,
+        .deep = true,
+        .prep = true,
+    };
+    const h = p.struct_hash(e, kids);
+    return p.intern_find(h, e, kids);
 }
 
 pub fn alloc_from_kid_buf(self: *ValuePool, where: Where, e: Entry) Error!ValueId {
@@ -149,8 +185,10 @@ pub fn find_perm_record(
         }
     }
     if (sorted) {
-        @memcpy(kids[0..n], names);
-        @memcpy(kids[n .. n * 2], vals);
+        for (0..n) |j| {
+            kids[j] = names[j];
+            kids[n + j] = vals[j];
+        }
     } else {
         var k: usize = 0;
         while (k < n) : (k += 1) {
@@ -268,8 +306,9 @@ pub fn mk_fcn_sorted(
         for (dom) |d| try names.append(self.gpa, self.get(d).a);
         return self.mk_record_sorted(where, names.items, vals);
     }
-    const hl = @intFromBool(self.any_has_lazy(vals));
-    const deep = hl == 0 and self.all_deep(dom) and self.all_deep(vals);
+    const fl = v_make.scan_deep_lazy(self, vals);
+    const hl: i64 = @intFromBool(fl.has_lazy);
+    const deep = !fl.has_lazy and fl.deep and self.all_deep(dom);
     const e: Entry = .{
         .tag = .fcn,
         .n = @intCast(dom.len),
@@ -284,9 +323,13 @@ pub fn is_one_to_n(self: *const ValuePool, dom: []const ValueId) bool {
     assert(dom.len <= std.math.maxInt(u32));
     assert(dom.len > 0);
     for (dom, 0..) |d, k| {
+        const want: i64 = @as(i64, @intCast(k)) + 1;
+        if (ValuePool.is_small_int(d)) {
+            if (ValuePool.small_int_of(d) != want) return false;
+            continue;
+        }
         const e = self.get(d);
-        if (e.tag != .int_v) return false;
-        if (e.i != @as(i64, @intCast(k)) + 1) return false;
+        if (e.tag != .int_v or e.i != want) return false;
     }
     return true;
 }

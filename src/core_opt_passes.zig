@@ -438,11 +438,73 @@ fn try_swap_quants(ctx: anytype, id: ExprId) !ExprId {
     return ctx.emit(qtag, s2, d2, new_in, ctx.locs.items[id]);
 }
 
+fn conj_extra_cost(ctx: anytype, root: ExprId) f64 {
+    assert(root < ctx.tags.items.len);
+    assert(ctx.tags.items.len == ctx.meta.items.len);
+    if (ctx.tags.items[root] == .op and ctx.op_of(root) == .eq) {
+        const args = ctx.ids_slice(ctx.b.items[root], ctx.c.items[root]);
+        if (args.len == 2 and ctx.tags.items[args[0]] == .state_var and
+            ctx.tags.items[args[1]] == .state_var and
+            ctx.a.items[args[0]] == ctx.a.items[args[1]] and
+            ctx.b.items[args[0]] != ctx.b.items[args[1]])
+        {
+            return -0.5;
+        }
+    }
+    var stk: [32]ExprId = undefined;
+    var sp: usize = 1;
+    stk[0] = root;
+    var extra: f64 = 0.0;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 32) : (steps += 1) {
+        sp -= 1;
+        const e = stk[sp];
+        switch (ctx.tags.items[e]) {
+            .builtin_call, .fcn_apply => extra += 6.0,
+            .record, .record_set, .fcn_def, .set_filter, .set_map => extra += 12.0,
+            .op => {
+                const op = ctx.op_of(e);
+                if (op == .seq_cat or op == .fcn_combine) extra += 8.0;
+                if (op == .big_union or op == .powerset or op == .fcn_set) extra += 12.0;
+                for (ctx.ids_slice(ctx.b.items[e], ctx.c.items[e])) |cid| {
+                    if (sp < stk.len) {
+                        stk[sp] = cid;
+                        sp += 1;
+                    }
+                }
+            },
+            .field_get, .tuple_proj => if (sp < stk.len) {
+                stk[sp] = ctx.a.items[e];
+                sp += 1;
+            },
+            .if_expr => {
+                extra += 2.0;
+                for ([_]ExprId{ ctx.a.items[e], ctx.b.items[e], ctx.c.items[e] }) |cid| {
+                    if (sp < stk.len) {
+                        stk[sp] = cid;
+                        sp += 1;
+                    }
+                }
+            },
+            .let_bind => {
+                if (sp + 2 <= stk.len) {
+                    stk[sp] = ctx.b.items[e];
+                    stk[sp + 1] = ctx.c.items[e];
+                    sp += 2;
+                }
+            },
+            else => {},
+        }
+    }
+    return extra;
+}
+
 /// DuckDB #17139 cost/selectivity score: `eval_cost / (1 - sel)` where `<`/`>` are weak prunes.
 fn conj_score(ctx: anytype, id: ExprId) f64 {
     assert(id < ctx.tags.items.len);
     assert(ctx.tags.items.len == ctx.meta.items.len);
-    const cost: f64 = @floatFromInt(@max(ctx.node_size(id), 1));
+    const base_cost: f64 = @floatFromInt(@max(ctx.node_size(id), 1));
+    const cost: f64 = @max(0.5, base_cost + conj_extra_cost(ctx, id));
     var sel: f64 = 0.5;
     switch (ctx.tags.items[id]) {
         .bool_lit => sel = 0.01,

@@ -313,10 +313,17 @@ const BagDomPos = struct { pos: u32, found: bool };
 fn bag_dom_lower_bound(p: *ValuePool, b: ValueId, x: ValueId) Error!BagDomPos {
     assert(p.consistent());
     assert(p.is_fcn_like(b));
-    const n = p.fcn_len(b);
+    const eb = p.get(b);
+    const n = eb.n;
     assert(n > 0);
-    if (!p.task_done(.deep, x)) try p.ensure(.deep, x);
-    switch (p.get(b).tag) {
+    if (eb.tag == .fcn and eb.deep and n <= 4) {
+        const dom = p.kids_slice(b)[0..n];
+        for (dom, 0..) |dk, k| {
+            if (dk == x) return .{ .pos = @intCast(k), .found = true };
+        }
+    }
+    if (!p.get(x).deep and !p.task_done(.deep, x)) try p.ensure(.deep, x);
+    switch (eb.tag) {
         .tuple => {
             const ex = p.get(x);
             if (ex.tag == .int_v) {
@@ -347,11 +354,11 @@ fn bag_dom_lower_bound(p: *ValuePool, b: ValueId, x: ValueId) Error!BagDomPos {
             return .{ .pos = 0, .found = false };
         },
         .fcn => {
-            if (!p.task_done(.deep, b)) {
+            if (!eb.deep and !p.task_done(.deep, b)) {
                 var k: u32 = 0;
                 while (k < n) : (k += 1) {
                     const dk = p.kid(b, k);
-                    if (!p.task_done(.deep, dk)) try p.ensure(.deep, dk);
+                    if (!p.get(dk).deep and !p.task_done(.deep, dk)) try p.ensure(.deep, dk);
                 }
             }
             const dom = p.kids_slice(b)[0..n];
@@ -490,13 +497,17 @@ pub fn bag_add(p: *ValuePool, b: ValueId, x: ValueId) Error!ValueId {
     try bag_arg(p, b, "BagAdd");
     const n = p.fcn_len(b);
     if (n == 0) {
-        if (!p.task_done(.deep, x)) try p.ensure(.deep, x);
+        if (!p.get(x).deep and !p.task_done(.deep, x)) try p.ensure(.deep, x);
         const one = try p.mk_int(1);
         return p.mk_fcn_sorted(.scratch, &.{x}, &.{one});
     }
     const lb = try bag_dom_lower_bound(p, b, x);
     if (lb.found) {
-        const c = try bag_int_val(p, p.fcn_val_at(b, lb.pos), "BagAdd");
+        const vv = p.fcn_val_at(b, lb.pos);
+        const c = if (ValuePool.is_small_int(vv))
+            ValuePool.small_int_of(vv)
+        else
+            try bag_int_val(p, vv, "BagAdd");
         const next = try p.check_int(c + 1, "{d}+1", .{c});
         return p.fcn_replace(b, lb.pos, next);
     }
@@ -511,7 +522,11 @@ pub fn bag_remove(p: *ValuePool, b: ValueId, x: ValueId) Error!ValueId {
     if (p.fcn_len(b) == 0) return b;
     const lb = try bag_dom_lower_bound(p, b, x);
     if (!lb.found) return b;
-    const c = try bag_int_val(p, p.fcn_val_at(b, lb.pos), "BagRemove");
+    const vv = p.fcn_val_at(b, lb.pos);
+    const c = if (ValuePool.is_small_int(vv))
+        ValuePool.small_int_of(vv)
+    else
+        try bag_int_val(p, vv, "BagRemove");
     if (c == 1) return bag_remove_at(p, b, lb.pos);
     const next = try p.check_int(c - 1, "{d}-1", .{c});
     return p.fcn_replace(b, lb.pos, next);
@@ -640,4 +655,33 @@ test "BagsExt!BagAdd, BagRemove, BagRemoveAll errors and >64 heap fallback" {
     big = try bag_remove_all(p, big, try p.mk_int(42));
     try testing.expectEqual(@as(u32, 68), p.fcn_len(big));
     try testing.expectEqual(@as(?u32, null), try p.fcn_find(big, try p.mk_int(42)));
+}
+
+test "T1663: perm op_cache hits perm/scratch record args and invalidates on snapshot restore" {
+    var tp: TestPools = undefined;
+    try tp.init();
+    defer tp.deinit();
+    const p = &tp.pool;
+    const fk = try tp.strings.intern(testing.allocator, "k");
+    const rec_p = try p.promote(try p.mk_record_sorted(.scratch, &.{fk}, &.{try p.mk_int(7)}));
+    const b0 = p.empty_tuple;
+    const b1_raw = try stdlib.call(&tp.ctx, .bag_add, &.{ b0, rec_p });
+    const b1 = try p.promote(b1_raw);
+    var snap = try p.capture_perm_snapshot(testing.allocator);
+    defer snap.deinit(testing.allocator);
+    // Second call populates op_cache; scratch record b matches perm via find_perm_val.
+    const hit1 = try stdlib.call(&tp.ctx, .bag_add, &.{ b0, rec_p });
+    try testing.expectEqual(b1, hit1);
+    const rec_s = try p.mk_record_sorted(.scratch, &.{fk}, &.{try p.mk_int(7)});
+    const hit2 = try stdlib.call(&tp.ctx, .bag_add, &.{ b0, rec_s });
+    try testing.expectEqual(b1, hit2);
+    const rem_hit = try stdlib.call(&tp.ctx, .bag_remove, &.{ b1, rec_s });
+    try testing.expectEqual(b0, rem_hit);
+    // Growing then restoring perm snapshot invalidates stale op_cache entries.
+    const b2 = try p.promote(try stdlib.call(&tp.ctx, .bag_add, &.{ b1, rec_p }));
+    try testing.expectEqual(b2, try stdlib.call(&tp.ctx, .bag_add, &.{ b1, rec_p }));
+    p.restore_perm_snapshot(&snap);
+    const after = try stdlib.call(&tp.ctx, .bag_add, &.{ b1, rec_p });
+    try testing.expect(ValuePool.is_scratch(after));
+    try testing.expectEqual(@as(i64, 2), p.int_of(try p.fcn_apply(after, rec_p)));
 }

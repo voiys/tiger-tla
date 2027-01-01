@@ -4,6 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const core_ir = @import("core_ir.zig");
 const ir_comp = @import("general_ir_comp.zig");
+const ir_comp_ctx = @import("general_ir_comp_ctx.zig");
 const ir_comp_infilter = @import("general_ir_comp_infilter.zig");
 const ir_types = @import("general_ir_types.zig");
 
@@ -86,6 +87,72 @@ fn cup_doms_compatible(ci: *const core_ir.CoreIr, a: ExprId, b: ExprId) bool {
     return ka == kb;
 }
 
+const BigUnionArg = struct {
+    base: ExprId,
+    excl: ExprId = invalid,
+};
+
+fn match_big_union_arg(self: *const Compiler, expr0: ExprId) ?BigUnionArg {
+    const ci = self.ir();
+    assert(expr0 < ci.tags.len);
+    assert(ci.tags.len == ci.meta.len);
+    const expr = self.unwrap_pure_expr(expr0);
+    if (ci.tags[expr] != .op or ci.op_of(expr) != .big_union) return null;
+    const uargs = ci.ids_slice(ci.b[expr], ci.c[expr]);
+    if (uargs.len != 1) return null;
+    const s = self.unwrap_pure_expr(uargs[0]);
+    if (ci.tags[s] == .op and ci.op_of(s) == .powerset) return null;
+    if (ci.tags[s] == .op and ci.op_of(s) == .set_diff) {
+        const dargs = ci.ids_slice(ci.b[s], ci.c[s]);
+        if (dargs.len == 2) {
+            if (self.singleton_elem(dargs[1])) |excl| {
+                return .{ .base = dargs[0], .excl = excl };
+            }
+        }
+    }
+    return .{ .base = uargs[0] };
+}
+
+fn install_union_check(
+    self: *Compiler,
+    ti: usize,
+    ctx: ir_comp_ctx.UnionCheckCtx,
+) error{OutOfMemory}!bool {
+    assert(ti < self.tasks.items.len);
+    assert(ctx.base_expr < self.ir().tags.len);
+    const t = self.tasks.items[ti];
+    const cidx: u32 = @intCast(self.uc_ctxs.items.len);
+    try self.uc_ctxs.append(self.gpa, ctx);
+    self.tasks.items[ti] = .{
+        .kind = .union_check,
+        .expr = t.expr,
+        .primed = t.primed,
+        .bind_limit = t.bind_limit,
+        .aux1 = cidx,
+    };
+    return true;
+}
+
+pub fn try_compile_in_union(
+    self: *Compiler,
+    ti: usize,
+    negate: bool,
+    elem_expr: ExprId,
+    set_expr0: ExprId,
+) error{OutOfMemory}!bool {
+    assert(ti < self.tasks.items.len);
+    assert(elem_expr < self.ir().tags.len);
+    const u = match_big_union_arg(self, set_expr0) orelse return false;
+    return install_union_check(self, ti, .{
+        .is_cap = false,
+        .want_eq = negate,
+        .union_first = false,
+        .lhs_expr = elem_expr,
+        .base_expr = u.base,
+        .excl_expr = u.excl,
+    });
+}
+
 pub fn try_compile_set_empty_op(
     self: *Compiler,
     ti: usize,
@@ -97,6 +164,28 @@ pub fn try_compile_set_empty_op(
     if (args.len != 2) return false;
     const t = self.tasks.items[ti];
     if (op == .cap) {
+        if (match_big_union_arg(self, args[1])) |u| {
+            return install_union_check(self, ti, .{
+                .is_cap = true,
+                .want_eq = want_eq,
+                .union_first = false,
+                .lhs_expr = args[0],
+                .base_expr = u.base,
+                .excl_expr = u.excl,
+            });
+        }
+        if (match_big_union_arg(self, args[0])) |u| {
+            if (!self.ir().meta[args[1]].flags.may_error) {
+                return install_union_check(self, ti, .{
+                    .is_cap = true,
+                    .want_eq = want_eq,
+                    .union_first = true,
+                    .lhs_expr = args[1],
+                    .base_expr = u.base,
+                    .excl_expr = u.excl,
+                });
+            }
+        }
         self.tasks.items[ti] = .{
             .kind = .set_empty_cap,
             .expr = t.expr,
@@ -377,6 +466,139 @@ pub fn step_compile_in_bin_set(self: *Compiler, ti: usize) error{OutOfMemory}!vo
     _ = self.tasks.pop();
 }
 
+fn push_union_store_step(
+    self: *Compiler,
+    ti: usize,
+    store_slot: u16,
+    store_expr: ExprId,
+    next_step: u16,
+    next_expr: ExprId,
+) error{OutOfMemory}!void {
+    const t = self.task_at(ti);
+    assert(next_expr < self.ir().tags.len);
+    assert(store_expr < self.ir().tags.len);
+    _ = try self.emit_loc(.store_local, store_slot, store_expr);
+    self.tasks.items[ti].step = next_step;
+    try self.push_expr_lazy(next_expr, t.primed, false, t.bind_limit);
+}
+
+fn emit_union_check_loop(
+    self: *Compiler,
+    cidx: usize,
+    ctx: ir_comp_ctx.UnionCheckCtx,
+    expr: ExprId,
+) error{OutOfMemory}!void {
+    assert(cidx < self.uc_ctxs.items.len);
+    assert(expr < self.ir().tags.len);
+    const has_excl = ctx.excl_expr != invalid;
+    const c_init = (try self.intern_const(self.pool.mk_bool(ctx.want_eq))) orelse return;
+    const c_hit = (try self.intern_const(self.pool.mk_bool(!ctx.want_eq))) orelse return;
+    _ = try self.emit(.{ .op = .check_set }, ctx.base_expr);
+    _ = try self.emit(.{ .op = .load_const, .a = c_init }, expr);
+    _ = try self.emit_loc(.store_local, ctx.res_slot, expr);
+    const ipc = try self.emit(.{ .op = .iter_push, .flags = 0, .a = ctx.s_slot }, expr);
+    const loop_pc = self.rel_pc();
+    var j_skip_excl: u32 = ir_types.invalid_pc;
+    if (has_excl) {
+        _ = try self.emit_loc(.load_local, ctx.s_slot, expr);
+        _ = try self.emit_loc(.load_local, ctx.excl_slot, expr);
+        _ = try self.emit(.{ .op = .eq, .a = 2 }, expr);
+        j_skip_excl = try self.emit_op(.jmp_true, expr);
+    }
+    _ = try self.emit_loc(.load_local, ctx.res_slot, expr);
+    const j_already = try self.emit_op(if (ctx.want_eq) .jmp_false else .jmp_true, expr);
+    const j_no_hit: u32 = if (ctx.is_cap) blk: {
+        _ = try self.emit_loc(.load_local, ctx.s_slot, expr);
+        _ = try self.emit_loc(.load_local, ctx.lhs_slot, expr);
+        _ = try self.emit(.{ .op = .set_cap, .flags = 1, .a = 2 }, expr);
+        break :blk try self.emit_op(.jmp_true, expr);
+    } else blk: {
+        _ = try self.emit_loc(.load_local, ctx.lhs_slot, expr);
+        _ = try self.emit_loc(.load_local, ctx.s_slot, expr);
+        _ = try self.emit(.{ .op = .in_set, .a = 2 }, expr);
+        break :blk try self.emit_op(.jmp_false, expr);
+    };
+    _ = try self.emit(.{ .op = .load_const, .a = c_hit }, expr);
+    _ = try self.emit_loc(.store_local, ctx.res_slot, expr);
+    const j_hit_next = try self.emit_op(.jmp, expr);
+    if (!self.aborted) self.patch_a(j_already);
+    _ = try self.emit_loc(.load_local, ctx.s_slot, expr);
+    _ = try self.emit(.{ .op = .check_set }, expr);
+    _ = try self.emit_op(.pop, expr);
+    if (!self.aborted) {
+        if (j_skip_excl != ir_types.invalid_pc) self.patch_a(j_skip_excl);
+        self.patch_a(j_no_hit);
+        self.patch_a(j_hit_next);
+    }
+    _ = try self.emit_loc(.iter_next, loop_pc, expr);
+    if (!self.aborted) self.patch_b(ipc);
+    if (ctx.is_cap) {
+        _ = try self.emit_loc(.load_local, ctx.lhs_slot, ctx.lhs_expr);
+        _ = try self.emit(.{ .op = .check_set }, ctx.lhs_expr);
+        _ = try self.emit_op(.pop, ctx.lhs_expr);
+    }
+    _ = try self.emit_loc(.load_local, ctx.res_slot, expr);
+    self.pop_ctx_task(&self.uc_ctxs, cidx, ctx.saved_local);
+}
+
+pub fn step_compile_union_check(self: *Compiler, ti: usize) error{OutOfMemory}!void {
+    const t = self.task_at(ti);
+    const cidx: usize = t.aux1;
+    assert(t.kind == .union_check);
+    assert(cidx < self.uc_ctxs.items.len);
+    const ctx = self.uc_ctxs.items[cidx];
+    const has_excl = ctx.excl_expr != invalid;
+    if (t.step == 0) {
+        const saved = self.next_local;
+        const base = self.alloc_locals(if (has_excl) 4 else 3) orelse return;
+        self.uc_ctxs.items[cidx].saved_local = saved;
+        self.uc_ctxs.items[cidx].lhs_slot = base;
+        self.uc_ctxs.items[cidx].s_slot = base + 1;
+        self.uc_ctxs.items[cidx].res_slot = base + 2;
+        if (has_excl) self.uc_ctxs.items[cidx].excl_slot = base + 3;
+        self.tasks.items[ti].step = if (ctx.union_first) 10 else 1;
+        const first = if (ctx.union_first) ctx.base_expr else ctx.lhs_expr;
+        try self.push_expr_lazy(first, t.primed, false, t.bind_limit);
+        return;
+    }
+    if (t.step == 1) {
+        return push_union_store_step(
+            self,
+            ti,
+            ctx.lhs_slot,
+            ctx.lhs_expr,
+            if (has_excl) 2 else 3,
+            ctx.base_expr,
+        );
+    }
+    if (t.step == 2) {
+        return push_union_store_step(self, ti, ctx.s_slot, ctx.base_expr, 4, ctx.excl_expr);
+    }
+    if (t.step == 4) {
+        _ = try self.emit_loc(.store_local, ctx.excl_slot, ctx.excl_expr);
+        _ = try self.emit_loc(.load_local, ctx.s_slot, ctx.base_expr);
+        return emit_union_check_loop(self, cidx, ctx, t.expr);
+    }
+    if (t.step == 10) {
+        return push_union_store_step(
+            self,
+            ti,
+            ctx.s_slot,
+            ctx.base_expr,
+            if (has_excl) 11 else 12,
+            if (has_excl) ctx.excl_expr else ctx.lhs_expr,
+        );
+    }
+    if (t.step == 11) {
+        return push_union_store_step(self, ti, ctx.excl_slot, ctx.excl_expr, 12, ctx.lhs_expr);
+    }
+    if (t.step == 12) {
+        _ = try self.emit_loc(.store_local, ctx.lhs_slot, ctx.lhs_expr);
+        _ = try self.emit_loc(.load_local, ctx.s_slot, ctx.base_expr);
+    }
+    return emit_union_check_loop(self, cidx, ctx, t.expr);
+}
+
 pub fn step_compile_set_empty_cap(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
     assert(t.kind == .set_empty_cap);
@@ -398,9 +620,45 @@ pub fn step_compile_set_empty_cap(self: *Compiler, ti: usize) error{OutOfMemory}
     _ = try self.emit(.{ .op = op, .flags = flag, .a = 2 }, t.expr);
 }
 
+fn push_cup_empty_side(
+    self: *Compiler,
+    t: ir_comp_ctx.Task,
+    side: ExprId,
+    want_eq: bool,
+) error{OutOfMemory}!void {
+    assert(side < self.ir().tags.len);
+    assert(t.kind == .set_empty_cup);
+    if (self.ir().tags[side] == .set_filter) {
+        try self.push_task(.{
+            .kind = .set_empty_cmp,
+            .expr = side,
+            .primed = t.primed,
+            .bind_limit = t.bind_limit,
+            .aux1 = @intFromBool(want_eq),
+            .aux4 = invalid,
+        });
+        return;
+    }
+    try self.push_expr_lazy(side, t.primed, false, t.bind_limit);
+}
+
+fn finish_cup_empty_side(
+    self: *Compiler,
+    side: ExprId,
+    span: ExprId,
+    want_eq: bool,
+) error{OutOfMemory}!void {
+    assert(side < self.ir().tags.len);
+    assert(span < self.ir().tags.len);
+    if (self.ir().tags[side] == .set_filter) return;
+    _ = try self.emit(.{ .op = .check_set }, side);
+    const eci = (try self.intern_const(self.pool.empty_set)) orelse return;
+    _ = try self.emit(.{ .op = .load_const, .a = eci }, span);
+    _ = try self.emit(.{ .op = if (want_eq) .eq else .ne, .a = 2 }, span);
+}
+
 pub fn step_compile_set_empty_cup(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
-    const ci = self.ir();
     assert(t.kind == .set_empty_cup);
     const want_eq = t.aux1 != 0;
     if (t.step == 0) {
@@ -409,49 +667,15 @@ pub fn step_compile_set_empty_cup(self: *Compiler, ti: usize) error{OutOfMemory}
         self.tasks.items[ti].slot = slot;
         self.tasks.items[ti].aux4 = saved;
         self.tasks.items[ti].step = 1;
-        if (ci.tags[t.aux2] == .set_filter) {
-            try self.push_task(.{
-                .kind = .set_empty_cmp,
-                .expr = t.aux2,
-                .primed = t.primed,
-                .bind_limit = t.bind_limit,
-                .aux1 = @intFromBool(want_eq),
-                .aux4 = invalid,
-            });
-            return;
-        }
-        try self.push_expr_lazy(t.aux2, t.primed, false, t.bind_limit);
-        return;
+        return push_cup_empty_side(self, t, t.aux2, want_eq);
     }
     if (t.step == 1) {
-        if (ci.tags[t.aux2] != .set_filter) {
-            _ = try self.emit(.{ .op = .check_set }, t.aux2);
-            const eci = (try self.intern_const(self.pool.empty_set)) orelse return;
-            _ = try self.emit(.{ .op = .load_const, .a = eci }, t.expr);
-            _ = try self.emit(.{ .op = if (want_eq) .eq else .ne, .a = 2 }, t.expr);
-        }
+        try finish_cup_empty_side(self, t.aux2, t.expr, want_eq);
         _ = try self.emit_loc(.store_local, t.slot, t.expr);
         self.tasks.items[ti].step = 2;
-        if (ci.tags[t.aux3] == .set_filter) {
-            try self.push_task(.{
-                .kind = .set_empty_cmp,
-                .expr = t.aux3,
-                .primed = t.primed,
-                .bind_limit = t.bind_limit,
-                .aux1 = @intFromBool(want_eq),
-                .aux4 = invalid,
-            });
-            return;
-        }
-        try self.push_expr_lazy(t.aux3, t.primed, false, t.bind_limit);
-        return;
+        return push_cup_empty_side(self, t, t.aux3, want_eq);
     }
-    if (ci.tags[t.aux3] != .set_filter) {
-        _ = try self.emit(.{ .op = .check_set }, t.aux3);
-        const eci = (try self.intern_const(self.pool.empty_set)) orelse return;
-        _ = try self.emit(.{ .op = .load_const, .a = eci }, t.expr);
-        _ = try self.emit(.{ .op = if (want_eq) .eq else .ne, .a = 2 }, t.expr);
-    }
+    try finish_cup_empty_side(self, t.aux3, t.expr, want_eq);
     const jop: Op = if (want_eq) .jmp_false_keep else .jmp_true_keep;
     const jpc = try self.emit(.{ .op = jop }, t.expr);
     _ = try self.emit_loc(.load_local, t.slot, t.expr);
@@ -533,4 +757,54 @@ pub fn step_compile_set_empty_cmp(self: *Compiler, ti: usize) error{OutOfMemory}
 
 comptime {
     _ = invalid;
+}
+
+test "T1684: UNION cap-empty and membership avoidance preserve non-set errors" {
+    const testing = std.testing;
+    const dyadic = @import("general_ir_comp_dyadic.zig");
+    const tla =
+        \\---- MODULE T1684Union ----
+        \\EXTENDS Naturals
+        \\CONSTANT M
+        \\VARIABLES s, a
+        \\Init == s = {{1, 2}, {3, 4}} /\ a = {2, 5}
+        \\Next == UNCHANGED <<s, a>>
+        \\InvDisjF == (a \cap (UNION s) = {}) = FALSE
+        \\InvDisjT == ({9} \cap (UNION s) = {}) = TRUE
+        \\InvSymNe == ((UNION s) \cap a /= {}) = TRUE
+        \\InvDiff == ({1} \cap (UNION (s \ {{1, 2}})) = {}) = TRUE
+        \\InvDiffMiss == ({1} \cap (UNION (s \ {{99}})) = {}) = FALSE
+        \\InvDiffMv == ({1} \cap (UNION (s \ {M})) = {}) = FALSE
+        \\InvDiffSkipBad == (a \cap (UNION ({M, {2}} \ {M})) = {}) = FALSE
+        \\InvMem == (2 \in UNION s) /\ (9 \notin UNION s) /\ (1 \notin UNION (s \ {{1, 2}}))
+        \\InvErrBadElem == (a \cap (UNION {M, {2}}) = {})
+        \\InvErrIncompExcl == ({1} \cap (UNION (s \ {99})) = {})
+        \\InvErrNonSetA == (42 \cap (UNION {}) = {})
+        \\InvErrMemBad == (2 \in UNION {M, {2}})
+        \\InvErrMemTup == (2 \in UNION {<<1, 2>>})
+        \\====
+    ;
+    const cfg =
+        \\CONSTANT M = M
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANT InvDisjF
+        \\INVARIANT InvDisjT
+        \\INVARIANT InvSymNe
+        \\INVARIANT InvDiff
+        \\INVARIANT InvDiffMiss
+        \\INVARIANT InvDiffMv
+        \\INVARIANT InvDiffSkipBad
+        \\INVARIANT InvMem
+        \\INVARIANT InvErrBadElem
+        \\INVARIANT InvErrIncompExcl
+        \\INVARIANT InvErrNonSetA
+        \\INVARIANT InvErrMemBad
+        \\INVARIANT InvErrMemTup
+    ;
+    const want_err = [_]bool{
+        false, false, false, false, false, false, false, false,
+        true,  true,  true,  true,  true,
+    };
+    try dyadic.check_inv_matrix(testing.allocator, false, tla, cfg, &want_err, null);
 }

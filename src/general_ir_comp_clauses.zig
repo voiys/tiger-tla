@@ -421,9 +421,33 @@ pub fn match_forall_fcn_clause(
     it: ClauseItem,
 ) error{OutOfMemory}!bool {
     assert(cl.entry != invalid_pc);
+    assert(it.expr < self.ir().tags.len);
     const qp = self.extract_forall_parts(it) orelse return false;
-    const doms = (try eval_forall_doms(self, qp.sets, qp.arity)) orelse return false;
-    return self.match_forall_parts_clause(cl, qp.body, qp.arity, qp.syms, doms[0], doms[1]);
+    if (try eval_forall_doms(self, qp.sets, qp.arity)) |doms| {
+        if (try self.match_forall_parts_clause(
+            cl,
+            qp.body,
+            qp.arity,
+            qp.syms,
+            doms[0],
+            doms[1],
+        )) return true;
+    }
+    if (qp.arity != 2) return false;
+    // Nested `\A p \in ConstSet : \A i \in f(v[p]) : P(v[p][i])` falls back to arity-1
+    // so dirty-slot incremental checks and LeafPredCache still apply to the outer binder.
+    const ci = self.ir();
+    const e1 = self.unwrap_pure_expr(it.expr);
+    assert(ci.tags[e1] == .quant_all);
+    const doms1 = (try eval_forall_doms(self, .{ ci.b[e1], invalid }, 1)) orelse return false;
+    return self.match_forall_parts_clause(
+        cl,
+        ci.c[e1],
+        1,
+        .{ ci.a[e1], invalid },
+        doms1[0],
+        none,
+    );
 }
 
 pub fn body_is_mono_wrt_vars(self: *const Compiler, root: ExprId, var_mask: u64) bool {

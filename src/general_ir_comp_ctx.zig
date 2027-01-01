@@ -87,6 +87,7 @@ pub const TaskKind = enum(u8) {
     set_empty_cmp,
     set_empty_cup,
     set_empty_cap,
+    union_check,
     in_bin_set,
     in_small_set_lit,
     pop_binds,
@@ -104,9 +105,12 @@ pub const TaskKind = enum(u8) {
     emit_store_local,
     emit_eval_enabled,
     emit_bin_op,
+    emit_load_var_field,
+    eq_fixed_rec,
     beta_fcn,
     ho_seq,
     ho_fold,
+    is_dyadic,
     rec_set_fold,
     in_filter,
     quant_filter,
@@ -122,6 +126,20 @@ pub const TaskKind = enum(u8) {
     emit_narrow_check,
     action_quant_filter,
     card_filter,
+};
+
+pub const UnionCheckCtx = struct {
+    is_cap: bool,
+    want_eq: bool,
+    union_first: bool = false,
+    lhs_expr: ExprId,
+    base_expr: ExprId,
+    excl_expr: ExprId = invalid,
+    saved_local: u16 = 0,
+    lhs_slot: u16 = 0,
+    s_slot: u16 = 0,
+    res_slot: u16 = 0,
+    excl_slot: u16 = 0,
 };
 
 pub const CardFilterCtx = struct {
@@ -256,6 +274,7 @@ pub const HoFoldCtx = struct {
     key_slot: u16 = 0,
     elem_slot: u16 = 0,
     fun_slot: u16 = 0,
+    col_var: u16 = invalid_u16,
     ipc: u32 = 0,
     loop_pc: u16 = 0,
     bind_base: u32 = 0,
@@ -282,6 +301,9 @@ pub const RecSetFoldCtx = struct {
     x_bind_base: u32 = 0,
     ipc: u32 = 0,
     loop_pc: u16 = 0,
+    flatten_col: ExprId = invalid,
+    prefix_var: u16 = invalid_u16,
+    prefix_expr: ExprId = invalid,
 };
 
 pub const FoldFilterCtx = struct {

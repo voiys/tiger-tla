@@ -154,6 +154,21 @@ pub fn compile_builtin(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         if (info.id == .cardinality and args.len == 1) {
             if (try self.try_compile_card_filter(ti, args[0])) return;
         }
+        if (info.id == .dyadic_is_dyadic and args.len == 1) {
+            if (try @import("general_ir_comp_dyadic.zig").try_compile_is_dyadic(
+                self,
+                ti,
+                args[0],
+            )) return;
+        }
+        if (info.id == .dyadic_add and args.len == 2) {
+            if (try @import("general_ir_comp_dyadic.zig").try_compile_dyadic_add_fused(
+                self,
+                ti,
+                args[0],
+                args[1],
+            )) return;
+        }
         if (info.kind == .higher_order) {
             if (try self.try_compile_ho_seq(ti, info.id, args)) return;
             if (try self.try_compile_ho_fold(ti, info.id, args)) return;
@@ -376,6 +391,13 @@ pub fn try_compile_ho_fold(
             }
         }
     }
+    const col_var: u16 = if (!t.primed and id == .fold_function and
+        m.kind == .builtin and m.bi == .dyadic_add)
+    blk: {
+        const vi = self.as_cur_var_id_bound(args[2], t.bind_limit) orelse
+            break :blk ir_types.invalid_u16;
+        break :blk if (vi < general_ir.max_mask_vars) @intCast(vi) else ir_types.invalid_u16;
+    } else ir_types.invalid_u16;
     const cidx: u32 = @intCast(self.hf_ctxs.items.len);
     try self.hf_ctxs.append(self.gpa, .{
         .id = id,
@@ -394,9 +416,87 @@ pub fn try_compile_ho_fold(
         .op_def_idx = m.def_idx,
         .call_bl = t.bind_limit,
         .primed = t.primed,
+        .col_var = col_var,
     });
     self.tasks.items[ti] = .{ .kind = .ho_fold, .expr = t.expr, .primed = t.primed, .aux1 = cidx };
     return true;
+}
+
+fn emit_ho_fold_dyadic_var(
+    self: *Compiler,
+    cidx: usize,
+    ctx: ir_comp_ctx.HoFoldCtx,
+    expr: ExprId,
+) error{OutOfMemory}!void {
+    assert(cidx < self.hf_ctxs.items.len);
+    assert(ctx.col_var < general_ir.max_mask_vars);
+    const dyadic = @import("general_ir_comp_dyadic.zig");
+    _ = try self.emit_loc(.store_local, ctx.acc_slot, expr);
+    _ = try self.emit_loc(.load_cur_var, ctx.col_var, ctx.col_expr);
+    _ = try self.emit(.{ .op = .build_begin, .flags = 4 }, expr);
+    const ipc = try self.emit(.{ .op = .iter_push, .flags = 0x80, .a = ctx.key_slot }, expr);
+    const loop_pc = self.rel_pc();
+    if (!try dyadic.try_emit_dyadic_var_fold_elem(
+        self,
+        ctx.col_var,
+        ctx.key_slot,
+        ctx.fun_slot,
+        ctx.elem_slot,
+        true,
+        expr,
+    )) {
+        _ = try self.emit_loc(.load_local, ctx.key_slot, expr);
+        _ = try self.emit(.{ .op = .load_cur_var_idx1, .flags = 0, .a = ctx.col_var }, expr);
+        _ = try self.emit(.{ .op = .build_push_val, .flags = 4 }, expr);
+    }
+    _ = try self.emit_loc(.iter_next, loop_pc, expr);
+    self.patch_b(ipc);
+    _ = try self.emit_loc(.load_local, ctx.acc_slot, expr);
+    _ = try self.emit(.{
+        .op = .rec_fold_rev_reduce,
+        .a = @backingInt(stdlib.Fn.dyadic_add),
+        .flags = 0,
+    }, expr);
+    self.pop_ctx_task(&self.hf_ctxs, cidx, ctx.saved_local);
+}
+
+fn emit_ho_fold_dyadic_loop(
+    self: *Compiler,
+    cidx: usize,
+    ctx: ir_comp_ctx.HoFoldCtx,
+    expr: ExprId,
+) error{OutOfMemory}!void {
+    assert(cidx < self.hf_ctxs.items.len);
+    assert(expr < self.ir().tags.len);
+    const is_set = ctx.id == .fold_set;
+    const is_dom = ctx.id == .fold_function;
+    const ipc = try self.emit(.{
+        .op = .iter_push,
+        .flags = if (is_dom) 0x80 else 0,
+        .a = ctx.key_slot,
+    }, expr);
+    _ = try self.emit(.{ .op = .build_begin, .flags = 4 }, expr);
+    const loop_pc = self.rel_pc();
+    if (is_set) {
+        _ = try self.emit_loc(.load_local, ctx.key_slot, expr);
+    } else {
+        _ = try self.emit_loc(.load_local, ctx.fun_slot, expr);
+        _ = try self.emit_loc(.load_local, ctx.key_slot, expr);
+        _ = try self.emit(.{ .op = .fcn_apply, .a = 1 }, expr);
+    }
+    _ = try self.emit(.{ .op = .build_push_val, .flags = 4 }, expr);
+    _ = try self.emit_loc(.iter_next, loop_pc, expr);
+    _ = try self.emit_loc(.load_local, ctx.acc_slot, expr);
+    _ = try self.emit(.{
+        .op = .rec_fold_rev_reduce,
+        .a = @backingInt(stdlib.Fn.dyadic_add),
+        .flags = 0,
+    }, expr);
+    const j_done = try self.emit_op(.jmp, expr);
+    self.patch_b(ipc);
+    _ = try self.emit_loc(.load_local, ctx.acc_slot, expr);
+    self.patch_a(j_done);
+    self.pop_ctx_task(&self.hf_ctxs, cidx, ctx.saved_local);
 }
 
 fn step_ho_fold_loop(
@@ -455,27 +555,49 @@ fn step_ho_fold_loop(
     try self.push_expr_lazy(ci.c[ctx.op_expr], ctx.primed, false, head);
 }
 
+fn step_ho_fold_init(
+    self: *Compiler,
+    ti: usize,
+    cidx: usize,
+    ctx: ir_comp_ctx.HoFoldCtx,
+    is_set: bool,
+    is_dyadic: bool,
+) error{OutOfMemory}!void {
+    assert(cidx < self.hf_ctxs.items.len);
+    assert(ti < self.tasks.items.len);
+    const saved = self.next_local;
+    const n_loc: u16 = if (is_set)
+        2
+    else if (is_dyadic and ctx.col_var != ir_types.invalid_u16)
+        4
+    else if (ctx.col_var != ir_types.invalid_u16)
+        2
+    else if (is_dyadic)
+        3
+    else
+        4;
+    const base = self.alloc_locals(n_loc) orelse return;
+    self.hf_ctxs.items[cidx].saved_local = saved;
+    self.hf_ctxs.items[cidx].acc_slot = base;
+    self.hf_ctxs.items[cidx].key_slot = base + 1;
+    if (n_loc >= 3) self.hf_ctxs.items[cidx].fun_slot = base + 2;
+    if (n_loc >= 4) self.hf_ctxs.items[cidx].elem_slot = base + 3;
+    self.tasks.items[ti].step = 1;
+    try self.push_expr_lazy(ctx.base_expr, ctx.primed, false, ctx.call_bl);
+}
+
 pub fn step_ho_fold(self: *Compiler, ti: usize) error{OutOfMemory}!void {
     const t = self.task_at(ti);
     const cidx: usize = t.aux1;
     assert(cidx < self.hf_ctxs.items.len);
     const ctx = self.hf_ctxs.items[cidx];
     const is_set = ctx.id == .fold_set;
-    if (t.step == 0) {
-        const saved = self.next_local;
-        const base = self.alloc_locals(if (is_set) 2 else 4) orelse return;
-        self.hf_ctxs.items[cidx].saved_local = saved;
-        self.hf_ctxs.items[cidx].acc_slot = base;
-        self.hf_ctxs.items[cidx].key_slot = base + 1;
-        if (!is_set) {
-            self.hf_ctxs.items[cidx].fun_slot = base + 2;
-            self.hf_ctxs.items[cidx].elem_slot = base + 3;
-        }
-        self.tasks.items[ti].step = 1;
-        try self.push_expr_lazy(ctx.base_expr, ctx.primed, false, ctx.call_bl);
-        return;
-    }
+    const is_dyadic = ctx.op_kind == .builtin and ctx.op_builtin == .dyadic_add;
+    if (t.step == 0) return step_ho_fold_init(self, ti, cidx, ctx, is_set, is_dyadic);
     if (t.step == 1) {
+        if (is_dyadic and ctx.col_var != ir_types.invalid_u16) {
+            return emit_ho_fold_dyadic_var(self, cidx, ctx, t.expr);
+        }
         _ = try self.emit_loc(.store_local, ctx.acc_slot, t.expr);
         self.tasks.items[ti].step = 2;
         try self.push_expr_lazy(ctx.col_expr, ctx.primed, false, ctx.call_bl);
@@ -485,6 +607,9 @@ pub fn step_ho_fold(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         if (is_set) {
             _ = try self.emit(.{ .op = .check_set }, t.expr);
         } else {
+            if (is_dyadic and ctx.id == .fold_function_on_set) {
+                _ = try self.emit(.{ .op = .check_set, .flags = 1 }, t.expr);
+            }
             _ = try self.emit_loc(.store_local, ctx.fun_slot, t.expr);
             if (ctx.id == .fold_function_on_set) {
                 self.tasks.items[ti].step = 3;
@@ -502,6 +627,7 @@ pub fn step_ho_fold(self: *Compiler, ti: usize) error{OutOfMemory}!void {
         return;
     }
     if (t.step == 4) {
+        if (is_dyadic) return emit_ho_fold_dyadic_loop(self, cidx, ctx, t.expr);
         return step_ho_fold_loop(self, ti, cidx, ctx, t.expr);
     }
     if (t.step == 5) {
@@ -622,4 +748,8 @@ pub fn step_fold_filter(self: *Compiler, ti: usize) error{OutOfMemory}!void {
 
 comptime {
     _ = CoreOp;
+}
+
+test {
+    _ = @import("general_ir_comp_dyadic.zig");
 }

@@ -6,6 +6,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const core_ir = @import("core_ir.zig");
+const compact_mod = @import("core_opt_compact.zig");
 const dom_mod = @import("core_opt_pins.zig");
 const value = @import("value.zig");
 
@@ -29,9 +30,175 @@ pub fn pass2_inline_node(ctx: anytype, id: ExprId, refs: []const u32) !ExprId {
     const tag = ctx.tags.items[id];
     if (tag == .let_bind) return inline_let(ctx, id, refs);
     if (tag == .tuple_proj) return inline_tuple_proj(ctx, id);
+    if (tag == .field_get) return inline_field_get(ctx, id);
     if (tag == .apply_expr) return beta_reduce_lambda(ctx, id);
     if (tag == .op_call) return inline_small_op(ctx, id);
     return id;
+}
+
+fn match_record_field(ctx: anytype, rec: ExprId, want: u32) ?ExprId {
+    assert(rec < ctx.tags.items.len);
+    assert(ctx.tags.items[rec] == .record);
+    const fs = ctx.fields.items[ctx.a.items[rec] .. ctx.a.items[rec] + ctx.b.items[rec]];
+    var match_e: ExprId = invalid;
+    for (fs) |f| {
+        if (f.name == want) {
+            if (match_e != invalid) return null;
+            match_e = f.expr;
+        } else {
+            const ff = ctx.meta.items[f.expr].flags;
+            if (ff.may_error or ff.impure) return null;
+        }
+    }
+    return if (match_e != invalid) match_e else null;
+}
+
+fn peel_let_wraps(
+    ctx: anytype,
+    expr0: ExprId,
+    wraps: *[12]ExprId,
+) ?struct { cur: ExprId, nw: usize } {
+    assert(expr0 < ctx.tags.items.len);
+    assert(wraps.len == 12);
+    var nw: usize = 0;
+    var cur = expr0;
+    while (ctx.tags.items[cur] == .let_bind and nw < wraps.len) {
+        if (ctx.syms.items[ctx.a.items[cur]].is_rec) return null;
+        wraps[nw] = cur;
+        nw += 1;
+        cur = ctx.c.items[cur];
+    }
+    return .{ .cur = cur, .nw = nw };
+}
+
+fn rewrap_lets(ctx: anytype, wraps: []const ExprId, res0: ExprId) !ExprId {
+    assert(res0 < ctx.tags.items.len);
+    assert(wraps.len <= 12);
+    var res = res0;
+    var k = wraps.len;
+    while (k > 0) {
+        k -= 1;
+        const lb = wraps[k];
+        res = try ctx.emit(.let_bind, ctx.a.items[lb], ctx.b.items[lb], res, ctx.locs.items[lb]);
+    }
+    return res;
+}
+
+fn project_record_leaf(ctx: anytype, expr0: ExprId, want: u32) !?ExprId {
+    assert(expr0 < ctx.tags.items.len);
+    assert(want != invalid);
+    var wraps: [12]ExprId = undefined;
+    const p = peel_let_wraps(ctx, expr0, &wraps) orelse return null;
+    if (ctx.tags.items[p.cur] != .record) return null;
+    const res = match_record_field(ctx, p.cur, want) orelse return null;
+    return try rewrap_lets(ctx, wraps[0..p.nw], res);
+}
+
+fn project_let_record(ctx: anytype, expr0: ExprId, want: u32) !?ExprId {
+    assert(expr0 < ctx.tags.items.len);
+    assert(want != invalid);
+    if (try project_record_leaf(ctx, expr0, want)) |proj| return proj;
+    var wraps: [12]ExprId = undefined;
+    const p = peel_let_wraps(ctx, expr0, &wraps) orelse return null;
+    if (ctx.tags.items[p.cur] != .if_expr) return null;
+    const tb = ctx.b.items[p.cur];
+    const eb = ctx.c.items[p.cur];
+    const tp = try project_record_leaf(ctx, tb, want);
+    const ep = try project_record_leaf(ctx, eb, want);
+    if (tp == null and ep == null) return null;
+    const loc = ctx.locs.items[p.cur];
+    const n_then = tp orelse try ctx.emit(.field_get, tb, want, 0, loc);
+    const n_else = ep orelse try ctx.emit(.field_get, eb, want, 0, loc);
+    const res = try ctx.emit(.if_expr, ctx.a.items[p.cur], n_then, n_else, loc);
+    return try rewrap_lets(ctx, wraps[0..p.nw], res);
+}
+
+fn inline_field_get(ctx: anytype, id: ExprId) !ExprId {
+    assert(ctx.tags.items[id] == .field_get);
+    assert(id < ctx.tags.items.len);
+    const proj = (try project_let_record(ctx, ctx.a.items[id], ctx.b.items[id])) orelse return id;
+    ctx.stats.inlined += 1;
+    return proj;
+}
+
+fn find_only_field_use(ctx: anytype, root: ExprId, sym: core_ir.SymId) !?u32 {
+    assert(root < ctx.tags.items.len);
+    assert(sym < ctx.syms.items.len);
+    var stk: std.ArrayList(ExprId) = .empty;
+    defer stk.deinit(ctx.gpa);
+    try stk.append(ctx.gpa, root);
+    var want: u32 = invalid;
+    var steps: u32 = 0;
+    while (stk.pop()) |cur| {
+        steps += 1;
+        if (steps > 256) return null;
+        const tag = ctx.tags.items[cur];
+        if (tag == .local_ref) {
+            if (ctx.a.items[cur] == sym) return null;
+            continue;
+        }
+        if (tag == .field_get and ctx.tags.items[ctx.a.items[cur]] == .local_ref and
+            ctx.a.items[ctx.a.items[cur]] == sym)
+        {
+            const fnm = ctx.b.items[cur];
+            if (want == invalid) {
+                want = fnm;
+            } else if (want != fnm) {
+                return null;
+            }
+            continue;
+        }
+        if ((tag == .let_bind or tag == .quant_all or tag == .quant_ex or
+            tag == .choose or tag == .set_filter or tag == .set_map) and
+            ctx.a.items[cur] == sym)
+        {
+            try stk.append(ctx.gpa, ctx.b.items[cur]);
+            continue;
+        }
+        if (tag == .temporal_quant and ctx.a.items[cur] == sym) continue;
+        if (tag == .lambda) {
+            const s = ctx.a.items[cur];
+            var shadowed = false;
+            for (ctx.extra_syms.items[s .. s + ctx.b.items[cur]]) |ps| {
+                if (ps == sym) shadowed = true;
+            }
+            if (shadowed) continue;
+        }
+        if (tag == .fcn_def) {
+            const fd = ctx.fcn_defs.items[ctx.a.items[cur]];
+            try stk.append(ctx.gpa, fd.set_expr);
+            if (fd.sym != sym and fd.rec_sym != sym) try stk.append(ctx.gpa, fd.body);
+            continue;
+        }
+        if (tag == .except_one) {
+            const es = ctx.except_steps.items[ctx.a.items[cur]];
+            try stk.append(ctx.gpa, es.base);
+            if (!es.is_field) try stk.append(ctx.gpa, es.key_or_field);
+            if (es.val_sym != sym) try stk.append(ctx.gpa, es.val_expr);
+            continue;
+        }
+        try compact_mod.push_children_list(ctx, cur, &stk);
+    }
+    return if (want != invalid) want else null;
+}
+
+fn scalar_replace_let_record(
+    ctx: anytype,
+    id: ExprId,
+    sym: core_ir.SymId,
+    val: ExprId,
+    body: ExprId,
+) !ExprId {
+    assert(ctx.tags.items[id] == .let_bind);
+    assert(sym < ctx.syms.items.len);
+    const want = (try find_only_field_use(ctx, body, sym)) orelse return id;
+    const proj = (try project_let_record(ctx, val, want)) orelse return id;
+    const loc = ctx.locs.items[id];
+    const nsym = try ctx.add_sym(ctx.syms.items[sym]);
+    const nref = try ctx.emit(.local_ref, nsym, 0, 0, loc);
+    const nbody = try compact_mod.subst_field_hygienic(ctx, body, sym, want, nref);
+    ctx.stats.inlined += 1;
+    return ctx.emit(.let_bind, nsym, proj, nbody, loc);
 }
 
 fn inline_let(ctx: anytype, id: ExprId, refs: []const u32) !ExprId {
@@ -41,9 +208,13 @@ fn inline_let(ctx: anytype, id: ExprId, refs: []const u32) !ExprId {
     if (sym >= refs.len) return id;
     const val = ctx.b.items[id];
     const body = ctx.c.items[id];
+    if (ctx.syms.items[sym].is_rec) return id;
     const vf = ctx.meta.items[val].flags;
-    if (ctx.syms.items[sym].is_rec or vf.may_error or vf.impure) return id;
     const rc = refs[sym];
+    if (vf.may_error or vf.impure) {
+        if (rc >= 1 and !vf.impure) return scalar_replace_let_record(ctx, id, sym, val, body);
+        return id;
+    }
     if (rc == 0) {
         ctx.stats.inlined += 1;
         return body;
@@ -83,6 +254,16 @@ fn bind_call_arg(
     const inline_ok = !af.may_error and !af.impure and
         (!check_size or is_atomic(ctx, arg) or ctx.node_size(arg) <= ctx.budget.max_inline_size);
     if (inline_ok) return ctx.subst_sym_clone(body_in, param, arg);
+    if (!af.impure) {
+        if (try find_only_field_use(ctx, body_in, param)) |want| {
+            if (try project_let_record(ctx, arg, want)) |proj| {
+                const fsym = try ctx.add_sym(ctx.syms.items[param]);
+                const fref = try ctx.emit(.local_ref, fsym, 0, 0, loc);
+                const body = try compact_mod.subst_field_hygienic(ctx, body_in, param, want, fref);
+                return ctx.emit(.let_bind, fsym, proj, body, loc);
+            }
+        }
+    }
     const fsym = try ctx.add_sym(ctx.syms.items[param]);
     const fref = try ctx.emit(.local_ref, fsym, 0, 0, loc);
     const body = try ctx.subst_sym_clone(body_in, param, fref);
@@ -94,15 +275,18 @@ fn beta_reduce_lambda(ctx: anytype, id: ExprId) !ExprId {
     const callee = ctx.a.items[id];
     if (ctx.tags.items[callee] != .lambda) return id;
     const ps_start = ctx.a.items[callee];
-    const ps = ctx.extra_syms.items[ps_start .. ps_start + ctx.b.items[callee]];
-    const args = ctx.ids_slice(ctx.b.items[id], ctx.c.items[id]);
-    if (ps.len != args.len) return id;
+    const ps_len = ctx.b.items[callee];
+    const args_start = ctx.b.items[id];
+    const args_len = ctx.c.items[id];
+    if (ps_len != args_len) return id;
     const loc = ctx.locs.items[id];
     var body = ctx.c.items[callee];
-    var k = ps.len;
+    var k: usize = ps_len;
     while (k > 0) {
         k -= 1;
-        body = try bind_call_arg(ctx, body, ps[k], args[k], loc, true);
+        const pk = ctx.extra_syms.items[ps_start + k];
+        const ak = ctx.extra_ids.items[args_start + k];
+        body = try bind_call_arg(ctx, body, pk, ak, loc, true);
     }
     ctx.stats.inlined += 1;
     return body;
@@ -114,18 +298,22 @@ fn inline_small_op(ctx: anytype, id: ExprId) !ExprId {
     if (sinfo.is_rec or sinfo.def_idx == invalid or sinfo.def_idx >= ctx.defs.len) return id;
     const def = ctx.defs[sinfo.def_idx];
     if (def.is_recursive or def.impure) return id;
-    const ps = ctx.extra_syms.items[def.params.start .. def.params.start + def.params.len];
-    const args = ctx.ids_slice(ctx.b.items[id], ctx.c.items[id]);
-    if (ps.len != args.len or ctx.node_size(def.body) > ctx.budget.max_inline_size) return id;
+    const ps_start = def.params.start;
+    const ps_len = def.params.len;
+    const args_start = ctx.b.items[id];
+    const args_len = ctx.c.items[id];
+    if (ps_len != args_len or ctx.node_size(def.body) > ctx.budget.max_inline_size) return id;
     const loc = ctx.locs.items[id];
     var body = def.body;
-    var k = ps.len;
-    if (ps.len == 0) {
+    var k: usize = ps_len;
+    if (ps_len == 0) {
         body = try ctx.subst_sym_clone(body, invalid, invalid);
     }
     while (k > 0) {
         k -= 1;
-        body = try bind_call_arg(ctx, body, ps[k], args[k], loc, false);
+        const pk = ctx.extra_syms.items[ps_start + k];
+        const ak = ctx.extra_ids.items[args_start + k];
+        body = try bind_call_arg(ctx, body, pk, ak, loc, false);
     }
     ctx.stats.inlined += 1;
     return body;

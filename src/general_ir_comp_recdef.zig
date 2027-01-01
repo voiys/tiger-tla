@@ -241,12 +241,24 @@ pub fn try_compile_def_special(
     if (params.len != args.len or params.len > 8 or def.impure) return false;
     if (def.is_recursive) {
         if (!params_all_val(self, params)) return false;
+        var has_cur_var_arg = false;
+        for (args) |a| {
+            if (self.as_cur_var_id_bound(a, t.bind_limit) != null) {
+                has_cur_var_arg = true;
+                break;
+            }
+        }
+        if (has_cur_var_arg and self.tasks.items.len > 0 and
+            try self.try_compile_rec_def_set_fold(self.tasks.items.len - 1))
+        {
+            return true;
+        }
         if (!t.primed and def.level == 0 and params.len >= 1 and params.len <= 4 and
             rec_args_ok(self, def, params, args, t.bind_limit))
         {
             if (try emit_call_def_with_args(self, def_idx, args, true, t)) return true;
         }
-        if (self.tasks.items.len > 0 and
+        if (!has_cur_var_arg and self.tasks.items.len > 0 and
             try self.try_compile_rec_def_set_fold(self.tasks.items.len - 1))
         {
             return true;

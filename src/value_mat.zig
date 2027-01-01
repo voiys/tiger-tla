@@ -422,6 +422,13 @@ fn mat_filter_binary(self: *ValuePool, x: ValueId) Error!ValueId {
 
 // ---------------------------------------------------------------- sorting
 
+inline fn cmp_quick(self: *ValuePool, a: ValueId, b: ValueId) Error!std.math.Order {
+    assert(a != none);
+    assert(b != none);
+    if (self.try_cmp_shallow(a, b)) |o| return o;
+    return self.core_cmp(a, b);
+}
+
 /// Sorts deep values under TLC's order and drops duplicates (keeps the first).
 pub fn sort_dedup_slice(self: *ValuePool, items: []u32) Error!usize {
     assert(self.empty_set != none);
@@ -432,7 +439,8 @@ pub fn sort_dedup_slice(self: *ValuePool, items: []u32) Error!usize {
     var w: usize = 1;
     var r: usize = 1;
     while (r < items.len) : (r += 1) {
-        if (try self.core_cmp(items[w - 1], items[r]) == .eq) continue;
+        if (items[w - 1] == items[r]) continue;
+        if (try cmp_quick(self, items[w - 1], items[r]) == .eq) continue;
         items[w] = items[r];
         w += 1;
     }
@@ -454,51 +462,73 @@ fn strictly_sorted(self: *ValuePool, items: []const u32) Error!bool {
     assert(items.len >= 2);
     var k: usize = 1;
     while (k < items.len) : (k += 1) {
-        if (try self.core_cmp(items[k - 1], items[k]) != .lt) return false;
+        if (items[k - 1] == items[k]) return false;
+        if (try cmp_quick(self, items[k - 1], items[k]) != .lt) return false;
     }
     return true;
 }
 
-/// Stable bottom-up merge sort (with insertion sort for tiny slices).
+fn insertion_sort_range(
+    self: *ValuePool,
+    items: []u32,
+    keys: ?[]const u32,
+    lo: usize,
+    hi: usize,
+) Error!void {
+    assert(lo <= hi);
+    assert(hi <= items.len);
+    var i: usize = lo + 1;
+    while (i < hi) : (i += 1) {
+        const cur = items[i];
+        const kc = if (keys) |ks| ks[cur] else cur;
+        var j = i;
+        while (j > lo) {
+            const prev = items[j - 1];
+            const kp = if (keys) |ks| ks[prev] else prev;
+            if (try cmp_quick(self, kc, kp) != .lt) break;
+            items[j] = prev;
+            j -= 1;
+        }
+        items[j] = cur;
+    }
+}
+
+/// Stable bottom-up merge sort (with width-16 insertion-sorted runs and ping-pong buffers).
 /// With `keys`, `items` are indices into `keys`.
 pub fn merge_sort(self: *ValuePool, items: []u32, keys: ?[]const u32) Error!void {
     assert(items.len <= std.math.maxInt(u32));
+    assert(self.empty_set != none);
     const n = items.len;
     if (n < 2) return;
-    if (n <= 12) {
-        var i: usize = 1;
-        while (i < n) : (i += 1) {
-            const cur = items[i];
-            const kc = if (keys) |ks| ks[cur] else cur;
-            var j = i;
-            while (j > 0) {
-                const prev = items[j - 1];
-                const kp = if (keys) |ks| ks[prev] else prev;
-                if (try self.core_cmp(kc, kp) != .lt) break;
-                items[j] = prev;
-                j -= 1;
-            }
-            items[j] = cur;
-        }
-        return;
+    const run_w: usize = 16;
+    if (n <= run_w) return insertion_sort_range(self, items, keys, 0, n);
+    var rlo: usize = 0;
+    while (rlo < n) : (rlo += run_w) {
+        try insertion_sort_range(self, items, keys, rlo, @min(rlo + run_w, n));
     }
     try self.sort_tmp.resize(self.gpa, n);
-    var width: usize = 1;
+    var src: []u32 = items;
+    var dst: []u32 = self.sort_tmp.items[0..n];
+    var width: usize = run_w;
     while (width < n) : (width *= 2) {
         var lo: usize = 0;
         while (lo < n) : (lo += 2 * width) {
             const mid = @min(lo + width, n);
             const hi = @min(lo + 2 * width, n);
-            try merge_run(self, items, keys, lo, mid, hi);
+            try merge_run(self, src, dst, keys, lo, mid, hi);
         }
-        @memcpy(items, self.sort_tmp.items[0..n]);
+        const tmp = src;
+        src = dst;
+        dst = tmp;
     }
+    if (src.ptr != items.ptr) @memcpy(items, src);
     assert(width >= n);
 }
 
 fn merge_run(
     self: *ValuePool,
-    items: []u32,
+    src: []const u32,
+    dst: []u32,
     keys: ?[]const u32,
     lo: usize,
     mid: usize,
@@ -506,26 +536,75 @@ fn merge_run(
 ) Error!void {
     assert(lo <= mid);
     assert(mid <= hi);
+    if (mid >= hi) {
+        @memcpy(dst[lo..hi], src[lo..hi]);
+        return;
+    }
+    const kl = if (keys) |ks| ks[src[mid - 1]] else src[mid - 1];
+    const kr = if (keys) |ks| ks[src[mid]] else src[mid];
+    if (try cmp_quick(self, kr, kl) != .lt) {
+        @memcpy(dst[lo..hi], src[lo..hi]);
+        return;
+    }
     var i = lo;
     var j = mid;
     var o = lo;
     while (i < mid and j < hi) : (o += 1) {
-        const ki = if (keys) |ks| ks[items[i]] else items[i];
-        const kj = if (keys) |ks| ks[items[j]] else items[j];
-        if (try self.core_cmp(kj, ki) == .lt) {
-            self.sort_tmp.items[o] = items[j];
+        const ki = if (keys) |ks| ks[src[i]] else src[i];
+        const kj = if (keys) |ks| ks[src[j]] else src[j];
+        if (try cmp_quick(self, kj, ki) == .lt) {
+            dst[o] = src[j];
             j += 1;
         } else {
-            self.sort_tmp.items[o] = items[i];
+            dst[o] = src[i];
             i += 1;
         }
     }
-    while (i < mid) : (i += 1) {
-        self.sort_tmp.items[o] = items[i];
-        o += 1;
+    if (i < mid) @memcpy(dst[o .. o + (mid - i)], src[i..mid]);
+    if (j < hi) @memcpy(dst[o .. o + (hi - j)], src[j..hi]);
+}
+
+test "T1666: merge_sort stability, sort_dedup_slice, and incomparable cmp parity" {
+    const testing = std.testing;
+    const TestPools = @import("test_support.zig").TestPools;
+    var tp: TestPools = undefined;
+    try tp.init();
+    defer tp.deinit();
+    const p = &tp.pool;
+    // Stability across >16 width ping-pong passes: equal keys must keep original indices.
+    var keys: [35]ValueId = undefined;
+    var idxs: [35]u32 = undefined;
+    for (0..35) |i| {
+        keys[i] = try p.mk_int(@intCast(7 - @mod(i, 8)));
+        idxs[i] = @intCast(i);
     }
-    while (j < hi) : (j += 1) {
-        self.sort_tmp.items[o] = items[j];
-        o += 1;
+    try p.merge_sort(&idxs, &keys);
+    for (1..35) |i| {
+        const ord = try p.value_cmp(keys[idxs[i - 1]], keys[idxs[i]]);
+        try testing.expect(ord != .gt);
+        if (ord == .eq) try testing.expect(idxs[i - 1] < idxs[i]);
     }
+    // sort_dedup_slice with duplicates + untyped model values (strictly .lt non-models).
+    const mv = try p.mk_model(try tp.strings.intern(testing.allocator, "untyped_m"));
+    var raw: [40]ValueId = undefined;
+    for (0..38) |i| raw[i] = try p.mk_int(@intCast(18 - @mod(i, 19)));
+    raw[38] = mv;
+    raw[39] = mv;
+    const n = try p.sort_dedup_slice(&raw);
+    try testing.expectEqual(@as(usize, 20), n);
+    try testing.expectEqual(mv, raw[0]);
+    try testing.expectEqual(@as(i64, 0), p.int_of(raw[1]));
+    try testing.expectEqual(@as(i64, 18), p.int_of(raw[19]));
+    // Incomparable types must error cleanly.
+    const s = try p.mk_str_text("x");
+    const v1 = try p.mk_int(1);
+    const t1 = try p.mk_tuple(&.{v1});
+    const set1 = try p.mk_set(&.{v1});
+    const mt1 = try p.mk_model(try tp.strings.intern(testing.allocator, "A_1"));
+    const mt2 = try p.mk_model(try tp.strings.intern(testing.allocator, "B_1"));
+    try testing.expectError(error.EvalFailed, p.value_cmp(v1, s));
+    try testing.expectError(error.EvalFailed, p.value_cmp(p.mk_bool(true), v1));
+    try testing.expectError(error.EvalFailed, p.value_cmp(set1, t1));
+    try testing.expectError(error.EvalFailed, p.value_cmp(mt1, mt2));
+    try testing.expectError(error.EvalFailed, p.value_cmp(mt1, v1));
 }
