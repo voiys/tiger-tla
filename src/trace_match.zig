@@ -4,21 +4,24 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
+const VmExec = general_ir.VmExec;
 const intern = @import("intern.zig");
-const json_match = @import("json_match.zig");
-const trace_engine = @import("trace_engine.zig");
-const trace_types = @import("trace_types.zig");
-const value = @import("value.zig");
-
-const ValueId = value.ValueId;
-const ValuePool = value.ValuePool;
 const StrId = intern.StrId;
 const invalid = intern.invalid_id;
+const json_match = @import("json_match.zig");
+const value = @import("value.zig");
+const ValueId = value.ValueId;
+const ValuePool = value.ValuePool;
+
+const trace_engine = @import("trace_engine.zig");
+const Engine = trace_engine.Engine;
+const trace_eval = @import("trace_eval.zig");
+const trace_types = @import("trace_types.zig");
 const Observation = trace_types.Observation;
 const StepNode = trace_types.StepNode;
 const ParamBinding = trace_types.ParamBinding;
 const none_u32 = trace_types.none_u32;
-const Engine = trace_engine.Engine;
 
 const fp_seed: u64 = 0x5452_4143_4530_3031;
 
@@ -91,6 +94,32 @@ pub fn in_model(self: *Engine, s: ?[]const ValueId, t: []const ValueId) value.Er
     return true;
 }
 
+pub fn in_model_vm(
+    self: *Engine,
+    vm: *VmExec,
+    s: ?[]const ValueId,
+    t: []const ValueId,
+) value.Error!bool {
+    assert(t.len == self.n);
+    assert(self.env.frozen);
+    if (!self.opts.check_constraints) return true;
+    const cm = &self.env.compiled;
+    const cs = self.env.constraints.items;
+    if (!try trace_eval.all_preds_vm(vm, self.env, cs, cm.constraints, t, null)) return false;
+    if (s) |prev| {
+        assert(prev.len == self.n);
+        if (!try trace_eval.all_preds_vm(
+            vm,
+            self.env,
+            self.env.action_constraints.items,
+            cm.action_constraints,
+            prev,
+            t,
+        )) return false;
+    }
+    return true;
+}
+
 pub fn first_violated_inv(self: *Engine, r: []const ValueId) value.Error!u32 {
     assert(r.len == self.n);
     assert(self.env.frozen);
@@ -101,6 +130,42 @@ pub fn first_violated_inv(self: *Engine, r: []const ValueId) value.Error!u32 {
     return none_u32;
 }
 
+pub fn first_violated_inv_vm(self: *Engine, vm: *VmExec, r: []const ValueId) value.Error!u32 {
+    assert(r.len == self.n);
+    assert(self.env.frozen);
+    if (!self.opts.check_invariants) return none_u32;
+    return trace_eval.first_false_pred_vm(
+        vm,
+        self.env,
+        self.env.invariants.items,
+        self.env.compiled.invariants,
+        r,
+        null,
+        std.math.maxInt(u64),
+    );
+}
+
+pub fn first_violated_inv_vm_dirty(
+    self: *Engine,
+    vm: *VmExec,
+    r: []const ValueId,
+    ai: u32,
+) value.Error!u32 {
+    assert(r.len == self.n);
+    assert(self.env.frozen);
+    if (!self.opts.check_invariants) return none_u32;
+    const dirty = trace_eval.action_dirty_mask(self.env, ai);
+    return trace_eval.first_false_pred_vm(
+        vm,
+        self.env,
+        self.env.invariants.items,
+        self.env.compiled.invariants,
+        r,
+        null,
+        dirty,
+    );
+}
+
 pub fn obs_match(self: *Engine, oi: usize, r: []const ValueId) value.Error!bool {
     assert(oi < self.obs.items.len);
     assert(r.len == self.n);
@@ -108,9 +173,107 @@ pub fn obs_match(self: *Engine, oi: usize, r: []const ValueId) value.Error!bool 
     while (k < self.n) : (k += 1) {
         const j = self.obs_val(oi, k);
         if (j == none_u32) continue;
-        if (!try self.matcher.matches(j, r[k])) return false;
+        if (!try self.matcher.core.matches_inline(j, r[k], &self.matcher)) return false;
     }
     return true;
+}
+
+pub fn obs_match_plan(
+    self: *Engine,
+    plan: []const trace_eval.ObsItem,
+    r: []const ValueId,
+) value.Error!bool {
+    assert(r.len == self.n);
+    assert(plan.len <= self.n);
+    for (plan) |item| {
+        const ok = try trace_eval.match_obs_item(
+            &self.matcher.core,
+            item,
+            r[item.var_idx],
+            &self.matcher,
+        );
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Pre-filters action indices matching observation `o`'s action name and static `args`
+/// bindings once per observation. Returns `false` when no hint is present (all actions allowed).
+pub fn prepare_action_filter(
+    self: *Engine,
+    o: Observation,
+    out_acts: *std.ArrayList(u32),
+    has_dynamic_args: *bool,
+) value.Error!bool {
+    assert(self.env.frozen);
+    assert(o.line >= 1);
+    has_dynamic_args.* = false;
+    if (o.action == none_u32 and o.args == none_u32) return false;
+    out_acts.clearRetainingCapacity();
+    const want_sid: ?StrId = if (o.action != none_u32)
+        self.env.strings.lookup(self.doc.str(o.action)) orelse return true
+    else
+        null;
+    for (self.env.actions.items, 0..) |a, ai| {
+        if (want_sid) |ws| {
+            if (a.name != ws) continue;
+        }
+        if (o.args != none_u32) {
+            if (action_args_are_static(self, a)) {
+                if (!try self.action_args_match(a, o.args)) continue;
+            } else {
+                has_dynamic_args.* = true;
+            }
+        }
+        try out_acts.append(self.gpa, @intCast(ai));
+    }
+    return true;
+}
+
+fn action_args_are_static(self: *const Engine, a: eval.Action) bool {
+    assert(a.env < self.env.cells.items.len);
+    assert(self.env.frozen);
+    if (self.root_def_id(a.name)) |def_id| {
+        const ps = self.env.def_params(def_id);
+        if (ps.len > 0) {
+            for (ps) |prm| {
+                if (!cell_binding_is_static(self, a.env, prm.name)) return false;
+            }
+            return true;
+        }
+    }
+    var c = a.env;
+    var guard: usize = 0;
+    while (c < self.env.cells.items.len) : (guard += 1) {
+        assert(guard <= self.env.cells.items.len);
+        const cell = self.env.cells.items[c];
+        if (cell.kind == .root) break;
+        if (cell.kind == .thunk) return false;
+        c = cell.next;
+    }
+    return true;
+}
+
+fn find_cell_in_env(self: *const Engine, env_id: u32, name: StrId) ?u32 {
+    assert(env_id < self.env.cells.items.len);
+    assert(name != invalid);
+    var c = env_id;
+    var guard: usize = 0;
+    while (c < self.env.cells.items.len) : (guard += 1) {
+        assert(guard <= self.env.cells.items.len);
+        const cell = self.env.cells.items[c];
+        if (cell.kind == .root) break;
+        if (cell.name == name) return c;
+        c = cell.next;
+    }
+    return null;
+}
+
+fn cell_binding_is_static(self: *const Engine, env_id: u32, name: StrId) bool {
+    assert(env_id < self.env.cells.items.len);
+    assert(name != invalid);
+    const c = find_cell_in_env(self, env_id, name) orelse return true;
+    return self.env.cells.items[c].kind != .thunk;
 }
 
 pub fn action_matches_hint(self: *Engine, ai: u32, o: Observation) value.Error!bool {
@@ -137,7 +300,11 @@ pub fn action_args_match(self: *Engine, a: eval.Action, args_id: u32) value.Erro
         const xs = self.doc.items(args_id);
         if (xs.len != self.params_buf.items.len) return false;
         for (xs, 0..) |xj, k| {
-            if (!try self.matcher.matches(xj, self.params_buf.items[k].val)) return false;
+            if (!try self.matcher.core.matches_inline(
+                xj,
+                self.params_buf.items[k].val,
+                &self.matcher,
+            )) return false;
         }
         return true;
     }
@@ -148,7 +315,7 @@ pub fn action_args_match(self: *Engine, a: eval.Action, args_id: u32) value.Erro
         const key = self.doc.entry_key(args_id, k);
         const val_j = self.doc.entry_val(args_id, k);
         const bv = self.find_param(key) orelse return false;
-        if (!try self.matcher.matches(val_j, bv)) return false;
+        if (!try self.matcher.core.matches_inline(val_j, bv, &self.matcher)) return false;
     }
     return true;
 }
@@ -197,16 +364,8 @@ pub fn root_def_id(self: *const Engine, name: StrId) ?ast.DefId {
 pub fn eval_cell_binding(self: *Engine, env_id: u32, name: StrId) value.Error!?ValueId {
     assert(env_id < self.env.cells.items.len);
     assert(name != invalid);
-    var c = env_id;
-    var guard: usize = 0;
-    while (c < self.env.cells.items.len) : (guard += 1) {
-        assert(guard <= self.env.cells.items.len);
-        const cell = self.env.cells.items[c];
-        if (cell.kind == .root) break;
-        if (cell.name == name) return self.eval_cell_val(cell);
-        c = cell.next;
-    }
-    return null;
+    const c = find_cell_in_env(self, env_id, name) orelse return null;
+    return self.eval_cell_val(self.env.cells.items[c]);
 }
 
 pub fn eval_cell_val(self: *Engine, cell: anytype) value.Error!?ValueId {

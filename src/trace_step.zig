@@ -3,8 +3,16 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const trace_engine = @import("trace_engine.zig");
+const trace_step_fast = @import("trace_step_fast.zig");
 const trace_types = @import("trace_types.zig");
 const value = @import("value.zig");
+
+pub const StepScratch = trace_step_fast.StepScratch;
+pub const InitScratchCapture = trace_step_fast.InitScratchCapture;
+pub const DagHook = trace_step_fast.DagHook;
+pub const load_initial_vm = trace_step_fast.load_initial_vm;
+pub const step_obs_vm = trace_step_fast.step_obs_vm;
+pub const step_obs_vm_hook = trace_step_fast.step_obs_vm_hook;
 
 const ValueId = value.ValueId;
 const Error = trace_types.Error;
@@ -15,7 +23,6 @@ const StepNode = trace_types.StepNode;
 const Slot = trace_types.Slot;
 const make_error = trace_types.make_error;
 const none_u32 = trace_types.none_u32;
-const act_init = trace_types.act_init;
 const act_stutter = trace_types.act_stutter;
 const Engine = trace_engine.Engine;
 
@@ -75,27 +82,7 @@ pub fn ingest_initial(self: *Engine, r: []const ValueId) Error!?TraceResult {
     const inv = self.first_violated_inv(r) catch |err| {
         return try self.eval_error(err, line0, "Invariant evaluation failed: ");
     };
-    const nd: StepNode = .{
-        .parent = none_u32,
-        .act = act_init,
-        .obs_idx = none_u32,
-        .hidden_total = 0,
-        .stutter_total = 0,
-        .is_stutter = false,
-        .violated_inv = inv,
-        .violated_line = if (inv != none_u32) line0 else 0,
-    };
-    const id = self.add_node(r, nd) catch |err| {
-        return try self.eval_error(err, line0, "Init promotion error: ");
-    };
-    try self.matched.put(self.gpa, key, .{
-        .pos = @intCast(self.next.items.len),
-        .clean = inv == none_u32,
-        .hidden = 0,
-        .stutters = 0,
-    });
-    try self.next.append(self.gpa, id);
-    return null;
+    return trace_step_fast.commit_initial_node(self, r, inv, line0, key);
 }
 
 pub fn step_obs(self: *Engine, oi: u32) Error!?TraceResult {

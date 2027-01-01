@@ -37,6 +37,7 @@ const eval = @import("eval.zig");
 const json_match = @import("json_match.zig");
 const mem_util = @import("mem_util.zig");
 const simulate = @import("simulate.zig");
+const trace_eval = @import("trace_eval.zig");
 const value = @import("value.zig");
 
 const ValueId = value.ValueId;
@@ -77,9 +78,11 @@ pub fn check_trace(
 ) Error!ConformResult {
     assert(env.frozen);
     assert(opts.limit >= 1);
+    var fast = try trace_eval.ConformFast.init(gpa);
+    defer fast.deinit(gpa, env.pool.gpa);
     var doc: JsonDoc = .{};
     defer doc.deinit(gpa);
-    var eng = Engine.init(gpa, env, &doc, opts);
+    var eng = Engine.init(gpa, env, &doc, &fast, opts);
     defer eng.deinit();
     var r = try eng.run(trace);
     errdefer r.deinit(gpa);
@@ -126,6 +129,7 @@ const Engine = struct {
     gpa: std.mem.Allocator,
     env: *ModelEnv,
     doc: *JsonDoc,
+    fast: *trace_eval.ConformFast,
     opts: ConformOptions,
     n: u32,
     entries: std.ArrayList(u32) = .empty,
@@ -156,13 +160,20 @@ const Engine = struct {
     wrapped_mode: bool = false,
     has_violation_note: bool = false,
 
-    fn init(gpa: std.mem.Allocator, env: *ModelEnv, doc: *JsonDoc, opts: ConformOptions) Engine {
+    fn init(
+        gpa: std.mem.Allocator,
+        env: *ModelEnv,
+        doc: *JsonDoc,
+        fast: *trace_eval.ConformFast,
+        opts: ConformOptions,
+    ) Engine {
         assert(env.frozen);
         assert(env.var_count() <= std.math.maxInt(u16));
         return .{
             .gpa = gpa,
             .env = env,
             .doc = doc,
+            .fast = fast,
             .opts = opts,
             .n = env.var_count(),
             .matcher = Matcher.init(gpa, doc, &env.pool),
@@ -435,14 +446,6 @@ const Engine = struct {
         return out.toOwnedSlice(e.gpa);
     }
 
-    fn action_is(e: *const Engine, ai: u32, name_node: u32) bool {
-        assert(ai < e.env.actions.items.len);
-        assert(name_node == none_u32 or e.doc.node(name_node).kind == .str);
-        if (name_node == none_u32) return true;
-        const want = e.doc.str(name_node);
-        return eql(e.env.name_text(e.env.actions.items[ai].name), want);
-    }
-
     // ---------------------------------------------------------------- the spec's states
 
     fn assumptions(e: *Engine) Error!?ConformResult {
@@ -471,11 +474,10 @@ const Engine = struct {
     fn violated(e: *Engine, s: []const ValueId, t: ?[]const ValueId) value.Error!u32 {
         assert(s.len == e.n);
         const props = if (t == null) e.env.implied_inits.items else e.env.implied_actions.items;
+        const comp = if (t == null) &.{} else e.env.compiled.implied_actions;
         assert(props.len < none_u32);
-        for (props, 0..) |p, k| {
-            if (!try e.env.eval_pred(p, s, t)) return @intCast(k);
-        }
-        return none_u32;
+        const all = std.math.maxInt(u64);
+        return trace_eval.first_false_pred_vm(e.fast.vm, e.env, props, comp, s, t, all);
     }
 
     fn prop_failure(e: *Engine, err: value.Error, initial_state: bool) Error!ConformResult {
@@ -490,15 +492,15 @@ const Engine = struct {
     fn in_model(e: *Engine, s: ?[]const ValueId, t: []const ValueId) value.Error!bool {
         assert(t.len == e.n);
         if (!e.opts.constraints) return true;
-        for (e.env.constraints.items) |c| {
-            if (!try e.env.eval_pred(c, t, null)) return false;
+        const cm = &e.env.compiled;
+        const cs = e.env.constraints.items;
+        if (!try trace_eval.all_preds_vm(e.fast.vm, e.env, cs, cm.constraints, t, null)) {
+            return false;
         }
         const from = s orelse return true;
         assert(from.len == e.n);
-        for (e.env.action_constraints.items) |c| {
-            if (!try e.env.eval_pred(c, from, t)) return false;
-        }
-        return true;
+        const acs = e.env.action_constraints.items;
+        return trace_eval.all_preds_vm(e.fast.vm, e.env, acs, cm.action_constraints, from, t);
     }
 
     /// The key of `matched` for row `t`: the entry of an equal row, or a free key.
@@ -575,13 +577,7 @@ const Engine = struct {
     fn obs_match(e: *Engine, oi: usize, r: []const ValueId) value.Error!bool {
         assert(r.len == e.n);
         assert(oi < e.obs.items.len);
-        var k: usize = 0;
-        while (k < e.n) : (k += 1) {
-            const j = e.obs_val(oi, k);
-            if (j == none_u32) continue;
-            if (!try e.matcher.matches(j, r[k])) return false;
-        }
-        return true;
+        return e.fast.match_obs(&e.matcher.core, r);
     }
 
     // ---------------------------------------------------------------- one observation
@@ -593,6 +589,9 @@ const Engine = struct {
         e.created = 0;
         e.next.clearRetainingCapacity();
         e.matched.clearRetainingCapacity();
+        const o = e.obs.items[oi];
+        const ov = e.obs_vals.items[o.vals .. o.vals + e.n];
+        try e.fast.prepare_obs(e.gpa, e.env, e.doc, ov, o.action);
         if (try e.advance(oi)) |r| return r;
         e.env.reset_scratch();
         if (e.next.items.len == 0) return try e.mismatch(oi);
@@ -656,8 +655,6 @@ const Engine = struct {
         return null;
     }
 
-    /// The successors of node `f` that match observation `oi`. A state is kept once, with a
-    /// way to it that violates no property when there is one.
     fn expand(e: *Engine, f: u32, oi: u32) Error!?ConformResult {
         assert(f < e.nodes.items.len);
         const o = e.obs.items[oi];
@@ -666,11 +663,9 @@ const Engine = struct {
         const s = e.cur.items;
         e.succ_rows.clearRetainingCapacity();
         e.succ_acts.clearRetainingCapacity();
-        e.env.eval_next(s, &e.succ_rows, &e.succ_acts) catch |err| {
-            return try e.eval_failure(err, "");
-        };
+        e.fast.expand_obs(e.env, e.doc, o.action, s, &e.succ_rows, &e.succ_acts) catch |er|
+            return try e.eval_failure(er, "");
         for (e.succ_acts.items, 0..) |ai, k| {
-            if (!e.action_is(ai, o.action)) continue;
             const t = e.succ_rows.items[k * e.n ..][0..e.n];
             const r = e.successor(f, s, t, ai, oi) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -752,7 +747,16 @@ const Engine = struct {
         var first_inv: usize = 0;
         for (e.next.items) |id| {
             for (invs, 0..) |p, k| {
-                const ok = e.env.eval_pred(p, e.row(id), null) catch |err| {
+                const cinv = e.env.compiled.invariants;
+                const ok = trace_eval.eval_pred_vm(
+                    e.fast.vm,
+                    e.env,
+                    p,
+                    cinv,
+                    k,
+                    e.row(id),
+                    null,
+                ) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     const prefix = try std.fmt.allocPrint(e.gpa, "Evaluating invariant {s} " ++
                         "failed.\n", .{e.env.name_text(p.name)});

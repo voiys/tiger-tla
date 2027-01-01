@@ -14,8 +14,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const eval = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
 const trace = @import("trace.zig");
+const trace_eval = @import("trace_eval.zig");
 const trace_model = @import("trace_model.zig");
+const trace_observe_build = @import("trace_observe_build.zig");
+const trace_observe_dag = @import("trace_observe_dag.zig");
 const trace_observe_fmt = @import("trace_observe_fmt.zig");
 const trace_observe_proj = @import("trace_observe_proj.zig");
 const trace_types = @import("trace_types.zig");
@@ -24,6 +28,7 @@ const Allocator = std.mem.Allocator;
 const ModelEnv = eval.ModelEnv;
 const TraceModel = trace_model.TraceModel;
 const TraceOptions = trace_types.TraceOptions;
+const VmExec = general_ir.VmExec;
 
 pub const exit_sufficient: u8 = 0;
 pub const exit_ambiguous: u8 = 22;
@@ -255,12 +260,7 @@ fn resolve_field_sets(
     return null;
 }
 
-const ReplayVerdict = enum(u8) {
-    accepted,
-    rejected,
-    parse_error,
-    runtime_error,
-};
+const ReplayVerdict = trace_observe_dag.ReplayVerdict;
 
 fn replay_projected(
     gpa: Allocator,
@@ -317,6 +317,25 @@ pub fn analyze_model(
     defer rf.deinit(gpa);
     if (try resolve_field_sets(gpa, env, opts, &rf)) |err_res| return err_res;
 
+    if (trace_observe_dag.is_dag_eligible(env, opts)) {
+        return analyze_model_fast(gpa, env, bad_traces, bad_labels, legal_traces, &rf, opts);
+    }
+    return analyze_model_naive(gpa, env, bad_traces, bad_labels, legal_traces, &rf, opts);
+}
+
+/// Reference full-replay implementation kept for coverage-gate/envelope-var fallbacks and
+/// differential parity unit tests against the DAG+bitmask fast path.
+pub fn analyze_model_naive(
+    gpa: Allocator,
+    env: *ModelEnv,
+    bad_traces: []const []const u8,
+    bad_labels: []const []const u8,
+    legal_traces: []const []const u8,
+    rf: *const ResolvedFields,
+    opts: ObserveOptions,
+) Allocator.Error!ObserveResult {
+    assert(env.frozen);
+    assert(bad_traces.len == bad_labels.len);
     if (try check_base_legal(gpa, env, legal_traces, rf.base.items, opts)) |err_res| {
         return err_res;
     }
@@ -340,9 +359,306 @@ pub fn analyze_model(
     }
     if (witnesses.items.len == 0) {
         witnesses.deinit(gpa);
-        return build_result(gpa, .sufficient, false, &rf, &.{}, &.{}, null);
+        return build_result(gpa, .sufficient, false, rf, &.{}, &.{}, null);
     }
-    return search_minimal_additions(gpa, env, bad_traces, legal_traces, &rf, &witnesses, opts);
+    return search_minimal_additions(gpa, env, bad_traces, legal_traces, rf, &witnesses, opts);
+}
+
+fn free_dags(gpa: Allocator, list: *std.ArrayList(trace_observe_dag.CompactDag)) void {
+    assert(list.items.len <= 4096);
+    assert(list.items.len <= list.capacity);
+    for (list.items) |*d| d.deinit(gpa);
+    list.deinit(gpa);
+}
+
+fn analyze_model_fast(
+    gpa: Allocator,
+    env: *ModelEnv,
+    bad_traces: []const []const u8,
+    bad_labels: []const []const u8,
+    legal_traces: []const []const u8,
+    rf: *const ResolvedFields,
+    opts: ObserveOptions,
+) Allocator.Error!ObserveResult {
+    assert(env.frozen);
+    assert(bad_traces.len == bad_labels.len);
+    var maps = try trace_observe_build.FieldMaps.init(gpa, env, rf.base.items, rf.cand.items);
+    defer maps.deinit(gpa);
+    const vm = try trace_eval.create_vm(gpa);
+    defer trace_eval.destroy_vm(gpa, env.pool.gpa, vm);
+
+    var legal_dags: std.ArrayList(trace_observe_dag.CompactDag) = .empty;
+    defer free_dags(gpa, &legal_dags);
+    var bad_dags: std.ArrayList(trace_observe_dag.CompactDag) = .empty;
+    defer free_dags(gpa, &bad_dags);
+    var witnesses: std.ArrayList(MasqueradeWitness) = .empty;
+    errdefer {
+        for (witnesses.items) |*w| w.deinit(gpa);
+        witnesses.deinit(gpa);
+    }
+    var dag_ok = true;
+    if (try check_base_legal_fast(
+        gpa,
+        env,
+        vm,
+        legal_traces,
+        &maps,
+        opts,
+        &dag_ok,
+        &legal_dags,
+    )) |err_res| {
+        witnesses.deinit(gpa);
+        return err_res;
+    }
+    if (try collect_base_masquerades_fast(
+        gpa,
+        env,
+        vm,
+        bad_traces,
+        bad_labels,
+        &maps,
+        opts,
+        &dag_ok,
+        &bad_dags,
+        &witnesses,
+    )) |err_res| {
+        for (witnesses.items) |*w| w.deinit(gpa);
+        witnesses.deinit(gpa);
+        return err_res;
+    }
+    if (witnesses.items.len == 0) {
+        witnesses.deinit(gpa);
+        return build_result(gpa, .sufficient, false, rf, &.{}, &.{}, null);
+    }
+    if (!dag_ok or rf.cand.items.len == 0) {
+        return search_minimal_additions(gpa, env, bad_traces, legal_traces, rf, &witnesses, opts);
+    }
+    return finish_dag_search(gpa, bad_dags.items, legal_dags.items, rf, &witnesses, opts);
+}
+
+fn legal_verdict_err(
+    gpa: Allocator,
+    v: ReplayVerdict,
+    idx: usize,
+    tr: *const trace_types.TraceResult,
+) Allocator.Error!?ObserveResult {
+    assert(idx <= 4096);
+    assert(tr.lines_processed <= std.math.maxInt(u32));
+    return switch (v) {
+        .accepted => null,
+        .parse_error => try make_err(
+            gpa,
+            .parse_error,
+            "Held-out legal trace #{d} is not valid NDJSON.",
+            .{idx},
+        ),
+        .runtime_error => try make_err(
+            gpa,
+            .runtime_error,
+            "Runtime error validating held-out legal trace #{d}: {s}",
+            .{ idx, tr.message orelse "unknown" },
+        ),
+        .rejected => try make_err(
+            gpa,
+            .legal_trace_rejected,
+            "Held-out legal trace #{d} is already rejected under base schema (line {d}).",
+            .{ idx, tr.diverged_line },
+        ),
+    };
+}
+
+fn record_bad_verdict(
+    gpa: Allocator,
+    v: ReplayVerdict,
+    idx: usize,
+    lbl: []const u8,
+    tr: *trace_types.TraceResult,
+    witnesses: *std.ArrayList(MasqueradeWitness),
+) Allocator.Error!?ObserveResult {
+    assert(lbl.len > 0);
+    assert(idx <= 4096);
+    switch (v) {
+        .accepted => {
+            const lbl_copy = try gpa.dupe(u8, lbl);
+            errdefer gpa.free(lbl_copy);
+            const mp = tr.matched_prefix;
+            tr.matched_prefix = null;
+            errdefer if (mp) |m| gpa.free(m);
+            try witnesses.append(gpa, .{
+                .bad_index = @intCast(idx),
+                .label = lbl_copy,
+                .lines_processed = tr.lines_processed,
+                .states_matched = tr.states_matched,
+                .hidden_steps_used = tr.hidden_steps_used,
+                .matched_prefix = mp,
+            });
+            return null;
+        },
+        .rejected => return null,
+        .parse_error => return try make_err(
+            gpa,
+            .parse_error,
+            "Bad trace '{s}' is not valid NDJSON.",
+            .{lbl},
+        ),
+        .runtime_error => return try make_err(
+            gpa,
+            .runtime_error,
+            "Runtime error validating bad trace '{s}': {s}",
+            .{ lbl, tr.message orelse "unknown" },
+        ),
+    }
+}
+
+fn check_base_legal_fast(
+    gpa: Allocator,
+    env: *ModelEnv,
+    vm: *VmExec,
+    legal_traces: []const []const u8,
+    maps: *const trace_observe_build.FieldMaps,
+    opts: ObserveOptions,
+    dag_ok: *bool,
+    legal_dags: *std.ArrayList(trace_observe_dag.CompactDag),
+) Allocator.Error!?ObserveResult {
+    assert(env.frozen);
+    assert(legal_dags.items.len == 0);
+    for (legal_traces, 0..) |lt, idx| {
+        var tr: trace_types.TraceResult = .{};
+        defer tr.deinit(gpa);
+        const out = try trace_observe_build.replay_and_build_dag(
+            gpa,
+            env,
+            vm,
+            lt,
+            maps,
+            opts,
+            dag_ok.*,
+            false,
+            &tr,
+        );
+        var dag_opt = out.dag;
+        errdefer if (dag_opt) |*d| d.deinit(gpa);
+        if (out.dag_overflowed) dag_ok.* = false;
+        if (try legal_verdict_err(gpa, out.verdict, idx, &tr)) |err_res| {
+            if (dag_opt) |*d| d.deinit(gpa);
+            return err_res;
+        }
+        if (dag_opt) |d| {
+            try legal_dags.append(gpa, d);
+            dag_opt = null;
+        }
+    }
+    return null;
+}
+
+fn collect_base_masquerades_fast(
+    gpa: Allocator,
+    env: *ModelEnv,
+    vm: *VmExec,
+    bad_traces: []const []const u8,
+    bad_labels: []const []const u8,
+    maps: *const trace_observe_build.FieldMaps,
+    opts: ObserveOptions,
+    dag_ok: *bool,
+    bad_dags: *std.ArrayList(trace_observe_dag.CompactDag),
+    witnesses: *std.ArrayList(MasqueradeWitness),
+) Allocator.Error!?ObserveResult {
+    assert(env.frozen);
+    assert(bad_traces.len == bad_labels.len);
+    for (bad_traces, bad_labels, 0..) |bt, lbl, idx| {
+        var tr: trace_types.TraceResult = .{};
+        defer tr.deinit(gpa);
+        const out = try trace_observe_build.replay_and_build_dag(
+            gpa,
+            env,
+            vm,
+            bt,
+            maps,
+            opts,
+            dag_ok.*,
+            true,
+            &tr,
+        );
+        var dag_opt = out.dag;
+        errdefer if (dag_opt) |*d| d.deinit(gpa);
+        if (out.dag_overflowed) dag_ok.* = false;
+        if (try record_bad_verdict(gpa, out.verdict, idx, lbl, &tr, witnesses)) |err_res| {
+            if (dag_opt) |*d| d.deinit(gpa);
+            return err_res;
+        }
+        if (out.verdict == .accepted) {
+            if (dag_opt) |d| {
+                try bad_dags.append(gpa, d);
+                dag_opt = null;
+            }
+        } else if (dag_opt) |*d| {
+            d.deinit(gpa);
+            dag_opt = null;
+        }
+    }
+    return null;
+}
+
+fn finish_dag_search(
+    gpa: Allocator,
+    bad_dags: []const trace_observe_dag.CompactDag,
+    legal_dags: []const trace_observe_dag.CompactDag,
+    rf: *const ResolvedFields,
+    witnesses: *std.ArrayList(MasqueradeWitness),
+    opts: ObserveOptions,
+) Allocator.Error!ObserveResult {
+    assert(witnesses.items.len > 0);
+    assert(bad_dags.len == witnesses.items.len);
+    const max_k: usize = @min(@min(opts.max_add, max_add_cap), rf.cand.items.len);
+    var idx_sets: std.ArrayList(trace_observe_dag.IndexSet) = .empty;
+    defer idx_sets.deinit(gpa);
+    try trace_observe_dag.search_minimal_dags(
+        gpa,
+        bad_dags,
+        legal_dags,
+        rf.cand.items.len,
+        max_k,
+        &idx_sets,
+    );
+    const wits = try witnesses.toOwnedSlice(gpa);
+    errdefer {
+        for (wits) |*w| w.deinit(gpa);
+        gpa.free(wits);
+    }
+    if (idx_sets.items.len > 0) {
+        const sets = try materialize_index_sets(gpa, rf.cand.items, idx_sets.items);
+        errdefer free_str_matrix(gpa, sets);
+        return build_result(gpa, .ambiguous_fixable, true, rf, wits, sets, null);
+    }
+    const why = try std.fmt.allocPrint(
+        gpa,
+        "No subset of --loggable-fields (up to size {d}) rejects all bad traces " ++
+            "while accepting all held-out legal traces.",
+        .{max_k},
+    );
+    return build_result(gpa, .ambiguous_unfixable, true, rf, wits, &.{}, why);
+}
+
+fn materialize_index_sets(
+    gpa: Allocator,
+    cand: []const []const u8,
+    idx_sets: []const trace_observe_dag.IndexSet,
+) Allocator.Error![][][]const u8 {
+    assert(idx_sets.len > 0);
+    assert(idx_sets.len <= max_subset_evals);
+    const out = try gpa.alloc([][]const u8, idx_sets.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |row| free_str_list(gpa, row);
+        gpa.free(out);
+    }
+    var tmp: [max_add_cap][]const u8 = undefined;
+    for (idx_sets, 0..) |set, i| {
+        for (0..set.len) |j| tmp[j] = cand[set.items[j]];
+        out[i] = try dupe_str_list(gpa, tmp[0..set.len]);
+        built = i + 1;
+    }
+    return out;
 }
 
 fn check_base_legal(
@@ -356,29 +672,9 @@ fn check_base_legal(
     assert(base.len <= 1024);
     for (legal_traces, 0..) |lt, idx| {
         var tr: trace_types.TraceResult = .{};
-        const v = try replay_projected(gpa, env, lt, base, opts, &tr);
         defer tr.deinit(gpa);
-        switch (v) {
-            .accepted => {},
-            .parse_error => return try make_err(
-                gpa,
-                .parse_error,
-                "Held-out legal trace #{d} is not valid NDJSON.",
-                .{idx},
-            ),
-            .runtime_error => return try make_err(
-                gpa,
-                .runtime_error,
-                "Runtime error validating held-out legal trace #{d}: {s}",
-                .{ idx, tr.message orelse "unknown" },
-            ),
-            .rejected => return try make_err(
-                gpa,
-                .legal_trace_rejected,
-                "Held-out legal trace #{d} is already rejected under base schema (line {d}).",
-                .{ idx, tr.diverged_line },
-            ),
-        }
+        const v = try replay_projected(gpa, env, lt, base, opts, &tr);
+        if (try legal_verdict_err(gpa, v, idx, &tr)) |err_res| return err_res;
     }
     return null;
 }
@@ -396,46 +692,9 @@ fn collect_base_masquerades(
     assert(bad_traces.len == bad_labels.len);
     for (bad_traces, bad_labels, 0..) |bt, lbl, idx| {
         var tr: trace_types.TraceResult = .{};
+        defer tr.deinit(gpa);
         const v = try replay_projected(gpa, env, bt, base, opts, &tr);
-        switch (v) {
-            .accepted => {
-                const lbl_copy = try gpa.dupe(u8, lbl);
-                errdefer gpa.free(lbl_copy);
-                const mp = tr.matched_prefix;
-                tr.matched_prefix = null;
-                const w: MasqueradeWitness = .{
-                    .bad_index = @intCast(idx),
-                    .label = lbl_copy,
-                    .lines_processed = tr.lines_processed,
-                    .states_matched = tr.states_matched,
-                    .hidden_steps_used = tr.hidden_steps_used,
-                    .matched_prefix = mp,
-                };
-                tr.deinit(gpa);
-                try witnesses.append(gpa, w);
-            },
-            .rejected => tr.deinit(gpa),
-            .parse_error => {
-                tr.deinit(gpa);
-                return try make_err(
-                    gpa,
-                    .parse_error,
-                    "Bad trace '{s}' is not valid NDJSON.",
-                    .{lbl},
-                );
-            },
-            .runtime_error => {
-                const msg = tr.message orelse "unknown";
-                const err_res = try make_err(
-                    gpa,
-                    .runtime_error,
-                    "Runtime error validating bad trace '{s}': {s}",
-                    .{ lbl, msg },
-                );
-                tr.deinit(gpa);
-                return err_res;
-            },
-        }
+        if (try record_bad_verdict(gpa, v, idx, lbl, &tr, witnesses)) |err_res| return err_res;
     }
     return null;
 }
@@ -466,6 +725,7 @@ fn search_minimal_additions(
             gpa,
             env,
             bad_traces,
+            witnesses.items,
             legal_traces,
             rf,
             k,
@@ -499,6 +759,7 @@ fn search_cardinality_k(
     gpa: Allocator,
     env: *ModelEnv,
     bad_traces: []const []const u8,
+    witnesses: []const MasqueradeWitness,
     legal_traces: []const []const u8,
     rf: *const ResolvedFields,
     k: usize,
@@ -522,7 +783,15 @@ fn search_cardinality_k(
             add_slice[j] = rf.cand.items[idx[j]];
             try schema_buf.append(gpa, add_slice[j]);
         }
-        if (try schema_distinguishes(gpa, env, bad_traces, legal_traces, schema_buf.items, opts)) {
+        if (try schema_distinguishes(
+            gpa,
+            env,
+            bad_traces,
+            witnesses,
+            legal_traces,
+            schema_buf.items,
+            opts,
+        )) {
             const copy = try dupe_str_list(gpa, add_slice[0..k]);
             errdefer free_str_list(gpa, copy);
             try found.append(gpa, copy);
@@ -531,7 +800,7 @@ fn search_cardinality_k(
     }
 }
 
-fn next_combination(idx: []usize, m: usize) bool {
+pub fn next_combination(idx: []usize, m: usize) bool {
     const k = idx.len;
     assert(k >= 1);
     assert(k <= m);
@@ -552,14 +821,15 @@ fn schema_distinguishes(
     gpa: Allocator,
     env: *ModelEnv,
     bad_traces: []const []const u8,
+    witnesses: []const MasqueradeWitness,
     legal_traces: []const []const u8,
     schema: []const []const u8,
     opts: ObserveOptions,
 ) Allocator.Error!bool {
     assert(env.frozen);
-    assert(bad_traces.len > 0);
-    for (bad_traces) |bt| {
-        const v = try replay_projected(gpa, env, bt, schema, opts, null);
+    assert(witnesses.len > 0);
+    for (witnesses) |w| {
+        const v = try replay_projected(gpa, env, bad_traces[w.bad_index], schema, opts, null);
         if (v != .rejected) return false;
     }
     for (legal_traces) |lt| {
@@ -629,8 +899,7 @@ fn build_recommended_schemas(
     return out;
 }
 
-/// Convenience entry point for in-memory spec/config buffers (unit tests, SDK/WASM).
-pub fn analyze_buffers(
+fn analyze_buffers_impl(
     gpa: Allocator,
     io: std.Io,
     tla_buf: []const u8,
@@ -638,6 +907,7 @@ pub fn analyze_buffers(
     bad_traces: []const []const u8,
     legal_traces: []const []const u8,
     opts: ObserveOptions,
+    comptime use_naive: bool,
 ) Allocator.Error!ObserveResult {
     assert(tla_buf.len > 0);
     assert(bad_traces.len <= 64);
@@ -656,85 +926,60 @@ pub fn analyze_buffers(
     }
     var labels: [64][]const u8 = undefined;
     for (0..bad_traces.len) |i| labels[i] = "bad_trace";
-    return analyze_model(gpa, &m.env, bad_traces, labels[0..bad_traces.len], legal_traces, opts);
+    if (!use_naive) {
+        return analyze_model(
+            gpa,
+            &m.env,
+            bad_traces,
+            labels[0..bad_traces.len],
+            legal_traces,
+            opts,
+        );
+    }
+    var rf: ResolvedFields = .{};
+    defer rf.deinit(gpa);
+    if (try resolve_field_sets(gpa, &m.env, opts, &rf)) |err_res| return err_res;
+    return analyze_model_naive(
+        gpa,
+        &m.env,
+        bad_traces,
+        labels[0..bad_traces.len],
+        legal_traces,
+        &rf,
+        opts,
+    );
 }
 
-test "trace_observe: size-1, size-2, ghost allowlist, and unfixable scenarios" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    const spec =
-        \\---- MODULE ObsUnit ----
-        \\EXTENDS Naturals
-        \\VARIABLES writes, epoch, owner, ghost
-        \\Init == writes = 0 /\ epoch = 0 /\ owner = "none" /\ ghost = 0
-        \\Write(w, e) ==
-        \\  /\ w \in {"w1", "w2"}
-        \\  /\ e \in 1..3
-        \\  /\ e >= epoch
-        \\  /\ writes < 3
-        \\  /\ writes' = writes + 1
-        \\  /\ epoch' = e
-        \\  /\ owner' = w
-        \\  /\ ghost' = e
-        \\Next == \E w \in {"w1", "w2"}, e \in 1..3 : Write(w, e)
-        \\====
-    ;
-    const cfg = "INIT Init\nNEXT Next\n";
-    // Stale write: w2 writes at epoch 2, then w1 writes with regressed epoch 1.
-    const bad =
-        \\{"writes":0,"epoch":0,"owner":"none","ghost":0}
-        \\{"writes":1,"epoch":2,"owner":"w2","ghost":2}
-        \\{"writes":2,"epoch":1,"owner":"w1","ghost":2}
-        \\
-    ;
-    // Legal retry/handoff: w2 writes at epoch 2, then w1 legally writes at epoch 3.
-    const legal =
-        \\{"writes":0,"epoch":0,"owner":"none","ghost":0}
-        \\{"writes":1,"epoch":2,"owner":"w2","ghost":2}
-        \\{"writes":2,"epoch":3,"owner":"w1","ghost":3}
-        \\
-    ;
+/// Convenience entry point for in-memory spec/config buffers (unit tests, SDK/WASM).
+pub fn analyze_buffers(
+    gpa: Allocator,
+    io: std.Io,
+    tla_buf: []const u8,
+    cfg_buf: []const u8,
+    bad_traces: []const []const u8,
+    legal_traces: []const []const u8,
+    opts: ObserveOptions,
+) Allocator.Error!ObserveResult {
+    assert(tla_buf.len > 0);
+    assert(bad_traces.len <= 64);
+    return analyze_buffers_impl(gpa, io, tla_buf, cfg_buf, bad_traces, legal_traces, opts, false);
+}
 
-    // 1. Under base {"writes","owner"} with allowlist excluding ghost -> finds ["epoch"] only!
-    {
-        var res = try analyze_buffers(gpa, testing.io, spec, cfg, &.{bad}, &.{legal}, .{
-            .base_schema = &.{ "writes", "owner" },
-            .loggable_fields = &.{ "writes", "owner", "epoch" },
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(ObserveStatus.ambiguous_fixable, res.status);
-        try testing.expect(res.ambiguous);
-        try testing.expectEqual(@as(usize, 1), res.masquerading.len);
-        try testing.expectEqual(@as(usize, 1), res.minimal_field_sets.len);
-        try testing.expectEqual(@as(usize, 1), res.minimal_field_sets[0].len);
-        try testing.expectEqualStrings("epoch", res.minimal_field_sets[0][0]);
-        const jtxt = try format_json(gpa, &res);
-        defer gpa.free(jtxt);
-        try testing.expect(std.mem.indexOf(u8, jtxt, "\"ambiguous\":true") != null);
-        try testing.expect(std.mem.indexOf(u8, jtxt, "\"epoch\"") != null);
-        try testing.expect(std.mem.indexOf(u8, jtxt, "\"ghost\"") == null);
-    }
+/// Naive full-replay entry point for differential parity unit tests against the DAG fast path.
+pub fn analyze_buffers_naive(
+    gpa: Allocator,
+    io: std.Io,
+    tla_buf: []const u8,
+    cfg_buf: []const u8,
+    bad_traces: []const []const u8,
+    legal_traces: []const []const u8,
+    opts: ObserveOptions,
+) Allocator.Error!ObserveResult {
+    assert(tla_buf.len > 0);
+    assert(bad_traces.len <= 64);
+    return analyze_buffers_impl(gpa, io, tla_buf, cfg_buf, bad_traces, legal_traces, opts, true);
+}
 
-    // 2. When allowlist excludes BOTH epoch and ghost -> unfixable!
-    {
-        var res = try analyze_buffers(gpa, testing.io, spec, cfg, &.{bad}, &.{legal}, .{
-            .base_schema = &.{"writes"},
-            .loggable_fields = &.{ "writes", "owner" },
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(ObserveStatus.ambiguous_unfixable, res.status);
-        try testing.expect(res.ambiguous);
-        try testing.expectEqual(@as(usize, 0), res.minimal_field_sets.len);
-    }
-
-    // 3. Under {"writes","epoch"} -> already sufficient (exit 0)!
-    {
-        var res = try analyze_buffers(gpa, testing.io, spec, cfg, &.{bad}, &.{legal}, .{
-            .base_schema = &.{ "writes", "epoch" },
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(ObserveStatus.sufficient, res.status);
-        try testing.expect(!res.ambiguous);
-        try testing.expectEqual(@as(u8, 0), res.exit_code);
-    }
+test {
+    _ = @import("trace_observe_tests.zig");
 }
