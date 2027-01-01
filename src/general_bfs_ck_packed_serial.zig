@@ -9,6 +9,7 @@ const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
+const gb_imp_eval = @import("general_bfs_imp_eval.zig");
 const ValueId = value.ValueId;
 const Pred = eval.Pred;
 const no_parent = fpset_mod.no_parent;
@@ -42,7 +43,6 @@ pub fn commit_serial_packed_succs(
     assert(self.packed_active);
     assert(sid < self.total_distinct);
     assert(range.first <= self.acts.items.len);
-    const stride: usize = self.packed_schema.total_slots;
     const cur_acc: value.Fp128 = if (self.packed_sym.active or self.dense_active)
         .zero
     else
@@ -69,24 +69,17 @@ pub fn commit_serial_packed_succs(
         if (!self.skip_step_hooks) try self.record_outdegree(fresh);
         return .ok;
     }
-    var k: usize = range.first;
-    while (k < self.acts.items.len) : (k += 1) {
-        self.generated += 1;
-        const t_slots = self.packed_rows.items[k * stride ..][0..stride];
-        const ai: i32 = @intCast(self.acts.items[k]);
-        if (try self.process_serial_packed_one(
-            sid,
-            lvl,
-            cur_slots,
-            t_slots,
-            cur_acc,
-            ai,
-            &fresh,
-        )) |f| return .{ .failure = f };
-        if (self.need_restart_unpacked) return .fallback_unpacked;
-    }
-    if (!self.skip_step_hooks) try self.record_outdegree(fresh);
-    return .ok;
+    return gb_imp_eval.run_serial_packed_loop(
+        self,
+        sid,
+        lvl,
+        cur_slots,
+        cur_acc,
+        range,
+        pending_buffer(self),
+        &fresh,
+        process_serial_packed_one_with,
+    );
 }
 
 pub fn check_serial_packed_constraints(
@@ -98,49 +91,19 @@ pub fn check_serial_packed_constraints(
     ai: i32,
     in_model: *bool,
 ) BfsError!?Failure {
-    assert(self.packed_active);
-    assert(s_slots.len == t_slots.len);
-    const env = self.env;
-    if (env.constraints.items.len > 0) {
-        var cctx = self.make_pred_pctx(t_slots, null, pending_buffer(self), &self.packed_op_cache);
-        in_model.* = self.all_hold_packed_master(
-            env.constraints.items,
-            env.compiled.constraints,
-            self.packed_code.con_entries,
-            &cctx,
-            s_slots,
-            changes,
-        ) catch |err| return try self.packed_eval_err(
-            err,
-            "Evaluating state constraint failed.\n",
-            sid,
-            t_slots,
-            ai,
-        );
-    }
-    if (in_model.* and env.action_constraints.items.len > 0) {
-        var actx = self.make_pred_pctx(
-            s_slots,
-            t_slots,
-            pending_buffer(self),
-            &self.packed_op_cache,
-        );
-        in_model.* = self.all_hold_packed_master(
-            env.action_constraints.items,
-            env.compiled.action_constraints,
-            self.packed_code.acon_entries,
-            &actx,
-            null,
-            &Checker.PackedChanges.all,
-        ) catch |err| return try self.packed_eval_err(
-            err,
-            "Evaluating action constraint failed.\n",
-            sid,
-            t_slots,
-            ai,
-        );
-    }
-    return null;
+    var ran_vm = false;
+    return gb_imp_eval.check_serial_packed_constraints_with(
+        self,
+        sid,
+        s_slots,
+        t_slots,
+        changes,
+        ai,
+        pending_buffer(self),
+        in_model,
+        null,
+        &ran_vm,
+    );
 }
 
 pub fn store_serial_packed_state(
@@ -285,6 +248,91 @@ pub fn process_serial_packed_one(
     ai: i32,
     fresh: *u32,
 ) BfsError!?Failure {
+    return process_serial_packed_one_with(
+        self,
+        sid,
+        lvl,
+        s_slots,
+        candidate,
+        cur_acc,
+        ai,
+        fresh,
+        null,
+    );
+}
+
+const SerialConOutcome = union(enum) {
+    admitted: []const packed_row.LeafId,
+    done: ?Failure,
+};
+
+fn check_serial_constraints_and_promote(
+    self: *Checker,
+    sid: u32,
+    lvl: u32,
+    s_slots: []const packed_row.LeafId,
+    candidate: []const packed_row.LeafId,
+    promoted: *[packed_row.max_flat_slots]packed_row.LeafId,
+    ai: i32,
+    changed_mask: *u64,
+    imp_batch: ?*gb_imp_eval.PreparedImpBatch,
+) BfsError!SerialConOutcome {
+    assert(self.packed_active);
+    assert(s_slots.len == candidate.len);
+    const changes = self.changed_masks_fast(s_slots, candidate);
+    changed_mask.* = changes.cm;
+    var in_model = true;
+    var ran_vm = false;
+    if (try gb_imp_eval.check_serial_packed_constraints_with(
+        self,
+        sid,
+        s_slots,
+        candidate,
+        &changes,
+        ai,
+        pending_buffer(self),
+        &in_model,
+        imp_batch,
+        &ran_vm,
+    )) |f| return .{ .done = f };
+    if (imp_batch) |b| if (ran_vm) b.note_other_vm_call();
+    if (!in_model) {
+        return .{ .done = try check_serial_packed_preds_with(
+            self,
+            sid,
+            lvl,
+            s_slots,
+            candidate,
+            &changes,
+            ai,
+            true,
+            false,
+            imp_batch,
+        ) };
+    }
+    if (pending_buffer(self) != null) {
+        const slots = promoted[0..candidate.len];
+        @memcpy(slots, candidate);
+        if (!try promote_pending(self, slots)) {
+            self.need_restart_unpacked = true;
+            return .{ .done = null };
+        }
+        return .{ .admitted = slots };
+    }
+    return .{ .admitted = candidate };
+}
+
+fn process_serial_packed_one_with(
+    self: *Checker,
+    sid: u32,
+    lvl: u32,
+    s_slots: []const packed_row.LeafId,
+    candidate: []const packed_row.LeafId,
+    cur_acc: value.Fp128,
+    ai: i32,
+    fresh: *u32,
+    imp_batch: ?*gb_imp_eval.PreparedImpBatch,
+) BfsError!?Failure {
     assert(self.packed_active);
     assert(s_slots.len == candidate.len);
     if (self.evidence) |e| {
@@ -294,36 +342,19 @@ pub fn process_serial_packed_one(
     var t_slots = candidate;
     var changed_mask: u64 = 0;
     if (self.env.constraints.items.len != 0 or self.env.action_constraints.items.len != 0) {
-        const changes = self.changed_masks_fast(s_slots, candidate);
-        changed_mask = changes.cm;
-        var in_model = true;
-        if (try self.check_serial_packed_constraints(
-            sid,
-            s_slots,
-            candidate,
-            &changes,
-            ai,
-            &in_model,
-        )) |f| return f;
-        // TLC checks rejected successors as unseen, including implied actions.
-        if (!in_model) return self.check_serial_packed_preds(
+        switch (try check_serial_constraints_and_promote(
+            self,
             sid,
             lvl,
             s_slots,
             candidate,
-            &changes,
+            &promoted,
             ai,
-            true,
-            false,
-        );
-        if (pending_buffer(self) != null) {
-            const slots = promoted[0..candidate.len];
-            @memcpy(slots, candidate);
-            if (!try promote_pending(self, slots)) {
-                self.need_restart_unpacked = true;
-                return null;
-            }
-            t_slots = slots;
+            &changed_mask,
+            imp_batch,
+        )) {
+            .admitted => |slots| t_slots = slots,
+            .done => |opt_f| return opt_f,
         }
     }
     if (!try self.sync_packed_one_leaves(t_slots)) {
@@ -337,7 +368,18 @@ pub fn process_serial_packed_one(
         self.changes_for_pred(s_slots, t_slots, changed_mask)
     else
         Checker.PackedChanges{ .cm = changed_mask, .dmask = packed_row.slot_mask_all };
-    return self.check_serial_packed_preds(sid, lvl, s_slots, t_slots, &changes, ai, unseen, true);
+    return check_serial_packed_preds_with(
+        self,
+        sid,
+        lvl,
+        s_slots,
+        t_slots,
+        &changes,
+        ai,
+        unseen,
+        true,
+        imp_batch,
+    );
 }
 
 fn admit_successor(
@@ -373,47 +415,19 @@ pub fn check_serial_packed_implied(
     unseen: bool,
     in_model: bool,
 ) BfsError!?Failure {
-    assert(self.packed_active);
-    assert(self.env.implied_actions.items.len > 0);
-    var actx = self.make_pred_pctx(
+    const all_cm = std.math.maxInt(u64);
+    return gb_imp_eval.check_serial_packed_implied_with(
+        self,
+        sid,
         s_slots,
         t_slots,
+        all_cm,
+        ai,
+        unseen,
+        in_model,
         pending_buffer(self),
-        &self.packed_op_cache,
-    );
-    var which: usize = 0;
-    const bad = self.first_false_packed_master(
-        self.env.implied_actions.items,
-        self.env.compiled.implied_actions,
-        self.packed_code.imp_entries,
-        &actx,
         null,
-        &Checker.PackedChanges.all,
-        &which,
-    ) catch |err| {
-        var f = try self.packed_eval_err(
-            err,
-            "Evaluating action property failed.\n",
-            sid,
-            t_slots,
-            ai,
-        );
-        f.fault.phase = .succ_action_prop;
-        f.stored_extra = in_model and unseen;
-        return f;
-    };
-    if (bad) |p| {
-        return try self.packed_violation(
-            .action_property,
-            p,
-            sid,
-            t_slots,
-            ai,
-            unseen,
-            in_model,
-        );
-    }
-    return null;
+    );
 }
 
 fn mark_fail_sid_passed(self: *Checker, sid: u32) void {
@@ -435,57 +449,123 @@ pub fn check_serial_packed_preds(
     unseen: bool,
     in_model: bool,
 ) BfsError!?Failure {
+    return check_serial_packed_preds_with(
+        self,
+        sid,
+        lvl,
+        s_slots,
+        t_slots,
+        changes,
+        ai,
+        unseen,
+        in_model,
+        null,
+    );
+}
+
+fn check_serial_invariants_with(
+    self: *Checker,
+    sid: u32,
+    lvl: u32,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    changes: *const Checker.PackedChanges,
+    ai: i32,
+    unseen: bool,
+    in_model: bool,
+    imp_batch: ?*gb_imp_eval.PreparedImpBatch,
+) BfsError!?Failure {
     assert(self.packed_active);
-    assert(s_slots.len == t_slots.len);
+    assert(self.env.invariants.items.len > 0);
     const env = self.env;
-    if (unseen and env.invariants.items.len > 0) {
-        self.sync_stats(lvl + 1);
-        var ictx = self.make_pred_pctx(t_slots, null, pending_buffer(self), &self.packed_op_cache);
-        ictx.parent_invariant_verified = !self.opts.continue_on_error;
-        if (env.compiled.histories.len != 0) self.history.begin(sid);
-        var which: usize = 0;
-        const s_opt = if (ictx.parent_invariant_verified) s_slots else null;
-        const ch = if (ictx.parent_invariant_verified) changes else &Checker.PackedChanges.all;
-        const bad = (if (self.has_action_preserves) blk: {
-            @branchHint(.unlikely);
-            break :blk first_false_packed_master_preserve(
-                self,
-                env.invariants.items,
-                env.compiled.invariants,
-                self.packed_code.inv_entries,
-                &ictx,
-                s_opt,
-                ch,
-                @import("general_bfs_smt_preserve.zig").mask(
-                    self,
-                    ai,
-                    ictx.parent_invariant_verified,
-                ),
-                &which,
-            );
-        } else self.first_false_packed_master(
+    self.sync_stats(lvl + 1);
+    var ictx = self.make_pred_pctx(t_slots, null, pending_buffer(self), &self.packed_op_cache);
+    ictx.parent_invariant_verified = !self.opts.continue_on_error;
+    if (env.compiled.histories.len != 0) self.history.begin(sid);
+    var which: usize = 0;
+    const s_opt = if (ictx.parent_invariant_verified) s_slots else null;
+    const ch = if (ictx.parent_invariant_verified) changes else &Checker.PackedChanges.all;
+    const bad = (if (self.has_action_preserves) blk: {
+        @branchHint(.unlikely);
+        break :blk first_false_packed_master_preserve(
+            self,
             env.invariants.items,
             env.compiled.invariants,
             self.packed_code.inv_entries,
             &ictx,
             s_opt,
             ch,
+            @import("general_bfs_smt_preserve.zig").mask(
+                self,
+                ai,
+                ictx.parent_invariant_verified,
+            ),
             &which,
-        )) catch |err| {
-            return try self.packed_inv_err(err, sid, lvl, s_slots, t_slots, ai, unseen, in_model);
-        };
-        if (bad) |p| {
-            if (in_model) self.depth = @max(self.depth, lvl + 1);
-            var f = try self.packed_violation(.invariant, p, sid, t_slots, ai, unseen, in_model);
-            f.violated_inv_idx = @intCast(which);
-            return f;
-        }
+        );
+    } else self.first_false_packed_master(
+        env.invariants.items,
+        env.compiled.invariants,
+        self.packed_code.inv_entries,
+        &ictx,
+        s_opt,
+        ch,
+        &which,
+    )) catch |err| {
+        return try self.packed_inv_err(err, sid, lvl, s_slots, t_slots, ai, unseen, in_model);
+    };
+    if (imp_batch) |b| b.note_other_vm_call();
+    if (bad) |p| {
+        if (in_model) self.depth = @max(self.depth, lvl + 1);
+        var f = try self.packed_violation(.invariant, p, sid, t_slots, ai, unseen, in_model);
+        f.violated_inv_idx = @intCast(which);
+        return f;
+    }
+    return null;
+}
+
+pub fn check_serial_packed_preds_with(
+    self: *Checker,
+    sid: u32,
+    lvl: u32,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    changes: *const Checker.PackedChanges,
+    ai: i32,
+    unseen: bool,
+    in_model: bool,
+    imp_batch: ?*gb_imp_eval.PreparedImpBatch,
+) BfsError!?Failure {
+    assert(self.packed_active);
+    assert(s_slots.len == t_slots.len);
+    const env = self.env;
+    if (unseen and env.invariants.items.len > 0) {
+        if (try check_serial_invariants_with(
+            self,
+            sid,
+            lvl,
+            s_slots,
+            t_slots,
+            changes,
+            ai,
+            unseen,
+            in_model,
+            imp_batch,
+        )) |f| return f;
     }
     if (env.implied_actions.items.len > 0) {
-        self.sync_stats(lvl);
-        if (try self.check_serial_packed_implied(sid, s_slots, t_slots, ai, unseen, in_model)) |f| {
-            return f;
-        }
+        if (imp_batch == null) self.sync_stats(lvl);
+        if (try gb_imp_eval.check_serial_packed_implied_with(
+            self,
+            sid,
+            s_slots,
+            t_slots,
+            changes.cm,
+            ai,
+            unseen,
+            in_model,
+            pending_buffer(self),
+            imp_batch,
+        )) |f| return f;
     }
     mark_fail_sid_passed(self, sid);
     return null;

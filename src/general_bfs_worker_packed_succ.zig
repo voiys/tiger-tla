@@ -10,6 +10,7 @@ const PackedFpKey = dispatch_mod.PackedFpKey;
 const LeafPredCache = dispatch_mod.LeafPredCache;
 
 const gb_checker = @import("general_bfs_checker.zig");
+const gb_imp_eval = @import("general_bfs_imp_eval.zig");
 const gb_worker = @import("general_bfs_worker.zig");
 const gb_worker_succ = @import("general_bfs_worker_succ.zig");
 const general_bfs = @import("general_bfs.zig");
@@ -97,22 +98,27 @@ pub inline fn eval_packed_pred_pair_ok(
     }
     if (act.preds.len == 0) return true;
     var actx = ck.make_pred_pctx(s_slots, t_slots, &self.leaf_buf, &self.op_cache);
-    const bad_act = self.any_false_packed(
+    if (comptime !err_as_null) {
+        return gb_imp_eval.eval_worker_implied_opt(
+            self,
+            ck,
+            s_slots,
+            t_slots,
+            changed_mask,
+            &actx,
+        ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    }
+    const bad_act = (gb_imp_eval.first_false_two_row(
+        self,
         act.preds,
         act.compiled,
         act.entries,
-        &.{},
         &actx,
-        null,
-        null,
-        std.math.maxInt(u64),
-        packed_row.slot_mask_all,
+        false,
     ) catch |err| return if (err == error.OutOfMemory)
         error.OutOfMemory
-    else if (err_as_null)
-        null
     else
-        false;
+        null) != null;
     return !bad_act;
 }
 
@@ -211,6 +217,28 @@ fn finish_fast_succ_packed(
     return self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, slot, key);
 }
 
+inline fn eval_worker_in_model(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    cm: u64,
+    dmask: packed_row.SlotMask,
+) BfsError!?bool {
+    assert(s_slots.len == ck.packed_schema.total_slots);
+    assert(t_slots.len == ck.packed_schema.total_slots);
+    if (ck.fast_constraints_only) {
+        if (gb_imp_eval.check_fast_constraints_delta(ck, s_slots, t_slots, cm, dmask)) |ok| {
+            return ok;
+        }
+        return self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask);
+    }
+    if (gb_imp_eval.pure_con_read_mask(ck)) |cmask| {
+        if ((cm & cmask) == 0) return true;
+    }
+    return self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask);
+}
+
 pub fn process_succ_packed(
     self: *GeneralWorker,
     ck: *const Checker,
@@ -230,6 +258,18 @@ pub fn process_succ_packed(
     assert(t_slots.len == ck.packed_schema.total_slots);
     assert((afps != null) != (afps_fast != null));
     if (seen_cached) return true;
+    var raw_hash: u32 = 0;
+    const use_dedup = !ck.record and gb_imp_eval.can_dedup_raw_parent(ck);
+    if (use_dedup and gb_imp_eval.worker_dedup_probe(
+        @intFromPtr(self),
+        @intFromPtr(ck),
+        sid,
+        ordinal,
+        self.packed_rows.items,
+        s_slots.len,
+        t_slots,
+        &raw_hash,
+    )) return true;
     if (ck.env.constraints.items.len > 0 and ck.pure_state_constraints_only and
         !ck.fast_constraints_only)
     {
@@ -240,28 +280,29 @@ pub fn process_succ_packed(
             }
         }
     }
-    const in_model: bool = if (ck.fast_constraints_only)
-        check_fast_constraints(ck, t_slots, dmask) orelse
-            ((try self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask)) orelse
-                return false)
+    const in_model = (try eval_worker_in_model(self, ck, s_slots, t_slots, cm, dmask)) orelse
+        return false;
+    const ok = if (!in_model)
+        try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true, ai)
     else
-        (try self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask)) orelse
-            return false;
-    if (!in_model) return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true, ai);
-    return finish_admitted(
-        self,
-        ck,
-        afps,
-        afps_fast,
-        sid,
-        s_slots,
-        t_slots,
-        key,
-        cm,
-        dmask,
-        ai,
-        ordinal,
-    );
+        try finish_admitted(
+            self,
+            ck,
+            afps,
+            afps_fast,
+            sid,
+            s_slots,
+            t_slots,
+            key,
+            cm,
+            dmask,
+            ai,
+            ordinal,
+        );
+    if (ok and use_dedup) {
+        gb_imp_eval.worker_dedup_commit(@intFromPtr(self), @intFromPtr(ck), sid, ordinal, raw_hash);
+    }
+    return ok;
 }
 
 pub inline fn finish_admitted(

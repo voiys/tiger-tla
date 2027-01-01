@@ -8,10 +8,12 @@ const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
 const value = @import("value.zig");
 const gb_checker = @import("general_bfs_checker.zig");
+const gb_ck_packed_serial = @import("general_bfs_ck_packed_serial.zig");
 const gb_common = @import("general_bfs_common.zig");
 const gb_compact_init = @import("general_bfs_compact_init.zig");
 const gb_compact_par = @import("general_bfs_compact_par.zig");
 const gb_compact_tbl = @import("general_bfs_compact_tbl.zig");
+const gb_imp_eval = @import("general_bfs_imp_eval.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const general_bfs = @import("general_bfs.zig");
@@ -193,6 +195,28 @@ fn handle_par_outcome(
     }
 }
 
+fn init_level_imp_batch(
+    ck: *Checker,
+    lvl: u32,
+    stride: usize,
+    dst: *gb_imp_eval.PreparedImpBatch,
+) ?*gb_imp_eval.PreparedImpBatch {
+    assert(ck.packed_active);
+    assert(stride == ck.packed_schema.total_slots);
+    if (ck.env.implied_actions.items.len == 0) return null;
+    ck.sync_stats(lvl);
+    dst.* = gb_imp_eval.PreparedImpBatch.init(
+        &ck.vm,
+        ck.env,
+        ck,
+        ck.packed_cur_buf[0..stride],
+        null,
+        &ck.packed_op_cache,
+    );
+    dst.detach_jit();
+    return dst;
+}
+
 fn run_serial_level(
     ck: *Checker,
     tbl: *CompactIdTable,
@@ -228,15 +252,16 @@ fn run_serial_level(
     );
     const bp_opt: ?*general_ir.VmExec.PackedActionBatch =
         if (batch_opt != null) &batch_opt.? else null;
+    var level_imp_batch: gb_imp_eval.PreparedImpBatch = undefined;
+    const imp_opt = init_level_imp_batch(ck, lvl, stride, &level_imp_batch);
     while (ck.head < level_end) {
         if ((ck.head & 4095) == 0 and ck.should_stop_search()) {
             return .{ .finished = try ck.finish_ok() };
         }
-        const sid = ck.head;
         const out = try process_serial_parent(
             ck,
             tbl,
-            sid,
+            ck.head,
             level_start,
             level_end,
             lvl,
@@ -244,6 +269,7 @@ fn run_serial_level(
             interner,
             &pctx,
             bp_opt,
+            imp_opt,
         );
         switch (out) {
             .ok => {},
@@ -255,20 +281,14 @@ fn run_serial_level(
     return .ok;
 }
 
-fn process_serial_parent(
+fn bind_serial_parent(
     ck: *Checker,
-    tbl: *CompactIdTable,
     sid: u32,
-    level_start: u32,
-    level_end: u32,
-    lvl: u32,
-    deadlock: bool,
-    interner: packed_row.LeafInterner,
     pctx: *general_ir.PackedExecCtx,
     bp_opt: ?*general_ir.VmExec.PackedActionBatch,
-) BfsError!SerialLevelOutcome {
+) []const LeafId {
     assert(ck.packed_active);
-    assert(sid < level_end);
+    assert(sid < ck.packed_all.count);
     ck.fail_sid_passed_step = false;
     ck.fail_sid_passed_edges = 0;
     maybe_reset_packed_scratch_env(ck.env);
@@ -283,6 +303,25 @@ fn process_serial_parent(
         bp.orig_cur_slots = cur_slots;
         bp.vm.jit_ctx.cur_ptr = @intFromPtr(cur_slots.ptr);
     }
+    return cur_slots;
+}
+
+fn process_serial_parent(
+    ck: *Checker,
+    tbl: *CompactIdTable,
+    sid: u32,
+    level_start: u32,
+    level_end: u32,
+    lvl: u32,
+    deadlock: bool,
+    interner: packed_row.LeafInterner,
+    pctx: *general_ir.PackedExecCtx,
+    bp_opt: ?*general_ir.VmExec.PackedActionBatch,
+    imp_opt: ?*gb_imp_eval.PreparedImpBatch,
+) BfsError!SerialLevelOutcome {
+    assert(ck.packed_active);
+    assert(sid < level_end);
+    const cur_slots = bind_serial_parent(ck, sid, pctx, bp_opt);
     var stutters: u32 = 0;
     const ex: SharedEval.PackedExpCtx = .{
         .ck = ck,
@@ -319,7 +358,16 @@ fn process_serial_parent(
             .trace_to = sid,
         } };
     }
-    return commit_serial_parent_succs(ck, tbl, sid, level_start, level_end, lvl, cur_slots);
+    return commit_serial_parent_succs(
+        ck,
+        tbl,
+        sid,
+        level_start,
+        level_end,
+        lvl,
+        cur_slots,
+        imp_opt,
+    );
 }
 
 fn handle_serial_exp_res(
@@ -378,6 +426,7 @@ fn finish_serial_eval_err(
             level_end,
             lvl,
             cur_slots,
+            null,
         ) catch |err| {
             if (f.message) |m| ck.gpa.free(m);
             return err;
@@ -425,6 +474,7 @@ fn check_serial_cand_preds(
     unseen: bool,
     has_invs: bool,
     has_imp: bool,
+    imp_batch: ?*gb_imp_eval.PreparedImpBatch,
 ) BfsError!?Failure {
     assert(ck.packed_active);
     assert(cur_slots.len == t_slots.len);
@@ -448,10 +498,42 @@ fn check_serial_cand_preds(
         }
         return null;
     }
-    return ck.check_serial_packed_preds(sid, lvl, cur_slots, t_slots, &changes, ai, unseen, true);
+    if (!need_inv and imp_batch != null) {
+        if (try gb_imp_eval.check_serial_packed_implied_with(
+            ck,
+            sid,
+            cur_slots,
+            t_slots,
+            changes.cm,
+            ai,
+            unseen,
+            true,
+            null,
+            imp_batch,
+        )) |f| return f;
+        if (!ck.skip_step_hooks) {
+            ck.fail_sid_passed_step = true;
+            if (ck.record and sid < ck.edge_deg.items.len) {
+                ck.fail_sid_passed_edges = ck.edge_deg.items[sid];
+            }
+        }
+        return null;
+    }
+    return gb_ck_packed_serial.check_serial_packed_preds_with(
+        ck,
+        sid,
+        lvl,
+        cur_slots,
+        t_slots,
+        &changes,
+        ai,
+        unseen,
+        true,
+        imp_batch,
+    );
 }
 
-fn commit_one_serial_succ(
+const SerialSuccCtx = struct {
     ck: *Checker,
     tbl: *CompactIdTable,
     sid: u32,
@@ -459,66 +541,72 @@ fn commit_one_serial_succ(
     level_end: u32,
     lvl: u32,
     cur_slots: []const LeafId,
-    k: usize,
     edge_start: usize,
+    use_dedup: bool,
+    dedup: *gb_imp_eval.ParentRawDedup,
+    imp_batch: ?*gb_imp_eval.PreparedImpBatch,
     fresh: *u32,
+};
+
+fn commit_one_serial_succ(
+    sc: SerialSuccCtx,
+    k: usize,
 ) BfsError!?SerialLevelOutcome {
+    const ck = sc.ck;
     assert(ck.packed_active);
-    assert(sid < level_end);
+    assert(sc.sid < sc.level_end);
     const stride: usize = ck.packed_schema.total_slots;
     const t_slots = ck.packed_rows.items[k * stride ..][0..stride];
+    var raw_hash: u32 = 0;
+    const dedup_ok = sc.use_dedup and (ck.edge_to.items.len - sc.edge_start) <= 64;
+    if (dedup_ok) {
+        raw_hash = gb_imp_eval.hash_raw_row(t_slots);
+        if (sc.dedup.contains(ck.packed_rows.items, stride, t_slots, raw_hash)) return null;
+    }
     const ai: i32 = @intCast(ck.acts.items[k]);
-    if (ck.evidence) |e| e.observe_packed(ck, &ck.env.pool, null, sid, cur_slots, t_slots);
-    const key = tbl.encode_key(t_slots) orelse return try finish_serial_overflow(
+    if (ck.evidence) |e| e.observe_packed(ck, &ck.env.pool, null, sc.sid, sc.cur_slots, t_slots);
+    const key_opt = if (ck.total_distinct < gb_compact_tbl.max_state_id)
+        sc.tbl.encode_key(t_slots)
+    else
+        null;
+    const key = key_opt orelse return try finish_serial_overflow(
         ck,
-        tbl,
-        sid,
-        level_start,
-        level_end,
-        lvl,
-        cur_slots,
+        sc.tbl,
+        sc.sid,
+        sc.level_start,
+        sc.level_end,
+        sc.lvl,
+        sc.cur_slots,
         k,
-        edge_start,
-        fresh,
+        sc.edge_start,
+        sc.fresh,
     );
-    if (ck.total_distinct >= gb_compact_tbl.max_state_id) return try finish_serial_overflow(
-        ck,
-        tbl,
-        sid,
-        level_start,
-        level_end,
-        lvl,
-        cur_slots,
-        k,
-        edge_start,
-        fresh,
-    );
-    const ins = try tbl.put_serial(ck.gpa, key, ck.total_distinct);
+    const ins = try sc.tbl.put_serial(ck.gpa, key, ck.total_distinct);
     const unseen = ins == .inserted;
     const dst_id = if (unseen) ck.total_distinct else ins.hit;
     if (unseen) {
-        fresh.* += 1;
-        try store_compact_state(ck, sid, lvl, t_slots, ai);
+        sc.fresh.* += 1;
+        try store_compact_state(ck, sc.sid, sc.lvl, t_slots, ai);
     }
-    append_dedup_edge(ck, sid, edge_start, dst_id, ai);
-    const has_invs = ck.env.invariants.items.len > 0;
-    const has_imp = ck.env.implied_actions.items.len > 0;
+    append_dedup_edge(ck, sc.sid, sc.edge_start, dst_id, ai);
     if (try check_serial_cand_preds(
         ck,
-        sid,
-        lvl,
-        cur_slots,
+        sc.sid,
+        sc.lvl,
+        sc.cur_slots,
         t_slots,
         ai,
         unseen,
-        has_invs,
-        has_imp,
+        ck.env.invariants.items.len > 0,
+        ck.env.implied_actions.items.len > 0,
+        sc.imp_batch,
     )) |f| {
         ck.generated += k + 1;
-        ck.head = sid + 1;
+        ck.head = sc.sid + 1;
         ck.env.reset_scratch();
         return .{ .finished = f };
     }
+    if (dedup_ok) sc.dedup.insert(@intCast(k), raw_hash);
     return null;
 }
 
@@ -530,6 +618,7 @@ fn commit_serial_parent_succs(
     level_end: u32,
     lvl: u32,
     cur_slots: []const LeafId,
+    imp_opt: ?*gb_imp_eval.PreparedImpBatch,
 ) BfsError!SerialLevelOutcome {
     assert(ck.packed_active);
     assert(sid < level_end);
@@ -541,21 +630,31 @@ fn commit_serial_parent_succs(
     const edge_start = ck.edge_to.items.len;
     try ck.edge_to.ensureUnusedCapacity(ck.gpa, n_succ);
     try ck.edge_act.ensureUnusedCapacity(ck.gpa, n_succ);
+    const use_batch = imp_opt != null and n_succ > 0;
+    if (use_batch) imp_opt.?.rebind_parent(cur_slots);
+    defer if (use_batch) imp_opt.?.detach_jit();
+    const use_dedup = n_succ >= 2 and gb_imp_eval.can_dedup_raw_parent(ck) and
+        !ck.opts.wants_exact_graph() and ck.opts.capture_graph_max == 0 and
+        ck.trace_log == null and (ck.hooks == null or ck.hooks.?.on_step_fn == null);
+    var dedup: gb_imp_eval.ParentRawDedup = .{};
     var fresh: u32 = 0;
+    const sc: SerialSuccCtx = .{
+        .ck = ck,
+        .tbl = tbl,
+        .sid = sid,
+        .level_start = level_start,
+        .level_end = level_end,
+        .lvl = lvl,
+        .cur_slots = cur_slots,
+        .edge_start = edge_start,
+        .use_dedup = use_dedup,
+        .dedup = &dedup,
+        .imp_batch = if (use_batch) imp_opt else null,
+        .fresh = &fresh,
+    };
     var k: usize = 0;
     while (k < n_succ) : (k += 1) {
-        if (try commit_one_serial_succ(
-            ck,
-            tbl,
-            sid,
-            level_start,
-            level_end,
-            lvl,
-            cur_slots,
-            k,
-            edge_start,
-            &fresh,
-        )) |out| return out;
+        if (try commit_one_serial_succ(sc, k)) |out| return out;
     }
     ck.generated += n_succ + ck.env.cdot_extra_generated;
     ck.env.cdot_extra_generated = 0;

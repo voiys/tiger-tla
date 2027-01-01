@@ -153,6 +153,33 @@ pub fn eval_bool_packed_memo(
     return res;
 }
 
+inline fn imp_proj_var_unchanged(
+    pctx: *const PackedExecCtx,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    vi: u16,
+) ?bool {
+    assert(vi < pctx.schema.n_vars);
+    assert(s_slots.len == t_slots.len);
+    const start: usize = pctx.schema.var_slot_start[vi];
+    const cnt: usize = pctx.schema.var_slot_count[vi];
+    assert(start + cnt <= s_slots.len);
+    for (start..start + cnt) |si| {
+        const sv = s_slots[si];
+        const tv = t_slots[si];
+        if (sv == tv) continue;
+        if (pctx.schema.slot_is_raw[si] or
+            (pctx.leaves.is_shared_leaf(sv) and pctx.leaves.is_shared_leaf(tv)))
+        {
+            return false;
+        }
+        // Worker-local leaves may hold incomparable types whose `value_eq` errors;
+        // bail out of memo key formation so direct evaluation preserves exact TLC errors.
+        return null;
+    }
+    return true;
+}
+
 pub fn mix_imp_proj_fp(
     items: []const ImpProjItem,
     pctx: *const PackedExecCtx,
@@ -161,8 +188,19 @@ pub fn mix_imp_proj_fp(
     h: *value.Fp128,
 ) bool {
     assert(s_slots.len == t_slots.len);
-    assert(items.len <= packed_row.max_flat_slots);
+    assert(items.len <= packed_row.max_flat_slots + packed_row.max_vars);
+    var unch_bits: u64 = 0;
+    var has_unch = false;
     for (items) |it| {
+        if (it.word_mask == 0) {
+            assert(!it.is_raw);
+            assert(it.slot < pctx.schema.n_vars);
+            assert(it.slot < 64);
+            has_unch = true;
+            const eq = imp_proj_var_unchanged(pctx, s_slots, t_slots, it.slot) orelse return false;
+            if (eq) unch_bits |= @as(u64, 1) << @intCast(it.slot);
+            continue;
+        }
         const sv = s_slots[it.slot];
         const tv = t_slots[it.slot];
         if (it.is_raw) {
@@ -180,6 +218,7 @@ pub fn mix_imp_proj_fp(
             mix_fp_128(h, packed_row.WorkerLeafBuf.fp_of(pctx.leaves, pctx.wbuf, tv));
         }
     }
+    if (has_unch) mix_fp_u64(h, unch_bits ^ 0xA5A5_5A5A_A5A5_5A5A);
     return true;
 }
 
@@ -273,11 +312,36 @@ pub fn eval_imp_packed_memo(
     return res;
 }
 
-pub fn eval_pred_packed_auto(
+pub const ImpLookup = union(enum) {
+    unknown,
+    non_implied,
+    ordinal: u16,
+};
+
+pub inline fn resolve_imp_proj_by_ord(
+    model: *const CompiledModel,
+    pc: *const PackedCode,
+    entry: u32,
+    ord: u16,
+) ?PackedCode.ImpProjHit {
+    assert(entry != invalid_pc);
+    assert(pc.imp_proj_masks.len == 0 or pc.imp_proj_masks.len == pc.imp_entries.len);
+    if (pc.imp_proj_masks.len == 0) return null;
+    if (pc.imp_entries.len != model.implied_actions.len) return pc.find_imp_proj(entry);
+    if (ord < pc.imp_entries.len and pc.imp_entries[ord] == entry) {
+        const proj = pc.imp_proj_masks[ord];
+        if (!proj.active) return null;
+        return .{ .idx = ord, .proj = proj };
+    }
+    return pc.find_imp_proj(entry);
+}
+
+pub fn eval_pred_packed_indexed(
     self: *VmExec,
     model: *const CompiledModel,
     ci: CompiledPred,
     entry: u32,
+    lookup: ImpLookup,
     env: *ModelEnv,
     pctx: *PackedExecCtx,
 ) error{OutOfMemory}!EvalBoolResult {
@@ -286,7 +350,12 @@ pub fn eval_pred_packed_auto(
     assert(pctx.schema.active);
     if (pctx.nxt_slots != null and pctx.code != null) {
         if (pctx.pcode) |pc| {
-            if (pc.find_imp_proj(entry)) |ih| {
+            const hit: ?PackedCode.ImpProjHit = switch (lookup) {
+                .ordinal => |ord| resolve_imp_proj_by_ord(model, pc, entry, ord),
+                .non_implied => null,
+                .unknown => pc.find_imp_proj(entry),
+            };
+            if (hit) |ih| {
                 return self.eval_imp_packed_memo(model, entry, ih.idx, ih.proj, env, pctx);
             }
         }
@@ -297,6 +366,17 @@ pub fn eval_pred_packed_auto(
         return self.eval_bool_packed_memo(model, entry, env, pctx, ci.read_cur_mask);
     }
     return self.eval_bool_packed(model, entry, env, pctx);
+}
+
+pub fn eval_pred_packed_auto(
+    self: *VmExec,
+    model: *const CompiledModel,
+    ci: CompiledPred,
+    entry: u32,
+    env: *ModelEnv,
+    pctx: *PackedExecCtx,
+) error{OutOfMemory}!EvalBoolResult {
+    return eval_pred_packed_indexed(self, model, ci, entry, .unknown, env, pctx);
 }
 
 pub fn is_tail_call(self: *const VmExec, rc: *const RunCtx, def_id: u16, st: *const VmState) bool {

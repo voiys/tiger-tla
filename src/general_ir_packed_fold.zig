@@ -22,6 +22,7 @@ const ir_common = @import("general_ir_common.zig");
 const max_unit_locals = ir_common.max_unit_locals;
 const ir_comp = @import("general_ir_comp.zig");
 const Compiler = ir_comp.Compiler;
+const ir_imp_hoist = @import("general_ir_imp_hoist.zig");
 const ir_packed = @import("general_ir_packed.zig");
 const PackedCode = ir_packed.PackedCode;
 const ir_vm = @import("general_ir_vm.zig");
@@ -206,29 +207,52 @@ const imp_proj_pure_op = std.enums.directEnumArray(Op, bool, 0, .{
     .ret_bool = true,
 });
 
+pub const ImpProjWalk = struct {
+    wm: [packed_row.max_flat_slots]packed_row.LeafId = @splat(0),
+    unch_vars: u64 = 0,
+    has_heavy: bool = false,
+    stk: [16]SlotFrame = undefined,
+    sp: usize = 0,
+    visited: u64 = 0,
+};
+
+fn is_heavy_imp_pure_op(op: Op) bool {
+    assert(@backingInt(op) < std.enums.values(Op).len);
+    assert(@sizeOf(Op) == 1);
+    return switch (op) {
+        .quant_init,
+        .pair_quant_init,
+        .choose_init,
+        .iter_push,
+        .pair_iter_push,
+        .build_begin,
+        .seq_iter_push,
+        .sort_begin,
+        => true,
+        else => false,
+    };
+}
+
 pub fn step_imp_proj_inst(
     sw: *const SlotWalkCtx,
     inst: Inst,
-    wm: *[packed_row.max_flat_slots]packed_row.LeafId,
-    stk: *[16]SlotFrame,
-    sp: *usize,
-    visited: *u64,
+    w: *ImpProjWalk,
 ) bool {
     const schema = sw.schema;
     assert(schema.active);
-    assert(sp.* <= stk.len);
+    assert(w.sp <= w.stk.len);
     assert(sw.rec_entries.len == sw.rec_lens.len);
     switch (inst.op) {
         .load_cur_slot => {
             if (inst.a >= schema.total_slots) return false;
-            wm[inst.a] = std.math.maxInt(packed_row.LeafId);
+            w.wm[inst.a] = std.math.maxInt(packed_row.LeafId);
         },
         .bit_test_slot => if (inst.b != invalid_u16) {
             if (inst.a >= schema.total_slots) return false;
-            wm[inst.a] |= @as(packed_row.LeafId, 1) << @intCast(inst.b & 31);
+            w.wm[inst.a] |= @as(packed_row.LeafId, 1) << @intCast(inst.b & 31);
         },
         .eq_cur_bitset_const => if (inst.b != invalid_u16) {
-            if (!mark_var_full_words(schema, inst.a, wm)) return false;
+            if (!mark_var_full_words(schema, inst.a, &w.wm)) return false;
         },
         .load_cur_var_field, .load_cur_var_idx1_field, .load_cur_var_idx2_field => {
             if ((inst.flags & ~@as(u8, 1)) != 0) return false;
@@ -237,28 +261,76 @@ pub fn step_imp_proj_inst(
             else if (inst.op == .load_cur_var_idx1_field) 1 else 2;
             var sm = packed_row.slot_mask_empty;
             add_var_field_slots(schema, sw.model, inst.a, inst.b, d, &sm);
-            mark_slot_mask_full_words(sm, schema.total_slots, wm);
+            mark_slot_mask_full_words(sm, schema.total_slots, &w.wm);
+        },
+        .eq_cur_nxt_var => {
+            if (inst.a >= schema.n_vars) return false;
+            if (inst.a < 64) {
+                w.unch_vars |= @as(u64, 1) << @intCast(inst.a);
+            } else if (!mark_var_full_words(schema, inst.a, &w.wm)) {
+                return false;
+            }
         },
         .load_cur_var,
         .load_nxt_var,
-        .eq_cur_nxt_var,
         .eq_nxt_var_except1,
         .load_cur_var_idx1,
         .load_cur_var_idx2,
         .in_cur_bitset,
         .check_cur_fcn,
-        => return mark_var_full_words(schema, inst.a, wm),
+        => return mark_var_full_words(schema, inst.a, &w.wm),
         .check_packed_type, .check_packed_type_idx1 => {
-            return mark_packed_type_words(schema, sw.out, inst, wm);
+            return mark_packed_type_words(schema, sw.out, inst, &w.wm);
         },
-        .choice_iter_bitset => return mark_bitset_desc_words(schema, sw.out, inst.b, wm),
+        .choice_iter_bitset => {
+            w.has_heavy = true;
+            return mark_bitset_desc_words(schema, sw.out, inst.b, &w.wm);
+        },
         .quant_init_bitset, .iter_push_bitset => {
-            return mark_bitset_desc_words(schema, sw.out, inst.c, wm);
+            w.has_heavy = true;
+            return mark_bitset_desc_words(schema, sw.out, inst.c, &w.wm);
         },
-        .call_def => return push_imp_proj_call(sw, inst, stk, sp, visited),
-        else => return imp_proj_pure_op[@backingInt(inst.op)],
+        .call_def => {
+            w.has_heavy = true;
+            return push_imp_proj_call(sw, inst, &w.stk, &w.sp, &w.visited);
+        },
+        else => {
+            if (is_heavy_imp_pure_op(inst.op)) w.has_heavy = true;
+            return imp_proj_pure_op[@backingInt(inst.op)];
+        },
     }
     return true;
+}
+
+fn resolve_unch_only_vars(
+    schema: *const packed_row.PackedSchema,
+    w: *ImpProjWalk,
+) u64 {
+    assert(schema.active);
+    assert(schema.n_vars <= packed_row.max_vars);
+    var unch_only: u64 = w.unch_vars;
+    var um = w.unch_vars;
+    while (um != 0) : (um &= um - 1) {
+        const vi: u16 = @intCast(@ctz(um));
+        const st: usize = schema.var_slot_start[vi];
+        const cnt: usize = schema.var_slot_count[vi];
+        if (cnt == 0) {
+            unch_only &= ~(@as(u64, 1) << @intCast(vi));
+            continue;
+        }
+        var read_by_val = false;
+        for (st..st + cnt) |si| {
+            if (w.wm[si] != 0) {
+                read_by_val = true;
+                break;
+            }
+        }
+        if (read_by_val) {
+            _ = mark_var_full_words(schema, vi, &w.wm);
+            unch_only &= ~(@as(u64, 1) << @intCast(vi));
+        }
+    }
+    return unch_only;
 }
 
 pub fn compute_one_imp_proj(
@@ -275,43 +347,51 @@ pub fn compute_one_imp_proj(
     // compile_one_pred already rejects effects and shadowed operators. A pure
     // partial expression may trap, so only successful Boolean evaluations are stored.
     if (!cp.masks_closed or entry == invalid_pc or len == 0) return .{};
-    var wm: [packed_row.max_flat_slots]packed_row.LeafId = @splat(0);
-    var stk: [16]SlotFrame = undefined;
-    var sp: usize = 1;
-    stk[0] = .{ .s = entry, .n = len };
-    var visited: u64 = 0;
-    while (sp > 0) {
-        sp -= 1;
-        const fr = stk[sp];
+    var w: ImpProjWalk = .{ .sp = 1 };
+    w.stk[0] = .{ .s = entry, .n = len };
+    while (w.sp > 0) {
+        w.sp -= 1;
+        const fr = w.stk[w.sp];
         for (sw.out.code.items[fr.s..][0..fr.n]) |inst| {
-            if (!step_imp_proj_inst(sw, inst, &wm, &stk, &sp, &visited)) return .{};
+            if (!step_imp_proj_inst(sw, inst, &w)) return .{};
         }
     }
+    const unch_only = resolve_unch_only_vars(schema, &w);
     const start = items_out.items.len;
-    if (start + schema.total_slots > std.math.maxInt(u16)) return .{};
+    if (start + schema.total_slots + schema.n_vars > std.math.maxInt(u16)) return .{};
     var any_dropped = false;
+    var full_count: usize = 0;
     for (0..schema.total_slots) |si| {
-        if (wm[si] == 0) {
+        if (w.wm[si] == 0) {
             any_dropped = true;
             continue;
         }
-        if (schema.slot_is_raw[si] and wm[si] != std.math.maxInt(packed_row.LeafId)) {
+        if (schema.slot_is_raw[si] and w.wm[si] != std.math.maxInt(packed_row.LeafId)) {
             any_dropped = true;
         }
         try items_out.append(gpa, .{
             .slot = @intCast(si),
             .is_raw = schema.slot_is_raw[si],
-            .word_mask = wm[si],
+            .word_mask = w.wm[si],
         });
+        full_count += 1;
     }
-    if (!any_dropped or items_out.items.len == start or items_out.items.len - start > 8) {
+    var um = unch_only;
+    while (um != 0) : (um &= um - 1) {
+        const vi: u16 = @intCast(@ctz(um));
+        try items_out.append(gpa, .{ .slot = vi, .is_raw = false, .word_mask = 0 });
+    }
+    const total_items = items_out.items.len - start;
+    const max_full: usize = if (w.has_heavy) 24 else 8;
+    const max_total: usize = if (w.has_heavy) 32 else 16;
+    if (!any_dropped or total_items == 0 or full_count > max_full or total_items > max_total) {
         items_out.shrinkRetainingCapacity(start);
         return .{};
     }
     return .{
         .active = true,
         .item_start = @intCast(start),
-        .item_len = @intCast(items_out.items.len - start),
+        .item_len = @intCast(total_items),
     };
 }
 
@@ -367,6 +447,21 @@ pub fn specialize_unit(
             &out.descs,
             &out.masks,
         );
+    }
+    if (out.allow_nxt_bitset) {
+        for (model.implied_actions) |cp| {
+            if (cp.entry == entry and cp.code_len == body_len) {
+                try ir_imp_hoist.try_append_hoisted_in_place(
+                    model,
+                    schema,
+                    pool,
+                    cp,
+                    out_entry,
+                    out,
+                );
+                break;
+            }
+        }
     }
     return out_entry;
 }
@@ -681,4 +776,8 @@ pub fn match_field_eq_guard(out: []const Inst, p: usize, slot: u16, term_op: Op)
     if (!is_false_exit(out, p + 4, term_op)) return null;
     const stop = (out[p + 4].op != .guard_check and out[p + 4].op != .jmp_false_keep);
     return .{ .fi = fi, .ci = ci, .is_in_set = is_in_set, .stop = stop };
+}
+
+test {
+    _ = @import("general_bfs_imp_opt_tests.zig");
 }

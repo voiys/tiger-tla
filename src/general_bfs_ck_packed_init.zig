@@ -182,8 +182,9 @@ pub fn try_init_packed(self: *Checker) BfsError!void {
     sym_plan = .{};
     self.packed_active = true;
     if (self.env.view != null) self.view_keys.clearAndFree(self.gpa);
-    self.pure_state_constraints_only = self.compute_pure_state_constraints_only();
+    self.pure_state_constraints_only = compute_pure_state_constraints_base(self);
     try self.init_packed_tables();
+    self.pure_state_constraints_only = self.compute_pure_state_constraints_only();
     self.packed_inv_read_mask = self.compute_packed_inv_read_mask();
     try self.try_init_dense_bitmap(n_inits);
 }
@@ -499,12 +500,11 @@ pub fn activate_dense_bitmap(self: *Checker, total: u64, n_inits: u32) BfsError!
     }
 }
 
-pub fn compute_pure_state_constraints_only(self: *const Checker) bool {
+fn compute_pure_state_constraints_base(self: *const Checker) bool {
     assert(self.packed_active);
     assert(self.env.frozen);
     if (self.exact_keys_active()) return false;
     if (self.env.action_constraints.items.len > 0) return false;
-    if (self.env.implied_actions.items.len > 0) return false;
     if (self.env.constraints.items.len == 0) return true;
     // A seen VIEW says nothing about hidden fields. Excluded successors still need
     // their invariant checks even when the projected fingerprint is already present.
@@ -515,6 +515,13 @@ pub fn compute_pure_state_constraints_only(self: *const Checker) bool {
         if (ci.source_node != c.node or !ci.masks_closed or !ci.is_pure_total) return false;
     }
     return true;
+}
+
+pub fn compute_pure_state_constraints_only(self: *const Checker) bool {
+    assert(self.packed_active);
+    assert(self.env.frozen);
+    if (self.env.implied_actions.items.len > 0) return false;
+    return compute_pure_state_constraints_base(self);
 }
 
 pub fn init_packed_sym_plan(
