@@ -690,10 +690,12 @@ const LiveGroupJob = struct {
     rows: []const ValueId,
     packed_graph: ?*const general_bfs.PackedGraph,
     atom_bits: liveness.BitTable,
+    enabled_bits: liveness.BitTable,
     action_bits: liveness.BitTable,
     n_vars: u32,
     memo_shift: u3,
     active_threads: u32,
+    all_reachable: bool = false,
     diameter: i64,
     next_group: std.atomic.Value(u32) = .init(0),
     best_group: std.atomic.Value(u32) = .init(invalid),
@@ -780,6 +782,7 @@ fn live_group_worker_cb(ctx_ptr: *anyopaque, tid: u32) void {
         .live_ir = &job.low.live_ir,
         .vm = &vm,
         .atom_bits = job.atom_bits,
+        .enabled_bits = job.enabled_bits,
         .action_bits = job.action_bits,
         .packed_graph = job.packed_graph,
         .unch_cache = &unch_cache,
@@ -792,6 +795,7 @@ fn live_group_worker_cb(ctx_ptr: *anyopaque, tid: u32) void {
         ctx.evaluator(),
     ) catch |err| return job.record_result(0, null, err, err_text.items, &w_env.pool);
     defer runner.deinit();
+    runner.chk.all_reachable = job.all_reachable;
     while (true) {
         const g = job.next_group.fetchAdd(1, .acq_rel);
         if (g >= total or g >= job.best_group.load(.acquire)) break;
@@ -807,6 +811,25 @@ fn live_group_worker_cb(ctx_ptr: *anyopaque, tid: u32) void {
     }
 }
 
+fn dispatch_group_job(
+    gpa: Allocator,
+    io: ?std.Io,
+    pool_opt: *?WorkerPool,
+    nt: u32,
+    job: *LiveGroupJob,
+) OomError!void {
+    assert(nt >= 1);
+    assert(job.active_threads == nt);
+    if (nt <= 1) {
+        live_group_worker_cb(@ptrCast(job), 0);
+        return;
+    }
+    _ = try ensure_live_pool(gpa, io, pool_opt, nt);
+    const pool = &(pool_opt.*.?);
+    job.active_threads = @min(nt, pool.worker_count);
+    pool.dispatch(@ptrCast(job), live_group_worker_cb);
+}
+
 pub fn check_rows_parallel(
     run: Run,
     low: *const Lowered,
@@ -817,6 +840,7 @@ pub fn check_rows_parallel(
     atom_bits: liveness.BitTable,
     action_bits: liveness.BitTable,
     main_ctx: *const LiveCtx,
+    all_reachable: bool,
     err_text: *std.ArrayList(u8),
     pool_opt: *?WorkerPool,
     r: *types.CheckResult,
@@ -827,9 +851,19 @@ pub fn check_rows_parallel(
     assert(!run.env.is_worker);
     const gpa = run.gpa;
     const ev = main_ctx.evaluator();
+    var shared_en: liveness.SharedEnabledBits = .{ .base = ev.enabled_bits };
+    defer shared_en.deinit(gpa);
     var pre = liveness.GroupRunner.init(gpa, &low.pool, graph, live, ev) catch |err|
         return live_failure(gpa, err, err_text.items, r, run.env.pool.fault(.final_liveness));
-    pre.precheck_atoms(&low.norm) catch |err| {
+    pipe_live_ctx.precheck_with_shared_enabled(
+        gpa,
+        run.env,
+        low.pool.atoms.items,
+        low.lw.atoms.items,
+        &low.norm,
+        &pre.chk,
+        &shared_en,
+    ) catch |err| {
         pre.deinit();
         return live_failure(gpa, err, err_text.items, r, run.env.pool.fault(.final_liveness));
     };
@@ -846,21 +880,16 @@ pub fn check_rows_parallel(
         .rows = rows,
         .packed_graph = packed_graph,
         .atom_bits = atom_bits,
+        .enabled_bits = shared_en.view(),
         .action_bits = action_bits,
         .n_vars = run.env.var_count(),
         .memo_shift = live_memo_shift(nt, graph.state_count, run.opts.fp_mem_mib > 0),
         .active_threads = nt,
+        .all_reachable = all_reachable,
         .diameter = main_ctx.diameter,
     };
     defer job.deinit();
-    if (nt <= 1) {
-        live_group_worker_cb(@ptrCast(&job), 0);
-    } else {
-        _ = try ensure_live_pool(gpa, run.env.ctx.io, pool_opt, nt);
-        const pool = &(pool_opt.*.?);
-        job.active_threads = @min(nt, pool.worker_count);
-        pool.dispatch(@ptrCast(&job), live_group_worker_cb);
-    }
+    try dispatch_group_job(gpa, run.env.ctx.io, pool_opt, nt, &job);
     if (job.oom.load(.acquire)) return error.OutOfMemory;
     if (job.win_err) |err| return live_failure(gpa, err, job.win_err_text, r, job.win_fault);
     if (job.win_cx) |*cx| try report_violation(run, main_ctx, cx, r);

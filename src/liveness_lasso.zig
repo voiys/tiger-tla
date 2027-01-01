@@ -170,7 +170,8 @@ pub fn bfs_from_inits(self: *Search, cid: u32) Error!bool {
         var e: u32 = live.edge_begin(s0);
         while (e < live.edge_begin(s0 + 1)) : (e += 1) {
             const t = live.edge_dst(s0, e);
-            if (!self.prod.is_loop_init(t) or self.prev[t] != unvisited) continue;
+            const is_seed = self.prod.all_active or self.prod.is_loop_init(t);
+            if (!is_seed or self.prev[t] != unvisited) continue;
             self.prev[t] = -3 - @as(i64, s0);
             self.prev_e[t] = e;
             try self.queue.append(self.chk.gpa, t);

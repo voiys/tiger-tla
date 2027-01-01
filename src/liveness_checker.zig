@@ -157,12 +157,45 @@ pub fn gather_todo(done: []u64, sat: []u64, todo: []u64, idxs: []const u32) ?usi
     return left;
 }
 
+/// Shared immutable 1-bit completed ENABLED rows filled during ordered precheck and
+/// published to multi-group / UFSCC workers and serial replay across EA classes.
+pub const SharedEnabledBits = struct {
+    base: liveness.BitTable = .{},
+    slices: [][]const u64 = &.{},
+    partial: []liveness.BitTable.Partial = &.{},
+    owned: [][]u64 = &.{},
+
+    pub fn deinit(self: *SharedEnabledBits, gpa: std.mem.Allocator) void {
+        assert(self.partial.len == 0 or self.partial.len == self.slices.len);
+        assert(self.owned.len <= self.slices.len);
+        for (self.owned) |row| gpa.free(row);
+        if (self.owned.len > 0) gpa.free(self.owned);
+        if (self.slices.len > 0) gpa.free(self.slices);
+        if (self.partial.len > 0) gpa.free(self.partial);
+        self.* = .{};
+    }
+
+    pub fn view(self: *const SharedEnabledBits) liveness.BitTable {
+        assert(self.partial.len == 0 or self.partial.len == self.slices.len);
+        assert(self.owned.len <= self.slices.len);
+        if (self.slices.len == 0) return self.base;
+        return .{ .slices = self.slices, .partial = self.partial };
+    }
+};
+
+const CompletedRow = struct {
+    ext_id: u32,
+    bits: []u64,
+};
+
 pub const Checker = struct {
     gpa: std.mem.Allocator,
     pool: *const TempExprPool,
     csr: *const types.CsrGraph,
     evaluator: GraphEvaluator,
     live: *const LiveGraph,
+    /// Producer-certified guarantee that every state in `csr` is reachable from `csr.init_indices`.
+    all_reachable: bool = false,
     state_cache: []std.ArrayList(u8),
     edge_cache: []std.ArrayList(u8),
     eval_stack: std.ArrayList(EvalFrame),
@@ -226,6 +259,121 @@ pub const Checker = struct {
                 _ = try self.eval_state_atom(@intCast(index), info, s);
             }
         }
+    }
+
+    fn fill_enabled_row(self: *Checker, info: AtomInfo) Error![]u64 {
+        assert(info.kind == .enabled_angle);
+        assert(self.live.state_count > 0);
+        const n = self.live.state_count;
+        const n_words: u32 = @intCast((@as(u64, n) + 63) / 64);
+        const row = try self.gpa.alloc(u64, n_words);
+        errdefer self.gpa.free(row);
+        const orig = self.evaluator.enabled_bits;
+        const part: ?liveness.BitTable.Partial = if (info.ext_id < orig.partial.len and
+            orig.partial[info.ext_id].valid.len > 0) orig.partial[info.ext_id] else null;
+        var w: u32 = 0;
+        while (w < n_words) : (w += 1) {
+            if (part) |pr| {
+                if ((pr.valid[w >> 6] & (@as(u64, 1) << @truncate(w))) != 0) {
+                    row[w] = pr.bits[w];
+                    continue;
+                }
+            }
+            const base: u32 = w * 64;
+            const rem: u32 = @min(64, n - base);
+            var word_bits: u64 = 0;
+            var bit: u32 = 0;
+            while (bit < rem) : (bit += 1) {
+                if (try self.evaluator.enabled_angle(base + bit, info.ext_id)) {
+                    word_bits |= @as(u64, 1) << @intCast(bit);
+                }
+            }
+            row[w] = word_bits;
+        }
+        return row;
+    }
+
+    fn publish_enabled_rows(
+        self: *Checker,
+        rows: []const CompletedRow,
+        out: *SharedEnabledBits,
+    ) Error!void {
+        assert(rows.len > 0);
+        assert(out.slices.len == 0);
+        const gpa = self.gpa;
+        const orig = self.evaluator.enabled_bits;
+        var len = @max(orig.slices.len, orig.partial.len);
+        for (rows) |r| len = @max(len, @as(usize, r.ext_id) + 1);
+        const slices = try gpa.alloc([]const u64, len);
+        errdefer gpa.free(slices);
+        @memset(slices, &.{});
+        for (orig.slices, 0..) |sl, i| slices[i] = sl;
+        const owned = try gpa.alloc([]u64, rows.len);
+        errdefer gpa.free(owned);
+        for (rows, 0..) |r, i| {
+            owned[i] = r.bits;
+            slices[r.ext_id] = r.bits;
+        }
+        var keep_partial = false;
+        for (orig.partial, 0..) |pr, i| {
+            if (pr.valid.len > 0 and slices[i].len == 0) {
+                keep_partial = true;
+                break;
+            }
+        }
+        const partial: []liveness.BitTable.Partial = if (keep_partial) blk: {
+            const ps = try gpa.alloc(liveness.BitTable.Partial, len);
+            @memset(ps, .{});
+            for (orig.partial, 0..) |pr, i| {
+                if (slices[i].len == 0) ps[i] = pr;
+            }
+            break :blk ps;
+        } else &.{};
+        out.* = .{ .base = orig, .slices = slices, .partial = partial, .owned = owned };
+        self.evaluator.enabled_bits = out.view();
+    }
+
+    /// Evaluates missing ENABLED cells in TLC order and publishes shared 1-bit rows for
+    /// eligible incomplete atoms. Discards partial work on any error; allocates nothing
+    /// when every eligible ENABLED row is already complete.
+    pub fn precheck_enabled_shared(
+        self: *Checker,
+        eligible: ?[]const bool,
+        out: *SharedEnabledBits,
+    ) Error!void {
+        assert(self.state_cache.len == self.pool.atoms.items.len);
+        assert(self.live.state_count == self.csr.state_count);
+        assert(out.slices.len == 0);
+        out.base = self.evaluator.enabled_bits;
+        if (self.live.state_count == 0) return;
+        var rows: std.ArrayList(CompletedRow) = .empty;
+        defer rows.deinit(self.gpa);
+        errdefer for (rows.items) |r| self.gpa.free(r.bits);
+        for (self.pool.atoms.items, 0..) |info, index| {
+            if (info.kind != .enabled_angle) continue;
+            if (self.evaluator.enabled_bits.all_valid(info.ext_id)) continue;
+            const share = if (eligible) |el| info.ext_id < el.len and el[info.ext_id] else true;
+            if (!share) {
+                var s: u32 = 0;
+                while (s < self.live.state_count) : (s += 1) {
+                    _ = try self.eval_state_atom(@intCast(index), info, s);
+                }
+                continue;
+            }
+            var dup = false;
+            for (rows.items) |r| {
+                if (r.ext_id == info.ext_id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const bits = try self.fill_enabled_row(info);
+            errdefer self.gpa.free(bits);
+            try rows.append(self.gpa, .{ .ext_id = info.ext_id, .bits = bits });
+        }
+        if (rows.items.len == 0) return;
+        try self.publish_enabled_rows(rows.items, out);
     }
 
     fn precomputed_single_root(self: *const Checker, root: TempId) bool {
@@ -327,6 +475,26 @@ pub const Checker = struct {
         assert(self.state_cache.len == self.pool.atoms.items.len);
         assert(self.live.state_count == self.csr.state_count);
         try self.precheck_enabled();
+        try self.precheck_non_enabled(norm);
+    }
+
+    /// Like `precheck_atoms`, also filling and publishing shared 1-bit rows for eligible
+    /// incomplete `enabled_angle` atoms.
+    pub fn precheck_atoms_shared(
+        self: *Checker,
+        norm: *const liveness.Normalized,
+        eligible: ?[]const bool,
+        out: *SharedEnabledBits,
+    ) Error!void {
+        assert(self.state_cache.len == self.pool.atoms.items.len);
+        assert(self.live.state_count == self.csr.state_count);
+        try self.precheck_enabled_shared(eligible, out);
+        try self.precheck_non_enabled(norm);
+    }
+
+    fn precheck_non_enabled(self: *Checker, norm: *const liveness.Normalized) Error!void {
+        assert(self.state_cache.len == self.pool.atoms.items.len);
+        assert(self.live.state_count == self.csr.state_count);
         var seen: std.AutoHashMapUnmanaged(TempId, void) = .empty;
         defer seen.deinit(self.gpa);
         for (norm.lits.items) |lit| {

@@ -93,32 +93,12 @@ pub const Visitor = struct {
         assert(members.len > 0);
         if (members.len == 1 and self.sub.viol_s.items.len > 0) return false;
         const gpa = self.chk.gpa;
+        const kept = try self.filter_members(members);
+        if (kept.len == 0) return false;
         var local: live.Product = .{ .p_count = self.prod.p_count };
         defer local.deinit(gpa);
-        var ids: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-        defer ids.deinit(gpa);
-        const nodes = try gpa.alloc(u32, members.len);
+        const nodes = try self.build_induced(kept, &local);
         defer gpa.free(nodes);
-        try local.n_state.ensureTotalCapacity(gpa, members.len);
-        try local.n_part.ensureTotalCapacity(gpa, members.len);
-        for (members, nodes, 0..) |m, *id, i| {
-            id.* = @intCast(i);
-            try ids.put(gpa, m, id.*);
-            local.n_state.appendAssumeCapacity(self.prod.state_of(m));
-            local.n_part.appendAssumeCapacity(self.prod.part_of(m));
-        }
-        try local.adj_start.append(gpa, 0);
-        for (members) |m| {
-            var j = self.prod.adj_begin(m);
-            while (j < self.prod.adj_begin(m + 1)) : (j += 1) {
-                if (!self.filter.edge_ok_at(j)) continue;
-                const to = ids.get(self.prod.adj_to_of(m, j)) orelse continue;
-                try local.adj_to.ensureUnusedCapacity(gpa, 1);
-                try local.adj_edge.append(gpa, self.prod.adj_edge_of(j));
-                local.adj_to.appendAssumeCapacity(to);
-            }
-            try local.adj_start.append(gpa, @intCast(local.adj_to.items.len));
-        }
         var sub: Search = .{
             .chk = self.chk,
             .norm = self.norm,
@@ -134,5 +114,59 @@ pub const Visitor = struct {
         try sub.sub.viol_s.appendSlice(gpa, self.sub.viol_s.items);
         try sub.sub.viol_a.appendSlice(gpa, self.sub.viol_a.items);
         return streett.refine(&sub, nodes, pem, null);
+    }
+
+    fn filter_members(self: *Visitor, members: []const u32) Error![]const u32 {
+        assert(members.len > 0);
+        assert(self.sub.viol_s.items.len > 0 or self.sub.viol_a.items.len > 0);
+        if (self.sub.viol_s.items.len == 0) return members;
+        const gpa = self.chk.gpa;
+        self.sub.work_nodes.clearRetainingCapacity();
+        for (members) |m| {
+            var keep = true;
+            for (self.sub.viol_s.items) |x| {
+                if (!try self.chk.eval_pred(x, self.prod.state_of(m), null)) {
+                    keep = false;
+                    break;
+                }
+            }
+            if (keep) try self.sub.work_nodes.append(gpa, m);
+        }
+        return self.sub.work_nodes.items;
+    }
+
+    fn build_induced(
+        self: *const Visitor,
+        kept: []const u32,
+        local: *live.Product,
+    ) Error![]u32 {
+        assert(kept.len > 0);
+        assert(local.n_state.items.len == 0);
+        const gpa = self.chk.gpa;
+        var ids: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer ids.deinit(gpa);
+        const nodes = try gpa.alloc(u32, kept.len);
+        errdefer gpa.free(nodes);
+        try local.n_state.ensureTotalCapacity(gpa, kept.len);
+        try local.n_part.ensureTotalCapacity(gpa, kept.len);
+        for (kept, nodes, 0..) |m, *id, i| {
+            id.* = @intCast(i);
+            try ids.put(gpa, m, id.*);
+            local.n_state.appendAssumeCapacity(self.prod.state_of(m));
+            local.n_part.appendAssumeCapacity(self.prod.part_of(m));
+        }
+        try local.adj_start.append(gpa, 0);
+        for (kept) |m| {
+            var j = self.prod.adj_begin(m);
+            while (j < self.prod.adj_begin(m + 1)) : (j += 1) {
+                if (!self.filter.edge_ok_at(j)) continue;
+                const to = ids.get(self.prod.adj_to_of(m, j)) orelse continue;
+                try local.adj_to.ensureUnusedCapacity(gpa, 1);
+                try local.adj_edge.append(gpa, self.prod.adj_edge_of(j));
+                local.adj_to.appendAssumeCapacity(to);
+            }
+            try local.adj_start.append(gpa, @intCast(local.adj_to.items.len));
+        }
+        return nodes;
     }
 };

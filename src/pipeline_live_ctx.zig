@@ -9,6 +9,7 @@ const opt = @import("pipeline_live_enabled_opt.zig");
 const eval = @import("eval.zig");
 const general_bfs = @import("general_bfs.zig");
 const general_ir = @import("general_ir.zig");
+const ir_mask = @import("general_ir_mask.zig");
 const intern = @import("intern.zig");
 const live_lower = @import("pipeline_live_lower.zig");
 const liveness = @import("liveness.zig");
@@ -299,6 +300,7 @@ pub const LiveCtx = struct {
     live_ir: ?*const general_ir.LiveCompiled = null,
     vm: ?*general_ir.VmExec = null,
     atom_bits: liveness.BitTable = .{},
+    enabled_bits: ?liveness.BitTable = null,
     action_bits: liveness.BitTable = .{},
     packed_graph: ?*const general_bfs.PackedGraph = null,
     unch_cache: ?*UnchFpCache = null,
@@ -313,7 +315,7 @@ pub const LiveCtx = struct {
             .action_atom_fn = action_atom,
             .enabled_angle_fn = state_atom,
             .state_bits = self.atom_bits,
-            .enabled_bits = self.atom_bits,
+            .enabled_bits = self.enabled_bits orelse self.atom_bits,
             .action_bits = self.action_bits,
         };
     }
@@ -370,7 +372,11 @@ pub const LiveCtx = struct {
         const self: *const LiveCtx = @ptrCast(@alignCast(ctx));
         assert(atom_id < self.atoms.len);
         assert(self.atoms[atom_id].what != .unchanged);
-        if (self.atom_bits.lookup(atom_id, s)) |hit| return hit;
+        const bits = if (self.atoms[atom_id].kind == .enabled_angle)
+            (self.enabled_bits orelse self.atom_bits)
+        else
+            self.atom_bits;
+        if (bits.lookup(atom_id, s)) |hit| return hit;
         if (self.graph) |g| {
             if (s < g.level.len) self.env.ctx.stats.level = g.level[s];
             self.env.ctx.stats.distinct = @as(i64, s) + 1;
@@ -773,3 +779,65 @@ pub const ViewSteps = struct {
         self.expanded[src] = true;
     }
 };
+
+/// Returns a per-`ext_id` eligibility mask for sharing completed ENABLED rows, or `null`
+/// when no incomplete `enabled_angle` atom exists (so fully-valid runs allocate zero bytes).
+pub fn build_enabled_share_mask(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    pool_atoms: []const liveness.AtomInfo,
+    atoms: []const Atom,
+    enabled_bits: liveness.BitTable,
+) OomError!?[]bool {
+    assert(env.frozen);
+    assert(pool_atoms.len < invalid);
+    var any_incomplete = false;
+    for (pool_atoms) |info| {
+        if (info.kind == .enabled_angle and !enabled_bits.all_valid(info.ext_id)) {
+            any_incomplete = true;
+            break;
+        }
+    }
+    if (!any_incomplete) return null;
+    const mask = try gpa.alloc(bool, atoms.len);
+    @memset(mask, false);
+    for (pool_atoms) |info| {
+        if (info.kind != .enabled_angle or enabled_bits.all_valid(info.ext_id)) continue;
+        if (info.ext_id >= atoms.len) continue;
+        const a = atoms[info.ext_id];
+        if (a.what != .enabled) continue;
+        const mi = ir_mask.MaskAnalyzer.analyze(env, a.node, a.env, false);
+        if (mi.oom or !mi.parallel_safe) continue;
+        const mod = env.scopes.items[env.scope_of(a.env)].module;
+        const li = env.eval_level(a.node, a.env, mod, &.{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => continue,
+        };
+        if (!li.impure) mask[info.ext_id] = true;
+    }
+    return mask;
+}
+
+/// Runs ordered atom precheck on `chk` while publishing shared 1-bit ENABLED rows into
+/// `shared_en` for pure incomplete `enabled_angle` atoms.
+pub fn precheck_with_shared_enabled(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    pool_atoms: []const liveness.AtomInfo,
+    atoms: []const Atom,
+    norm: *const liveness.Normalized,
+    chk: *liveness.Checker,
+    shared_en: *liveness.SharedEnabledBits,
+) liveness.Error!void {
+    assert(env.frozen);
+    assert(shared_en.slices.len == 0);
+    const share_mask = try build_enabled_share_mask(
+        gpa,
+        env,
+        pool_atoms,
+        atoms,
+        chk.evaluator.enabled_bits,
+    );
+    defer if (share_mask) |m| gpa.free(m);
+    try chk.precheck_atoms_shared(norm, share_mask, shared_en);
+}

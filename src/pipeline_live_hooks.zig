@@ -23,7 +23,7 @@ const Run = pipe_lowered.Run;
 const Lowered = pipe_lowered.Lowered;
 const SafetyAtomCtx = pipe_live_report.SafetyAtomCtx;
 const use_online_safety_mon = pipe_live_report.use_online_safety_mon;
-const check_temporal_graph_ext = pipe_live_rows.check_temporal_graph_ext;
+const check_temporal_graph_certified = pipe_live_rows.check_temporal_graph_certified;
 const pipe_live_safety_par = @import("pipeline_live_safety_par.zig");
 const ParSafetyMonitor = pipe_live_safety_par.ParSafetyMonitor;
 
@@ -479,13 +479,14 @@ pub const LiveHooksCtx = struct {
         assert(result.status == .ok);
         assert(self.run.env.frozen);
         const skip_safety = self.par_safety != null and !self.par_safety.?.fallback;
-        try check_temporal_graph_ext(
+        try check_temporal_graph_certified(
             self.run,
             self.low,
             graph,
             all_rows,
             null,
             skip_safety,
+            false,
             result,
         );
         return result.status != .ok;
@@ -501,13 +502,14 @@ pub const LiveHooksCtx = struct {
         assert(result.status == .ok);
         assert(packed_graph.active());
         const skip_safety = self.par_safety != null and !self.par_safety.?.fallback;
-        try check_temporal_graph_ext(
+        try check_temporal_graph_certified(
             self.run,
             self.low,
             graph,
             &.{},
             packed_graph,
             skip_safety,
+            false,
             result,
         );
         return result.status != .ok;

@@ -702,6 +702,14 @@ pub const Lowerer = struct {
             .op => |o| try self.combine_op(o.kind, kids),
             .quant => |q| try self.pool.junction(self.gpa, q.is_forall, kids),
             .if_expr => blk: {
+                // Lowering state-guarded `IF P THEN A ELSE B` as `(P => A) /\ (~P => B)` negates
+                // cleanly to `(P /\ ~A) \/ (~P /\ ~B)` with no spurious `~A /\ ~B` DNF group.
+                if (self.pool.level(kids[0]) <= liveness.level_state) {
+                    const neg_c = try self.pool.negate(self.gpa, kids[0]);
+                    const then_imp = try self.pool.implies(self.gpa, kids[0], kids[1]);
+                    const else_imp = try self.pool.implies(self.gpa, neg_c, kids[2]);
+                    break :blk try self.pool.conj2(self.gpa, then_imp, else_imp);
+                }
                 const yes_br = try self.pool.conj2(self.gpa, kids[0], kids[1]);
                 const neg_c = try self.pool.negate(self.gpa, kids[0]);
                 const no_br = try self.pool.conj2(self.gpa, neg_c, kids[2]);

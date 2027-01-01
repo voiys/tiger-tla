@@ -130,6 +130,7 @@ pub const UfsccShared = struct {
     list_next: []std.atomic.Value(u32),
     node_state: []std.atomic.Value(u8),
     has_edge: []std.atomic.Value(u8),
+    next_chunk: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     found_flag: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
     eval_err_flag: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
     oom_flag: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),

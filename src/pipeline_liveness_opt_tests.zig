@@ -8,6 +8,7 @@ const row = @import("packed_row.zig");
 const core = @import("pipeline_core_tests.zig");
 const opt = @import("pipeline_live_enabled_opt.zig");
 const cache = @import("general_bfs_refinement_cache.zig");
+const pipe_lowered = @import("pipeline_lowered.zig");
 const types = @import("types.zig");
 
 const cut =
@@ -199,11 +200,10 @@ fn load_model(tla: []const u8, cfg: []const u8) !*Model {
 }
 
 fn enabled_reads(tla: []const u8) !u64 {
-    const lowered = @import("pipeline_lowered.zig");
     const gpa = testing.allocator;
     const m = try load_model(tla, "SPECIFICATION Spec\nPROPERTY Fair\n");
     defer m.destroy(gpa);
-    const run: lowered.Run = .{
+    const run: pipe_lowered.Run = .{
         .gpa = gpa,
         .io = testing.io,
         .env = &m.env,
@@ -212,7 +212,7 @@ fn enabled_reads(tla: []const u8) !u64 {
     };
     var r: types.CheckResult = .{ .status = .ok };
     defer r.deinit(gpa);
-    var low: lowered.Lowered = undefined;
+    var low: pipe_lowered.Lowered = undefined;
     try testing.expect(try low.init_in_place(run, &r, true));
     defer low.deinit(gpa);
     for (low.live_ir.atoms) |a| {
@@ -340,4 +340,45 @@ test "P3D: wide projections encode shard IDs losslessly or decline" {
     }
     words[7] = 65536;
     try testing.expect(cache.Pair.init(&items, &pc) == null);
+}
+
+test "T1662: state-guarded temporal IF lowers to 2 groups and matches TLC semantics" {
+    const gpa = testing.allocator;
+    const tla =
+        \\---- MODULE TemporalIf ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x \in {0, 1} /\ y = 0
+        \\Next == /\ x' = x
+        \\        /\ IF x = 0 THEN y' = 1 ELSE y' = 2
+        \\Spec == Init /\ [][Next]_<<x, y>> /\ WF_<<x, y>>(Next)
+        \\OkProp == IF x = 0 THEN <>(y = 1) ELSE <>(y = 2)
+        \\BadThen == IF x = 0 THEN <>(y = 2) ELSE <>(y = 2)
+        \\BadElse == IF x = 0 THEN <>(y = 1) ELSE <>(y = 1)
+        \\NonBoolGuard == IF x THEN <>(y = 1) ELSE <>(y = 2)
+        \\TempGuardOk == IF <>(y = 1) THEN <>(x = 0) ELSE <>(y = 2)
+        \\TempGuardBad == IF <>(y = 1) THEN <>(y = 2) ELSE <>(y = 2)
+        \\====
+    ;
+    const m = try load_model(tla, "SPECIFICATION Spec\nPROPERTY OkProp\n");
+    defer m.destroy(gpa);
+    var res: types.CheckResult = .{};
+    defer res.deinit(gpa);
+    var low: pipe_lowered.Lowered = undefined;
+    const ok_low = try low.init_in_place(
+        .{ .gpa = gpa, .io = testing.io, .env = &m.env, .enabled = &m.enabled, .opts = .{} },
+        &res,
+        false,
+    );
+    try testing.expect(ok_low);
+    defer low.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), low.norm.groups.items.len);
+
+    const base = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY ";
+    try core.expect_text(tla, base ++ "OkProp\n", .{}, .{ .status = .ok });
+    try core.expect_text(tla, base ++ "BadThen\n", .{}, .{ .status = .property });
+    try core.expect_text(tla, base ++ "BadElse\n", .{}, .{ .status = .property });
+    try core.expect_text(tla, base ++ "NonBoolGuard\n", .{}, .{ .status = .runtime_error });
+    try core.expect_text(tla, base ++ "TempGuardOk\n", .{}, .{ .status = .ok });
+    try core.expect_text(tla, base ++ "TempGuardBad\n", .{}, .{ .status = .property });
 }

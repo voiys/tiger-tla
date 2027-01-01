@@ -45,6 +45,7 @@ pub const Group = liveness_normalize.Group;
 pub const Normalized = liveness_normalize.Normalized;
 pub const normalize_temporal = liveness_normalize.normalize_temporal;
 pub const Checker = liveness_checker.Checker;
+pub const SharedEnabledBits = liveness_checker.SharedEnabledBits;
 pub const build_safety_tableau = liveness_safety.build_safety_tableau;
 pub const SafetyEval = liveness_safety.SafetyEval;
 pub const eval_state_temp = liveness_safety.eval_state_temp;
@@ -452,6 +453,17 @@ pub const GroupRunner = struct {
         return self.chk.precheck_atoms(norm);
     }
 
+    pub fn precheck_atoms_shared(
+        self: *GroupRunner,
+        norm: *const Normalized,
+        eligible: ?[]const bool,
+        out: *SharedEnabledBits,
+    ) Error!void {
+        assert(self.chk.state_cache.len == self.chk.pool.atoms.items.len);
+        assert(self.chk.live.state_count == self.chk.csr.state_count);
+        return self.chk.precheck_atoms_shared(norm, eligible, out);
+    }
+
     pub fn check_group(
         self: *GroupRunner,
         norm: *const Normalized,
@@ -471,6 +483,19 @@ pub fn check_liveness(
     csr: *const types.CsrGraph,
     evaluator: GraphEvaluator,
 ) Error!Verdict {
+    return check_liveness_certified(gpa, pool, norm, csr, evaluator, false);
+}
+
+/// Like `check_liveness`; when `all_reachable` is certified by a completed BFS producer,
+/// unconditional `live_view` tableaux skip the redundant serial product BFS and mark array.
+pub fn check_liveness_certified(
+    gpa: std.mem.Allocator,
+    pool: *const TempExprPool,
+    norm: *const Normalized,
+    csr: *const types.CsrGraph,
+    evaluator: GraphEvaluator,
+    all_reachable: bool,
+) Error!Verdict {
     csr.validate();
     assert(norm.groups.items.len <= norm.pems.items.len);
     if (norm.groups.items.len == 0 or csr.state_count == 0) return .satisfied;
@@ -478,6 +503,7 @@ pub fn check_liveness(
     defer live.deinit(gpa);
     var runner = try GroupRunner.init(gpa, pool, csr, &live, evaluator);
     defer runner.deinit();
+    runner.chk.all_reachable = all_reachable;
     try runner.precheck_atoms(norm);
     var group: u32 = 0;
     while (group < norm.groups.items.len) : (group += 1) {
@@ -497,6 +523,7 @@ pub fn check_liveness(
 pub const Product = struct {
     p_count: u32,
     live_view: bool = false,
+    all_active: bool = false,
     has_inits: bool = false,
     init_part: u32 = 0,
     loop_part: u32 = 0,
@@ -541,13 +568,14 @@ pub const Product = struct {
 
     pub inline fn is_active(self: *const Product, n: u32) bool {
         assert(n < self.node_count());
-        if (!self.live_view) return true;
+        if (!self.live_view or self.all_active) return true;
         assert(self.active_2bit.len > 0);
         return Checker.get_2bit(self.active_2bit, n) >= 2;
     }
 
     pub inline fn is_loop_init(self: *const Product, n: u32) bool {
         assert(self.live_view);
+        assert(!self.all_active);
         assert(n < self.node_count());
         assert(self.active_2bit.len > 0);
         return Checker.get_2bit(self.active_2bit, n) == 3;
@@ -664,11 +692,47 @@ fn seed_live_view(
     }
 }
 
+fn particle_unconditional(pool: *const TempExprPool, tab: *const Tableau, p: u32) bool {
+    assert(p < tab.particle_count());
+    assert(pool.nodes.items.len < invalid_id);
+    for (tab.preds_of(p)) |pred| {
+        const nd = pool.node(pred);
+        if (nd.kind != .bool_const or nd.a != 1) return false;
+    }
+    return true;
+}
+
+fn live_view_unconditional(
+    pool: *const TempExprPool,
+    tab: *const Tableau,
+    parts: LiveViewParts,
+) bool {
+    assert(parts.init_part < tab.particle_count());
+    assert(parts.loop_part < tab.particle_count());
+    if (!particle_unconditional(pool, tab, parts.loop_part)) return false;
+    if (parts.init_part == parts.loop_part) return true;
+    return particle_unconditional(pool, tab, parts.init_part);
+}
+
 fn build_live_view_product(chk: *Checker, tab: *const Tableau, parts: LiveViewParts) Error!Product {
     const n = chk.live.state_count;
     assert(n < invalid_id);
     assert(parts.init_part < tab.particle_count());
     assert(parts.loop_part < tab.particle_count());
+    if (chk.all_reachable and live_view_unconditional(chk.pool, tab, parts)) {
+        const has_inits = n > 0 and chk.csr.init_indices.len > 0;
+        return .{
+            .p_count = tab.particle_count(),
+            .live_view = true,
+            .all_active = has_inits,
+            .has_inits = has_inits,
+            .init_part = parts.init_part,
+            .loop_part = parts.loop_part,
+            .live = chk.live,
+            .init_ref = chk.csr.init_indices,
+            .active_2bit = &.{},
+        };
+    }
     const mark = try chk.gpa.alloc(u8, Checker.packed_bytes(n));
     errdefer chk.gpa.free(mark);
     @memset(mark, 0);

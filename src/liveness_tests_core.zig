@@ -438,3 +438,117 @@ test "wide CSR distinguishes parallel actions and detects a duplicate across blo
     try testing.expect(!owned.borrowed);
     try testing.expectEqual(edges.len, owned.edge_count());
 }
+
+test "T1631: unconditional live_view skips serial product BFS when all_reachable is certified" {
+    const gpa = testing.allocator;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const p = try pool.add_atom(gpa, .state_pred, 0);
+    const a0 = try pool.add_atom(gpa, .state_pred, 1);
+    const prop = try pool.always(gpa, try pool.eventually(gpa, p));
+    var norm = try normalize_temporal(gpa, &pool, &.{}, &.{prop});
+    defer norm.deinit(gpa);
+
+    // Reachable graph with multiple inits (0, 2) and accepting cycle at 1 <-> 3.
+    var graph = try test_graph(gpa, 4, &.{ 0, 2 }, &.{
+        .{ .src = 0, .dst = 1, .act = 0 },
+        .{ .src = 1, .dst = 3, .act = 1 },
+        .{ .src = 3, .dst = 1, .act = 2 },
+        .{ .src = 2, .dst = 3, .act = 3 },
+    });
+    defer graph.deinit(gpa);
+    const model: TestModel = .{
+        .state_truth = &.{ 0b0101, 0b0001 },
+        .enabled_truth = &.{},
+        .angle_act = &.{},
+    };
+    const ev = model.evaluator();
+
+    var live = try LiveGraph.build(gpa, &graph);
+    defer live.deinit(gpa);
+    var chk = try Checker.init(gpa, &pool, &graph, &live, ev);
+    defer chk.deinit();
+    chk.all_reachable = true;
+    var prod = try liveness.build_product(&chk, &norm.groups.items[0].tableau);
+    defer prod.deinit(gpa);
+    try testing.expect(prod.live_view);
+    try testing.expect(prod.all_active);
+    try testing.expectEqual(@as(usize, 0), prod.active_2bit.len);
+
+    var ref_cx = try expect_violation(
+        try liveness.check_liveness_certified(gpa, &pool, &norm, &graph, ev, false),
+    );
+    defer ref_cx.deinit(gpa);
+    var opt_cx = try expect_violation(
+        try liveness.check_liveness_certified(gpa, &pool, &norm, &graph, ev, true),
+    );
+    defer opt_cx.deinit(gpa);
+    try testing.expectEqualSlices(u32, ref_cx.states, opt_cx.states);
+    try testing.expectEqualSlices(i32, ref_cx.actions, opt_cx.actions);
+    try testing.expectEqual(ref_cx.loop_to, opt_cx.loop_to);
+    try testing.expectEqual(ref_cx.loop_action, opt_cx.loop_action);
+
+    // Disconnected graph: state 1 is unreachable from init 0 and violates []<>p.
+    // Uncertified check_liveness MUST NOT treat state 1 as active.
+    var disc = try test_graph(gpa, 2, &.{0}, &.{.{ .src = 1, .dst = 1, .act = 0 }});
+    defer disc.deinit(gpa);
+    const m_disc: TestModel = .{
+        .state_truth = &.{0b01},
+        .enabled_truth = &.{},
+        .angle_act = &.{},
+    };
+    const disc_res = try check_liveness(gpa, &pool, &norm, &disc, m_disc.evaluator());
+    try testing.expect(disc_res == .satisfied);
+
+    // Gated init tableau (`a0 => <>p`) must keep active_2bit even when all_reachable is true.
+    const gated = try pool.implies(gpa, a0, try pool.eventually(gpa, p));
+    var gnorm = try normalize_temporal(gpa, &pool, &.{}, &.{gated});
+    defer gnorm.deinit(gpa);
+    var gprod = try liveness.build_product(&chk, &gnorm.groups.items[0].tableau);
+    defer gprod.deinit(gpa);
+    try testing.expect(gprod.live_view);
+    try testing.expect(!gprod.all_active);
+    try testing.expect(gprod.active_2bit.len > 0);
+
+    // Unconditional 2-particle transient-init tableau (`p0 -> p1 -> p1`, empty preds):
+    // verify `all_active` skips active_2bit and produces identical lasso prefix via bfs_from_inits.
+    const t_const = try pool.bool_const(gpa, true);
+    var tab2: liveness.Tableau = .{};
+    defer tab2.deinit(gpa);
+    try tab2.form_ids.append(gpa, t_const);
+    try tab2.form_kinds.append(gpa, .pred);
+    try tab2.form_kid_ranges.append(gpa, .{});
+    try tab2.init.append(gpa, 0);
+    try tab2.succ_ids.appendSlice(gpa, &.{ 1, 1 });
+    try tab2.bits.appendSlice(gpa, &.{ 0, 0, 0, 0 });
+    tab2.words = 1;
+    try tab2.particles.appendSlice(gpa, &.{
+        .{ .preds = .{}, .next = .{}, .succ = .{ .start = 0, .len = 1 }, .bits = 0 },
+        .{ .preds = .{}, .next = .{}, .succ = .{ .start = 1, .len = 1 }, .bits = 2 },
+    });
+    var prod2_opt = try liveness.build_product(&chk, &tab2);
+    defer prod2_opt.deinit(gpa);
+    try testing.expect(prod2_opt.live_view);
+    try testing.expect(prod2_opt.all_active);
+    try testing.expectEqual(@as(usize, 0), prod2_opt.active_2bit.len);
+    chk.all_reachable = false;
+    var prod2_ref = try liveness.build_product(&chk, &tab2);
+    defer prod2_ref.deinit(gpa);
+    try testing.expect(!prod2_ref.all_active);
+    const Search = @import("liveness_search.zig").Search;
+    const pem = norm.pems.items[0];
+    var s_ref = try Search.init(&chk, &norm, &tab2, &prod2_ref);
+    defer s_ref.deinit();
+    try s_ref.reset(norm.range_lits(pem.ea), &.{0});
+    var cx2_ref = (try s_ref.run()).?;
+    defer cx2_ref.deinit(gpa);
+    var s_opt = try Search.init(&chk, &norm, &tab2, &prod2_opt);
+    defer s_opt.deinit();
+    try s_opt.reset(norm.range_lits(pem.ea), &.{0});
+    var cx2_opt = (try s_opt.run()).?;
+    defer cx2_opt.deinit(gpa);
+    try testing.expectEqualSlices(u32, cx2_ref.states, cx2_opt.states);
+    try testing.expectEqualSlices(i32, cx2_ref.actions, cx2_opt.actions);
+    try testing.expectEqual(cx2_ref.loop_to, cx2_opt.loop_to);
+    try testing.expectEqual(cx2_ref.loop_action, cx2_opt.loop_action);
+}

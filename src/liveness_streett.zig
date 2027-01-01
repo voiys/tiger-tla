@@ -324,11 +324,12 @@ pub fn refine(
     assert(pem.streett.len > 0);
     assert(self.active_ea_a.len == 0);
     const gpa = self.chk.gpa;
-    try self.sub.ensure_init(gpa, self.prod.node_count());
     self.sub.work_nodes.clearRetainingCapacity();
     self.sub.work_ea_a.clearRetainingCapacity();
     self.sub.frames.clearRetainingCapacity();
     try self.push_streett_frame(outer_members, &.{});
+    if (self.sub.frames.items.len == 0) return false;
+    try self.sub.ensure_init(gpa, self.prod.node_count());
     const parent_first = self.singleton_first;
     defer {
         self.singleton_first = parent_first;
@@ -347,6 +348,10 @@ pub fn refine(
         self.active_ea_a = self.sub.cur_ea_a.items;
         const nodes = self.sub.work_nodes.items[fr.nodes_start..][0..fr.nodes_len];
         try self.run_sub_tarjan(nodes);
+        assert(fr.nodes_start + fr.nodes_len == self.sub.work_nodes.items.len);
+        assert(fr.ea_a_start + fr.ea_a_len == self.sub.work_ea_a.items.len);
+        self.sub.work_nodes.shrinkRetainingCapacity(fr.nodes_start);
+        self.sub.work_ea_a.shrinkRetainingCapacity(fr.ea_a_start);
         for (self.sub.scc_ranges.items, self.sub.scc_cids.items) |sr, scid| {
             const sm = self.sub.scc_nodes.items[sr.start..][0..sr.len];
             if (!try self.has_cycle(sm, scid)) continue;

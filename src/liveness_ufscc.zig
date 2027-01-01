@@ -57,6 +57,9 @@ const JobCtx = struct {
     class: []const u32,
     masks: ufscc_sh.EaMasks,
     n_threads: u32,
+    chunk_size: u32,
+    num_chunks: u32,
+    exhaustive: bool = false,
     factory: ?WorkerFactory,
     base_eval: liveness.GraphEvaluator,
 };
@@ -385,9 +388,32 @@ const UfsccWorker = struct {
         }
     }
 
-    fn run(self: *UfsccWorker) Error!void {
+    fn run_distributed(self: *UfsccWorker) Error!void {
+        const sh = self.job.shared;
+        const n = sh.n;
+        assert(n > 0);
+        assert(self.job.chunk_size > 0);
+        while (true) {
+            if (sh.found_flag.load(.acquire)) return;
+            const ticket = sh.next_chunk.fetchAdd(1, .monotonic);
+            if (ticket >= self.job.num_chunks) return;
+            const cid = chunk_for_ticket(ticket, self.job.num_chunks, self.job.n_threads);
+            const start = cid * self.job.chunk_size;
+            const end = @min(start + self.job.chunk_size, n);
+            var root = start;
+            while (root < end) : (root += 1) {
+                if (sh.found_flag.load(.acquire)) return;
+                if (!self.job.prod.is_active(root) or !self.job.masks.node_ok_at(root)) continue;
+                if (sh.node_state[root].load(.acquire) != state_unvisited) continue;
+                try self.dfs_walk(root);
+            }
+        }
+    }
+
+    fn run_exhaustive(self: *UfsccWorker) Error!void {
         const n = self.job.shared.n;
         assert(n > 0);
+        assert(self.job.n_threads >= 1);
         const offset: u32 = @intCast((@as(u64, self.tid) * n) / self.job.n_threads);
         var pass: u8 = 0;
         while (pass < 2) : (pass += 1) {
@@ -402,7 +428,73 @@ const UfsccWorker = struct {
             }
         }
     }
+
+    fn run(self: *UfsccWorker) Error!void {
+        assert(self.job.shared.n > 0);
+        assert(self.job.n_threads >= 1);
+        if (self.job.exhaustive) return self.run_exhaustive();
+        return self.run_distributed();
+    }
 };
+
+pub fn chunk_size_for(n: u32, n_threads: u32) u32 {
+    assert(n > 0);
+    assert(n_threads >= 1);
+    const target = n / @max(@as(u32, 1), n_threads * 16);
+    const clamped = @min(@as(u32, 4096), @max(@as(u32, 64), target));
+    assert(clamped >= 64);
+    assert(clamped <= 4096);
+    return clamped;
+}
+
+/// Bijection mapping ticket `0..num_chunks` to chunk IDs striped across `n_threads`,
+/// spreading workers evenly across `0..n` on their first chunks while visiting every chunk once.
+pub fn chunk_for_ticket(ticket: u32, num_chunks: u32, n_threads: u32) u32 {
+    assert(ticket < num_chunks);
+    assert(n_threads >= 1);
+    const w = @min(n_threads, num_chunks);
+    const base = num_chunks / w;
+    const rem = num_chunks % w;
+    const col = ticket / w;
+    const row = ticket % w;
+    const start = if (row < rem) row * (base + 1) else rem * (base + 1) + (row - rem) * base;
+    const cid = start + col;
+    assert(cid < num_chunks);
+    return cid;
+}
+
+fn has_live_survivor(
+    prod: *const liveness.Product,
+    masks: ufscc_sh.EaMasks,
+    shared: *UfsccShared,
+    n: u32,
+) bool {
+    assert(n == shared.n);
+    assert(n == prod.node_count());
+    for (0..n) |i| {
+        const u: u32 = @intCast(i);
+        if (prod.is_active(u) and masks.node_ok_at(u) and !shared.is_dead(u)) return true;
+    }
+    return false;
+}
+
+fn finish_ufscc_dispatch(
+    gpa: Allocator,
+    shared: *UfsccShared,
+    err_out: ?*std.ArrayList(u8),
+) Error!bool {
+    assert(shared.n > 0);
+    assert(shared.uf_parent.len == shared.n);
+    if (shared.oom_flag.load(.acquire)) return error.OutOfMemory;
+    if (shared.eval_err_flag.load(.acquire)) {
+        if (err_out) |eo| {
+            eo.clearRetainingCapacity();
+            if (shared.err_msg.len > 0) try eo.appendSlice(gpa, shared.err_msg);
+        }
+        return error.EvalFailed;
+    }
+    return shared.found_flag.load(.acquire);
+}
 
 fn ufscc_worker_cb(ctx_ptr: *anyopaque, tid: u32) void {
     const job: *const JobCtx = @ptrCast(@alignCast(ctx_ptr));
@@ -460,6 +552,9 @@ pub fn check_product_ufscc_err(
     defer masks.deinit(gpa);
     var shared = try UfsccShared.init(gpa, n);
     defer shared.deinit(gpa);
+    const nt = @max(@as(u32, 1), @min(n_threads, pool.worker_count));
+    const chunk = chunk_size_for(n, nt);
+    const num_chunks = (n + chunk - 1) / chunk;
     var job: JobCtx = .{
         .gpa = gpa,
         .shared = &shared,
@@ -472,27 +567,21 @@ pub fn check_product_ufscc_err(
         .ea = ea,
         .class = class,
         .masks = masks,
-        .n_threads = @max(@as(u32, 1), @min(n_threads, pool.worker_count)),
+        .n_threads = nt,
+        .chunk_size = chunk,
+        .num_chunks = num_chunks,
         .factory = factory,
         .base_eval = main_chk.evaluator,
     };
     pool.dispatch(@ptrCast(&job), ufscc_worker_cb);
-    if (shared.oom_flag.load(.acquire)) return error.OutOfMemory;
-    if (shared.eval_err_flag.load(.acquire)) {
-        if (err_out) |eo| {
-            eo.clearRetainingCapacity();
-            if (shared.err_msg.len > 0) try eo.appendSlice(gpa, shared.err_msg);
-        }
-        return error.EvalFailed;
+    if (try finish_ufscc_dispatch(gpa, &shared, err_out)) return true;
+    if (has_live_survivor(prod, masks, &shared, n)) {
+        job.exhaustive = true;
+        pool.dispatch(@ptrCast(&job), ufscc_worker_cb);
+        if (try finish_ufscc_dispatch(gpa, &shared, err_out)) return true;
+        assert(!has_live_survivor(prod, masks, &shared, n));
     }
-    const found = shared.found_flag.load(.acquire);
-    if (!found) {
-        for (0..n) |i| {
-            const u: u32 = @intCast(i);
-            if (prod.is_active(u) and masks.node_ok_at(u)) assert(shared.is_dead(u));
-        }
-    }
-    return found;
+    return false;
 }
 
 /// Runs concurrent UFSCC directly on `prod` for one `ea` equivalence class (no serial fallback).
@@ -578,4 +667,182 @@ pub fn check_group_ufscc(
         return error.InternalNoPath;
     }
     return null;
+}
+
+test "T1621: chunk_for_ticket is an exact bijection across thread and chunk counts" {
+    const testing = std.testing;
+    var seen: [65]bool = undefined;
+    var nt: u32 = 1;
+    while (nt <= 12) : (nt += 1) {
+        var nc: u32 = 1;
+        while (nc <= 65) : (nc += 1) {
+            @memset(seen[0..nc], false);
+            var t: u32 = 0;
+            while (t < nc) : (t += 1) {
+                const cid = chunk_for_ticket(t, nc, nt);
+                try testing.expect(!seen[cid]);
+                seen[cid] = true;
+            }
+            for (seen[0..nc]) |s| try testing.expect(s);
+        }
+    }
+}
+
+fn expect_ufscc_workers(
+    gpa: Allocator,
+    pool: *const liveness_pool.TempExprPool,
+    norm: *const liveness_normalize.Normalized,
+    graph: *const types.CsrGraph,
+    ev: liveness.GraphEvaluator,
+    want_viol: bool,
+) !void {
+    const testing = std.testing;
+    assert(norm.groups.items.len == 1);
+    assert(norm.pems.items.len > 0);
+    var live = try liveness.LiveGraph.build(gpa, graph);
+    defer live.deinit(gpa);
+    var chk = try Checker.init(gpa, pool, graph, &live, ev);
+    defer chk.deinit();
+    const tab = &norm.groups.items[0].tableau;
+    const pem = norm.pems.items[0];
+    var prod = try liveness.build_product(&chk, tab);
+    defer prod.deinit(gpa);
+    for ([_]u32{ 1, 2, 4, 8 }) |w| {
+        var wp = try WorkerPool.init(gpa, w, null, worker_pool_mod.default_stack_size);
+        defer wp.deinit();
+        try wp.ensure_threads();
+        const got = try check_product_ufscc(
+            gpa,
+            &chk,
+            norm,
+            tab,
+            &prod,
+            norm.range_lits(pem.ea),
+            &.{0},
+            &wp,
+            w,
+            null,
+        );
+        try testing.expectEqual(want_viol, got);
+    }
+}
+
+test "T1621: distributed UFSCC matches serial Tarjan on giant SCC, DAG, and sparse EA at 1/2/4/8w" {
+    const core = @import("liveness_tests_core.zig");
+    const gpa = std.testing.allocator;
+    const n_nodes: u32 = 320;
+    var edges: std.ArrayList(core.TestEdge) = .empty;
+    defer edges.deinit(gpa);
+    for (0..n_nodes) |i| {
+        const u: u32 = @intCast(i);
+        try edges.append(gpa, .{ .src = u, .dst = (u + 1) % n_nodes, .act = 0 });
+        if (u % 17 == 0) {
+            try edges.append(gpa, .{ .src = u, .dst = (u + 13) % n_nodes, .act = 1 });
+        }
+    }
+    var graph = try core.test_graph(gpa, n_nodes, &.{0}, edges.items);
+    defer graph.deinit(gpa);
+    var pool = try liveness_pool.TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const p = try pool.add_atom(gpa, .state_pred, 0);
+    const prop = try pool.always(gpa, try pool.eventually(gpa, p));
+    var norm = try liveness_normalize.normalize_temporal(gpa, &pool, &.{}, &.{prop});
+    defer norm.deinit(gpa);
+    const Ctx = struct {
+        hit_at: u32,
+        fn state_cb(raw: *const anyopaque, s: u32, _: u32) liveness.EvalError!bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return s == self.hit_at;
+        }
+        fn act_cb(
+            _: *const anyopaque,
+            _: u32,
+            _: u32,
+            _: i32,
+            _: u32,
+            _: u32,
+        ) liveness.EvalError!bool {
+            return true;
+        }
+    };
+    for ([_]u32{ 250, 999 }) |hit| {
+        const ctx: Ctx = .{ .hit_at = hit };
+        const ev: liveness.GraphEvaluator = .{
+            .ctx = &ctx,
+            .state_atom_fn = Ctx.state_cb,
+            .action_atom_fn = Ctx.act_cb,
+            .enabled_angle_fn = Ctx.state_cb,
+        };
+        try expect_ufscc_workers(gpa, &pool, &norm, &graph, ev, true);
+    }
+
+    // Satisfied ring (0..159) + singleton DAG (160..319) with sparse EA (~p omits states 7, 319).
+    edges.clearRetainingCapacity();
+    for (0..160) |i| {
+        const u: u32 = @intCast(i);
+        try edges.append(gpa, .{ .src = u, .dst = (u + 1) % 160, .act = 0 });
+    }
+    try edges.append(gpa, .{ .src = 159, .dst = 160, .act = 0 });
+    for (160..n_nodes - 1) |i| {
+        const u: u32 = @intCast(i);
+        try edges.append(gpa, .{ .src = u, .dst = u + 1, .act = 0 });
+    }
+    var g2 = try core.test_graph(gpa, n_nodes, &.{0}, edges.items);
+    defer g2.deinit(gpa);
+    const en = try pool.add_atom(gpa, .enabled_angle, 0);
+    const act = try pool.add_atom(gpa, .action_pred, 0);
+    const wf = try pool.weak_fair(gpa, en, act);
+    var norm2 = try liveness_normalize.normalize_temporal(gpa, &pool, &.{wf}, &.{prop});
+    defer norm2.deinit(gpa);
+    const SatCtx = struct {
+        fn state_cb(_: *const anyopaque, s: u32, _: u32) liveness.EvalError!bool {
+            return s == 7 or s == 319;
+        }
+        fn en_cb(_: *const anyopaque, s: u32, _: u32) liveness.EvalError!bool {
+            return s != 319;
+        }
+        fn act_cb(
+            _: *const anyopaque,
+            src: u32,
+            dst: u32,
+            act_id: i32,
+            _: u32,
+            _: u32,
+        ) liveness.EvalError!bool {
+            return act_id == 0 and src != dst;
+        }
+    };
+    const ev2: liveness.GraphEvaluator = .{
+        .ctx = &g2,
+        .state_atom_fn = SatCtx.state_cb,
+        .action_atom_fn = SatCtx.act_cb,
+        .enabled_angle_fn = SatCtx.en_cb,
+    };
+    try expect_ufscc_workers(gpa, &pool, &norm2, &g2, ev2, false);
+
+    // T1620: 2-node SCC filtered by viol_s to a singleton self-loop must stay accepting.
+    const sf = try pool.strong_fair(gpa, en, act);
+    var norm_sf = try liveness_normalize.normalize_temporal(gpa, &pool, &.{sf}, &.{prop});
+    defer norm_sf.deinit(gpa);
+    var g3 = try core.test_graph(gpa, 2, &.{0}, &.{
+        .{ .src = 0, .dst = 1, .act = 1 },
+        .{ .src = 1, .dst = 0, .act = 1 },
+        .{ .src = 0, .dst = 0, .act = 2 },
+    });
+    defer g3.deinit(gpa);
+    const sf_model: core.TestModel = .{
+        .state_truth = &.{0},
+        .enabled_truth = &.{0b10},
+        .angle_act = &.{0},
+    };
+    const ev3 = sf_model.evaluator();
+    const serial = try liveness.check_liveness(gpa, &pool, &norm_sf, &g3, ev3);
+    switch (serial) {
+        .satisfied => return error.TestUnexpectedResult,
+        .violated => |cx_in| {
+            var cx = cx_in;
+            defer cx.deinit(gpa);
+        },
+    }
+    try expect_ufscc_workers(gpa, &pool, &norm_sf, &g3, ev3, true);
 }

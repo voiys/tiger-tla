@@ -402,3 +402,204 @@ test "track2: SCC witness-mask aggregation matches multi-WF and multi-SF semanti
     try testing.expect(cx.loop_to >= 0);
     for (cx.states) |st| try testing.expect(st != 1);
 }
+
+test "T1620: empty Streett refinement skips SubTarjan alloc and nested frames reclaim work stack" {
+    const gpa = testing.allocator;
+    const Search = @import("liveness_search.zig").Search;
+    const Checker = liveness.Checker;
+
+    // Part A: Rejected singleton & empty-filtered multi-node SCC must NOT allocate SubTarjan.
+    {
+        var pool = try TempExprPool.init(gpa);
+        defer pool.deinit(gpa);
+        const goal = try pool.add_atom(gpa, .state_pred, 0);
+        const en0 = try pool.add_atom(gpa, .enabled_angle, 0);
+        const a0 = try pool.add_atom(gpa, .action_pred, 0);
+        const sf0 = try pool.strong_fair(gpa, en0, a0);
+        const prop = try pool.always(gpa, try pool.eventually(gpa, goal));
+        var norm = try normalize_temporal(gpa, &pool, &.{sf0}, &.{prop});
+        defer norm.deinit(gpa);
+
+        // 2-state SCC 0 <-> 1 where en0 holds at BOTH states and a0 is never taken -> all filtered.
+        var graph = try test_graph(gpa, 2, &.{0}, &.{
+            .{ .src = 0, .dst = 1, .act = 1 },
+            .{ .src = 1, .dst = 0, .act = 1 },
+        });
+        defer graph.deinit(gpa);
+        const m: TestModel = .{
+            .state_truth = &.{0b00},
+            .enabled_truth = &.{0b11},
+            .angle_act = &.{0},
+        };
+        var live = try LiveGraph.build(gpa, &graph);
+        defer live.deinit(gpa);
+        var chk = try Checker.init(gpa, &pool, &graph, &live, m.evaluator());
+        defer chk.deinit();
+        var prod = try liveness.build_product(&chk, &norm.groups.items[0].tableau);
+        defer prod.deinit(gpa);
+        var search = try Search.init(&chk, &norm, &norm.groups.items[0].tableau, &prod);
+        defer search.deinit();
+        try search.reset(norm.range_lits(norm.pems.items[0].ea), &.{0});
+        try testing.expect((try search.run()) == null);
+        try testing.expectEqual(@as(usize, 0), search.sub.index.len);
+    }
+
+    // Part B: Action-only singleton refinement keeps fair self-loop when parallel edge violates.
+    {
+        var pool = try TempExprPool.init(gpa);
+        defer pool.deinit(gpa);
+        const goal = try pool.add_atom(gpa, .state_pred, 0);
+        const act_keep = try pool.add_atom(gpa, .action_pred, 0);
+        const act_never = try pool.add_atom(gpa, .action_pred, 1);
+        const sp_act = try pool.disj2(
+            gpa,
+            try pool.eventually(gpa, try pool.always(gpa, act_keep)),
+            try pool.always(gpa, try pool.eventually(gpa, act_never)),
+        );
+        const prop = try pool.always(gpa, try pool.eventually(gpa, goal));
+        var norm = try normalize_temporal(gpa, &pool, &.{sp_act}, &.{prop});
+        defer norm.deinit(gpa);
+
+        var graph = try test_graph(gpa, 1, &.{0}, &.{
+            .{ .src = 0, .dst = 0, .act = 0 },
+            .{ .src = 0, .dst = 0, .act = 2 },
+        });
+        defer graph.deinit(gpa);
+        const m: TestModel = .{
+            .state_truth = &.{0b0},
+            .enabled_truth = &.{},
+            .angle_act = &.{ 0, 1 },
+            .allow_self_loop = true,
+        };
+        var cx = try expect_violation(try check_liveness(gpa, &pool, &norm, &graph, m.evaluator()));
+        defer cx.deinit(gpa);
+        try testing.expectEqual(@as(i32, 0), cx.loop_action);
+    }
+
+    // Part C: Deep nested SF chain reclaims popped frames (work_nodes empty at end, <= P live).
+    {
+        var pool = try TempExprPool.init(gpa);
+        defer pool.deinit(gpa);
+        var fix = try core.build_streett_prune_fixture(gpa, &pool);
+        defer fix.graph.deinit(gpa);
+        defer fix.norm.deinit(gpa);
+        const m: TestModel = .{
+            .state_truth = &.{0b0000},
+            .enabled_truth = &.{ 0b0001, 0b0010 },
+            .angle_act = &.{ 3, 4, 2 },
+        };
+        var live = try LiveGraph.build(gpa, &fix.graph);
+        defer live.deinit(gpa);
+        var chk = try Checker.init(gpa, &pool, &fix.graph, &live, m.evaluator());
+        defer chk.deinit();
+        var prod = try liveness.build_product(&chk, &fix.norm.groups.items[0].tableau);
+        defer prod.deinit(gpa);
+        var search = try Search.init(&chk, &fix.norm, &fix.norm.groups.items[0].tableau, &prod);
+        defer search.deinit();
+        try search.reset(fix.norm.range_lits(fix.norm.pems.items[0].ea), &.{0});
+        var cx = (try search.run()).?;
+        defer cx.deinit(gpa);
+        try testing.expectEqual(@as(i32, 2), cx.loop_action);
+        try testing.expect(search.sub.work_nodes.items.len <= prod.node_count());
+    }
+}
+
+test "T1616: shared ENABLED precheck copies valid words, shares 1-bit rows, and discards on error" {
+    const Ctx = struct {
+        calls: u32 = 0,
+        last_s: u32 = 0,
+        fail_at: u32 = liveness.invalid_id,
+        fn enabled_cb(raw: *const anyopaque, s: u32, id: u32) liveness.EvalError!bool {
+            assert(id == 0);
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.calls > 0) assert(s > self.last_s);
+            self.last_s = s;
+            self.calls += 1;
+            if (s == self.fail_at) return error.EvalFailed;
+            return (s % 2) == 1;
+        }
+    };
+    const gpa = testing.allocator;
+    const Checker = liveness.Checker;
+    var pool = try TempExprPool.init(gpa);
+    defer pool.deinit(gpa);
+    const p = try pool.add_atom(gpa, .state_pred, 0);
+    const en = try pool.add_atom(gpa, .enabled_angle, 0);
+    const act = try pool.add_atom(gpa, .action_pred, 0);
+    const wf = try pool.weak_fair(gpa, en, act);
+    const prop = try pool.eventually(gpa, p);
+    var norm = try normalize_temporal(gpa, &pool, &.{wf}, &.{prop});
+    defer norm.deinit(gpa);
+
+    var graph = try test_graph(gpa, 130, &.{0}, &.{.{ .src = 0, .dst = 1, .act = 0 }});
+    defer graph.deinit(gpa);
+    var live = try LiveGraph.build(gpa, &graph);
+    defer live.deinit(gpa);
+
+    // Partial: words 0 and 2 valid (valid FALSE at state 0), word 1 (states 64..127) missing.
+    const p_bits = [_]u64{ 0b1010, 0, 0b01 };
+    const p_valid = [_]u64{0b101};
+    const empty_slices = [_][]const u64{&.{}};
+    const partials = [_]liveness.BitTable.Partial{.{ .bits = &p_bits, .valid = &p_valid }};
+    var ctx: Ctx = .{};
+    const dummy: TestModel = .{ .state_truth = &.{0}, .enabled_truth = &.{}, .angle_act = &.{0} };
+    var ev = dummy.evaluator();
+    ev.ctx = &ctx;
+    ev.enabled_angle_fn = Ctx.enabled_cb;
+    ev.enabled_bits = .{ .slices = &empty_slices, .partial = &partials };
+
+    var chk = try Checker.init(gpa, &pool, &graph, &live, ev);
+    defer chk.deinit();
+    var shared: liveness.SharedEnabledBits = .{};
+    defer shared.deinit(gpa);
+    const elig = [_]bool{true};
+    try chk.precheck_enabled_shared(&elig, &shared);
+    try testing.expectEqual(@as(u32, 64), ctx.calls);
+    try testing.expectEqual(@as(usize, 1), shared.owned.len);
+    const view = shared.view();
+    try testing.expect(view.all_valid(0));
+    try testing.expectEqual(@as(?bool, false), view.lookup(0, 0));
+    try testing.expectEqual(@as(?bool, true), view.lookup(0, 1));
+    try testing.expectEqual(@as(?bool, false), view.lookup(0, 64));
+    try testing.expectEqual(@as(?bool, true), view.lookup(0, 65));
+    try testing.expectEqual(@as(?bool, true), view.lookup(0, 128));
+
+    // Fresh worker checker using published view makes 0 callbacks & allocates 0 state_cache.
+    var worker_ev = ev;
+    worker_ev.enabled_bits = view;
+    var wchk = try Checker.init(gpa, &pool, &graph, &live, worker_ev);
+    defer wchk.deinit();
+    for (0..130) |s| _ = try wchk.eval_pred(en, @intCast(s), null);
+    try testing.expectEqual(@as(u32, 64), ctx.calls);
+    try testing.expectEqual(@as(usize, 0), wchk.state_cache[1].items.len);
+
+    // Fully valid input allocates zero extra rows.
+    var shared_noop: liveness.SharedEnabledBits = .{};
+    defer shared_noop.deinit(gpa);
+    try wchk.precheck_enabled_shared(&elig, &shared_noop);
+    try testing.expectEqual(@as(usize, 0), shared_noop.owned.len);
+
+    // Ineligible (impure) atom is not published.
+    const inelig = [_]bool{false};
+    var ctx_imp: Ctx = .{};
+    var ev_imp = ev;
+    ev_imp.ctx = &ctx_imp;
+    var chk_imp = try Checker.init(gpa, &pool, &graph, &live, ev_imp);
+    defer chk_imp.deinit();
+    var shared_imp: liveness.SharedEnabledBits = .{};
+    defer shared_imp.deinit(gpa);
+    try chk_imp.precheck_enabled_shared(&inelig, &shared_imp);
+    try testing.expectEqual(@as(usize, 0), shared_imp.owned.len);
+
+    // Failure discards partial work and preserves first fault state.
+    var ctx_err: Ctx = .{ .fail_at = 70 };
+    var ev_err = ev;
+    ev_err.ctx = &ctx_err;
+    var chk_err = try Checker.init(gpa, &pool, &graph, &live, ev_err);
+    defer chk_err.deinit();
+    var shared_err: liveness.SharedEnabledBits = .{};
+    defer shared_err.deinit(gpa);
+    try testing.expectError(error.EvalFailed, chk_err.precheck_enabled_shared(&elig, &shared_err));
+    try testing.expectEqual(@as(u32, 70), ctx_err.last_s);
+    try testing.expectEqual(@as(usize, 0), shared_err.owned.len);
+}

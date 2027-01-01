@@ -44,7 +44,7 @@ pub fn check_temporal_graph(
     packed_graph: ?*const general_bfs.PackedGraph,
     r: *types.CheckResult,
 ) OomError!void {
-    return check_temporal_graph_ext(run, low, graph, rows, packed_graph, false, r);
+    return check_temporal_graph_certified(run, low, graph, rows, packed_graph, false, false, r);
 }
 
 pub fn check_temporal_graph_ext(
@@ -54,6 +54,30 @@ pub fn check_temporal_graph_ext(
     rows: []const ValueId,
     packed_graph: ?*const general_bfs.PackedGraph,
     safety_done: bool,
+    r: *types.CheckResult,
+) OomError!void {
+    const all_reachable = r.status == .ok and r.queue == 0 and graph.state_count > 0 and
+        graph.init_indices.len > 0 and graph.state_count == r.distinct;
+    return check_temporal_graph_certified(
+        run,
+        low,
+        graph,
+        rows,
+        packed_graph,
+        safety_done,
+        all_reachable,
+        r,
+    );
+}
+
+pub fn check_temporal_graph_certified(
+    run: Run,
+    low: *Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
+    safety_done: bool,
+    all_reachable: bool,
     r: *types.CheckResult,
 ) OomError!void {
     assert(r.status == .ok);
@@ -84,7 +108,17 @@ pub fn check_temporal_graph_ext(
         if (r.status != .ok) return;
     }
     if (low.norm.branch_count() > 0) {
-        try check_rows_with_bits(run, low, graph, rows, packed_graph, atom_bits.view(), &pool, r);
+        try check_rows_with_bits(
+            run,
+            low,
+            graph,
+            rows,
+            packed_graph,
+            atom_bits.view(),
+            all_reachable,
+            &pool,
+            r,
+        );
     }
 }
 
@@ -105,7 +139,9 @@ pub fn check_live(
     }
     try check_safety_graph(run, &low, graph, rows, r);
     if (r.status != .ok or low.norm.branch_count() == 0) return;
-    try check_rows(run, &low, graph, rows, r);
+    const all_reachable = r.status == .ok and r.queue == 0 and graph.state_count > 0 and
+        graph.init_indices.len > 0 and graph.state_count == r.distinct;
+    try check_rows_certified(run, &low, graph, rows, all_reachable, r);
 }
 
 /// Checks the lowered formulas with the evaluator over the permanent state rows.
@@ -114,6 +150,17 @@ pub fn check_rows(
     low: *Lowered,
     graph: *const types.CsrGraph,
     rows: []const ValueId,
+    r: *types.CheckResult,
+) OomError!void {
+    return check_rows_certified(run, low, graph, rows, false, r);
+}
+
+fn check_rows_certified(
+    run: Run,
+    low: *Lowered,
+    graph: *const types.CsrGraph,
+    rows: []const ValueId,
+    all_reachable: bool,
     r: *types.CheckResult,
 ) OomError!void {
     assert(r.status == .ok);
@@ -125,7 +172,17 @@ pub fn check_rows(
     defer if (pool) |*p| p.deinit();
     var atom_bits = try pipe_live_morsels.build_live_atom_bits(run, low, graph, rows, null, &pool);
     defer if (!run.opts.skip_teardown) atom_bits.deinit(run.gpa);
-    try check_rows_with_bits(run, low, graph, rows, null, atom_bits.view(), &pool, r);
+    try check_rows_with_bits(
+        run,
+        low,
+        graph,
+        rows,
+        null,
+        atom_bits.view(),
+        all_reachable,
+        &pool,
+        r,
+    );
 }
 
 fn init_live_vm(opts: types.CheckOptions) general_ir.VmExec {
@@ -190,6 +247,7 @@ const UfsccFactoryCtx = struct {
     rows: []const ValueId,
     packed_graph: ?*const general_bfs.PackedGraph,
     atom_bits: liveness.BitTable,
+    enabled_bits: liveness.BitTable,
     action_bits: liveness.BitTable,
     n_vars: u32,
     memo_shift: u3,
@@ -226,6 +284,7 @@ fn ufscc_open_cb(raw: *anyopaque, tid: u32) liveness.Error!liveness_ufscc.Worker
         .live_ir = &fc.low.live_ir,
         .vm = &st.vm,
         .atom_bits = fc.atom_bits,
+        .enabled_bits = fc.enabled_bits,
         .action_bits = fc.action_bits,
         .packed_graph = fc.packed_graph,
         .unch_cache = &st.unch_cache,
@@ -244,44 +303,31 @@ fn ufscc_close_cb(raw: *anyopaque, handle: liveness_ufscc.WorkerEnvHandle) void 
     fc.gpa.destroy(st);
 }
 
-fn check_single_group_ufscc(
+fn run_ufscc_group(
     run: Run,
     low: *const Lowered,
     graph: *const types.CsrGraph,
-    live: *const liveness.LiveGraph,
     rows: []const ValueId,
     packed_graph: ?*const general_bfs.PackedGraph,
     atom_bits: liveness.BitTable,
+    enabled_bits: liveness.BitTable,
     action_bits: liveness.BitTable,
     main_ctx: *const LiveCtx,
-    err_text: *std.ArrayList(u8),
-    pool_opt: *?WorkerPool,
-    r: *types.CheckResult,
-) OomError!bool {
-    assert(r.status == .ok);
+    main_chk: *liveness.Checker,
+    pool: *WorkerPool,
+    nt: u32,
+) liveness.Error!?liveness.Counterexample {
     assert(low.norm.groups.items.len == 1);
-    const gpa = run.gpa;
-    const nt: u32 = @intCast(@min(@as(u32, run.opts.workers), fpset_mod.max_general_workers));
-    if (!try pipe_live_morsels.ensure_live_pool(gpa, run.env.ctx.io, pool_opt, nt)) return false;
-    const ev = main_ctx.evaluator();
-    var main_chk = liveness.Checker.init(gpa, &low.pool, graph, live, ev) catch |err| {
-        try live_failure(gpa, err, err_text.items, r, run.env.pool.fault(.final_liveness));
-        return true;
-    };
-    defer main_chk.deinit();
-    main_chk.precheck_atoms(&low.norm) catch |err| {
-        try live_failure(gpa, err, err_text.items, r, run.env.pool.fault(.final_liveness));
-        return true;
-    };
-    run.env.reset_scratch();
+    assert(nt >= 1);
     var fc: UfsccFactoryCtx = .{
-        .gpa = gpa,
+        .gpa = run.gpa,
         .master_env = run.env,
         .low = low,
         .graph = graph,
         .rows = rows,
         .packed_graph = packed_graph,
         .atom_bits = atom_bits,
+        .enabled_bits = enabled_bits,
         .action_bits = action_bits,
         .n_vars = run.env.var_count(),
         .memo_shift = general_ir.VmExec.memo_shift_for_workers(nt, run.opts.fp_mem_mib > 0),
@@ -292,15 +338,65 @@ fn check_single_group_ufscc(
         .open_fn = ufscc_open_cb,
         .close_fn = ufscc_close_cb,
     };
-    const pool = &(pool_opt.*.?);
-    const maybe_cx = liveness_ufscc.check_group_ufscc(
+    return liveness_ufscc.check_group_ufscc(run.gpa, main_chk, &low.norm, 0, pool, nt, factory);
+}
+
+fn check_single_group_ufscc(
+    run: Run,
+    low: *const Lowered,
+    graph: *const types.CsrGraph,
+    live: *const liveness.LiveGraph,
+    rows: []const ValueId,
+    packed_graph: ?*const general_bfs.PackedGraph,
+    atom_bits: liveness.BitTable,
+    action_bits: liveness.BitTable,
+    main_ctx: *const LiveCtx,
+    all_reachable: bool,
+    err_text: *std.ArrayList(u8),
+    pool_opt: *?WorkerPool,
+    r: *types.CheckResult,
+) OomError!bool {
+    assert(r.status == .ok);
+    assert(low.norm.groups.items.len == 1);
+    const gpa = run.gpa;
+    const nt: u32 = @intCast(@min(@as(u32, run.opts.workers), fpset_mod.max_general_workers));
+    if (!try pipe_live_morsels.ensure_live_pool(gpa, run.env.ctx.io, pool_opt, nt)) return false;
+    const ev = main_ctx.evaluator();
+    var shared_en: liveness.SharedEnabledBits = .{ .base = ev.enabled_bits };
+    defer shared_en.deinit(gpa);
+    var main_chk = liveness.Checker.init(gpa, &low.pool, graph, live, ev) catch |err| {
+        try live_failure(gpa, err, err_text.items, r, run.env.pool.fault(.final_liveness));
+        return true;
+    };
+    defer main_chk.deinit();
+    main_chk.all_reachable = all_reachable;
+    pipe_live_ctx.precheck_with_shared_enabled(
         gpa,
-        &main_chk,
+        run.env,
+        low.pool.atoms.items,
+        low.lw.atoms.items,
         &low.norm,
-        0,
+        &main_chk,
+        &shared_en,
+    ) catch |err| {
+        try live_failure(gpa, err, err_text.items, r, run.env.pool.fault(.final_liveness));
+        return true;
+    };
+    run.env.reset_scratch();
+    const pool = &(pool_opt.*.?);
+    const maybe_cx = run_ufscc_group(
+        run,
+        low,
+        graph,
+        rows,
+        packed_graph,
+        atom_bits,
+        shared_en.view(),
+        action_bits,
+        main_ctx,
+        &main_chk,
         pool,
         nt,
-        factory,
     ) catch |err| {
         try live_failure(gpa, err, err_text.items, r, run.env.pool.fault(.final_liveness));
         return true;
@@ -319,6 +415,7 @@ fn check_rows_serial_live(
     graph: *const types.CsrGraph,
     live: *const liveness.LiveGraph,
     ctx: *const LiveCtx,
+    all_reachable: bool,
     err_text: *std.ArrayList(u8),
     r: *types.CheckResult,
 ) OomError!void {
@@ -328,6 +425,7 @@ fn check_rows_serial_live(
     var runner = liveness.GroupRunner.init(gpa, &low.pool, graph, live, ctx.evaluator()) catch |err|
         return live_failure(gpa, err, err_text.items, r, run.env.pool.fault(.final_liveness));
     defer runner.deinit();
+    runner.chk.all_reachable = all_reachable;
     runner.precheck_atoms(&low.norm) catch |err|
         return live_failure(gpa, err, err_text.items, r, run.env.pool.fault(.final_liveness));
     var group: u32 = 0;
@@ -379,6 +477,7 @@ fn check_rows_with_bits(
     rows: []const ValueId,
     packed_graph: ?*const general_bfs.PackedGraph,
     atom_bits: liveness.BitTable,
+    all_reachable: bool,
     pool_opt: *?WorkerPool,
     r: *types.CheckResult,
 ) OomError!void {
@@ -425,6 +524,7 @@ fn check_rows_with_bits(
         .want_par = want_par,
         .want_ufscc = want_ufscc,
         .want_act = want_act,
+        .all_reachable = all_reachable,
         .live_opt = &live_opt,
         .action_bits = &action_bits,
         .ctx = &ctx,
@@ -438,6 +538,7 @@ const RowsDispatch = struct {
     want_par: bool,
     want_ufscc: bool,
     want_act: bool,
+    all_reachable: bool,
     live_opt: *?liveness.LiveGraph,
     action_bits: *pipe_live_morsels.LiveBits,
     ctx: *LiveCtx,
@@ -458,7 +559,8 @@ fn dispatch_rows(
     assert(r.status == .ok);
     assert(!(d.want_par and d.want_ufscc));
     if (!try build_live_and_action_bits(run, low, graph, rows, packed_graph, d, r)) return;
-    d.ctx.action_bits = d.action_bits.view();
+    const act_v = d.action_bits.view();
+    d.ctx.action_bits = act_v;
     const lv_p: ?*const liveness.LiveGraph = if (d.live_opt.*) |*lv| lv else null;
     if (d.want_par) {
         return pipe_live_morsels.check_rows_parallel(
@@ -469,8 +571,9 @@ fn dispatch_rows(
             rows,
             packed_graph,
             atom_bits,
-            d.action_bits.view(),
+            act_v,
             d.ctx,
+            d.all_reachable,
             d.err_text,
             d.pool_opt,
             r,
@@ -484,27 +587,28 @@ fn dispatch_rows(
         rows,
         packed_graph,
         atom_bits,
-        d.action_bits.view(),
+        act_v,
         d.ctx,
+        d.all_reachable,
         d.err_text,
         d.pool_opt,
         r,
     )) return;
-    if (lv_p) |lv| return check_rows_serial_live(run, low, graph, lv, d.ctx, d.err_text, r);
-    const verdict = liveness.check_liveness(
+    if (lv_p) |lv| {
+        return check_rows_serial_live(run, low, graph, lv, d.ctx, d.all_reachable, d.err_text, r);
+    }
+    const verdict = liveness.check_liveness_certified(
         run.gpa,
         &low.pool,
         &low.norm,
         graph,
         d.ctx.evaluator(),
+        d.all_reachable,
     ) catch |err|
         return live_failure(run.gpa, err, d.err_text.items, r, run.env.pool.fault(.final_liveness));
-    switch (verdict) {
-        .satisfied => return,
-        .violated => |cx_in| {
-            var cx = cx_in;
-            defer cx.deinit(run.gpa);
-            try report_violation(run, d.ctx, &cx, r);
-        },
+    if (verdict == .violated) {
+        var cx = verdict.violated;
+        defer cx.deinit(run.gpa);
+        try report_violation(run, d.ctx, &cx, r);
     }
 }
