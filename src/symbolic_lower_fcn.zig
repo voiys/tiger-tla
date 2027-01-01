@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const core_ir = @import("core_ir.zig");
 const intern = @import("intern.zig");
 const schema_mod = @import("symbolic_schema.zig");
 const smt = @import("smt.zig");
@@ -10,6 +11,7 @@ const value = @import("value.zig");
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
 const Range = @import("symbolic_types.zig").Range;
 const SymField = @import("symbolic_types.zig").SymField;
+const SymVal = @import("symbolic_types.zig").SymVal;
 const SymValId = @import("symbolic_types.zig").SymValId;
 const StrId = intern.StrId;
 const ValueId = value.ValueId;
@@ -127,6 +129,63 @@ pub fn step_fcn_apply(self: *Lowerer) SymError!void {
     try self.vstack.append(self.gpa, try self.encode_fcn_apply(fcn_id, key_id));
 }
 
+const ConstKeyHit = union(enum) { dynamic, found: usize, missing };
+
+fn resolve_const_key(self: *Lowerer, sv: SymVal, key_id: SymValId) SymError!ConstKeyHit {
+    assert(key_id < self.vals.items.len);
+    assert(self.val_defs.items.len == self.vals.items.len);
+    const kv = self.vals.items[key_id];
+    switch (sv) {
+        .tuple_v => |t| {
+            const b = try self.solver.lin_expr_level0_bounds(
+                self.lin_slice(kv.int_v),
+                kv.int_v.offset,
+            );
+            if (b.lo == null or b.hi == null or b.lo.? != b.hi.?) return .dynamic;
+            const off = b.lo.?;
+            if (off < 1 or off > t.len) return .missing;
+            return .{ .found = @intCast(off - 1) };
+        },
+        .record_v => |r| {
+            const code = switch (kv.enum_v) {
+                .constant => |c| c,
+                .sym => return .dynamic,
+            };
+            const val = self.enums.vals.items[code];
+            if (self.pool.tag(val) != .str_v) return .missing;
+            const name = self.pool.str_of(val);
+            for (0..r.len) |i| {
+                if (self.fields.items[r.start + i].name == name) return .{ .found = i };
+            }
+            return .missing;
+        },
+        .fcn_v => |fc| {
+            const ck = (try self.try_const_value_of(key_id)) orelse blk: {
+                if (kv == .int_v) {
+                    const b = try self.solver.lin_expr_level0_bounds(
+                        self.lin_slice(kv.int_v),
+                        kv.int_v.offset,
+                    );
+                    if (b.lo != null and b.hi != null and b.lo.? == b.hi.? and
+                        b.lo.? >= std.math.minInt(i64) and b.lo.? <= std.math.maxInt(i64))
+                    {
+                        break :blk self.pool.mk_int_in(.perm, @intCast(b.lo.?)) catch
+                            return error.EvalFailed;
+                    }
+                }
+                return .dynamic;
+            };
+            for (0..fc.len) |i| {
+                const same = self.pool.value_eq(self.fcn_entries.items[fc.start + i].key, ck) catch
+                    return error.EvalFailed;
+                if (same) return .{ .found = i };
+            }
+            return .missing;
+        },
+        else => return .dynamic,
+    }
+}
+
 pub fn encode_fcn_apply(self: *Lowerer, fcn_id: SymValId, key_id: SymValId) SymError!SymValId {
     assert(fcn_id < self.vals.items.len);
     assert(key_id < self.vals.items.len);
@@ -150,18 +209,19 @@ pub fn encode_fcn_apply(self: *Lowerer, fcn_id: SymValId, key_id: SymValId) SymE
     };
     const base_def = try self.combine_defs(&.{ fcn_id, key_id });
     const first = self.composite_child(sv, 0);
-    if (sv == .tuple_v and kv.int_v.len == 0) {
-        const off = kv.int_v.offset;
-        if (off < 1 or off > n) {
+    switch (try resolve_const_key(self, sv, key_id)) {
+        .found => |idx| return self.with_extra_def(self.composite_child(sv, idx), base_def),
+        .missing => {
             const dummy = try self.alloc_fresh_like(first);
             self.set_val_def(dummy, smt.lit_false);
             return dummy;
-        }
-        return self.with_extra_def(self.composite_child(sv, @intCast(off - 1)), base_def);
+        },
+        .dynamic => {},
     }
-    var acc = try self.alloc_fresh_like(first);
-    var acc_def: smt.Lit = smt.lit_false;
-    var i: usize = n;
+    var i: usize = n - 1;
+    var acc = self.composite_child(sv, i);
+    const last_cond = try self.composite_key_cond(sv, i, key_id);
+    var acc_def = try self.solver.mk_and(&.{ last_cond, self.get_val_def(acc) });
     while (i > 0) {
         i -= 1;
         const elem = self.composite_child(sv, i);
@@ -172,6 +232,73 @@ pub fn encode_fcn_apply(self: *Lowerer, fcn_id: SymValId, key_id: SymValId) SymE
     const out = try self.add_val(self.vals.items[acc]);
     self.set_val_def(out, try self.solver.mk_and(&.{ base_def, acc_def }));
     return out;
+}
+
+fn push_node_id(stack: *[256]core_ir.ExprId, sp: *usize, id: core_ir.ExprId) bool {
+    assert(sp.* <= stack.len);
+    assert(stack.len == 256);
+    if (sp.* >= stack.len) return false;
+    stack[sp.*] = id;
+    sp.* += 1;
+    return true;
+}
+
+fn expr_uses_sym(ir: *const core_ir.CoreIr, root: core_ir.ExprId, target: core_ir.SymId) bool {
+    assert(root < ir.tags.len);
+    assert(target < ir.syms.len);
+    var stack: [256]core_ir.ExprId = undefined;
+    var sp: usize = 0;
+    stack[0] = root;
+    sp = 1;
+    while (sp > 0) {
+        sp -= 1;
+        const id = stack[sp];
+        switch (ir.tags[id]) {
+            .bool_lit, .int_lit, .str_lit, .const_val, .state_var, .trap => {},
+            .local_ref => if (ir.a[id] == target) return true,
+            .op, .builtin_call, .op_call => {
+                if (ir.tags[id] == .op_call and ir.a[id] == target) return true;
+                for (ir.ids_slice(ir.b[id], ir.c[id])) |c| {
+                    if (!push_node_id(&stack, &sp, c)) return true;
+                }
+            },
+            .apply_expr, .fcn_apply => {
+                if (!push_node_id(&stack, &sp, ir.a[id])) return true;
+                for (ir.ids_slice(ir.b[id], ir.c[id])) |c| {
+                    if (!push_node_id(&stack, &sp, c)) return true;
+                }
+            },
+            .field_get, .tuple_proj => if (!push_node_id(&stack, &sp, ir.a[id])) return true,
+            .if_expr => {
+                if (!push_node_id(&stack, &sp, ir.a[id])) return true;
+                if (!push_node_id(&stack, &sp, ir.b[id])) return true;
+                if (!push_node_id(&stack, &sp, ir.c[id])) return true;
+            },
+            .let_bind, .quant_all, .quant_ex, .choose, .set_filter, .set_map => {
+                if (!push_node_id(&stack, &sp, ir.b[id])) return true;
+                if (!push_node_id(&stack, &sp, ir.c[id])) return true;
+            },
+            .fcn_def => {
+                const fd = ir.fcn_defs[ir.a[id]];
+                if (!push_node_id(&stack, &sp, fd.set_expr)) return true;
+                if (!push_node_id(&stack, &sp, fd.body)) return true;
+            },
+            .record, .record_set => {
+                for (ir.fields_slice(ir.a[id], ir.b[id])) |fld| {
+                    if (!push_node_id(&stack, &sp, fld.expr)) return true;
+                }
+            },
+            .except_one => {
+                const es = ir.except_steps[ir.a[id]];
+                if (!push_node_id(&stack, &sp, es.base)) return true;
+                if (!push_node_id(&stack, &sp, es.val_expr)) return true;
+                if (!es.is_field and !push_node_id(&stack, &sp, es.key_or_field)) return true;
+            },
+            .lambda => if (!push_node_id(&stack, &sp, ir.c[id])) return true,
+            .temporal_quant => if (!push_node_id(&stack, &sp, ir.b[id])) return true,
+        }
+    }
+    return false;
 }
 
 pub fn step_except(self: *Lowerer) SymError!void {
@@ -205,15 +332,19 @@ pub fn step_except(self: *Lowerer) SymError!void {
     if (f.step == 1) {
         const key_id = self.vstack.pop().?;
         const base_id = self.vstack.items[self.vstack.items.len - 1];
-        const old_at = try self.encode_fcn_apply(base_id, key_id);
         f.a = key_id;
+        f.step = 2;
+        if (!expr_uses_sym(ir, es.val_expr, es.val_sym)) {
+            try self.push_eval(es.val_expr, f.bind, .both);
+            return;
+        }
+        const old_at = try self.encode_fcn_apply(base_id, key_id);
         const bh = try self.push_bind(.{
             .kind = .val,
             .sym = es.val_sym,
             .next = f.bind,
             .a = old_at,
         });
-        f.step = 2;
         try self.push_eval(es.val_expr, bh, .both);
         return;
     }
@@ -293,6 +424,20 @@ pub fn update_fcn_key(
     var kids: [max_fcn_dom]SymValId = undefined;
     var slots_def = try self.combine_defs(&.{ base_id, key_id });
     const new_def = self.get_val_def(new_val);
+    if (key_matches) {
+        switch (try resolve_const_key(self, bv, key_id)) {
+            .found => |hit| {
+                for (0..n) |i| {
+                    kids[i] = if (i == hit) new_val else self.composite_child(bv, i);
+                }
+                const out = try self.finish_ite_composite(bv, kids[0..n]);
+                self.set_val_def(out, try self.solver.mk_and(&.{ slots_def, new_def }));
+                return out;
+            },
+            .missing => return self.with_extra_def(base_id, self.get_val_def(key_id)),
+            .dynamic => {},
+        }
+    }
     for (0..n) |i| {
         const old = self.composite_child(bv, i);
         if (!key_matches) {

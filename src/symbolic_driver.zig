@@ -373,6 +373,70 @@ pub const Driver = struct {
         return null;
     }
 
+    fn block_ind_loop_pairs(self: *Driver, k: u32) SymError!bool {
+        assert(self.ind.solver.has_model);
+        assert(self.ind_states.items.len >= k + 1);
+        const n = self.rt.model.var_count;
+        const count: usize = @as(usize, k) + 1;
+        const rows = try self.gpa.alloc(ValueId, count * n);
+        defer self.gpa.free(rows);
+        for (0..count) |t| {
+            for (0..n) |v| {
+                rows[t * n + v] = self.ind.decode_sym_val(self.ind_states.items[t][v]) catch {
+                    return self.assert_all_simple_path(k);
+                };
+            }
+        }
+        var blocked = false;
+        const pool = self.rt.pool.?;
+        for (0..count) |i| {
+            for (i + 1..count) |j| {
+                var same = true;
+                for (0..n) |v| {
+                    const eq = pool.value_eq(rows[i * n + v], rows[j * n + v]) catch {
+                        return self.assert_all_simple_path(k);
+                    };
+                    if (!eq) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) {
+                    const eq_lit = try self.ind.encode_state_eq(
+                        self.ind_states.items[i],
+                        self.ind_states.items[j],
+                    );
+                    try self.ind.solver.assert_lit(smt.neg(eq_lit));
+                    blocked = true;
+                }
+            }
+        }
+        return blocked;
+    }
+
+    fn assert_all_simple_path(self: *Driver, k: u32) SymError!bool {
+        assert(self.ind_states.items.len >= k + 1);
+        assert(self.solvers_ready);
+        for (0..k) |j| {
+            for (0..j + 1) |i| {
+                if (i == j) continue;
+                const eq = try self.ind.encode_state_eq(
+                    self.ind_states.items[i],
+                    self.ind_states.items[j],
+                );
+                try self.ind.solver.assert_lit(smt.neg(eq));
+            }
+        }
+        for (0..k) |i| {
+            const eq = try self.ind.encode_state_eq(
+                self.ind_states.items[i],
+                self.ind_states.items[k],
+            );
+            try self.ind.solver.assert_lit(smt.neg(eq));
+        }
+        return true;
+    }
+
     fn step_kinduction(self: *Driver, k: u32) SymError!?types.CheckResult {
         assert(self.ind_states.items.len == k + 1);
         assert(self.solvers_ready);
@@ -392,10 +456,6 @@ pub const Driver = struct {
             );
             pre_def = ac_sk.def;
             try self.ind.solver.assert_lit(ac_sk.lit);
-            for (0..k) |i| {
-                const eq = try self.ind.encode_state_eq(self.ind_states.items[i], sk);
-                try self.ind.solver.assert_lit(smt.neg(eq));
-            }
         }
         const sn = try self.ind.alloc_state(self.var_schemas);
         try self.ind_states.append(self.gpa, sn);
@@ -414,14 +474,22 @@ pub const Driver = struct {
         const step_bad = try self.ind.solver.mk_and(&.{ np.lit, bad_after });
         const bad_next = try self.ind.solver.mk_or(&.{ smt.neg(pre_step_def), step_bad });
 
-        switch (try self.ind.solver.solve(&.{bad_next})) {
-            .unsat => return try self.proved_result(k),
-            .sat => {
-                try self.ind.solver.assert_lit(np.lit);
-                return null;
-            },
-            .unknown => return try self.unknown_result("k-induction step", k),
+        const max_iters: u32 = if (k == 0) 1 else (k * (k + 1)) / 2 + 2;
+        var iter: u32 = 0;
+        while (iter < max_iters) : (iter += 1) {
+            switch (try self.ind.solver.solve(&.{bad_next})) {
+                .unsat => return try self.proved_result(k),
+                .unknown => return try self.unknown_result("k-induction step", k),
+                .sat => {
+                    if (k == 0 or !try self.block_ind_loop_pairs(k)) {
+                        try self.ind.solver.assert_lit(np.lit);
+                        return null;
+                    }
+                },
+            }
         }
+        try self.ind.solver.assert_lit(np.lit);
+        return null;
     }
 
     fn verify_preds(

@@ -4,6 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const rat = @import("smt_rat.zig");
 const smt = @import("smt.zig");
+const smt_simplex = @import("smt_simplex.zig");
 const types = @import("smt_types.zig");
 
 const Solver = smt.Solver;
@@ -84,9 +85,77 @@ pub fn analyze_conflict(self: *Solver) Error!struct { bt_level: u32, unsat: bool
         try self.resolve_reason(pv, max_lvl, &path_c);
     }
     self.learnt_buf.items[0] = uip;
+    try minimize_learnt(self);
     for (self.to_clear.items) |v| self.seen.items[v] = false;
     self.var_inc /= 0.95;
     return .{ .bt_level = self.finish_learnt(), .unsat = false };
+}
+
+pub fn minimize_learnt(self: *Solver) Error!void {
+    assert(self.learnt_buf.items.len >= 1);
+    assert(self.vals.items.len >= 1);
+    if (self.learnt_buf.items.len <= 2) return;
+    var abs_levels: u64 = 0;
+    for (self.learnt_buf.items[1..]) |l| {
+        const lv = self.levels.items[var_of(l)];
+        abs_levels |= (@as(u64, 1) << @intCast(lv & 63));
+    }
+    var w: usize = 1;
+    for (self.learnt_buf.items[1..]) |l| {
+        if (!try lit_is_redundant(self, var_of(l), abs_levels)) {
+            self.learnt_buf.items[w] = l;
+            w += 1;
+        }
+    }
+    self.learnt_buf.items.len = w;
+}
+
+pub fn lit_is_redundant(self: *Solver, start_v: BoolVar, abs_levels: u64) Error!bool {
+    assert(start_v < self.vals.items.len);
+    assert(self.seen.items[start_v]);
+    if (self.reasons.items[start_v] == no_clause) return false;
+    const top = self.to_clear.items.len;
+    self.min_stack.clearRetainingCapacity();
+    try self.min_stack.append(self.gpa, start_v);
+    while (self.min_stack.items.len > 0) {
+        const v = self.min_stack.pop().?;
+        const r = self.reasons.items[v];
+        assert(r != no_clause);
+        if ((r & binary_reason_bit) != 0) {
+            const w = var_of(r & ~binary_reason_bit);
+            if (!try min_visit_antecedent(self, w, abs_levels, top)) return false;
+            continue;
+        }
+        const cl = self.clauses.items[r];
+        const lits = self.clause_lits.items[cl.start..][0..cl.len];
+        for (lits) |l| {
+            const w = var_of(l);
+            if (w == v) continue;
+            if (!try min_visit_antecedent(self, w, abs_levels, top)) return false;
+        }
+    }
+    return true;
+}
+
+fn min_visit_antecedent(
+    self: *Solver,
+    w: BoolVar,
+    abs_levels: u64,
+    rollback_top: usize,
+) Error!bool {
+    assert(w < self.vals.items.len);
+    assert(rollback_top <= self.to_clear.items.len);
+    if (self.seen.items[w] or self.levels.items[w] == 0) return true;
+    const lv_bit = @as(u64, 1) << @intCast(self.levels.items[w] & 63);
+    if (self.reasons.items[w] == no_clause or (lv_bit & abs_levels) == 0) {
+        for (self.to_clear.items[rollback_top..]) |u| self.seen.items[u] = false;
+        self.to_clear.items.len = rollback_top;
+        return false;
+    }
+    self.seen.items[w] = true;
+    try self.to_clear.append(self.gpa, w);
+    try self.min_stack.append(self.gpa, w);
+    return true;
 }
 
 pub fn analyze_add_lit(self: *Solver, l: Lit, cur_dl: u32, path_c: *u32) Error!void {
@@ -113,6 +182,10 @@ pub fn resolve_reason(self: *Solver, pv: BoolVar, cur_dl: u32, path_c: *u32) Err
     }
     const cl = self.clauses.items[r];
     const lits = self.clause_lits.items[cl.start..][0..cl.len];
+    if (cl.learned and cl.lbd > 2) {
+        const nlbd = try self.compute_lbd(lits);
+        if (nlbd < cl.lbd) self.clauses.items[r].lbd = nlbd;
+    }
     for (lits) |l| {
         if (var_of(l) == pv) continue;
         try self.analyze_add_lit(l, cur_dl, path_c);
@@ -144,24 +217,98 @@ pub fn move_max_level_second(self: *const Solver, lits: []Lit) u32 {
     return max_lv;
 }
 
-pub fn compute_lbd(self: *const Solver, lits: []const Lit) u16 {
+pub fn compute_lbd(self: *Solver, lits: []const Lit) Error!u16 {
     assert(lits.len >= 1);
+    assert(self.vals.items.len >= 1);
+    const need = @as(usize, self.cur_level()) + 1;
+    if (self.level_marks.items.len < need) {
+        try self.level_marks.appendNTimes(self.gpa, 0, need - self.level_marks.items.len);
+    }
+    self.level_mark_gen +%= 1;
+    if (self.level_mark_gen == 0) {
+        @memset(self.level_marks.items, 0);
+        self.level_mark_gen = 1;
+    }
+    const gen = self.level_mark_gen;
     var count: u16 = 0;
-    var i: usize = 0;
-    while (i < lits.len) : (i += 1) {
-        const lv = self.levels.items[var_of(lits[i])];
-        var dup = false;
-        var j: usize = 0;
-        while (j < i) : (j += 1) {
-            if (self.levels.items[var_of(lits[j])] == lv) {
-                dup = true;
-                break;
+    for (lits) |l| {
+        const lv = self.levels.items[var_of(l)];
+        if (lv == 0) continue;
+        if (lv >= self.level_marks.items.len) {
+            try self.level_marks.appendNTimes(self.gpa, 0, lv + 1 - self.level_marks.items.len);
+        }
+        if (self.level_marks.items[lv] != gen) {
+            self.level_marks.items[lv] = gen;
+            if (count < std.math.maxInt(u16)) count += 1;
+        }
+    }
+    return if (count == 0) 1 else count;
+}
+
+fn is_clause_locked(self: *const Solver, cid: u32) bool {
+    assert(cid < self.clauses.items.len);
+    const cl = self.clauses.items[cid];
+    assert(cl.len >= 2);
+    const l0 = self.clause_lits.items[cl.start];
+    const l1 = self.clause_lits.items[cl.start + 1];
+    return self.reasons.items[var_of(l0)] == cid or self.reasons.items[var_of(l1)] == cid;
+}
+
+pub fn reduce_db(self: *Solver) Error!void {
+    assert(self.cur_level() == 0);
+    assert(self.clauses.items.len <= no_clause);
+    self.reduce_scratch.clearRetainingCapacity();
+    for (self.clauses.items, 0..) |cl, cid_usize| {
+        if (!cl.active or !cl.learned or cl.lbd <= 2 or cl.len <= 2) continue;
+        const cid: u32 = @intCast(cid_usize);
+        if (is_clause_locked(self, cid)) continue;
+        try self.reduce_scratch.append(self.gpa, cid);
+    }
+    if (self.reduce_scratch.items.len < 64) return;
+    const Ctx = struct {
+        clauses: []const types.Clause,
+        fn worse(ctx: @This(), a: u32, b: u32) bool {
+            const ca = ctx.clauses[a];
+            const cb = ctx.clauses[b];
+            if (ca.lbd != cb.lbd) return ca.lbd > cb.lbd;
+            return ca.len > cb.len;
+        }
+    };
+    std.mem.sort(u32, self.reduce_scratch.items, Ctx{ .clauses = self.clauses.items }, Ctx.worse);
+    const to_del = self.reduce_scratch.items.len / 2;
+    for (self.reduce_scratch.items[0..to_del]) |cid| {
+        self.clauses.items[cid].active = false;
+        self.clauses.items[cid].len = 0;
+        self.num_learnts -= 1;
+    }
+    compact_watches_and_lits(self);
+}
+
+fn compact_watches_and_lits(self: *Solver) void {
+    assert(self.cur_level() == 0);
+    assert(self.watches.items.len == self.vals.items.len * 2);
+    for (self.watches.items) |*wlist| {
+        var w: usize = 0;
+        for (wlist.items) |item| {
+            if (self.clauses.items[item.clause].active) {
+                wlist.items[w] = item;
+                w += 1;
             }
         }
-        if (!dup and count < std.math.maxInt(u16)) count += 1;
+        wlist.items.len = w;
     }
-    assert(count >= 1);
-    return count;
+    var write_pos: u32 = 0;
+    for (self.clauses.items) |*cl| {
+        if (!cl.active) continue;
+        if (cl.start != write_pos) {
+            const src = self.clause_lits.items[cl.start..][0..cl.len];
+            const dst = self.clause_lits.items[write_pos..][0..cl.len];
+            std.mem.copyForwards(Lit, dst, src);
+            cl.start = write_pos;
+        }
+        write_pos += cl.len;
+    }
+    self.clause_lits.items.len = write_pos;
 }
 
 // ---------------------------------------------------------------- CDCL(T) solve loop
@@ -196,8 +343,55 @@ pub fn solve(self: *Solver, assumptions: []const Lit) Error!SolveStatus {
     return status;
 }
 
+fn maybe_reduce_db(self: *Solver) Error!void {
+    assert(self.vals.items.len >= 1);
+    assert(self.clauses.items.len <= no_clause);
+    if (self.total_conflicts < self.next_reduce_conflicts) return;
+    try self.cancel_until(0);
+    try reduce_db(self);
+    self.reduce_count += 1;
+    self.next_reduce_conflicts = self.total_conflicts +| (2000 +| 300 *| self.reduce_count);
+}
+
+fn try_incremental_theory(self: *Solver) Error!types.SimplexStatus {
+    assert(self.qhead == self.trail.items.len);
+    assert(self.svars.items.len == self.col_rows.items.len);
+    if (!self.theory_dirty or self.theory_bounds_since_check < 8) return .feasible;
+    if (self.budget.max_pivots == 0) return .feasible;
+    self.theory_dirty = false;
+    self.theory_bounds_since_check = 0;
+    const saved_pivots = self.pivots_used;
+    self.pivots_used = 0;
+    const st = try smt_simplex.check_rational_capped(
+        self,
+        @min(self.budget.max_pivots, 64),
+        false,
+    );
+    self.pivots_used = saved_pivots;
+    return st;
+}
+
+fn record_cdcl_conflict(
+    self: *Solver,
+    conflicts: *u32,
+    since_restart: *u32,
+) Error!?SolveStatus {
+    assert(self.vals.items.len >= 1);
+    assert(self.confl_buf.items.len < (1 << 24));
+    conflicts.* += 1;
+    self.total_conflicts +|= 1;
+    since_restart.* += 1;
+    if (conflicts.* > self.budget.max_conflicts) {
+        self.last_unknown = .conflicts;
+        return .unknown;
+    }
+    if (!try self.handle_conflict()) return .unsat;
+    return null;
+}
+
 pub fn cdcl_loop(self: *Solver) Error!SolveStatus {
     assert(self.cur_level() == 0);
+    assert(self.vals.items.len >= 1);
     var conflicts: u32 = 0;
     var gmi_cuts: u32 = 0;
     var restart_idx: u32 = 1;
@@ -217,13 +411,9 @@ pub fn cdcl_loop(self: *Solver) Error!SolveStatus {
             return .unknown;
         }
         if (try self.propagate()) {
-            conflicts += 1;
-            conflicts_since_restart += 1;
-            if (conflicts > self.budget.max_conflicts) {
-                self.last_unknown = .conflicts;
-                return .unknown;
+            if (try record_cdcl_conflict(self, &conflicts, &conflicts_since_restart)) |st| {
+                return st;
             }
-            if (!try self.handle_conflict()) return .unsat;
             continue;
         }
         if (conflicts_since_restart >= restart_limit) {
@@ -232,9 +422,18 @@ pub fn cdcl_loop(self: *Solver) Error!SolveStatus {
             restart_limit = 100 * luby(restart_idx);
             const keep = @min(self.cur_level(), @as(u32, @intCast(assumps.len)));
             try self.cancel_until(keep);
+            try maybe_reduce_db(self);
         }
         if (try self.decide_next_assumption(assumps)) |st| return st;
         if (self.qhead < self.trail.items.len) continue;
+        const inc_st = try try_incremental_theory(self);
+        if (inc_st == .unknown) return .unknown;
+        if (inc_st == .unsat) {
+            if (try record_cdcl_conflict(self, &conflicts, &conflicts_since_restart)) |st| {
+                return st;
+            }
+            continue;
+        }
         if (try self.pick_and_decide_var()) continue;
         // All Boolean variables assigned: run exact QF_LIA Simplex + GMI cuts + Integer B&B!
         const tst = try self.check_integer(&gmi_cuts);
@@ -243,13 +442,9 @@ pub fn cdcl_loop(self: *Solver) Error!SolveStatus {
             .cut => continue,
             .unknown => return .unknown,
             .unsat => {
-                conflicts += 1;
-                conflicts_since_restart += 1;
-                if (conflicts > self.budget.max_conflicts) {
-                    self.last_unknown = .conflicts;
-                    return .unknown;
+                if (try record_cdcl_conflict(self, &conflicts, &conflicts_since_restart)) |st| {
+                    return st;
                 }
-                if (!try self.handle_conflict()) return .unsat;
             },
         }
     }
@@ -267,7 +462,7 @@ pub fn handle_conflict(self: *Solver) Error!bool {
         if (!try self.enqueue_checked(self.learnt_buf.items[0], no_clause)) return false;
         return true;
     }
-    const lbd = self.compute_lbd(self.learnt_buf.items);
+    const lbd = try self.compute_lbd(self.learnt_buf.items);
     const cid = try self.store_clause(self.learnt_buf.items, true, lbd);
     try self.attach_clause(cid);
     const ok = try self.enqueue_checked(self.learnt_buf.items[0], cid);

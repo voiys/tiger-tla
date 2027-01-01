@@ -49,7 +49,7 @@ pub const Budget = struct {
     max_pivots: u32 = 50_000,
     max_bb_nodes: u32 = 2048,
     max_bb_depth: u32 = 48,
-    max_gmi_cuts: u32 = 32,
+    max_gmi_cuts: u32 = 256,
 };
 
 comptime {
@@ -148,6 +148,28 @@ pub const AtomKey = struct {
     bound: i128,
 };
 
+pub const TseitinBinKey = struct {
+    a: Lit,
+    b: Lit,
+};
+
+pub const TseitinIteKey = struct {
+    cond: Lit,
+    t: Lit,
+    e: Lit,
+};
+
+pub const TseitinNaryDef = struct {
+    start: u32,
+    len: u32,
+    out: Lit,
+};
+
+pub const IntBounds = struct {
+    lo: ?i128 = null,
+    hi: ?i128 = null,
+};
+
 pub const SlackDef = struct {
     svar: u32,
     terms_start: u32,
@@ -161,6 +183,7 @@ pub const BbFrame = struct {
     floor_val: i128,
     undo_mark: u32,
     phase: BbPhase,
+    first_upper: bool = true,
 };
 
 pub const SimplexStatus = enum(u8) { feasible, unsat, cut, unknown };

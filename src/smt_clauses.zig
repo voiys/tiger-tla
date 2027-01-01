@@ -13,8 +13,12 @@ const lit_true = types.lit_true;
 const lit_false = types.lit_false;
 const no_clause = types.no_clause;
 const invalid_u32 = types.invalid_u32;
+const pos = types.pos;
 const neg = types.neg;
 const var_of = types.var_of;
+const is_neg = types.is_neg;
+const TseitinBinKey = types.TseitinBinKey;
+const TseitinIteKey = types.TseitinIteKey;
 
 pub fn heap_less(self: *const Solver, a: BoolVar, b: BoolVar) bool {
     assert(a < self.activity.items.len);
@@ -201,6 +205,7 @@ pub fn store_clause(self: *Solver, lits: []const Lit, learned: bool, lbd: u16) E
         .learned = learned,
         .active = true,
     });
+    if (learned) self.num_learnts += 1;
     return cid;
 }
 
@@ -214,31 +219,105 @@ pub fn attach_clause(self: *Solver, cid: u32) Error!void {
     try self.watches.items[neg(l1)].append(self.gpa, .{ .clause = cid, .blocker = l0 });
 }
 
+fn hash_lits(lits: []const Lit) u64 {
+    assert(lits.len >= 3);
+    assert(lits.len < (1 << 24));
+    var h: u64 = @as(u64, lits.len) *% 0x9E37_79B9_7F4A_7C15;
+    for (lits) |l| {
+        h = (h ^ l) *% 0xBF58_476D_1CE4_E5B9;
+    }
+    return h;
+}
+
+const AndCanon = enum { false_v, true_v, single, many };
+
+fn canonicalize_and_lits(self: *Solver, lits: []const Lit) Error!AndCanon {
+    assert(lits.len < (1 << 24));
+    self.tseitin_scratch.clearRetainingCapacity();
+    try self.tseitin_scratch.ensureTotalCapacity(self.gpa, lits.len);
+    for (lits) |l| {
+        if (l == lit_false) return .false_v;
+        if (l != lit_true) self.tseitin_scratch.appendAssumeCapacity(l);
+    }
+    const items = self.tseitin_scratch.items;
+    if (items.len == 0) return .true_v;
+    if (items.len == 1) return .single;
+    std.mem.sort(Lit, items, {}, std.sort.asc(Lit));
+    var w: usize = 0;
+    for (items) |l| {
+        if (w > 0 and items[w - 1] == l) continue;
+        if (w > 0 and items[w - 1] == neg(l)) return .false_v;
+        items[w] = l;
+        w += 1;
+    }
+    self.tseitin_scratch.items.len = w;
+    assert(w >= 1);
+    return if (w == 1) .single else .many;
+}
+
+fn lookup_and_nary(self: *const Solver, lits: []const Lit, h: u64) ?Lit {
+    assert(lits.len >= 3);
+    assert(self.tseitin_nary_defs.items.len <= self.vals.items.len);
+    const bucket = self.tseitin_nary_buckets.get(h) orelse return null;
+    for (bucket.items) |idx| {
+        const def = self.tseitin_nary_defs.items[idx];
+        if (def.len != lits.len) continue;
+        const slice = self.tseitin_nary_lits.items[def.start..][0..def.len];
+        if (std.mem.eql(Lit, slice, lits)) return def.out;
+    }
+    return null;
+}
+
+fn cache_and_nary(self: *Solver, lits: []const Lit, h: u64, out: Lit) Error!void {
+    assert(lits.len >= 3);
+    assert(self.scope_acts.items.len == 0);
+    const start: u32 = @intCast(self.tseitin_nary_lits.items.len);
+    try self.tseitin_nary_lits.appendSlice(self.gpa, lits);
+    const def_idx: u32 = @intCast(self.tseitin_nary_defs.items.len);
+    try self.tseitin_nary_defs.append(self.gpa, .{
+        .start = start,
+        .len = @intCast(lits.len),
+        .out = out,
+    });
+    const gop = try self.tseitin_nary_buckets.getOrPut(self.gpa, h);
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    try gop.value_ptr.append(self.gpa, def_idx);
+}
+
 pub fn mk_and(self: *Solver, lits: []const Lit) Error!Lit {
     assert(lits.len < (1 << 24));
     if (lits.len == 0) return lit_true;
-    var non_true: u32 = 0;
-    var single: Lit = lit_true;
-    for (lits) |l| {
-        if (l == lit_false) return lit_false;
-        if (l != lit_true) {
-            single = l;
-            non_true += 1;
-        }
+    switch (try canonicalize_and_lits(self, lits)) {
+        .false_v => return lit_false,
+        .true_v => return lit_true,
+        .single => return self.tseitin_scratch.items[0],
+        .many => {},
     }
-    if (non_true == 0) return lit_true;
-    if (non_true == 1) return single;
+    const canon = self.tseitin_scratch.items;
+    const is_global = self.scope_acts.items.len == 0;
+    const h: u64 = if (canon.len >= 3) hash_lits(canon) else 0;
+    if (canon.len == 2) {
+        if (self.tseitin_and2.get(.{ .a = canon[0], .b = canon[1] })) |hit| return hit;
+    } else if (lookup_and_nary(self, canon, h)) |hit| {
+        return hit;
+    }
     const out = try self.new_bool();
     var big: std.ArrayList(Lit) = .empty;
     defer big.deinit(self.gpa);
-    try big.ensureTotalCapacity(self.gpa, non_true + 1);
+    try big.ensureTotalCapacity(self.gpa, canon.len + 1);
     big.appendAssumeCapacity(out);
-    for (lits) |l| {
-        if (l == lit_true) continue;
+    for (canon) |l| {
         try self.add_clause(&.{ neg(out), l });
         big.appendAssumeCapacity(neg(l));
     }
     try self.add_clause(big.items);
+    if (is_global) {
+        if (canon.len == 2) {
+            try self.tseitin_and2.put(self.gpa, .{ .a = canon[0], .b = canon[1] }, out);
+        } else {
+            try cache_and_nary(self, canon, h, out);
+        }
+    }
     assert(out != lit_true);
     return out;
 }
@@ -246,29 +325,18 @@ pub fn mk_and(self: *Solver, lits: []const Lit) Error!Lit {
 pub fn mk_or(self: *Solver, lits: []const Lit) Error!Lit {
     assert(lits.len < (1 << 24));
     if (lits.len == 0) return lit_false;
-    var non_false: u32 = 0;
-    var single: Lit = lit_false;
+    var neg_buf: std.ArrayList(Lit) = .empty;
+    defer neg_buf.deinit(self.gpa);
+    try neg_buf.ensureTotalCapacity(self.gpa, lits.len);
     for (lits) |l| {
         if (l == lit_true) return lit_true;
-        if (l != lit_false) {
-            single = l;
-            non_false += 1;
-        }
+        if (l != lit_false) neg_buf.appendAssumeCapacity(neg(l));
     }
-    if (non_false == 0) return lit_false;
-    if (non_false == 1) return single;
-    const out = try self.new_bool();
-    var big: std.ArrayList(Lit) = .empty;
-    defer big.deinit(self.gpa);
-    try big.ensureTotalCapacity(self.gpa, non_false + 1);
-    big.appendAssumeCapacity(neg(out));
-    for (lits) |l| {
-        if (l == lit_false) continue;
-        try self.add_clause(&.{ out, neg(l) });
-        big.appendAssumeCapacity(l);
-    }
-    try self.add_clause(big.items);
-    assert(out != lit_false);
+    if (neg_buf.items.len == 0) return lit_false;
+    if (neg_buf.items.len == 1) return neg(neg_buf.items[0]);
+    const and_res = try self.mk_and(neg_buf.items);
+    const out = neg(and_res);
+    assert(var_of(out) < self.vals.items.len);
     return out;
 }
 
@@ -287,12 +355,20 @@ pub fn mk_iff(self: *Solver, a: Lit, b: Lit) Error!Lit {
     if (a == lit_false) return neg(b);
     if (b == lit_true) return a;
     if (b == lit_false) return neg(a);
+    const flip = is_neg(a) != is_neg(b);
+    const pa = pos(var_of(a));
+    const pb = pos(var_of(b));
+    const key: TseitinBinKey = if (pa < pb) .{ .a = pa, .b = pb } else .{ .a = pb, .b = pa };
+    if (self.tseitin_iff.get(key)) |hit| return if (flip) neg(hit) else hit;
     const out = try self.new_bool();
-    try self.add_clause(&.{ neg(out), neg(a), b });
-    try self.add_clause(&.{ neg(out), a, neg(b) });
-    try self.add_clause(&.{ out, a, b });
-    try self.add_clause(&.{ out, neg(a), neg(b) });
-    return out;
+    try self.add_clause(&.{ neg(out), neg(key.a), key.b });
+    try self.add_clause(&.{ neg(out), key.a, neg(key.b) });
+    try self.add_clause(&.{ out, key.a, key.b });
+    try self.add_clause(&.{ out, neg(key.a), neg(key.b) });
+    if (self.scope_acts.items.len == 0) {
+        try self.tseitin_iff.put(self.gpa, key, out);
+    }
+    return if (flip) neg(out) else out;
 }
 
 pub fn mk_ite_bool(self: *Solver, cond: Lit, t: Lit, e: Lit) Error!Lit {
@@ -302,10 +378,24 @@ pub fn mk_ite_bool(self: *Solver, cond: Lit, t: Lit, e: Lit) Error!Lit {
     if (cond == lit_true) return t;
     if (cond == lit_false) return e;
     if (t == e) return t;
+    if (t == lit_true and e == lit_false) return cond;
+    if (t == lit_false and e == lit_true) return neg(cond);
+    if (t == lit_true) return self.mk_or(&.{ cond, e });
+    if (t == lit_false) return self.mk_and(&.{ neg(cond), e });
+    if (e == lit_true) return self.mk_or(&.{ neg(cond), t });
+    if (e == lit_false) return self.mk_and(&.{ cond, t });
+    const key: TseitinIteKey = if (is_neg(cond))
+        .{ .cond = neg(cond), .t = e, .e = t }
+    else
+        .{ .cond = cond, .t = t, .e = e };
+    if (self.tseitin_ite.get(key)) |hit| return hit;
     const out = try self.new_bool();
-    try self.add_clause(&.{ neg(cond), neg(t), out });
-    try self.add_clause(&.{ neg(cond), t, neg(out) });
-    try self.add_clause(&.{ cond, neg(e), out });
-    try self.add_clause(&.{ cond, e, neg(out) });
+    try self.add_clause(&.{ neg(key.cond), neg(key.t), out });
+    try self.add_clause(&.{ neg(key.cond), key.t, neg(out) });
+    try self.add_clause(&.{ key.cond, neg(key.e), out });
+    try self.add_clause(&.{ key.cond, key.e, neg(out) });
+    if (self.scope_acts.items.len == 0) {
+        try self.tseitin_ite.put(self.gpa, key, out);
+    }
     return out;
 }

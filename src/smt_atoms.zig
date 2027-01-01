@@ -21,11 +21,6 @@ const var_of = types.var_of;
 const RowTerm = types.RowTerm;
 const Row = types.Row;
 const AtomKey = types.AtomKey;
-const checked_add = rat.checked_add;
-const checked_sub = rat.checked_sub;
-const checked_neg = rat.checked_neg;
-const abs_i128 = rat.abs_i128;
-const gcd_u128 = rat.gcd_u128;
 const Rat = rat.Rat;
 
 // ---------------------------------------------------------------- linear arithmetic atoms
@@ -44,9 +39,9 @@ pub fn mk_le_zero_core(self: *Solver, terms: []const LinTerm, offset: i128) Erro
     if (canon.len == 0) {
         return if (offset <= 0) lit_true else lit_false;
     }
-    const rhs0 = try checked_neg(offset);
+    const rhs0 = try rat.checked_neg(offset);
     var g: u128 = 0;
-    for (canon) |t| g = gcd_u128(g, try abs_i128(t.coeff));
+    for (canon) |t| g = rat.gcd_u128(g, try rat.abs_i128(t.coeff));
     assert(g >= 1);
     const gi: i128 = @intCast(g);
     const rhs = @divFloor(rhs0, gi);
@@ -59,21 +54,21 @@ pub fn mk_le_zero_core(self: *Solver, terms: []const LinTerm, offset: i128) Erro
         }
         assert(canon[0].coeff == -1);
         // -x <= rhs  <=>  x >= -rhs  <=>  ~(x <= -rhs - 1)
-        const lb = try checked_neg(rhs);
-        const ub_neg = try checked_sub(lb, 1);
+        const lb = try rat.checked_neg(rhs);
+        const ub_neg = try rat.checked_sub(lb, 1);
         return neg(try self.intern_upper_atom(svar, ub_neg));
     }
     var flip = false;
     if (canon[0].coeff < 0) {
         flip = true;
-        for (canon) |*t| t.coeff = try checked_neg(t.coeff);
+        for (canon) |*t| t.coeff = try rat.checked_neg(t.coeff);
     }
     const svar = try self.intern_slack(canon);
     if (!flip) {
         return self.intern_upper_atom(svar, rhs);
     }
-    const lb = try checked_neg(rhs);
-    const ub_neg = try checked_sub(lb, 1);
+    const lb = try rat.checked_neg(rhs);
+    const ub_neg = try rat.checked_sub(lb, 1);
     return neg(try self.intern_upper_atom(svar, ub_neg));
 }
 
@@ -91,9 +86,9 @@ pub fn mk_le(
     for (lhs) |t| combined.appendAssumeCapacity(t);
     for (rhs) |t| combined.appendAssumeCapacity(.{
         .var_id = t.var_id,
-        .coeff = try checked_neg(t.coeff),
+        .coeff = try rat.checked_neg(t.coeff),
     });
-    const off = try checked_sub(lhs_c, rhs_c);
+    const off = try rat.checked_sub(lhs_c, rhs_c);
     assert(combined.items.len == lhs.len + rhs.len);
     return self.mk_le_zero(combined.items, off);
 }
@@ -106,7 +101,7 @@ pub fn mk_lt(
     rhs_c: i128,
 ) Error!Lit {
     assert(self.trail_lim.items.len == 0);
-    const lhs_plus1 = try checked_add(lhs_c, 1);
+    const lhs_plus1 = try rat.checked_add(lhs_c, 1);
     assert(lhs_plus1 > lhs_c);
     return self.mk_le(lhs, lhs_plus1, rhs, rhs_c);
 }
@@ -243,7 +238,7 @@ pub fn canonicalize_terms(self: *Solver, terms: []const LinTerm) Error!void {
     var w: usize = 0;
     for (self.term_scratch.items) |t| {
         if (w > 0 and self.term_scratch.items[w - 1].var_id == t.var_id) {
-            const sum = try checked_add(self.term_scratch.items[w - 1].coeff, t.coeff);
+            const sum = try rat.checked_add(self.term_scratch.items[w - 1].coeff, t.coeff);
             if (sum == 0) {
                 w -= 1;
             } else {
@@ -370,12 +365,15 @@ pub fn add_slack_row(self: *Solver, svar: u32, terms: []const LinTerm) Error!voi
     errdefer row.deinit(self.gpa);
     try row.terms.appendSlice(self.gpa, self.row_scratch.items);
     try self.rows.append(self.gpa, row);
+    try self.row_in_dirty.append(self.gpa, false);
+    try self.dirty_rows.ensureTotalCapacity(self.gpa, self.rows.items.len);
     for (self.rows.items[ridx].terms.items) |rt| {
         try self.col_rows.items[rt.col].append(self.gpa, ridx);
     }
     self.svars.items[svar].is_basic = true;
     self.svars.items[svar].row_idx = ridx;
     self.svars.items[svar].val = init_val;
+    self.mark_row_dirty(ridx);
 }
 
 pub fn compress_row_scratch(self: *Solver) Error!void {

@@ -4,13 +4,14 @@ const std = @import("std");
 const assert = std.debug.assert;
 const schema_mod = @import("symbolic_schema.zig");
 const smt = @import("smt.zig");
+const sym_types = @import("symbolic_types.zig");
 const value = @import("value.zig");
 
-const EnumVal = @import("symbolic_types.zig").EnumVal;
-const LinExpr = @import("symbolic_types.zig").LinExpr;
 const Lowerer = @import("symbolic_lower.zig").Lowerer;
-const SymVal = @import("symbolic_types.zig").SymVal;
-const SymValId = @import("symbolic_types.zig").SymValId;
+const EnumVal = sym_types.EnumVal;
+const LinExpr = sym_types.LinExpr;
+const SymVal = sym_types.SymVal;
+const SymValId = sym_types.SymValId;
 const ValueId = value.ValueId;
 const invalid = schema_mod.invalid;
 const none_val = schema_mod.none_val;
@@ -341,8 +342,54 @@ pub fn lin_expr_eql(self: *const Lowerer, a: LinExpr, b: LinExpr) bool {
     return true;
 }
 
+fn encode_bounded_div_mod(
+    self: *Lowerer,
+    a: LinExpr,
+    c: i128,
+    q_lo: i128,
+    q_hi: i128,
+    is_mod: bool,
+) SymError!SymValId {
+    assert(c > 0);
+    assert(q_lo <= q_hi);
+    if (q_lo == q_hi) {
+        if (!is_mod) return self.mk_int_const(q_lo);
+        const shift = try smt.checked_mul(q_lo, c);
+        const rem_off = try smt.checked_sub(a.offset, shift);
+        return self.add_val(.{ .int_v = .{ .offset = rem_off, .start = a.start, .len = a.len } });
+    }
+    const q = try self.solver.new_int();
+    const r = try self.solver.new_int();
+    const q_term = [1]smt.LinTerm{.{ .var_id = q, .coeff = 1 }};
+    const r_term = [1]smt.LinTerm{.{ .var_id = r, .coeff = 1 }};
+    try self.solver.assert_lit(try self.solver.mk_ge(&q_term, 0, &.{}, q_lo));
+    try self.solver.assert_lit(try self.solver.mk_le(&q_term, 0, &.{}, q_hi));
+    try self.solver.assert_lit(try self.solver.mk_ge(&r_term, 0, &.{}, 0));
+    try self.solver.assert_lit(try self.solver.mk_le(&r_term, 0, &.{}, try smt.checked_sub(c, 1)));
+    const sa = self.lin_slice(a);
+    var cases: [10]smt.Lit = undefined;
+    var n_cases: usize = 0;
+    var k: i128 = q_lo;
+    while (k <= q_hi) : (k += 1) {
+        const kc = try smt.checked_mul(k, c);
+        const hi_k = try smt.checked_sub(try smt.checked_add(kc, c), 1);
+        const ge_k = try self.solver.mk_ge(sa, a.offset, &.{}, kc);
+        const le_k = try self.solver.mk_le(sa, a.offset, &.{}, hi_k);
+        const in_k = try self.solver.mk_and(&.{ ge_k, le_k });
+        const eq_q = try self.solver.mk_eq(&q_term, 0, &.{}, k);
+        const eq_r = try self.solver.mk_eq(&r_term, 0, sa, try smt.checked_sub(a.offset, kc));
+        try self.solver.add_clause(&.{ smt.neg(in_k), eq_q });
+        try self.solver.add_clause(&.{ smt.neg(in_k), eq_r });
+        cases[n_cases] = in_k;
+        n_cases += 1;
+    }
+    try self.solver.assert_lit(try self.solver.mk_or(cases[0..n_cases]));
+    try self.div_mod_cache.append(self.gpa, .{ .a = a, .divisor = c, .q = q, .r = r });
+    return self.mk_int_var(if (is_mod) r else q);
+}
+
 /// Encodes `a \div c` or `a % c` for positive constant `c > 0`: `a = c*q + r /\ 0 <= r < c`.
-/// Deduplicates `(a, c)` pairs so shared `LET` / branch subexpressions reuse `(q, r)`.
+/// Deduplicates `(a, c)` pairs and uses bounded case-split lowering when `a` has tight bounds.
 pub fn lin_div_mod(self: *Lowerer, a: LinExpr, c: i128, is_mod: bool) SymError!SymValId {
     assert(a.start + a.len <= self.lin_terms.items.len);
     assert(self.val_defs.items.len == self.vals.items.len);
@@ -355,15 +402,21 @@ pub fn lin_div_mod(self: *Lowerer, a: LinExpr, c: i128, is_mod: bool) SymError!S
             return self.mk_int_var(if (is_mod) ent.r else ent.q);
         }
     }
+    const sa = self.lin_slice(a);
+    const bounds = try self.solver.lin_expr_level0_bounds(sa, a.offset);
+    if (bounds.lo != null and bounds.hi != null) {
+        const q_lo = @divFloor(bounds.lo.?, c);
+        const q_hi = @divFloor(bounds.hi.?, c);
+        if (q_lo <= q_hi and q_hi - q_lo <= 8) {
+            return encode_bounded_div_mod(self, a, c, q_lo, q_hi, is_mod);
+        }
+    }
     const q = try self.solver.new_int();
     const r = try self.solver.new_int();
-    // 0 <= r <= c - 1
     const r_term = [1]smt.LinTerm{.{ .var_id = r, .coeff = 1 }};
     try self.solver.assert_lit(try self.solver.mk_ge(&r_term, 0, &.{}, 0));
     const cm1 = try smt.checked_sub(c, 1);
     try self.solver.assert_lit(try self.solver.mk_le(&r_term, 0, &.{}, cm1));
-    // a = c*q + r
-    const sa = self.lin_slice(a);
     const rhs = [2]smt.LinTerm{ .{ .var_id = q, .coeff = c }, .{ .var_id = r, .coeff = 1 } };
     try self.solver.assert_lit(try self.solver.mk_eq(sa, a.offset, &rhs, 0));
     try self.div_mod_cache.append(self.gpa, .{ .a = a, .divisor = c, .q = q, .r = r });

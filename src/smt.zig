@@ -65,6 +65,7 @@ const AtomRef = smt_types.AtomRef;
 const AtomKey = smt_types.AtomKey;
 const SlackDef = smt_types.SlackDef;
 const BbFrame = smt_types.BbFrame;
+pub const IntBounds = smt_types.IntBounds;
 
 // ==================================================================== Solver
 
@@ -95,9 +96,26 @@ pub const Solver = struct {
     // Analysis scratch
     seen: std.ArrayList(bool) = .empty,
     to_clear: std.ArrayList(BoolVar) = .empty,
+    min_stack: std.ArrayList(BoolVar) = .empty,
+    level_marks: std.ArrayList(u32) = .empty,
+    level_mark_gen: u32 = 0,
     learnt_buf: std.ArrayList(Lit) = .empty,
     confl_buf: std.ArrayList(Lit) = .empty,
     clause_scratch: std.ArrayList(Lit) = .empty,
+    reduce_scratch: std.ArrayList(u32) = .empty,
+    num_learnts: u32 = 0,
+    reduce_count: u32 = 0,
+    next_reduce_conflicts: u32 = 2000,
+    total_conflicts: u32 = 0,
+
+    // Global-scope Tseitin hash-consing caches
+    tseitin_and2: std.AutoHashMapUnmanaged(smt_types.TseitinBinKey, Lit) = .empty,
+    tseitin_iff: std.AutoHashMapUnmanaged(smt_types.TseitinBinKey, Lit) = .empty,
+    tseitin_ite: std.AutoHashMapUnmanaged(smt_types.TseitinIteKey, Lit) = .empty,
+    tseitin_nary_lits: std.ArrayList(Lit) = .empty,
+    tseitin_nary_defs: std.ArrayList(smt_types.TseitinNaryDef) = .empty,
+    tseitin_nary_buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
+    tseitin_scratch: std.ArrayList(Lit) = .empty,
 
     // Incremental activation scopes
     scope_acts: std.ArrayList(Lit) = .empty,
@@ -108,10 +126,15 @@ pub const Solver = struct {
     svars: std.ArrayList(SVar) = .empty,
     rows: std.ArrayList(Row) = .empty,
     col_rows: std.ArrayList(std.ArrayList(u32)) = .empty,
+    dirty_rows: std.ArrayList(u32) = .empty,
+    row_in_dirty: std.ArrayList(bool) = .empty,
     bound_trail: std.ArrayList(BoundUndo) = .empty,
     atom_of_bvar: std.ArrayList(?AtomInfo) = .empty,
     atoms_of_svar: std.ArrayList(std.ArrayList(AtomRef)) = .empty,
     atom_map: std.AutoHashMapUnmanaged(AtomKey, BoolVar) = .empty,
+    theory_dirty: bool = false,
+    theory_bounds_since_check: u32 = 0,
+    nonbasic_dirty: bool = false,
 
     // Slack deduplication & model verification definitions
     slack_terms: std.ArrayList(LinTerm) = .empty,
@@ -121,6 +144,10 @@ pub const Solver = struct {
     // Scratch buffers for row ops & linear canonicalization
     term_scratch: std.ArrayList(LinTerm) = .empty,
     row_scratch: std.ArrayList(RowTerm) = .empty,
+    affected_scratch: std.ArrayList(u32) = .empty,
+    level0_bounds_cache: std.ArrayList(IntBounds) = .empty,
+    level0_bounds_trail_len: usize = std.math.maxInt(usize),
+    level0_bounds_slacks: usize = std.math.maxInt(usize),
     bb_stack: std.ArrayList(BbFrame) = .empty,
     bb_reasons: std.ArrayList(Lit) = .empty,
     pivots_used: u32 = 0,
@@ -159,6 +186,8 @@ pub const Solver = struct {
         for (self.atoms_of_svar.items) |*a| a.deinit(gpa);
         var bit = self.slack_buckets.valueIterator();
         while (bit.next()) |list| list.deinit(gpa);
+        var tit = self.tseitin_nary_buckets.valueIterator();
+        while (tit.next()) |list| list.deinit(gpa);
         mem_util.deinit_fields(self, gpa);
     }
 
@@ -263,6 +292,7 @@ pub const Solver = struct {
     pub const propagate_lit_watches = smt_prop.propagate_lit_watches;
     pub const relink_watch = smt_prop.relink_watch;
     // ---- from smt_simplex.zig
+    pub const mark_row_dirty = smt_simplex.mark_row_dirty;
     pub const assert_svar_bound = smt_simplex.assert_svar_bound;
     pub const record_bound_conflict = smt_simplex.record_bound_conflict;
     pub const update_nonbasic = smt_simplex.update_nonbasic;
@@ -273,6 +303,7 @@ pub const Solver = struct {
     pub const explain_row_conflict = smt_simplex.explain_row_conflict;
     pub const pivot = smt_simplex.pivot;
     pub const substitute_col_out = smt_simplex.substitute_col_out;
+    pub const lin_expr_level0_bounds = smt_simplex.lin_expr_level0_bounds;
     // ---- from smt_int.zig
     pub const check_fixed_mod1 = smt_int.check_fixed_mod1;
     pub const pick_fractional_orig = smt_int.pick_fractional_orig;

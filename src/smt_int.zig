@@ -18,12 +18,7 @@ const neg = types.neg;
 const SimplexStatus = types.SimplexStatus;
 const dedup_lits = types.dedup_lits;
 const find_row_coeff = types.find_row_coeff;
-const checked_add = rat.checked_add;
-const checked_sub = rat.checked_sub;
-const checked_mul = rat.checked_mul;
-const checked_neg = rat.checked_neg;
 const Rat = rat.Rat;
-const lcm_i128 = rat.lcm_i128;
 
 /// Exact Diophantine parity check: if a row `b = sum a_j x_j` has all fractional-coeff
 /// columns fixed (`lb == ub`), and `sum_{a_j not int} a_j * val(x_j)` is non-integral,
@@ -79,7 +74,7 @@ pub fn pick_fractional_orig(self: *const Solver) ?u32 {
         if (sv.val.is_int()) continue;
         var span: u128 = std.math.maxInt(u128) - 1;
         if (sv.lb != null and sv.ub != null and sv.ub.?.val >= sv.lb.?.val) {
-            const diff = checked_sub(sv.ub.?.val, sv.lb.?.val) catch std.math.maxInt(i128);
+            const diff = rat.checked_sub(sv.ub.?.val, sv.lb.?.val) catch std.math.maxInt(i128);
             if (diff >= 0) span = @intCast(diff);
         }
         if (best == null or span < best_span) {
@@ -140,7 +135,7 @@ pub fn delta_keeps_bounds(self: *const Solver, col: u32, delta: i128) ArithError
     assert(col < self.svars.items.len);
     assert(delta != 0);
     const csv = self.svars.items[col];
-    const nv = try checked_add(csv.val.num, delta);
+    const nv = try rat.checked_add(csv.val.num, delta);
     if (csv.lb) |lb| if (nv < lb.val) return false;
     if (csv.ub) |ub| if (nv > ub.val) return false;
     for (self.col_rows.items[col].items) |ridx| {
@@ -160,7 +155,7 @@ pub fn apply_col_delta(self: *Solver, col: u32, delta: i128) void {
     assert(!self.svars.items[col].is_basic);
     const csv = &self.svars.items[col];
     assert(csv.val.is_int());
-    csv.val = Rat.from_int(checked_add(csv.val.num, delta) catch unreachable);
+    csv.val = Rat.from_int(rat.checked_add(csv.val.num, delta) catch unreachable);
     for (self.col_rows.items[col].items) |ridx| {
         const row = &self.rows.items[ridx];
         const coeff = find_row_coeff(row.terms.items, col) orelse continue;
@@ -169,6 +164,7 @@ pub fn apply_col_delta(self: *Solver, col: u32, delta: i128) void {
             self.svars.items[row.basic].val,
             d,
         ) catch unreachable;
+        self.mark_row_dirty(ridx);
     }
 }
 
@@ -267,8 +263,8 @@ pub fn try_gomory_cut(self: *Solver, cuts_used: *u32) Error!?SimplexStatus {
                 cuts_used,
             );
         }
-        if (cur_terms.items.len > 6) continue;
         const is_unb = bsv.is_orig and (bsv.lb == null or bsv.ub == null);
+        if (cur_terms.items.len > (if (is_unb) @as(usize, 16) else @as(usize, 6))) continue;
         const unb_pen: u64 = if (is_unb) 0 else 1000;
         const n_terms: u64 = @intCast(cur_terms.items.len);
         const score = unb_pen + n_terms * 100 + @as(u64, @intCast(built.lcm));
@@ -322,7 +318,7 @@ pub fn build_gmi_row_cut(
         else
             Rat.div(.{ .num = r.den - r.num, .den = r.den }, one_m_f0);
         const h = overflow_to_null(h_res) orelse return null;
-        lcm = overflow_to_null(lcm_i128(lcm, h.den)) orelse return null;
+        lcm = overflow_to_null(rat.lcm_i128(lcm, h.den)) orelse return null;
         if (lcm > 1000) return null;
         const bnd = if (at_lb) sv.lb.? else sv.ub.?;
         if (bnd.reason != lit_true) try reasons.append(self.gpa, neg(bnd.reason));
@@ -349,16 +345,16 @@ pub fn scale_gmi_terms(
     if (lcm > max_cut_coeff) return null;
     var offset: i128 = lcm;
     for (gterms) |gt| {
-        const scale_res = checked_mul(gt.h.num, @divExact(lcm, gt.h.den));
+        const scale_res = rat.checked_mul(gt.h.num, @divExact(lcm, gt.h.den));
         const scale = overflow_to_null(scale_res) orelse return null;
         if (scale > max_cut_coeff or scale < -max_cut_coeff) return null;
-        const prod = overflow_to_null(checked_mul(scale, gt.bound_val)) orelse return null;
+        const prod = overflow_to_null(rat.checked_mul(scale, gt.bound_val)) orelse return null;
         if (gt.at_lb) {
-            offset = overflow_to_null(checked_add(offset, prod)) orelse return null;
-            const neg_s = overflow_to_null(checked_neg(scale)) orelse return null;
+            offset = overflow_to_null(rat.checked_add(offset, prod)) orelse return null;
+            const neg_s = overflow_to_null(rat.checked_neg(scale)) orelse return null;
             if (!try self.append_svar_to_orig(gt.col, neg_s, cut_terms)) return null;
         } else {
-            offset = overflow_to_null(checked_sub(offset, prod)) orelse return null;
+            offset = overflow_to_null(rat.checked_sub(offset, prod)) orelse return null;
             if (!try self.append_svar_to_orig(gt.col, scale, cut_terms)) return null;
         }
     }
@@ -385,7 +381,7 @@ pub fn append_svar_to_orig(
     assert(def.svar == svar);
     const slice = self.slack_terms.items[def.terms_start..][0..def.terms_len];
     for (slice) |t| {
-        const c = checked_mul(t.coeff, mult) catch |err| switch (err) {
+        const c = rat.checked_mul(t.coeff, mult) catch |err| switch (err) {
             error.ArithmeticOverflow => return false,
         };
         try out.append(self.gpa, .{ .var_id = t.var_id, .coeff = c });
@@ -433,7 +429,7 @@ pub fn emit_gmi_cut_clause(
             return .unsat;
         }
     } else {
-        const lbd = self.compute_lbd(lemma.items);
+        const lbd = try self.compute_lbd(lemma.items);
         const cid = try self.store_clause(lemma.items, true, lbd);
         try self.attach_clause(cid);
         const ok = try self.enqueue_checked(cut_lit, cid);
@@ -486,11 +482,13 @@ pub fn run_bb_loop(self: *Solver) Error!SimplexStatus {
     const first = self.pick_fractional_orig().?;
     const mark0: u32 = @intCast(self.bound_trail.items.len);
     const f0 = self.svars.items[first].val.floor_int();
+    const sv0 = self.svars.items[first];
     try self.bb_stack.append(self.gpa, .{
         .svar = first,
         .floor_val = f0,
         .undo_mark = mark0,
         .phase = .try_left,
+        .first_upper = !(sv0.lb == null and sv0.ub != null),
     });
     var nodes: u32 = 0;
     while (self.bb_stack.items.len > 0) : (nodes += 1) {
@@ -520,12 +518,13 @@ pub fn step_bb_node(self: *Solver) Error!SimplexStatus {
         return .unsat;
     }
     const svar = top.svar;
-    const is_upper = top.phase == .try_left;
-    const bound_val = if (is_upper) top.floor_val else checked_add(top.floor_val, 1) catch {
+    const is_first = top.phase == .try_left;
+    const is_upper = if (is_first) top.first_upper else !top.first_upper;
+    const bound_val = if (is_upper) top.floor_val else rat.checked_add(top.floor_val, 1) catch {
         self.overflowed = true;
         return .unknown;
     };
-    if (is_upper) {
+    if (is_first) {
         top.phase = .try_right;
     } else {
         self.undo_bounds_to(top.undo_mark);
@@ -559,12 +558,14 @@ pub fn step_bb_node(self: *Solver) Error!SimplexStatus {
         return .unknown;
     }
     const mk: u32 = @intCast(self.bound_trail.items.len);
-    const fl = self.svars.items[next_frac].val.floor_int();
+    const svn = self.svars.items[next_frac];
+    const fl = svn.val.floor_int();
     try self.bb_stack.append(self.gpa, .{
         .svar = next_frac,
         .floor_val = fl,
         .undo_mark = mk,
         .phase = .try_left,
+        .first_upper = !(svn.lb == null and svn.ub != null),
     });
     return .unsat;
 }
