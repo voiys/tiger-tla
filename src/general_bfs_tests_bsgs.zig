@@ -1,12 +1,15 @@
 //! Independent small closures and the explicit-list overflow boundary.
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 const chain = @import("general_bfs_sym_bsgs.zig");
+const search = @import("general_bfs_sym_search.zig");
 const Map = @import("general_bfs_sym_util.zig").PermMap;
 const th = @import("general_bfs_test_helpers.zig");
 const disk = @import("disk_store.zig");
 const types = @import("types.zig");
+const val = @import("value.zig");
 
 fn sparse(images: []const u32) !Map {
     var map: Map = .empty;
@@ -97,30 +100,59 @@ test "BSGS certifies Sym(9), rejects a non-bijection and permits 73 moved atoms"
     try testing.expect(!large.full_product());
 }
 
+const cycle_lengths = [_]usize{ 3, 5, 7, 8, 11, 13 };
+
+fn build_cycles_47(
+    source: *std.ArrayList(u8),
+    cfg: *std.ArrayList(u8),
+    comptime padded: bool,
+    with_view: bool,
+) !void {
+    assert(source.items.len == 0);
+    assert(cfg.items.len == 0);
+    const fmt_q = if (padded) "q{d:0>2}" else "q{d}";
+    try source.appendSlice(gpa, "---- MODULE Cycles ----\nEXTENDS TLC\nCONSTANTS ");
+    try cfg.appendSlice(gpa, "INIT Init\nNEXT Next\nSYMMETRY Sym\n");
+    if (with_view) try cfg.appendSlice(gpa, "VIEW V\n");
+    try cfg.appendSlice(gpa, "CONSTANTS ");
+    for (0..47) |i| {
+        if (i > 0) try source.appendSlice(gpa, ",");
+        try source.print(gpa, fmt_q, .{i});
+        try cfg.print(gpa, fmt_q ++ "=" ++ fmt_q ++ " ", .{ i, i });
+    }
+    try source.appendSlice(gpa, "\nVARIABLE x\ng == ");
+    var start: usize = 0;
+    for (cycle_lengths) |length| {
+        for (0..length) |i| {
+            if (start + i > 0) try source.appendSlice(gpa, " @@ ");
+            try source.print(
+                gpa,
+                "(" ++ fmt_q ++ " :> " ++ fmt_q ++ ")",
+                .{ start + i, start + (i + 1) % length },
+            );
+        }
+        start += length;
+    }
+    try source.appendSlice(gpa, "\nSym == {g}\n");
+    if (with_view) try source.appendSlice(gpa, "V == x\n");
+    try source.appendSlice(gpa, "Init == x = <<");
+    for (0..47) |i| {
+        if (i > 0) try source.appendSlice(gpa, ",");
+        try source.print(gpa, fmt_q, .{i});
+    }
+    const next_line = if (with_view)
+        ">>\nNext == x' = [i \\in DOMAIN x |-> g[x[i]]]\n====\n"
+    else
+        ">>\nNext == UNCHANGED x\n====\n";
+    try source.appendSlice(gpa, next_line);
+}
+
 test "BSGS 47 atoms need the inverse at power 120119, also through VIEW" {
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(gpa);
     var cfg: std.ArrayList(u8) = .empty;
     defer cfg.deinit(gpa);
-    try source.appendSlice(gpa, "---- MODULE Cycles ----\nEXTENDS TLC\nCONSTANTS ");
-    try cfg.appendSlice(gpa, "INIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\nCONSTANTS ");
-    for (0..47) |i| {
-        if (i > 0) try source.appendSlice(gpa, ",");
-        try source.print(gpa, "q{d}", .{i});
-        try cfg.print(gpa, "q{d}=q{d} ", .{ i, i });
-    }
-    try source.appendSlice(gpa, "\nVARIABLE x\ng == ");
-    var start: usize = 0;
-    for ([_]usize{ 3, 5, 7, 8, 11, 13 }) |length| {
-        for (0..length) |i| {
-            if (start + i > 0) try source.appendSlice(gpa, " @@ ");
-            try source.print(gpa, "(q{d} :> q{d})", .{ start + i, start + (i + 1) % length });
-        }
-        start += length;
-    }
-    try source.appendSlice(gpa, "\nSym == {g}\nV == x\nInit == x = <<");
-    for (0..47) |i| try source.print(gpa, "{s}q{d}", .{ if (i > 0) "," else "", i });
-    try source.appendSlice(gpa, ">>\nNext == x' = [i \\in DOMAIN x |-> g[x[i]]]\n====\n");
+    try build_cycles_47(&source, &cfg, false, true);
     var model: th.Model = undefined;
     try th.open_model(&model, source.items, cfg.items);
     defer model.deinit();
@@ -280,4 +312,174 @@ test "BSGS malformed evaluated generator has Java's diagnostic and exit code" {
         "Symmetry function must have model values as domain and range.",
         r.message.?,
     );
+}
+
+fn brute_bsgs_canonical(
+    ck: anytype,
+    group: *const chain.BsgsGroup,
+    base: []const val.ValueId,
+    out: []val.ValueId,
+) !void {
+    const unpacked = @import("general_bfs_seval_unpacked.zig");
+    assert(base.len == out.len);
+    assert(group.base.len > 0);
+    const n = group.names.len;
+    const order = group.order_at_most(256).?;
+    const pool = &ck.env.pool;
+    @memcpy(out, base);
+    const Ctx = struct {
+        g: *const chain.BsgsGroup,
+        img: []const u32,
+        memo: *val.EpochMap(u64, val.ValueId),
+        fn lookup(
+            self: *const @This(),
+            p: *val.ValuePool,
+            id: val.ValueId,
+            _: u32,
+        ) val.Error!?val.ValueId {
+            assert(id != val.none);
+            assert(self.g.base.len > 0);
+            const e = p.get(id);
+            return switch (e.tag) {
+                .bool_v, .int_v, .str_v, .interval => id,
+                .model_v => if (self.g.index.get(e.a)) |idx|
+                    try p.mk_model(self.g.names[self.img[idx]])
+                else
+                    id,
+                else => self.memo.get(id),
+            };
+        }
+    };
+    var img: [16]u32 = undefined;
+    var tmp: [16]u32 = undefined;
+    var cand: [8]val.ValueId = undefined;
+    for (0..order) |word| {
+        var idx = word;
+        for (0..n) |i| img[i] = @intCast(i);
+        for (0..group.base.len) |d| {
+            const cnt = group.children(d);
+            group.descend(d, idx % cnt, img[0..n], tmp[0..n]);
+            @memcpy(img[0..n], tmp[0..n]);
+            idx /= cnt;
+        }
+        ck.perm_memo.clear();
+        var ctx: Ctx = .{ .g = group, .img = img[0..n], .memo = &ck.perm_memo };
+        for (base, 0..) |id, vi| {
+            cand[vi] = try unpacked.permute_with(ck, id, 0, &ctx, Ctx.lookup);
+        }
+        for (0..base.len) |vi| {
+            const ord = try pool.value_cmp(cand[vi], out[vi]);
+            if (ord == .lt) {
+                @memcpy(out, cand[0..base.len]);
+                break;
+            }
+            if (ord == .gt) break;
+        }
+    }
+    ck.perm_memo.clear();
+}
+
+test "BSGS prefix pruning matches brute-force on cyclic, diagonal, product, and nested schemas" {
+    // Diagonal S3 x C2 on 6 atoms (order 12) + product C3 x C3 on 6 atoms (order 9).
+    const src =
+        \\---- MODULE BsgsPrune ----
+        \\EXTENDS TLC
+        \\CONSTANTS a0,a1,a2,b0,b1,b2
+        \\VARIABLES x,y,z
+        \\G1 == (a0 :> a1) @@ (a1 :> a2) @@ (a2 :> a0) @@ (b0 :> b1) @@ (b1 :> b2) @@ (b2 :> b0)
+        \\G2 == (a0 :> a1) @@ (a1 :> a0) @@ (a2 :> a2) @@ (b0 :> b1) @@ (b1 :> b0) @@ (b2 :> b2)
+        \\Sym == {G1, G2}
+        \\Init == x = <<a0, b0>> /\ y = [k |-> a0, m |-> <<b0, a1>>] /\ z = {a0, b1}
+        \\Next == UNCHANGED <<x,y,z>>
+        \\====
+    ;
+    const cfg = "CONSTANTS a0=a0 a1=a1 a2=a2 b0=b0 b1=b1 b2=b2\n" ++
+        "INIT Init\nNEXT Next\nSYMMETRY Sym\n";
+    var m: th.Model = undefined;
+    try th.open_model(&m, src, cfg);
+    defer m.deinit();
+    var ck = try th.init_checker(&m, .{});
+    defer ck.deinit();
+    try ck.load_symmetry();
+    try testing.expect(ck.perms.items.len > 0);
+    ck.bsgs = try chain.BsgsGroup.build(gpa, ck.perms.items);
+    const group = &ck.bsgs.?;
+    const pool = &m.env.pool;
+    const ka = m.env.strings.lookup("k").?;
+    const km = m.env.strings.lookup("m").?;
+    var mvs: [6]val.ValueId = undefined;
+    for ([_][]const u8{ "a0", "a1", "a2", "b0", "b1", "b2" }, 0..) |nm, i| {
+        mvs[i] = try pool.mk_model(m.env.strings.lookup(nm).?);
+    }
+    var prng = std.Random.DefaultPrng.init(0xB565_920E);
+    const rnd = prng.random();
+    var total_pruned: u64 = 0;
+    for (0..40) |_| {
+        const ax = mvs[rnd.uintLessThan(usize, 3)];
+        const bx = mvs[3 + rnd.uintLessThan(usize, 3)];
+        const ay = mvs[rnd.uintLessThan(usize, 3)];
+        const by = mvs[3 + rnd.uintLessThan(usize, 3)];
+        const az = mvs[rnd.uintLessThan(usize, 3)];
+        const bz = mvs[3 + rnd.uintLessThan(usize, 3)];
+        const st = [3]val.ValueId{
+            try pool.mk_tuple(&.{ ax, bx }),
+            try pool.mk_record(&.{ ka, km }, &.{ ay, try pool.mk_tuple(&.{ by, az }) }),
+            try pool.mk_set(&.{ az, bz }),
+        };
+        var brute: [3]val.ValueId = undefined;
+        try brute_bsgs_canonical(&ck, group, &st, &brute);
+        var stats: search.SearchStats = .{};
+        const got = try search.canonical_with_stats(&ck, &st, &stats);
+        for (got, brute) |g, b| {
+            try testing.expectEqual(std.math.Order.eq, try pool.value_cmp(g, b));
+        }
+        total_pruned += stats.prefix_pruned;
+        m.env.reset_scratch();
+    }
+    try testing.expect(total_pruned > 0);
+}
+
+test "BSGS 47-atom Cycles prunes cosets inside ordered tuple prefix" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    var cfg: std.ArrayList(u8) = .empty;
+    defer cfg.deinit(gpa);
+    try build_cycles_47(&source, &cfg, true, false);
+    var model: th.Model = undefined;
+    try th.open_model(&model, source.items, cfg.items);
+    defer model.deinit();
+    var ck = try th.init_checker(&model, .{ .exact_keys = true });
+    defer ck.deinit();
+    try ck.load_symmetry();
+    const pool = &model.env.pool;
+    // Rotate every cycle by 1 step so the canonical form is far from the identity.
+    var elems: [47]val.ValueId = undefined;
+    var off: usize = 0;
+    for (cycle_lengths) |length| {
+        for (0..length) |i| {
+            var nb: [8]u8 = undefined;
+            const nm = try std.fmt.bufPrint(&nb, "q{d:0>2}", .{off + (i + 1) % length});
+            elems[off + i] = try pool.mk_model(model.env.strings.lookup(nm).?);
+        }
+        off += length;
+    }
+    const tup = try pool.mk_tuple(&elems);
+    var stats: search.SearchStats = .{};
+    const got = try search.canonical_with_stats(&ck, &.{tup}, &stats);
+    try testing.expect(stats.prefix_pruned > 0);
+    try testing.expectEqual(@as(u64, 0), stats.compare_calls);
+    try testing.expect(stats.nodes_visited < 200);
+    // First element of each cycle must be canonicalized back to q00, q03, q08, q15, q23, q34.
+    const kids = pool.kids_slice(got[0]);
+    for ([_]struct { idx: usize, nm: []const u8 }{
+        .{ .idx = 0, .nm = "q00" },
+        .{ .idx = 3, .nm = "q03" },
+        .{ .idx = 8, .nm = "q08" },
+        .{ .idx = 15, .nm = "q15" },
+        .{ .idx = 23, .nm = "q23" },
+        .{ .idx = 34, .nm = "q34" },
+    }) |chk| {
+        const want = try pool.mk_model(model.env.strings.lookup(chk.nm).?);
+        try testing.expectEqual(std.math.Order.eq, try pool.value_cmp(want, kids[chk.idx]));
+    }
 }

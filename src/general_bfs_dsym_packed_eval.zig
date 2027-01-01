@@ -155,7 +155,7 @@ pub fn packed_compute_fcn(
     assert(m >= 2);
     assert(m <= max_small_group);
     assert(kids.len > 0);
-    var acc: UnorderedOrbAcc = .{};
+    var acc = UnorderedOrbAcc.init(m);
     for (kids, 0..) |vr, c| {
         const k_sym = plan.key_is_sym[k_off + c];
         const kb = (k_off + c) * m;

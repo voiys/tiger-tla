@@ -225,6 +225,7 @@ pub const FlatNode = struct {
 
 pub const BuildFrame = struct {
     id: ValueId,
+    orig_id: ValueId = none,
     expanded: bool = false,
     node_base: u32 = 0,
     child_base: u32 = 0,

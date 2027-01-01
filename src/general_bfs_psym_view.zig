@@ -169,21 +169,38 @@ const Cursor = struct {
         return out;
     }
 
+    fn var_is_moving(c: *const Cursor, vi: u16) bool {
+        assert(vi < c.schema.n_vars);
+        assert(c.plan.view != null);
+        if ((c.plan.view.?.moving & (@as(u64, 1) << @intCast(vi))) != 0) return true;
+        const st = c.schema.var_slot_start[vi];
+        const cnt = c.schema.var_slot_count[vi];
+        for (st..st + cnt) |si| {
+            if (!c.plan.slot_fixed[si] or c.schema.slot_is_raw[si]) continue;
+            const orb = Direct.packed_leaf_orb(c.plan, c.local, c.slots[si]);
+            if (orb.src != .const_fp) return true;
+        }
+        return false;
+    }
+
+    fn var_all_base_leaves(c: *const Cursor, vi: u16) bool {
+        assert(vi < c.schema.n_vars);
+        assert(c.slots.len == c.schema.total_slots);
+        const st = c.schema.var_slot_start[vi];
+        const cnt = c.schema.var_slot_count[vi];
+        for (st..st + cnt) |si| {
+            if (!c.schema.slot_is_raw[si] and !row.is_base_leaf(c.slots[si])) return false;
+        }
+        return true;
+    }
+
     fn winner(c: *const Cursor, ck: anytype) value.Error!usize {
-        const view = c.plan.view.?;
         var mask = (@as(u32, 1) << @intCast(c.plan.m)) - 1;
         assert(c.schema.view_var_mask != 0);
-        // Fixed domains alone cannot prove fixed payloads. Accumulate support from
-        // this row's validated leaf descriptors, including worker-local leaves.
-        var moving = view.moving;
-        for (c.slots, 0..) |lid, si| {
-            if (!c.plan.slot_fixed[si] or c.schema.slot_is_raw[si]) continue;
-            const orb = Direct.packed_leaf_orb(c.plan, c.local, lid);
-            if (orb.src != .const_fp) moving |= @as(u64, 1) << @intCast(c.schema.slot_var_idx[si]);
-        }
-        // Keep comparing a tied hidden tail. Compound values can still raise.
-        while (moving != 0) : (moving &= moving - 1) {
-            const vi = @ctz(moving);
+        assert(c.plan.view != null);
+        var vi: u16 = 0;
+        while (vi < c.schema.n_vars) : (vi += 1) {
+            if (!c.var_is_moving(vi)) continue;
             const start = c.schema.var_slot_start[vi];
             for (start..start + c.schema.var_slot_count[vi]) |si| {
                 mask = try c.filter(ck, si, mask);
@@ -191,6 +208,123 @@ const Cursor = struct {
                 if (@popCount(mask) == 1) return @ctz(mask);
             }
         }
+        return @ctz(mask);
+    }
+
+    fn match_prefix_cache(
+        c: *const Cursor,
+        cache: *const Direct.ViewPrefixCache,
+        sid: u32,
+        level_epoch: u64,
+    ) struct { same_hdr: bool, matched: u16 } {
+        assert(c.plan.view != null);
+        assert(c.slots.len == c.schema.total_slots);
+        const worker_ptr: usize = if (c.source.worker) |w| @intFromPtr(w) else 0;
+        const same_hdr = cache.valid_vars > 0 and cache.sid == sid and
+            cache.level_epoch == level_epoch and
+            cache.schema_ptr == @intFromPtr(c.schema) and
+            cache.plan_ptr == @intFromPtr(c.plan) and
+            cache.leaves_ptr == @intFromPtr(c.source.leaves) and
+            cache.worker_ptr == worker_ptr and
+            cache.slots_len == c.slots.len;
+        if (!same_hdr) return .{ .same_hdr = false, .matched = 0 };
+        var matched: u16 = 0;
+        var vi: u16 = 0;
+        while (vi < cache.valid_vars) : (vi += 1) {
+            const st = c.schema.var_slot_start[vi];
+            const cnt = c.schema.var_slot_count[vi];
+            if (!std.mem.eql(
+                row.LeafId,
+                c.slots[st..][0..cnt],
+                cache.trace_slots[st..][0..cnt],
+            )) break;
+            matched = vi + 1;
+        }
+        return .{ .same_hdr = true, .matched = matched };
+    }
+
+    fn commit_prefix_cache(
+        c: *const Cursor,
+        cache: *Direct.ViewPrefixCache,
+        sid: u32,
+        level_epoch: u64,
+        same_hdr: bool,
+        matched: u16,
+        eval_end: u16,
+        new_masks: *const [row.max_vars]u32,
+    ) void {
+        assert(matched <= eval_end);
+        assert(eval_end <= c.schema.n_vars);
+        var commit_vars: u16 = matched;
+        var cv: u16 = matched;
+        while (cv < eval_end) : (cv += 1) {
+            if (!c.var_all_base_leaves(cv)) break;
+            commit_vars = cv + 1;
+        }
+        if (same_hdr and commit_vars <= matched) return;
+        if (commit_vars == 0) {
+            cache.valid_vars = 0;
+            return;
+        }
+        const from_v: u16 = if (same_hdr) matched else 0;
+        const slot_lo = c.schema.var_slot_start[from_v];
+        const last_v = commit_vars - 1;
+        const slot_hi = c.schema.var_slot_start[last_v] + c.schema.var_slot_count[last_v];
+        assert(slot_lo <= slot_hi);
+        assert(slot_hi <= c.slots.len);
+        @memcpy(cache.trace_slots[slot_lo..slot_hi], c.slots[slot_lo..slot_hi]);
+        @memcpy(cache.mask_after[from_v..commit_vars], new_masks[from_v..commit_vars]);
+        cache.sid = sid;
+        cache.level_epoch = level_epoch;
+        cache.schema_ptr = @intFromPtr(c.schema);
+        cache.plan_ptr = @intFromPtr(c.plan);
+        cache.leaves_ptr = @intFromPtr(c.source.leaves);
+        cache.worker_ptr = if (c.source.worker) |w| @intFromPtr(w) else 0;
+        cache.slots_len = @intCast(c.slots.len);
+        cache.valid_vars = commit_vars;
+    }
+
+    fn winner_cached(c: *const Cursor, ck: anytype, sid: u32) value.Error!usize {
+        assert(c.schema.view_var_mask != 0);
+        assert(c.plan.view != null);
+        const cache = &ck.direct_sym.view_prefix_cache;
+        const level_epoch = ck.direct_sym.orbit_level_epoch;
+        const mres = c.match_prefix_cache(cache, sid, level_epoch);
+        var mask: u32 = if (mres.matched > 0)
+            cache.mask_after[mres.matched - 1]
+        else
+            (@as(u32, 1) << @intCast(c.plan.m)) - 1;
+        if (mres.matched > 0) {
+            cache.hits += 1;
+            if (@popCount(mask) == 1) return @ctz(mask);
+        } else {
+            cache.misses += 1;
+        }
+        var new_masks: [row.max_vars]u32 = undefined;
+        var eval_end: u16 = mres.matched;
+        var vi: u16 = mres.matched;
+        while (vi < c.schema.n_vars) : (vi += 1) {
+            if (c.var_is_moving(vi)) {
+                const start = c.schema.var_slot_start[vi];
+                for (start..start + c.schema.var_slot_count[vi]) |si| {
+                    mask = try c.filter(ck, si, mask);
+                    assert(mask != 0);
+                    if (@popCount(mask) == 1) break;
+                }
+            }
+            new_masks[vi] = mask;
+            eval_end = vi + 1;
+            if (@popCount(mask) == 1) break;
+        }
+        c.commit_prefix_cache(
+            cache,
+            sid,
+            level_epoch,
+            mres.same_hdr,
+            mres.matched,
+            eval_end,
+            &new_masks,
+        );
         return @ctz(mask);
     }
 
@@ -379,4 +513,42 @@ pub fn fingerprint(
         pool.pop_scratch_mark(mark);
     }
     return c.project(&ck.direct_sym, try c.winner(ck));
+}
+
+pub fn fingerprint_delta(
+    ck: anytype,
+    schema: *const Schema,
+    leaves: *const row.PackedLeafPool,
+    plan: *const Packed,
+    worker: ?*const row.WorkerLeafBuf,
+    local: ?*const sym.WorkerLocalSym,
+    sid: u32,
+    s_slots: []const row.LeafId,
+    t_slots: []const row.LeafId,
+) value.Error!sym.PackedOrbitDelta {
+    assert(plan.view != null);
+    assert(s_slots.len == schema.total_slots);
+    assert(t_slots.len == s_slots.len);
+    var cm: u64 = 0;
+    var dirty = row.slot_mask_empty;
+    for (s_slots, t_slots, 0..) |s, t, i| {
+        if (s == t) continue;
+        cm |= @as(u64, 1) << @intCast(schema.slot_var_idx[i]);
+        row.slot_mask_set(&dirty, i);
+    }
+    const pool = &ck.env.pool;
+    const c: Cursor = .{
+        .plan = plan,
+        .schema = schema,
+        .local = local,
+        .source = .{ .pool = pool, .leaves = leaves, .worker = worker, .gpa = ck.gpa },
+        .slots = t_slots,
+    };
+    const mark = pool.push_scratch_mark();
+    defer {
+        pool.rewind_scratch(mark);
+        pool.pop_scratch_mark(mark);
+    }
+    const fp = try c.project(&ck.direct_sym, try c.winner_cached(ck, sid));
+    return .{ .fp = fp, .changed_mask = cm, .dirty_mask = dirty };
 }

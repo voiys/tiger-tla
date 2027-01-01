@@ -45,30 +45,52 @@ pub fn commit_one_packed_succ_record(
     assert(self.packed_active);
     assert(self.record);
     assert(sid < self.head);
+    if (ps.old_id != no_parent) {
+        assert(self.packed_sym.active);
+        assert(ps.row_start != invalid);
+        var tmp: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
+        const row_slots = self.remap_packed_row(w, ps, stride, &tmp);
+        if (try self.append_edge_meta(sid, ps.old_id, ps.ai)) {
+            try self.edge_raw_rows.appendSlice(self.gpa, row_slots);
+        }
+        return false;
+    }
     if (ps.row_start == invalid) {
         const eid = self.fps.get(ps.fp).?;
         try self.append_edge_fast(sid, eid, ps.ai, fast_edges);
         return false;
     }
-    const existing = try self.fps.put(self.gpa, ps.fp, self.count());
-    if (existing) |eid| {
-        try self.append_edge_fast(sid, eid, ps.ai, fast_edges);
-        return false;
-    }
-    const id = self.count();
     var tmp: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
     const row_slots = if (self.packed_leaves.sharded_active())
         w.staged_packed.items[ps.row_start..][0..stride]
     else
         self.remap_packed_row(w, ps, stride, &tmp);
+    const existing = try self.fps.put(self.gpa, ps.fp, self.count());
+    if (existing) |eid| {
+        if (self.packed_sym.active) {
+            if (try self.append_edge_meta(sid, eid, ps.ai)) {
+                try self.edge_raw_rows.appendSlice(self.gpa, row_slots);
+            }
+        } else {
+            try self.append_edge_fast(sid, eid, ps.ai, fast_edges);
+        }
+        return false;
+    }
+    const id = self.count();
     try self.packed_all.append_row(self.gpa, row_slots);
-    try self.record_next_accs.append(self.gpa, ps.acc);
+    if (!self.packed_sym.active) try self.record_next_accs.append(self.gpa, ps.acc);
     try self.parent.append(self.gpa, sid);
     try self.level.append(self.gpa, lvl + 1);
     try self.act.append(self.gpa, ps.ai);
     self.total_distinct += 1;
     self.depth = @max(self.depth, lvl + 1);
-    try self.append_edge_fast(sid, id, ps.ai, fast_edges);
+    if (self.packed_sym.active) {
+        if (try self.append_edge_meta(sid, id, ps.ai)) {
+            try self.edge_raw_rows.appendSlice(self.gpa, row_slots);
+        }
+    } else {
+        try self.append_edge_fast(sid, id, ps.ai, fast_edges);
+    }
     return true;
 }
 
@@ -102,7 +124,8 @@ pub fn commit_chunks_packed_record(
             assert(pp.sid == self.head);
             self.head += 1;
             self.generated += pp.gen_count;
-            const fast_edges = !w.had_table_full and pp.old_len <= 64 and pp.succ_len <= 64;
+            const fast_edges = !self.packed_sym.active and !w.had_table_full and
+                pp.old_len <= 64 and pp.succ_len <= 64;
             const olds = w.packed_old_edges.items[pp.old_start..][0..pp.old_len];
             if (fast_edges) {
                 self.last_edge_from = pp.sid;

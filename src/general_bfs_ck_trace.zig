@@ -456,6 +456,7 @@ pub fn trace_state(
         try out.appendSlice(self.gpa, ">\n");
     }
     if (env.alias) |al| {
+        self.sync_stats(@intCast(num));
         if (self.alias_text(out, al, r, nxt)) {
             return;
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;

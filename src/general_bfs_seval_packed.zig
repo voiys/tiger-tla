@@ -125,6 +125,55 @@ pub inline fn first_false_packed_idx(
     return null;
 }
 
+inline fn compute_packed_sym_delta(
+    self: anytype,
+    schema: *const packed_row.PackedSchema,
+    leaves: *const packed_row.PackedLeafPool,
+    sym_plan: *const PackedSymPlan,
+    wbuf: ?*const packed_row.WorkerLeafBuf,
+    lsym: ?*const WorkerLocalSym,
+    sid: u32,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+) value.Error!gb_sym_util.PackedOrbitDelta {
+    assert(sym_plan.active);
+    assert(s_slots.len == schema.total_slots);
+    if (sym_plan.view != null) {
+        return @import("general_bfs_psym_view.zig").fingerprint_delta(
+            self,
+            schema,
+            leaves,
+            sym_plan,
+            wbuf,
+            lsym,
+            sid,
+            s_slots,
+            t_slots,
+        );
+    }
+    if (sym_plan.general != null) {
+        return @import("general_bfs_psym_general.zig").fingerprint_delta(
+            self,
+            schema,
+            leaves,
+            sym_plan,
+            wbuf,
+            sid,
+            s_slots,
+            t_slots,
+        );
+    }
+    return self.direct_sym.packed_orbit_delta_fp(
+        &.{ .gpa = self.gpa, .pool = &self.env.pool, .leaves = leaves, .worker = wbuf },
+        schema,
+        sym_plan,
+        lsym,
+        sid,
+        s_slots,
+        t_slots,
+    );
+}
+
 pub inline fn compute_packed_delta_key(
     self: anytype,
     schema: *const packed_row.PackedSchema,
@@ -140,29 +189,12 @@ pub inline fn compute_packed_delta_key(
     assert(s_slots.len == schema.total_slots);
     assert(t_slots.len == s_slots.len);
     if (sym_plan.active) {
-        if (sym_plan.view != null) {
-            const fp = try @import("general_bfs_psym_view.zig").fingerprint(
-                self,
-                schema,
-                leaves,
-                sym_plan,
-                wbuf,
-                lsym,
-                t_slots,
-            );
-            var cm: u64 = 0;
-            var dirty = packed_row.slot_mask_empty;
-            for (s_slots, t_slots, 0..) |s, t, i| {
-                if (s == t) continue;
-                cm |= @as(u64, 1) << @intCast(schema.slot_var_idx[i]);
-                packed_row.slot_mask_set(&dirty, i);
-            }
-            return .{ .key = .{ .fp = fp, .acc = .zero }, .cm = cm, .dmask = dirty };
-        }
-        const od = try self.direct_sym.packed_orbit_delta_fp(
-            &.{ .gpa = self.gpa, .pool = &self.env.pool, .leaves = leaves, .worker = wbuf },
+        const od = try compute_packed_sym_delta(
+            self,
             schema,
+            leaves,
             sym_plan,
+            wbuf,
             lsym,
             sid,
             s_slots,

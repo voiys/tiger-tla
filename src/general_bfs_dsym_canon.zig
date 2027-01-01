@@ -11,9 +11,12 @@ const fp128_delta = fast_fpset_mod.fp128_delta;
 const mix128 = fast_fpset_mod.mix128;
 
 const gb_dsym = @import("general_bfs_dsym.zig");
+const gb_dsym_cert = @import("general_bfs_dsym_cert.zig");
 const gb_psym = @import("general_bfs_psym.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
+const general_bfs = @import("general_bfs.zig");
 const DirectSym = gb_dsym.DirectSym;
+const BfsError = general_bfs.BfsError;
 const Source = @import("general_bfs_psym_lazy.zig").Source;
 const PackedSymPlan = gb_psym.PackedSymPlan;
 const PackedOrbitDelta = gb_sym_util.PackedOrbitDelta;
@@ -283,38 +286,15 @@ pub fn flat_stationary_acc(self: *const DirectSym) value.Fp128 {
     return acc;
 }
 
-pub fn canonical_fp_flat(
+fn eval_flat_perm_ranks(
     self: *DirectSym,
-    checker: anytype,
-    r: []const ValueId,
-) value.Error!?value.Fp128 {
-    assert(r.len == checker.n);
-    assert(self.block_count > 0);
-    const used_mask = (try self.flatten_row(checker, r)) orelse return null;
-    const color = &self.color_buf;
-    const order = &self.order_buf;
-    try self.refine_colors(checker.gpa, used_mask, color, order);
-    const fwd = &self.fwd_buf;
-    @memset(fwd[0..self.elem_count], 0);
-    const perm_cells = &self.perm_cells_buf;
-    var n_perm: usize = 0;
-    const p_used = self.build_perm_cells(
-        used_mask,
-        color,
-        order,
-        fwd,
-        perm_cells,
-        &n_perm,
-    );
-    if (p_used > 256) return null;
-    try ensure_len_uninit(checker.gpa, &self.fp_buf, self.flat_nodes.items.len);
-    var moving_mask: u64 = 0;
-    if (p_used > 1) {
-        for (perm_cells[0..n_perm]) |pc| {
-            for (pc.src[0..pc.len]) |ei| moving_mask |= @as(u64, 1) << @intCast(ei);
-        }
-        if (moving_mask != 0) try self.build_moving_nodes(checker.gpa, moving_mask);
-    }
+    perm_cells: []const gb_sym_util.PermCell,
+    fwd: *[general_bfs.max_sym_elems]u8,
+    p_used: u32,
+    moving_mask: u64,
+) value.Fp128 {
+    assert(p_used >= 1);
+    assert(self.fp_buf.items.len == self.flat_nodes.items.len);
     var best_acc: value.Fp128 = .{
         .lo = std.math.maxInt(u64),
         .hi = std.math.maxInt(u64),
@@ -323,7 +303,7 @@ pub fn canonical_fp_flat(
     var rank: u32 = 0;
     while (rank < p_used) : (rank += 1) {
         var rem = rank;
-        for (perm_cells[0..n_perm]) |pc| {
+        for (perm_cells) |pc| {
             const fac: u32 = switch (pc.len) {
                 2 => 2,
                 3 => 6,
@@ -346,4 +326,62 @@ pub fn canonical_fp_flat(
         }
     }
     return mix128(best_acc);
+}
+
+pub fn solve_flat_canonical_fp(
+    self: *DirectSym,
+    gpa: std.mem.Allocator,
+    used_mask: u64,
+    pool: ?*const value.ValuePool,
+    schema: ?*const packed_row.PackedSchema,
+    slots: ?[]const packed_row.LeafId,
+) BfsError!?value.Fp128 {
+    assert(self.block_count > 0);
+    assert(self.flat_roots.items.len > 0);
+    const color = &self.color_buf;
+    const order = &self.order_buf;
+    try self.refine_colors(gpa, used_mask, color, order);
+    const fwd = &self.fwd_buf;
+    @memset(fwd[0..self.elem_count], 0);
+    const perm_cells = &self.perm_cells_buf;
+    var n_perm: usize = 0;
+    const p_orig = self.build_perm_cells(used_mask, color, order, fwd, perm_cells, &n_perm);
+    if (p_orig > 256) return null;
+    const p_used = gb_dsym_cert.certify_interchangeable_cells(
+        self,
+        pool,
+        schema,
+        slots,
+        perm_cells,
+        &n_perm,
+        fwd,
+        p_orig,
+    );
+    try ensure_len_uninit(gpa, &self.fp_buf, self.flat_nodes.items.len);
+    var moving_mask: u64 = 0;
+    if (p_used > 1) {
+        for (perm_cells[0..n_perm]) |pc| {
+            for (pc.src[0..pc.len]) |ei| moving_mask |= @as(u64, 1) << @intCast(ei);
+        }
+        if (moving_mask != 0) try self.build_moving_nodes(gpa, moving_mask);
+    }
+    return eval_flat_perm_ranks(self, perm_cells[0..n_perm], fwd, p_used, moving_mask);
+}
+
+pub fn canonical_fp_flat(
+    self: *DirectSym,
+    checker: anytype,
+    r: []const ValueId,
+) value.Error!?value.Fp128 {
+    assert(r.len == checker.n);
+    assert(self.block_count > 0);
+    const used_mask = (try self.flatten_row(checker, r)) orelse return null;
+    return solve_flat_canonical_fp(
+        self,
+        checker.gpa,
+        used_mask,
+        &checker.env.pool,
+        null,
+        null,
+    );
 }

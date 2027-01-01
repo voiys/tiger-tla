@@ -26,6 +26,7 @@ pub const BsgsGroup = struct {
     levels: []Level,
     roots: []u32,
     base: []const u32 = &.{},
+    fixed_after: []const u32 = &.{},
 
     pub fn deinit(g: *BsgsGroup) void {
         assert(g.names.len == g.levels.len);
@@ -86,8 +87,24 @@ pub const BsgsGroup = struct {
             k += 1;
         }
         g.base = base[0..k];
+        g.fixed_after = try g.compute_fixed_after();
         assert(g.base.len <= n);
         return g;
+    }
+
+    fn compute_fixed_after(g: *BsgsGroup) ![]const u32 {
+        assert(g.names.len == g.levels.len);
+        assert(g.base.len <= g.names.len);
+        const fixed = try g.arena.allocator().alloc(u32, g.names.len);
+        @memset(fixed, 0);
+        for (g.base, 0..) |b, d| {
+            for (g.levels[b].images.items) |tr| {
+                for (tr.fwd, 0..) |y, x| {
+                    if (y != x) fixed[x] = @intCast(d + 1);
+                }
+            }
+        }
+        return fixed;
     }
 
     fn root(g: *const BsgsGroup, point: u32) u32 {

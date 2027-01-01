@@ -1,36 +1,31 @@
 //! Checker serial packed successor commit, predicates and violations.
 const std = @import("std");
 const assert = std.debug.assert;
-const dispatch_mod = @import("general_bfs_dispatch.zig");
 const eval = @import("eval.zig");
-const eval_types = @import("eval_types.zig");
-const fpset_mod = @import("general_bfs_fpset.zig");
-const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
+const general_ir = @import("general_ir.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
-const gb_imp_eval = @import("general_bfs_imp_eval.zig");
-const ValueId = value.ValueId;
-const Pred = eval.Pred;
-const no_parent = fpset_mod.no_parent;
-const materialize_row_buf = dispatch_mod.materialize_row_buf;
-const PackedFpKey = dispatch_mod.PackedFpKey;
-
+const dispatch_mod = @import("general_bfs_dispatch.zig");
+const fpset_mod = @import("general_bfs_fpset.zig");
 const gb_checker = @import("general_bfs_checker.zig");
-const gb_ck_packed_batch = @import("general_bfs_ck_packed_batch.zig");
+const gb_imp_eval = @import("general_bfs_imp_eval.zig");
 const gb_pool = @import("general_bfs_pool.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const general_bfs = @import("general_bfs.zig");
-const Checker = gb_checker.Checker;
-const BfsError = general_bfs.BfsError;
-const GeneralWorkerPool = gb_pool.GeneralWorkerPool;
-const SharedEval = gb_shared_eval.SharedEval;
-const PackedStreamCtx = SharedEval.PackedStreamCtx;
-const Failure = gb_sym_util.Failure;
 
+const BfsError = general_bfs.BfsError;
+const Checker = gb_checker.Checker;
+const Failure = gb_sym_util.Failure;
+const GeneralWorkerPool = gb_pool.GeneralWorkerPool;
 const PackedExpandResult = Checker.PackedExpandResult;
-const MasterExpRes = Checker.MasterExpRes;
+const PackedFpKey = dispatch_mod.PackedFpKey;
+const Pred = eval.Pred;
+const SharedEval = gb_shared_eval.SharedEval;
+const ValueId = value.ValueId;
+const materialize_row_buf = dispatch_mod.materialize_row_buf;
+const no_parent = fpset_mod.no_parent;
 
 /// Checks the batched successors `acts[range.first..]` (`range`: see `Checker.SuccRange`).
 pub fn commit_serial_packed_succs(
@@ -128,12 +123,13 @@ pub fn store_serial_packed_state(
         self.parent.appendAssumeCapacity(sid);
         self.step.appendAssumeCapacity(Checker.packed_trace_tag(t_slots));
     } else {
-        try self.record_next_accs.ensureUnusedCapacity(self.gpa, 1);
+        const need_acc = !self.packed_sym.active;
+        if (need_acc) try self.record_next_accs.ensureUnusedCapacity(self.gpa, 1);
         try self.parent.ensureUnusedCapacity(self.gpa, 1);
         try self.level.ensureUnusedCapacity(self.gpa, 1);
         try self.act.ensureUnusedCapacity(self.gpa, 1);
         try self.packed_all.append_row(self.gpa, t_slots);
-        self.record_next_accs.appendAssumeCapacity(acc);
+        if (need_acc) self.record_next_accs.appendAssumeCapacity(acc);
         self.parent.appendAssumeCapacity(sid);
         self.level.appendAssumeCapacity(lvl + 1);
         self.act.appendAssumeCapacity(ai);
@@ -178,7 +174,7 @@ pub fn serial_packed_fp(
         &self.packed_schema,
         &self.packed_leaves,
         &self.packed_sym,
-        null,
+        pending_buffer(self),
         null,
         sid,
         s_slots,
@@ -194,7 +190,9 @@ pub fn sync_packed_one_leaves(self: *Checker, t_slots: []const packed_row.LeafId
     assert(t_slots.len == self.packed_schema.total_slots);
     if (self.leaf_range_synced >= self.packed_leaves.val_ids.items.len) return true;
     for (t_slots, 0..) |lid, si| {
-        if (!self.packed_schema.slot_is_raw[si] and lid >= self.leaf_range_synced) {
+        if (!self.packed_schema.slot_is_raw[si] and packed_row.is_base_leaf(lid) and
+            lid >= self.leaf_range_synced)
+        {
             self.packed_leaves.mark_var(lid, self.packed_schema.slot_var_idx[si]);
         }
     }
@@ -310,7 +308,7 @@ fn check_serial_constraints_and_promote(
             imp_batch,
         ) };
     }
-    if (pending_buffer(self) != null) {
+    if (pending_buffer(self) != null and self.packed_sym.general == null) {
         const slots = promoted[0..candidate.len];
         @memcpy(slots, candidate);
         if (!try promote_pending(self, slots)) {
@@ -320,6 +318,32 @@ fn check_serial_constraints_and_promote(
         return .{ .admitted = slots };
     }
     return .{ .admitted = candidate };
+}
+
+fn check_serial_self_loop(
+    self: *Checker,
+    sid: u32,
+    lvl: u32,
+    s_slots: []const packed_row.LeafId,
+    candidate: []const packed_row.LeafId,
+    ai: i32,
+    imp_batch: ?*gb_imp_eval.PreparedImpBatch,
+) BfsError!?Failure {
+    assert(self.packed_active);
+    assert(s_slots.len == candidate.len);
+    const no_ch: Checker.PackedChanges = .{ .cm = 0, .dmask = packed_row.slot_mask_empty };
+    return check_serial_packed_preds_with(
+        self,
+        sid,
+        lvl,
+        s_slots,
+        candidate,
+        &no_ch,
+        ai,
+        false,
+        true,
+        imp_batch,
+    );
 }
 
 fn process_serial_packed_one_with(
@@ -337,6 +361,12 @@ fn process_serial_packed_one_with(
     assert(s_slots.len == candidate.len);
     if (self.evidence) |e| {
         e.observe_packed(self, &self.env.pool, pending_buffer(self), sid, s_slots, candidate);
+    }
+    if (self.packed_sym.active and !self.packed_sym.flat_active and !self.record and
+        self.env.constraints.items.len == 0 and self.env.action_constraints.items.len == 0 and
+        std.mem.eql(packed_row.LeafId, s_slots, candidate))
+    {
+        return check_serial_self_loop(self, sid, lvl, s_slots, candidate, ai, imp_batch);
     }
     var promoted: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
     var t_slots = candidate;
@@ -357,13 +387,16 @@ fn process_serial_packed_one_with(
             .done => |opt_f| return opt_f,
         }
     }
-    if (!try self.sync_packed_one_leaves(t_slots)) {
-        self.need_restart_unpacked = true;
-        return null;
+    if (pending_buffer(self) == null or self.packed_sym.general == null) {
+        if (!try self.sync_packed_one_leaves(t_slots)) {
+            self.need_restart_unpacked = true;
+            return null;
+        }
     }
     const key = self.serial_packed_fp(sid, s_slots, t_slots, cur_acc, &changed_mask) catch |err|
         return @import("general_bfs_ck_packed_batch.zig").restart(self, err);
-    const unseen = try admit_successor(self, key, sid, lvl, t_slots, ai, fresh);
+    const unseen = try admit_successor(self, key, sid, lvl, &t_slots, &promoted, ai, fresh);
+    if (self.need_restart_unpacked) return null;
     const changes = if (unseen)
         self.changes_for_pred(s_slots, t_slots, changed_mask)
     else
@@ -387,22 +420,41 @@ fn admit_successor(
     key: PackedFpKey,
     sid: u32,
     lvl: u32,
-    t_slots: []const packed_row.LeafId,
+    t_slots_ptr: *[]const packed_row.LeafId,
+    promoted: *[packed_row.max_flat_slots]packed_row.LeafId,
     ai: i32,
     fresh: *u32,
 ) BfsError!bool {
     assert(self.packed_active);
-    assert(t_slots.len == self.packed_schema.total_slots);
+    assert(t_slots_ptr.*.len == self.packed_schema.total_slots);
     const recent = !self.record;
     if (!self.record) try self.ensure_recent_fps();
     if (recent and self.recent_fp_hit(key.fp)) return false;
     const hit_id = try put_serial_packed_fp(self, key.fp);
     if (recent) self.recent_fp_insert(key.fp);
+    const need_store = hit_id == null or (self.record and self.packed_sym.active);
+    if (need_store and pending_buffer(self) != null and t_slots_ptr.*.ptr != promoted) {
+        const dst = promoted[0..t_slots_ptr.*.len];
+        @memcpy(dst, t_slots_ptr.*);
+        if (!try promote_pending(self, dst) or !try self.sync_packed_one_leaves(dst)) {
+            self.need_restart_unpacked = true;
+            return false;
+        }
+        t_slots_ptr.* = dst;
+    }
+    const t_slots = t_slots_ptr.*;
     const dst_id = hit_id orelse blk: {
         fresh.* += 1;
         break :blk try self.store_serial_packed_state(sid, lvl, t_slots, key.acc, ai);
     };
-    if (self.record) _ = try self.append_edge_meta(sid, dst_id, ai);
+    if (self.record) {
+        if (try self.append_edge_meta(sid, dst_id, ai)) {
+            if (self.packed_sym.active) {
+                assert(pending_buffer(self) == null or t_slots.ptr == promoted);
+                try self.edge_raw_rows.appendSlice(self.gpa, t_slots);
+            }
+        }
+    }
     return hit_id == null;
 }
 
@@ -876,115 +928,4 @@ pub fn setup_pool_batch(
         pool.mismatch_var_hi.store(0, .monotonic);
     }
     pool.oom_flag.store(false, .monotonic);
-}
-
-/// `EmitFn` of `Checker.expand_packed`: checks the pending batched successors, then `row`.
-pub fn on_packed_succ(
-    ctx_ptr: *anyopaque,
-    row: []const ValueId,
-    ai: u32,
-) value.Error!eval_types.EmitAction {
-    const sctx: *PackedStreamCtx = @ptrCast(@alignCast(ctx_ptr));
-    assert(row.len == sctx.ck.n);
-    assert(ai < sctx.ck.env.actions.items.len);
-    const go_on = try stream_one_packed(sctx, row, ai);
-    return if (go_on) .keep_going else .stop;
-}
-
-fn stream_one_packed(sctx: *PackedStreamCtx, row: []const ValueId, ai: u32) BfsError!bool {
-    const ck = sctx.ck;
-    assert(row.len == ck.n);
-    assert(ck.packed_schema.total_slots <= packed_row.max_flat_slots);
-    if (!try flush_packed_pending(sctx)) return false;
-    // The evaluator may rewind the streamed row as soon as the callback returns.
-    defer ck.pending_leaves.clear_ephem();
-    var t_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
-    const t_slots = t_buf[0..ck.packed_schema.total_slots];
-    const pr = try SharedEval.pack_row_core(ck, ck, sctx.sid, row, t_slots, sctx.interner);
-    if (!stream_pack_ok(sctx, pr)) return false;
-    ck.generated += 1;
-    sctx.emitted += 1;
-    return process_packed_succ(sctx, t_slots, @intCast(ai));
-}
-
-/// Packs the interpreted action's batched rows so far, then checks `acts[committed..]`.
-fn flush_packed_pending(sctx: *PackedStreamCtx) BfsError!bool {
-    const ck = sctx.ck;
-    const stride: usize = ck.packed_schema.total_slots;
-    assert(ck.acts.items.len >= sctx.fb_acts_before);
-    const pending = ck.acts.items.len - sctx.fb_acts_before;
-    if (sctx.fb_packed < pending) {
-        const pr = try SharedEval.pack_fb_rows_from_core(
-            ck,
-            ck,
-            sctx.sid,
-            sctx.fb_acts_before,
-            sctx.fb_packed,
-            sctx.interner,
-        );
-        if (!stream_pack_ok(sctx, pr)) return false;
-        sctx.fb_packed = pending;
-    }
-    assert(ck.packed_rows.items.len == ck.acts.items.len * stride);
-    while (sctx.committed < ck.acts.items.len) {
-        const k = sctx.committed;
-        sctx.committed += 1;
-        const t_slots = ck.packed_rows.items[k * stride ..][0..stride];
-        ck.generated += 1;
-        const ai: i32 = @intCast(ck.acts.items[k]);
-        if (!try process_packed_succ(sctx, t_slots, ai)) return false;
-    }
-    return true;
-}
-
-fn stream_pack_ok(sctx: *PackedStreamCtx, pr: MasterExpRes) bool {
-    assert(sctx.fail == null);
-    assert(!sctx.shape_mismatch);
-    switch (pr) {
-        .ok => return true,
-        .shape_mismatch => sctx.shape_mismatch = true,
-        .eval_err => |f| sctx.fail = f,
-        .stream_fail, .defer_single => unreachable,
-    }
-    return false;
-}
-
-/// Checks one packed successor; false when the stream has to stop.
-fn process_packed_succ(
-    sctx: *PackedStreamCtx,
-    t_slots: []const packed_row.LeafId,
-    ai: i32,
-) BfsError!bool {
-    const ck = sctx.ck;
-    assert(t_slots.len == ck.packed_schema.total_slots);
-    assert(sctx.fail == null);
-    const res = if (ck.dense_active)
-        try gb_ck_packed_batch.process_serial_packed_dense_one(
-            ck,
-            sctx.sid,
-            sctx.lvl,
-            sctx.cur_slots,
-            t_slots,
-            ai,
-            &sctx.fresh,
-        )
-    else
-        try ck.process_serial_packed_one(
-            sctx.sid,
-            sctx.lvl,
-            sctx.cur_slots,
-            t_slots,
-            sctx.cur_acc,
-            ai,
-            &sctx.fresh,
-        );
-    if (res) |f| {
-        sctx.fail = f;
-        return false;
-    }
-    if (ck.need_restart_unpacked) {
-        sctx.shape_mismatch = true;
-        return false;
-    }
-    return true;
 }

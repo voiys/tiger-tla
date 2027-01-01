@@ -113,8 +113,10 @@ pub fn can_init_packed(self: *const Checker) BfsError!bool {
         if (h.periodic_live_fn != null and h.periodic_live_packed_fn == null) return false;
     }
     const bad_view = (try self.resolve_view_var_mask()) == null or
-        (self.env.view != null and (self.direct_sym.small_m > 24 or self.record));
-    const bad_sym = self.has_symmetry() and (self.direct_sym.small_m < 2 or self.record);
+        (self.env.view != null and
+            ((self.has_symmetry() and (self.direct_sym.small_m < 2 or
+                self.direct_sym.small_m > 24)) or self.record));
+    const bad_sym = self.has_symmetry() and !self.direct_sym.active();
     return !(self.disk_frontier_active() or self.opts.store_dir != null or
         self.fp_spill_limit > 0 or self.opts.checkpoint_mins > 0 or
         self.opts.checkpoint_levels > 0 or bad_view or
@@ -531,12 +533,15 @@ pub fn init_packed_sym_plan(
     out: *PackedSymPlan,
 ) BfsError!bool {
     assert(self.has_symmetry());
-    assert(self.direct_sym.small_m >= 2);
-    assert(!self.record);
-    assert(self.frontier != null);
+    assert(self.direct_sym.active());
     defer self.env.reset_scratch();
     if (self.env.view != null) {
+        assert(self.direct_sym.small_m >= 2);
+        assert(!self.record);
         return @import("general_bfs_psym_view.zig").init(self, schema, leaves, out);
+    }
+    if (self.direct_sym.small_m < 2) {
+        return @import("general_bfs_psym_general.zig").init(self, schema, leaves, out);
     }
     var plan = PackedSymPlan.init(
         self.gpa,

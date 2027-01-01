@@ -26,6 +26,7 @@ const block_full_mask = gb_sym_util.block_full_mask;
 const max_flat_nodes = gb_sym_util.max_flat_nodes;
 
 const full_fcn = @import("general_bfs_dsym_full.zig");
+const gb_dsym_cert = @import("general_bfs_dsym_cert.zig");
 const norm_value = DirectSym.norm_value;
 
 pub fn refine_fcn_step(
@@ -380,7 +381,11 @@ pub fn step_slot(self: *DirectSym, checker: anytype, base: []const ValueId) valu
     top.k += 1;
 }
 
-pub fn emit_flat_node(self: *DirectSym, gpa: std.mem.Allocator, node: FlatNode) BfsError!u32 {
+pub inline fn emit_flat_node(
+    self: *DirectSym,
+    gpa: std.mem.Allocator,
+    node: FlatNode,
+) BfsError!u32 {
     assert(self.flat_nodes.items.len <= max_flat_nodes);
     assert(self.block_count > 0);
     const idx: u32 = @intCast(self.flat_nodes.items.len);
@@ -388,39 +393,69 @@ pub fn emit_flat_node(self: *DirectSym, gpa: std.mem.Allocator, node: FlatNode) 
     return idx;
 }
 
-pub fn flatten_leaf(
+inline fn flat_const_slot_idx(id: ValueId) usize {
+    assert(id != none);
+    comptime assert(std.math.isPowerOfTwo(DirectSym.flat_const_cache_size));
+    return @as(usize, (id *% 0x9E37_79B1) ^ (id >> 13)) & DirectSym.flat_const_cache_mask;
+}
+
+pub fn ensure_flat_const_cache(self: *DirectSym, gpa: std.mem.Allocator) BfsError!void {
+    assert(self.block_count > 0);
+    assert(self.elem_count <= max_sym_elems);
+    if (self.flat_const_cache.items.len == DirectSym.flat_const_cache_size) return;
+    try self.flat_const_cache.resize(gpa, DirectSym.flat_const_cache_size);
+    @memset(self.flat_const_cache.items, .{});
+}
+
+pub inline fn flatten_leaf_pool(
+    self: *DirectSym,
+    gpa: std.mem.Allocator,
+    pool: *value.ValuePool,
+    id: ValueId,
+    used_mask: *u64,
+) value.Error!bool {
+    const e = pool.get(id);
+    assert(self.block_count > 0);
+    assert(id != none);
+    if (e.tag == .model_v) {
+        if (self.lookup_sym(e.a)) |idx| {
+            assert(idx < self.elem_count);
+            used_mask.* |= @as(u64, 1) << @intCast(idx);
+            const nid = try emit_flat_node(self, gpa, .{
+                .kind = .sym_elem,
+                .elem_idx = idx,
+            });
+            try self.build_out.append(gpa, nid);
+            try self.build_has_sym.append(gpa, true);
+            return true;
+        }
+    }
+    const nid = try emit_flat_node(self, gpa, .{
+        .kind = .const_val,
+        .child_start = id,
+        .meta_start = gb_dsym_cert.const_key_vid,
+        .fp = try Checker.fingerprint_value(pool, id),
+    });
+    try self.build_out.append(gpa, nid);
+    try self.build_has_sym.append(gpa, false);
+    return true;
+}
+
+pub inline fn flatten_leaf(
     self: *DirectSym,
     checker: anytype,
     id: ValueId,
     used_mask: *u64,
 ) value.Error!bool {
-    const pool = &checker.env.pool;
-    const e = pool.get(id);
-    assert(self.block_count > 0);
-    if (e.tag == .model_v) {
-        if (self.lookup_sym(e.a)) |idx| {
-            assert(idx < self.elem_count);
-            used_mask.* |= @as(u64, 1) << @intCast(idx);
-            const nid = try self.emit_flat_node(checker.gpa, .{
-                .kind = .sym_elem,
-                .elem_idx = idx,
-            });
-            try self.build_out.append(checker.gpa, nid);
-            try self.build_has_sym.append(checker.gpa, true);
-            return true;
-        }
-    }
-    const nid = try self.emit_flat_node(checker.gpa, .{
-        .kind = .const_val,
-        .fp = try Checker.fingerprint_value(pool, id),
-    });
-    try self.build_out.append(checker.gpa, nid);
-    try self.build_has_sym.append(checker.gpa, false);
-    return true;
+    return flatten_leaf_pool(self, checker.gpa, &checker.env.pool, id, used_mask);
 }
 
-pub fn flatten_push_children(self: *DirectSym, checker: anytype, id: ValueId) BfsError!void {
-    const pool = &checker.env.pool;
+pub fn flatten_push_children_pool(
+    self: *DirectSym,
+    gpa: std.mem.Allocator,
+    pool: *const value.ValuePool,
+    id: ValueId,
+) BfsError!void {
     const e = pool.get(id);
     const child_count: u32 = if (e.tag == .fcn) e.n * 2 else e.n;
     const start: u32 = if (e.tag == .record) e.n else 0;
@@ -435,16 +470,24 @@ pub fn flatten_push_children(self: *DirectSym, checker: anytype, id: ValueId) Bf
     top.out_base = @intCast(self.build_out.items.len);
     top.child_count = child_count;
     const kids = pool.kids_slice(id)[start .. start + child_count];
-    try self.build_stack.ensureUnusedCapacity(checker.gpa, kids.len);
+    try self.build_stack.ensureUnusedCapacity(gpa, kids.len);
     var k: usize = kids.len;
     while (k > 0) {
         k -= 1;
-        self.build_stack.appendAssumeCapacity(.{ .id = kids[k] });
+        self.build_stack.appendAssumeCapacity(.{ .id = kids[k], .orig_id = kids[k] });
     }
 }
 
-pub fn flatten_pop_compound(self: *DirectSym, checker: anytype, fr: BuildFrame) value.Error!bool {
-    const pool = &checker.env.pool;
+pub fn flatten_push_children(self: *DirectSym, checker: anytype, id: ValueId) BfsError!void {
+    return flatten_push_children_pool(self, checker.gpa, &checker.env.pool, id);
+}
+
+pub fn flatten_pop_compound_pool(
+    self: *DirectSym,
+    gpa: std.mem.Allocator,
+    pool: *value.ValuePool,
+    fr: BuildFrame,
+) value.Error!bool {
     const e = pool.get(fr.id);
     assert(self.build_out.items.len == fr.out_base + fr.child_count);
     assert(self.build_has_sym.items.len == fr.out_base + fr.child_count);
@@ -457,21 +500,32 @@ pub fn flatten_pop_compound(self: *DirectSym, checker: anytype, fr: BuildFrame) 
         value.truncate_list(&self.flat_nodes, fr.node_base);
         value.truncate_list(&self.flat_children, fr.child_base);
         value.truncate_list(&self.flat_meta, fr.meta_base);
-        const nid = try self.emit_flat_node(checker.gpa, .{
+        const fp = try Checker.fingerprint_value(pool, fr.id);
+        if (self.flat_const_cache.items.len == DirectSym.flat_const_cache_size) {
+            const key_id = if (fr.orig_id != none) fr.orig_id else fr.id;
+            self.flat_const_cache.items[flat_const_slot_idx(key_id)] = .{
+                .vid = key_id,
+                .epoch = self.orbit_epoch(pool, key_id),
+                .fp = fp,
+            };
+        }
+        const nid = try emit_flat_node(self, gpa, .{
             .kind = .const_val,
-            .fp = try Checker.fingerprint_value(pool, fr.id),
+            .child_start = fr.id,
+            .meta_start = gb_dsym_cert.const_key_vid,
+            .fp = fp,
         });
         value.truncate_list(&self.build_out, fr.out_base);
         value.truncate_list(&self.build_has_sym, fr.out_base);
-        try self.build_out.append(checker.gpa, nid);
-        try self.build_has_sym.append(checker.gpa, false);
+        try self.build_out.append(gpa, nid);
+        try self.build_has_sym.append(gpa, false);
         return self.flat_nodes.items.len <= max_flat_nodes;
     }
     const cstart: u32 = @intCast(self.flat_children.items.len);
-    try self.flat_children.appendSlice(checker.gpa, self.build_out.items[fr.out_base..]);
+    try self.flat_children.appendSlice(gpa, self.build_out.items[fr.out_base..]);
     const mstart: u32 = @intCast(self.flat_meta.items.len);
     if (e.tag == .record) {
-        try self.flat_meta.appendSlice(checker.gpa, pool.kids_slice(fr.id)[0..e.n]);
+        try self.flat_meta.appendSlice(gpa, pool.kids_slice(fr.id)[0..e.n]);
     }
     const kind: FlatKind = switch (e.tag) {
         .tuple => .tuple,
@@ -480,7 +534,7 @@ pub fn flatten_pop_compound(self: *DirectSym, checker: anytype, fr: BuildFrame) 
         .fcn => .fcn,
         else => unreachable,
     };
-    const nid = try self.emit_flat_node(checker.gpa, .{
+    const nid = try emit_flat_node(self, gpa, .{
         .kind = kind,
         .child_start = cstart,
         .child_len = fr.child_count,
@@ -488,26 +542,52 @@ pub fn flatten_pop_compound(self: *DirectSym, checker: anytype, fr: BuildFrame) 
     });
     value.truncate_list(&self.build_out, fr.out_base);
     value.truncate_list(&self.build_has_sym, fr.out_base);
-    try self.build_out.append(checker.gpa, nid);
-    try self.build_has_sym.append(checker.gpa, true);
+    try self.build_out.append(gpa, nid);
+    try self.build_has_sym.append(gpa, true);
     return self.flat_nodes.items.len <= max_flat_nodes;
 }
 
-pub fn flatten_value(
+pub fn flatten_pop_compound(self: *DirectSym, checker: anytype, fr: BuildFrame) value.Error!bool {
+    return flatten_pop_compound_pool(self, checker.gpa, &checker.env.pool, fr);
+}
+
+fn try_flat_const_hit(
     self: *DirectSym,
-    checker: anytype,
+    gpa: std.mem.Allocator,
+    pool: *const value.ValuePool,
+    id: ValueId,
+) BfsError!bool {
+    assert(id != none);
+    assert(self.block_count > 0);
+    if (self.flat_const_cache.items.len != DirectSym.flat_const_cache_size) return false;
+    const slot = self.flat_const_cache.items[flat_const_slot_idx(id)];
+    if (slot.vid != id or slot.epoch != self.orbit_epoch(pool, id)) return false;
+    const nid = try emit_flat_node(self, gpa, .{
+        .kind = .const_val,
+        .child_start = id,
+        .meta_start = gb_dsym_cert.const_key_vid,
+        .fp = slot.fp,
+    });
+    try self.build_out.append(gpa, nid);
+    try self.build_has_sym.append(gpa, false);
+    return true;
+}
+
+pub fn flatten_value_pool(
+    self: *DirectSym,
+    gpa: std.mem.Allocator,
+    pool: *value.ValuePool,
     root_id: ValueId,
     used_mask: *u64,
 ) value.Error!bool {
-    const pool = &checker.env.pool;
     assert(root_id != none);
     assert(self.block_count > 0);
-    try self.build_stack.append(checker.gpa, .{ .id = root_id });
+    try self.build_stack.append(gpa, .{ .id = root_id, .orig_id = root_id });
     while (self.build_stack.items.len > 0) {
         const fr = self.build_stack.items[self.build_stack.items.len - 1];
         if (fr.expanded) {
             _ = self.build_stack.pop();
-            if (!(try self.flatten_pop_compound(checker, fr))) return false;
+            if (!(try flatten_pop_compound_pool(self, gpa, pool, fr))) return false;
             continue;
         }
         const e0 = pool.get(fr.id);
@@ -515,7 +595,12 @@ pub fn flatten_value(
             e0.tag == .model_v or e0.tag == .interval)
         {
             _ = self.build_stack.pop();
-            _ = try self.flatten_leaf(checker, fr.id, used_mask);
+            _ = try flatten_leaf_pool(self, gpa, pool, fr.id, used_mask);
+            if (self.flat_nodes.items.len > max_flat_nodes) return false;
+            continue;
+        }
+        if (try try_flat_const_hit(self, gpa, pool, fr.id)) {
+            _ = self.build_stack.pop();
             if (self.flat_nodes.items.len > max_flat_nodes) return false;
             continue;
         }
@@ -536,29 +621,46 @@ pub fn flatten_value(
         const e = pool.get(id);
         if (e.n == 0) {
             _ = self.build_stack.pop();
-            _ = try self.flatten_leaf(checker, id, used_mask);
+            _ = try flatten_leaf_pool(self, gpa, pool, id, used_mask);
             if (self.flat_nodes.items.len > max_flat_nodes) return false;
             continue;
         }
         const cc: usize = if (e.tag == .fcn) e.n * 2 else e.n;
         if (self.flat_nodes.items.len + cc + 1 > max_flat_nodes) return false;
-        try self.flatten_push_children(checker, id);
+        try flatten_push_children_pool(self, gpa, pool, id);
     }
     assert(self.build_out.items.len == 1);
     return true;
+}
+
+pub fn flatten_value(
+    self: *DirectSym,
+    checker: anytype,
+    root_id: ValueId,
+    used_mask: *u64,
+) value.Error!bool {
+    return flatten_value_pool(self, checker.gpa, &checker.env.pool, root_id, used_mask);
 }
 
 pub fn flatten_row(self: *DirectSym, checker: anytype, r: []const ValueId) value.Error!?u64 {
     assert(r.len == checker.n);
     assert(self.block_count > 0);
     self.clear_flat_bufs();
+    try ensure_flat_const_cache(self, checker.gpa);
+    try self.flat_roots.ensureTotalCapacity(checker.gpa, r.len);
     var used_mask: u64 = 0;
     for (r) |root_id| {
         value.truncate_list(&self.build_stack, 0);
         value.truncate_list(&self.build_out, 0);
         value.truncate_list(&self.build_has_sym, 0);
-        if (!(try self.flatten_value(checker, root_id, &used_mask))) return null;
-        try self.flat_roots.append(checker.gpa, self.build_out.items[0]);
+        if (!(try flatten_value_pool(
+            self,
+            checker.gpa,
+            &checker.env.pool,
+            root_id,
+            &used_mask,
+        ))) return null;
+        self.flat_roots.appendAssumeCapacity(self.build_out.items[0]);
     }
     assert(self.flat_roots.items.len == r.len);
     return used_mask;

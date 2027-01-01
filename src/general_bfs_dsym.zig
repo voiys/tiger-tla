@@ -43,11 +43,34 @@ const gb_dsym_canon = @import("general_bfs_dsym_canon.zig");
 pub const DirectSym = struct {
     pub const term_cache_size: usize = 512;
     pub const term_cache_mask: usize = term_cache_size - 1;
+    pub const flat_const_cache_size: usize = 4096;
+    pub const flat_const_cache_mask: usize = flat_const_cache_size - 1;
 
     pub const TermCacheKey = struct {
         lid: packed_row.LeafId = packed_row.leaf_none,
         si: u16 = 0,
         epoch: u16 = 0,
+    };
+
+    pub const FlatConstSlot = struct {
+        vid: ValueId = value.none,
+        epoch: u64 = 0,
+        fp: value.Fp128 = .zero,
+    };
+
+    pub const ViewPrefixCache = struct {
+        sid: u32 = 0,
+        level_epoch: u64 = 0,
+        schema_ptr: usize = 0,
+        plan_ptr: usize = 0,
+        leaves_ptr: usize = 0,
+        worker_ptr: usize = 0,
+        slots_len: u16 = 0,
+        valid_vars: u16 = 0,
+        mask_after: [packed_row.max_vars]u32 = undefined,
+        trace_slots: [packed_row.max_flat_slots]packed_row.LeafId = undefined,
+        hits: u64 = 0,
+        misses: u64 = 0,
     };
 
     block_count: u8 = 0,
@@ -83,6 +106,7 @@ pub const DirectSym = struct {
     flat_children: std.ArrayList(u32) = .empty,
     flat_meta: std.ArrayList(u32) = .empty,
     flat_roots: std.ArrayList(u32) = .empty,
+    flat_const_cache: std.ArrayList(FlatConstSlot) = .empty,
     build_stack: std.ArrayList(BuildFrame) = .empty,
     build_out: std.ArrayList(u32) = .empty,
     build_has_sym: std.ArrayList(bool) = .empty,
@@ -111,6 +135,7 @@ pub const DirectSym = struct {
     orbit_parent_slots_len: u16 = 0,
     orbit_parent_vars: std.ArrayList(value.Fp128) = .empty,
     orbit_parent_vids: std.ArrayList(ValueId) = .empty,
+    view_prefix_cache: ViewPrefixCache = .{},
     lazy: @import("general_bfs_psym_lazy.zig").Cache = .{},
     orbit_slots: []OrbitSlot = &.{},
     orbit_fps: []value.Fp128 = &.{},
@@ -126,12 +151,22 @@ pub const DirectSym = struct {
     packed_orb_fps: std.ArrayList(value.Fp128) = .empty,
 
     pub const UnorderedOrbAcc = struct {
-        sums: [max_small_group]u128 = @splat(0),
-        x_lo: [max_small_group]u64 = @splat(0),
-        x_hi: [max_small_group]u64 = @splat(0),
+        sums: [max_small_group]u128 = undefined,
+        x_lo: [max_small_group]u64 = undefined,
+        x_hi: [max_small_group]u64 = undefined,
         c_sum: u128 = 0,
         c_xlo: u64 = 0,
         c_xhi: u64 = 0,
+
+        pub inline fn init(m: usize) UnorderedOrbAcc {
+            std.debug.assert(m >= 2);
+            std.debug.assert(m <= max_small_group);
+            var acc: UnorderedOrbAcc = .{};
+            @memset(acc.sums[0..m], 0);
+            @memset(acc.x_lo[0..m], 0);
+            @memset(acc.x_hi[0..m], 0);
+            return acc;
+        }
 
         pub inline fn add_const(self: *UnorderedOrbAcc, lo: u64, hi: u64) void {
             self.c_sum +%= (@as(u128, hi) << 64) | lo;
@@ -140,6 +175,7 @@ pub const DirectSym = struct {
         }
 
         pub inline fn add_lane(self: *UnorderedOrbAcc, p: usize, lo: u64, hi: u64) void {
+            std.debug.assert(p < max_small_group);
             self.sums[p] +%= (@as(u128, hi) << 64) | lo;
             self.x_lo[p] ^= lo;
             self.x_hi[p] ^= hi;
@@ -171,6 +207,8 @@ pub const DirectSym = struct {
             comptime rhi: u6,
             out: []value.Fp128,
         ) void {
+            std.debug.assert(m >= 2);
+            std.debug.assert(out.len >= m);
             for (0..m) |p| {
                 out[p] = finish_one(
                     self.sums[p] +% self.c_sum,
@@ -240,7 +278,6 @@ pub const DirectSym = struct {
     pub const canonicalize = gb_dsym_search.canonicalize;
     pub const step_search = gb_dsym_search.step_search;
     pub const step_slot = gb_dsym_search.step_slot;
-    pub const emit_flat_node = gb_dsym_search.emit_flat_node;
     pub const flatten_leaf = gb_dsym_search.flatten_leaf;
     pub const flatten_push_children = gb_dsym_search.flatten_push_children;
     pub const flatten_pop_compound = gb_dsym_search.flatten_pop_compound;

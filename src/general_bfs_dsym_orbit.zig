@@ -39,6 +39,15 @@ const ordered_salts = DirectSym.ordered_salts;
 const ordered_init = DirectSym.ordered_init;
 const UnorderedOrbAcc = DirectSym.UnorderedOrbAcc;
 
+pub inline fn orb_res_slice(self: *const DirectSym, r: OrbRes) [*]const value.Fp128 {
+    assert(r.is_sym);
+    assert(self.small_m >= 2);
+    if ((r.fp_off & orbit_sym_tag) != 0) {
+        return &self.small_elem_fps[r.fp_off & ~orbit_sym_tag];
+    }
+    return self.orb_fp_stk.items.ptr + r.fp_off;
+}
+
 pub inline fn compute_ordered_orbs(
     self: *const DirectSym,
     comptime is_packed: bool,
@@ -83,10 +92,10 @@ pub inline fn compute_ordered_orbs(
                 hi[p] = mix64_b(hi[p] ^ vp[p].hi ^ s.hi);
             }
         } else {
+            const vp = orb_res_slice(self, kr);
             for (0..m) |p| {
-                const cf = self.orb_res_fp(kr, p);
-                lo[p] = mix64(lo[p] ^ cf.lo ^ s.lo);
-                hi[p] = mix64_b(hi[p] ^ cf.hi ^ s.hi);
+                lo[p] = mix64(lo[p] ^ vp[p].lo ^ s.lo);
+                hi[p] = mix64_b(hi[p] ^ vp[p].hi ^ s.hi);
             }
         }
     }
@@ -117,6 +126,26 @@ pub inline fn mix_fcn_pair(kf: value.Fp128, vf: value.Fp128) struct { lo: u64, h
     };
 }
 
+inline fn orb_add_block_table(
+    self: *const DirectSym,
+    acc: *UnorderedOrbAcc,
+    m: usize,
+    e: u32,
+    mlo_t: *const [4]u64,
+    mhi_t: *const [4]u64,
+    add_t: *const [4]u128,
+) void {
+    assert(m <= max_small_group);
+    assert(e < self.elem_count);
+    const imgs = &self.small_elem_img[e];
+    for (0..m) |p| {
+        const j = imgs[p];
+        acc.sums[p] +%= add_t[j];
+        acc.x_lo[p] ^= mlo_t[j];
+        acc.x_hi[p] ^= mhi_t[j];
+    }
+}
+
 pub fn orb_compute_set(
     self: *const DirectSym,
     kids: []const OrbRes,
@@ -126,7 +155,7 @@ pub fn orb_compute_set(
     assert(m >= 2);
     assert(m <= max_small_group);
     assert(kids.len > 0);
-    var acc: UnorderedOrbAcc = .{};
+    var acc = UnorderedOrbAcc.init(m);
     for (kids) |kr| {
         if (!kr.is_sym) {
             const mx = mix_set_elem(kr.const_fp);
@@ -146,13 +175,7 @@ pub fn orb_compute_set(
                 mhi_t[j] = mx.hi;
                 add_t[j] = (@as(u128, mx.hi) << 64) | mx.lo;
             }
-            const imgs = &self.small_elem_img[e];
-            for (0..m) |p| {
-                const j = imgs[p];
-                acc.sums[p] +%= add_t[j];
-                acc.x_lo[p] ^= mlo_t[j];
-                acc.x_hi[p] ^= mhi_t[j];
-            }
+            orb_add_block_table(self, &acc, m, e, &mlo_t, &mhi_t, &add_t);
         } else {
             const base_fps = self.orb_fp_stk.items[kr.fp_off..][0..m];
             for (0..m) |p| {
@@ -162,6 +185,32 @@ pub fn orb_compute_set(
         }
     }
     acc.finish_all(m, @as(u64, kids.len), 11, 19, 31, out[0..m]);
+}
+
+inline fn orb_fcn_add_sym_const(
+    self: *const DirectSym,
+    acc: *UnorderedOrbAcc,
+    m: usize,
+    e: u32,
+    fixed_fp: value.Fp128,
+    comptime sym_is_key: bool,
+) void {
+    const b = self.elem_block[e];
+    const boff = self.block_off[b];
+    const blen = self.block_len[b];
+    assert(blen <= 4);
+    assert(m <= max_small_group);
+    var mlo_t: [4]u64 = undefined;
+    var mhi_t: [4]u64 = undefined;
+    var add_t: [4]u128 = undefined;
+    for (0..blen) |j| {
+        const ef = self.elem_fps[boff + j];
+        const mx = if (sym_is_key) mix_fcn_pair(ef, fixed_fp) else mix_fcn_pair(fixed_fp, ef);
+        mlo_t[j] = mx.lo;
+        mhi_t[j] = mx.hi;
+        add_t[j] = (@as(u128, mx.hi) << 64) | mx.lo;
+    }
+    orb_add_block_table(self, acc, m, e, &mlo_t, &mhi_t, &add_t);
 }
 
 pub fn orb_compute_fcn(
@@ -174,15 +223,44 @@ pub fn orb_compute_fcn(
     assert(m <= max_small_group);
     assert(kids.len >= 2);
     assert((kids.len & 1) == 0);
-    var acc: UnorderedOrbAcc = .{};
+    var acc = UnorderedOrbAcc.init(m);
     const half = kids.len / 2;
     for (kids[0..half], kids[half..kids.len]) |kr, vr| {
         if (!kr.is_sym and !vr.is_sym) {
             const mx = mix_fcn_pair(kr.const_fp, vr.const_fp);
             acc.add_const(mx.lo, mx.hi);
+        } else if (kr.is_sym and !vr.is_sym) {
+            if ((kr.fp_off & orbit_sym_tag) != 0) {
+                orb_fcn_add_sym_const(self, &acc, m, kr.fp_off & ~orbit_sym_tag, vr.const_fp, true);
+            } else {
+                const kp = orb_res_slice(self, kr);
+                for (0..m) |p| {
+                    const mx = mix_fcn_pair(kp[p], vr.const_fp);
+                    acc.add_lane(p, mx.lo, mx.hi);
+                }
+            }
+        } else if (!kr.is_sym and vr.is_sym) {
+            if ((vr.fp_off & orbit_sym_tag) != 0) {
+                orb_fcn_add_sym_const(
+                    self,
+                    &acc,
+                    m,
+                    vr.fp_off & ~orbit_sym_tag,
+                    kr.const_fp,
+                    false,
+                );
+            } else {
+                const vp = orb_res_slice(self, vr);
+                for (0..m) |p| {
+                    const mx = mix_fcn_pair(kr.const_fp, vp[p]);
+                    acc.add_lane(p, mx.lo, mx.hi);
+                }
+            }
         } else {
+            const kp = orb_res_slice(self, kr);
+            const vp = orb_res_slice(self, vr);
             for (0..m) |p| {
-                const mx = mix_fcn_pair(self.orb_res_fp(kr, p), self.orb_res_fp(vr, p));
+                const mx = mix_fcn_pair(kp[p], vp[p]);
                 acc.add_lane(p, mx.lo, mx.hi);
             }
         }
@@ -358,8 +436,9 @@ pub fn canonical_fp_small(
                 acc[p] = fp128_add(acc[p], term);
             }
         } else {
+            const vp = orb_res_slice(self, orb);
             for (0..m) |p| {
-                const term = var_term128(@intCast(v_idx), self.orb_res_fp(orb, p));
+                const term = var_term128(@intCast(v_idx), vp[p]);
                 acc[p] = fp128_add(acc[p], term);
             }
         }
@@ -392,8 +471,9 @@ pub fn seed_orbit_parent_var(
             self.orbit_parent_acc[p] = fp128_delta(self.orbit_parent_acc[p], prev, term);
         }
     } else {
+        const vp = orb_res_slice(self, orb);
         for (0..m) |p| {
-            const term = var_term128(@intCast(v_idx), self.orb_res_fp(orb, p));
+            const term = var_term128(@intCast(v_idx), vp[p]);
             const prev = if (delta) dst[p] else value.Fp128.zero;
             dst[p] = term;
             self.orbit_parent_acc[p] = fp128_delta(self.orbit_parent_acc[p], prev, term);
@@ -476,8 +556,9 @@ pub fn canonical_fp_small_delta(
                 acc[p] = fp128_delta(acc[p], old[p], nt);
             }
         } else {
+            const vp = orb_res_slice(self, orb);
             for (0..m) |p| {
-                const nt = var_term128(@intCast(v_idx), self.orb_res_fp(orb, p));
+                const nt = var_term128(@intCast(v_idx), vp[p]);
                 acc[p] = fp128_delta(acc[p], old[p], nt);
             }
         }
@@ -527,7 +608,7 @@ pub fn packed_eval_bitset_const(
     const m: usize = plan.m;
     assert(m >= 2);
     assert(words.len <= packed_row.max_bitset_words);
-    var acc: UnorderedOrbAcc = .{};
+    var acc = UnorderedOrbAcc.init(m);
     var cnt: u64 = 0;
     for (words, 0..) |w0, wi| {
         var w = w0;
@@ -564,7 +645,7 @@ pub fn packed_eval_bitset_sym(
     assert(m >= 2);
     assert(m <= max_small_group);
     assert(words.len <= packed_row.max_bitset_words);
-    var acc: UnorderedOrbAcc = .{};
+    var acc = UnorderedOrbAcc.init(m);
     var cnt: u64 = 0;
     for (words, 0..) |w0, wi| {
         var w = w0;

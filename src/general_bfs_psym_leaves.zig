@@ -101,6 +101,10 @@ pub fn sync_global_leaves(
     pool: *value.ValuePool,
 ) value.Error!bool {
     assert(self.active);
+    if (self.general) |gen| {
+        try gen.sync_global_leaves(gpa, leaves, dsym, pool);
+        return true;
+    }
     assert(self.m >= 2);
     const target = leaves.count();
     assert(self.synced_leaves <= target);
@@ -124,6 +128,7 @@ pub fn copy_from_worker(
     li: usize,
 ) error{OutOfMemory}!void {
     assert(self.active);
+    if (self.general != null) return;
     assert(self.m >= 2);
     assert(li < lsym.orbs.items.len);
     assert(self.synced_leaves == self.leaf_orbs.items.len);

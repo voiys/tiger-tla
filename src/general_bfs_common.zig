@@ -80,7 +80,7 @@ pub fn hash_list_items(h: *std.hash.Wyhash, items: anytype) void {
 pub fn needs_retained_trace(env: *const ModelEnv) bool {
     assert(env.frozen);
     assert(env.root_module < env.store.modules.items.len);
-    if (env.compiled.parallel_safe and env.alias == null) return false;
+    if (env.compiled.parallel_safe) return false;
     const count = comptime blk: {
         var n: usize = 0;
         for (stdlib.table) |entry| {

@@ -33,6 +33,34 @@ const orbit_cache_size = gb_sym_util.orbit_cache_size;
 const orbit_sym_tag = gb_sym_util.orbit_sym_tag;
 const sat_factorial = gb_sym_util.sat_factorial;
 
+inline fn refine_top_down_fcn(
+    nodes: []const FlatNode,
+    nh: []const u64,
+    ctxs: []u64,
+    chs: []const u32,
+    nd: FlatNode,
+    rev: usize,
+    pctx: u64,
+) void {
+    assert(nd.kind == .fcn);
+    assert((nd.child_len & 1) == 0);
+    const half = nd.child_len / 2;
+    const ks = chs[nd.child_start .. nd.child_start + half];
+    const vs = chs[nd.child_start + half .. nd.child_start + nd.child_len];
+    for (ks, vs) |kc, vc| {
+        if (nodes[kc].kind != .const_val) {
+            ctxs[kc] = mix64(
+                pctx ^ mix64(0x464B_0001 ^ nh[vc] ^ std.math.rotl(u64, nh[rev], 13)),
+            );
+        }
+        if (nodes[vc].kind != .const_val) {
+            ctxs[vc] = mix64(
+                pctx ^ mix64(0x4656_0002 ^ nh[kc] ^ std.math.rotl(u64, nh[rev], 29)),
+            );
+        }
+    }
+}
+
 pub fn refine_top_down(
     self: *DirectSym,
     sig_lo: *[max_sym_elems]u64,
@@ -63,6 +91,7 @@ pub fn refine_top_down(
             },
             .tuple => {
                 for (chs[nd.child_start .. nd.child_start + nd.child_len], 0..) |c, k| {
+                    if (nodes[c].kind == .const_val) continue;
                     const km = @as(u64, k) *% 0x9E37_79B9_7F4A_7C15;
                     ctxs[c] = mix64(pctx ^ mix64(0x5455_5001 ^ km ^ nh[rev]));
                 }
@@ -71,6 +100,7 @@ pub fn refine_top_down(
                 const rc = chs[nd.child_start .. nd.child_start + nd.child_len];
                 const rf = fds[nd.meta_start .. nd.meta_start + nd.child_len];
                 for (rc, rf) |c, fd| {
+                    if (nodes[c].kind == .const_val) continue;
                     const fm = @as(u64, fd) *% 0x9E37_79B9_7F4A_7C15;
                     ctxs[c] = mix64(pctx ^ mix64(0x5245_4301 ^ fm ^ nh[rev]));
                 }
@@ -78,22 +108,11 @@ pub fn refine_top_down(
             .set_enum => {
                 const sc = mix64(0x5345_5401 ^ nh[rev]);
                 for (chs[nd.child_start .. nd.child_start + nd.child_len]) |c| {
+                    if (nodes[c].kind == .const_val) continue;
                     ctxs[c] = mix64(pctx ^ sc);
                 }
             },
-            .fcn => {
-                const half = nd.child_len / 2;
-                const ks = chs[nd.child_start .. nd.child_start + half];
-                const vs = chs[nd.child_start + half .. nd.child_start + nd.child_len];
-                for (ks, vs) |kc, vc| {
-                    ctxs[kc] = mix64(
-                        pctx ^ mix64(0x464B_0001 ^ nh[vc] ^ std.math.rotl(u64, nh[rev], 13)),
-                    );
-                    ctxs[vc] = mix64(
-                        pctx ^ mix64(0x4656_0002 ^ nh[kc] ^ std.math.rotl(u64, nh[rev], 29)),
-                    );
-                }
-            },
+            .fcn => refine_top_down_fcn(nodes, nh, ctxs, chs, nd, rev, pctx),
         }
     }
 }
@@ -413,6 +432,8 @@ pub fn build_moving_nodes(
     try ensure_len_uninit(gpa, &self.moving_flags, nodes.len);
     value.truncate_list(&self.moving_idx, 0);
     value.truncate_list(&self.moving_roots, 0);
+    try self.moving_idx.ensureTotalCapacity(gpa, nodes.len);
+    try self.moving_roots.ensureTotalCapacity(gpa, self.flat_roots.items.len);
     for (nodes, 0..) |nd, i| {
         const mv: u8 = switch (nd.kind) {
             .const_val => 0,
@@ -432,11 +453,11 @@ pub fn build_moving_nodes(
             },
         };
         self.moving_flags.items[i] = mv;
-        if (mv != 0) try self.moving_idx.append(gpa, @intCast(i));
+        if (mv != 0) self.moving_idx.appendAssumeCapacity(@intCast(i));
     }
     for (self.flat_roots.items, 0..) |root_idx, v_idx| {
         if (self.moving_flags.items[root_idx] != 0) {
-            try self.moving_roots.append(gpa, @intCast(v_idx));
+            self.moving_roots.appendAssumeCapacity(@intCast(v_idx));
         }
     }
 }

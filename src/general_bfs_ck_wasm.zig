@@ -229,6 +229,7 @@ fn deinit_packed_sym_wasm(ps: *gb_psym.PackedSymPlan, gpa: std.mem.Allocator) vo
         for (view.bits) |bits| gpa.free(bits);
         gpa.destroy(view);
     }
+    if (ps.general) |gen| gen.deinit(gpa);
     mem_util.deinit_fields(ps, gpa);
 }
 

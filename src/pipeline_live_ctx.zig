@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const opt = @import("pipeline_live_enabled_opt.zig");
 const eval = @import("eval.zig");
 const general_bfs = @import("general_bfs.zig");
+const general_bfs_dispatch = @import("general_bfs_dispatch.zig");
 const general_ir = @import("general_ir.zig");
 const ir_mask = @import("general_ir_mask.zig");
 const intern = @import("intern.zig");
@@ -98,6 +99,20 @@ pub fn eval_live_plan_bool_packed(
     dst: ?u32,
     reset_after: bool,
 ) OomError!?bool {
+    return eval_live_plan_bool_packed_raw(env, lc, vm, pg, entry, src, dst, null, reset_after);
+}
+
+pub fn eval_live_plan_bool_packed_raw(
+    env: *eval.ModelEnv,
+    lc: *const general_ir.LiveCompiled,
+    vm: *general_ir.VmExec,
+    pg: *const general_bfs.PackedGraph,
+    entry: u32,
+    src: u32,
+    dst: ?u32,
+    raw_nxt_slots: ?[]const packed_row.LeafId,
+    reset_after: bool,
+) OomError!?bool {
     assert(pg.active());
     assert(entry != general_ir.invalid_pc);
     var s_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
@@ -106,7 +121,12 @@ pub fn eval_live_plan_bool_packed(
         .schema = &pg.schema,
         .leaves = &pg.leaves,
         .cur_slots = pg.read_row(src, &s_buf),
-        .nxt_slots = if (dst) |d| pg.read_row(d, &t_buf) else null,
+        .nxt_slots = if (raw_nxt_slots) |rs|
+            rs
+        else if (dst) |d|
+            pg.read_row(d, &t_buf)
+        else
+            null,
         .live_jit = if (lc.packed_jit.buf.code_ptr != null) &lc.packed_jit else null,
     };
     const res = vm.eval_bool_packed(&lc.model, entry, env, &pctx) catch return error.OutOfMemory;
@@ -333,12 +353,13 @@ pub const LiveCtx = struct {
         atom_id: u32,
         src: u32,
         dst: ?u32,
+        raw_nxt_slots: ?[]const packed_row.LeafId,
     ) liveness.EvalError!?bool {
         assert(pg.active());
         assert(atom_id < self.atoms.len);
         const lp = live_atom_plan(self.live_ir, self.vm, atom_id) orelse return null;
         if (lp.plan.is_enabled or lp.plan.is_value) return null;
-        return eval_live_plan_bool_packed(
+        return eval_live_plan_bool_packed_raw(
             self.env,
             lp.lc,
             lp.vm,
@@ -346,18 +367,25 @@ pub const LiveCtx = struct {
             lp.plan.entry,
             src,
             dst,
+            raw_nxt_slots,
             true,
         );
     }
 
-    fn packed_unchanged(pg: *const general_bfs.PackedGraph, a: Atom, src: u32, dst: u32) bool {
+    fn packed_unchanged(
+        pg: *const general_bfs.PackedGraph,
+        a: Atom,
+        src: u32,
+        dst: u32,
+        raw_nxt_slots: ?[]const packed_row.LeafId,
+    ) bool {
         assert(pg.active());
         assert(a.has_unchanged_vars);
-        if (src == dst) return true;
+        if (raw_nxt_slots == null and src == dst) return true;
         var s_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
         var t_buf: [packed_row.max_flat_slots]packed_row.LeafId = undefined;
         const ss = pg.read_row(src, &s_buf);
-        const ts = pg.read_row(dst, &t_buf);
+        const ts = raw_nxt_slots orelse pg.read_row(dst, &t_buf);
         for (a.unchanged_vars[0..a.unchanged_len]) |vi| {
             const st = pg.schema.var_slot_start[vi];
             const cnt = pg.schema.var_slot_count[vi];
@@ -384,7 +412,7 @@ pub const LiveCtx = struct {
         }
         if (self.packed_graph) |pg| {
             if (pg.has_packed()) {
-                if (try self.eval_compiled_packed(pg, atom_id, s, null)) |ok| return ok;
+                if (try self.eval_compiled_packed(pg, atom_id, s, null, null)) |ok| return ok;
             }
             var probe: opt.Probe = .{};
             if (pg.has_packed() and self.atoms[atom_id].what == .enabled and
@@ -427,17 +455,37 @@ pub const LiveCtx = struct {
             if (try self.unchanged_cached_fp(atom_id, src, dst, act_id)) |same| return same;
         }
         if (self.packed_graph) |pg| {
+            const raw_slots: ?[]const packed_row.LeafId = if (pg.has_packed() and
+                act_id >= 0 and self.graph != null and
+                self.graph.?.sym_succ_rows.len > 0 and edge_csr != invalid)
+            blk: {
+                const stride: usize = pg.schema.total_slots;
+                const off = @as(usize, edge_csr) * stride;
+                assert(off + stride <= self.graph.?.sym_succ_rows.len);
+                break :blk self.graph.?.sym_succ_rows[off..][0..stride];
+            } else null;
             if (pg.has_packed() and a.what == .unchanged and a.has_unchanged_vars) {
-                return packed_unchanged(pg, a, src, dst);
+                return packed_unchanged(pg, a, src, dst, raw_slots);
             }
             if (pg.has_packed() and a.what != .unchanged) {
-                if (try self.eval_compiled_packed(pg, atom_id, src, dst)) |ok| return ok;
+                if (try self.eval_compiled_packed(pg, atom_id, src, dst, raw_slots)) |ok| {
+                    return ok;
+                }
             }
             var s_buf: [packed_row.max_vars]ValueId = undefined;
             var t_buf: [packed_row.max_vars]ValueId = undefined;
             const sr = pg.materialize_state(&self.env.pool, src, &s_buf) catch |err|
                 return self.failed(err);
-            const tr = if (act_id >= 0 and self.graph != null and
+            const tr = if (raw_slots) |rs|
+                general_bfs_dispatch.materialize_row_buf(
+                    &pg.schema,
+                    &pg.leaves,
+                    null,
+                    &self.env.pool,
+                    rs,
+                    &t_buf,
+                ) catch |err| return self.failed(err)
+            else if (act_id >= 0 and self.graph != null and
                 self.graph.?.sym_succ_rows.len > 0 and edge_csr != invalid)
                 self.graph.?.sym_succ_rows[@as(usize, edge_csr) * self.n ..][0..self.n]
             else if (src == dst)

@@ -19,7 +19,7 @@ const mix128 = fast_fpset_mod.mix128;
 const materialize_row_buf = dispatch_mod.materialize_row_buf;
 
 const gb_checker = @import("general_bfs_checker.zig");
-const gb_ck_packed_serial = @import("general_bfs_ck_packed_serial.zig");
+const gb_ck_packed_batch = @import("general_bfs_ck_packed_batch.zig");
 const gb_common = @import("general_bfs_common.zig");
 const gb_psym = @import("general_bfs_psym.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
@@ -151,6 +151,44 @@ pub fn build_fast_con_slots(self: *Checker) error{OutOfMemory}!void {
     self.fast_constraints_only = true;
 }
 
+fn rehash_sym_init_fp(
+    self: *Checker,
+    schema: *const packed_row.PackedSchema,
+    leaves: *const packed_row.PackedLeafPool,
+    sym_plan: *const PackedSymPlan,
+    prow: []const packed_row.LeafId,
+) value.Error!value.Fp128 {
+    assert(sym_plan.active);
+    assert(prow.len == schema.total_slots);
+    if (sym_plan.view != null) {
+        return @import("general_bfs_psym_view.zig").fingerprint(
+            self,
+            schema,
+            leaves,
+            sym_plan,
+            null,
+            null,
+            prow,
+        );
+    }
+    if (sym_plan.general != null) {
+        return @import("general_bfs_psym_general.zig").fingerprint_full(
+            self,
+            schema,
+            leaves,
+            sym_plan,
+            null,
+            prow,
+        );
+    }
+    return self.direct_sym.packed_orbit_full_fp(
+        &.{ .gpa = self.gpa, .pool = &self.env.pool, .leaves = leaves },
+        schema,
+        sym_plan,
+        prow,
+    );
+}
+
 pub fn rehash_inits_packed(
     self: *Checker,
     schema: *const packed_row.PackedSchema,
@@ -170,9 +208,10 @@ pub fn rehash_inits_packed(
     var fresh = try FpSet128.init_mode(self.gpa, cap, self.record);
     errdefer fresh.deinit(self.gpa);
     if (self.frontier == null) {
-        assert(!sym_plan.active);
-        try self.record_curr_accs.resize(self.gpa, n_inits);
-        self.record_accs_first = 0;
+        if (!sym_plan.active) {
+            try self.record_curr_accs.resize(self.gpa, n_inits);
+            self.record_accs_first = 0;
+        }
     } else if (!sym_plan.active) {
         try self.state_accs.resize(self.gpa, n_inits);
     }
@@ -180,23 +219,7 @@ pub fn rehash_inits_packed(
     while (i < n_inits) : (i += 1) {
         const prow = init_packed[i * stride ..][0..stride];
         if (sym_plan.active) {
-            const fp = (if (sym_plan.view != null)
-                @import("general_bfs_psym_view.zig").fingerprint(
-                    self,
-                    schema,
-                    leaves,
-                    sym_plan,
-                    null,
-                    null,
-                    prow,
-                )
-            else
-                self.direct_sym.packed_orbit_full_fp(
-                    &.{ .gpa = self.gpa, .pool = &self.env.pool, .leaves = leaves },
-                    schema,
-                    sym_plan,
-                    prow,
-                )) catch |err| {
+            const fp = rehash_sym_init_fp(self, schema, leaves, sym_plan, prow) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 fresh.deinit(self.gpa);
                 return false;
@@ -372,7 +395,9 @@ pub fn expand_packed(
         return .fallback_unpacked;
     }
     const stage = self.packed_sym.active and
-        (self.env.constraints.items.len != 0 or self.env.action_constraints.items.len != 0);
+        (self.env.constraints.items.len != 0 or self.env.action_constraints.items.len != 0 or
+            (!self.record and !self.dense_active and self.packed_sym.general != null and
+                self.env.implied_actions.items.len != 0));
     defer self.pending_leaves.clear_ephem();
     var mctx: MasterInternCtx = .{ .ck = self };
     const interner: packed_row.LeafInterner = .{
@@ -616,7 +641,7 @@ fn fb_emit_ctx(self: *Checker, ex: SharedEval.PackedExpCtx) ?*anyopaque {
 fn fb_emit_fn(ex: SharedEval.PackedExpCtx) ?eval_types.EmitFn {
     assert(ex.stream == null or !ex.defer_stream);
     assert(ex.ck.packed_active);
-    if (ex.stream != null) return gb_ck_packed_serial.on_packed_succ;
+    if (ex.stream != null) return gb_ck_packed_batch.on_packed_succ;
     if (ex.defer_stream) return on_batch_need_stream;
     return null;
 }
@@ -794,9 +819,11 @@ pub fn collect_fast_packed_cands(
     assert(base <= end);
     assert(end - base <= self.fast_cands.len);
     const stride: usize = self.packed_schema.total_slots;
+    const check_self = self.packed_sym.active and !self.packed_sym.flat_active;
     var n_cands: usize = 0;
     for (base..end) |k| {
         const t_slots = self.packed_rows.items[k * stride ..][0..stride];
+        if (check_self and std.mem.eql(packed_row.LeafId, cur_slots, t_slots)) continue;
         var changed_mask: u64 = 0;
         const key = try self.serial_packed_fp(sid, cur_slots, t_slots, cur_acc, &changed_mask);
         if (self.recent_fp_hit(key.fp)) continue;

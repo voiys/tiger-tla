@@ -96,6 +96,7 @@ pub fn begin_level(self: *DirectSym) void {
     assert(self.elem_count <= max_sym_elems);
     self.orbit_parent_sid = no_parent;
     self.orbit_parent_slots_len = 0;
+    self.view_prefix_cache.valid_vars = 0;
     value.truncate_list(&self.orbit_parent_vids, 0);
     self.lazy.prefixes.clearRetainingCapacity();
     self.orbit_level_epoch +%= 1;
@@ -103,6 +104,7 @@ pub fn begin_level(self: *DirectSym) void {
         self.lazy.reset();
         self.orbit_level_epoch = 1;
         if (self.orbit_slots.len > 0) @memset(self.orbit_slots, .{});
+        if (self.flat_const_cache.items.len > 0) @memset(self.flat_const_cache.items, .{});
     }
     self.term_local_epoch +%= 1;
     if (self.term_local_epoch == 0) {
@@ -123,11 +125,13 @@ pub fn reset(self: *DirectSym) void {
     self.has_last_win = false;
     self.orbit_parent_sid = no_parent;
     self.orbit_parent_slots_len = 0;
+    self.view_prefix_cache.valid_vars = 0;
     value.truncate_list(&self.orbit_parent_vids, 0);
     self.orbit_level_epoch = 1;
     self.term_local_epoch = 1;
     if (self.orbit_slots.len > 0) @memset(self.orbit_slots, .{});
     if (self.term_cache_keys.len > 0) @memset(self.term_cache_keys, .{});
+    if (self.flat_const_cache.items.len > 0) @memset(self.flat_const_cache.items, .{});
     self.model_lut.clearRetainingCapacity();
     self.undo.clearRetainingCapacity();
     self.frames.clearRetainingCapacity();

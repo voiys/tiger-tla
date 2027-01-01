@@ -43,6 +43,7 @@ pub fn deinit(self: *PackedSymPlan, gpa: std.mem.Allocator) void {
         for (view.bits) |bits| gpa.free(bits);
         gpa.destroy(view);
     }
+    if (self.general) |gen| gen.deinit(gpa);
     mem_util.deinit_fields(self, gpa);
     self.* = .{};
 }

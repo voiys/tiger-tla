@@ -360,6 +360,8 @@ pub inline fn advance_packed_level_if_done(self: *Checker, level_end: u32) void 
     if (self.frontier) |*front| {
         front.advance_packed(self.gpa, self.count());
         self.direct_sym.begin_level();
+    } else if (self.packed_sym.active) {
+        self.direct_sym.begin_level();
     } else {
         self.advance_record_accs(level_end);
     }

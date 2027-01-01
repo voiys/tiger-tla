@@ -514,6 +514,32 @@ fn clamp_graph_prefix(
     return true;
 }
 
+fn clamp_deferred_probe_graph(
+    run: Run,
+    graph: *const types.CsrGraph,
+    pg_opt: ?*const general_bfs.PackedGraph,
+    completed_states: u64,
+    passed_edges: u32,
+    prefix_graph: *types.CsrGraph,
+    clamped_offsets: *[]u32,
+) OomError!*const types.CsrGraph {
+    assert(graph.state_count > 0);
+    assert(run.env.var_count() > 0);
+    const row_width: u32 = if (pg_opt != null and pg_opt.?.has_packed())
+        pg_opt.?.schema.total_slots
+    else
+        run.env.var_count();
+    return if (try clamp_graph_prefix(
+        run.gpa,
+        graph,
+        completed_states,
+        passed_edges,
+        row_width,
+        prefix_graph,
+        clamped_offsets,
+    )) prefix_graph else graph;
+}
+
 fn check_deferred_safety_on_err(
     run: Run,
     low: *Lowered,
@@ -531,15 +557,15 @@ fn check_deferred_safety_on_err(
     var prefix_graph: types.CsrGraph = undefined;
     var clamped_offsets: []u32 = &.{};
     defer if (clamped_offsets.len > 0) run.gpa.free(clamped_offsets);
-    const probe_graph = if (try clamp_graph_prefix(
-        run.gpa,
+    const probe_graph = try clamp_deferred_probe_graph(
+        run,
         graph,
+        pg_opt,
         completed_states,
         r.fail_sid_passed_edges,
-        run.env.var_count(),
         &prefix_graph,
         &clamped_offsets,
-    )) &prefix_graph else graph;
+    );
     switch (try probe_safety_graph(run, low, probe_graph, rows, pg_opt, .{})) {
         .none => return,
         .hit => |h| {
@@ -582,15 +608,15 @@ fn check_deferred_live_tableau_on_err(
     var prefix_graph: types.CsrGraph = undefined;
     var clamped_offsets: []u32 = &.{};
     defer if (clamped_offsets.len > 0) run.gpa.free(clamped_offsets);
-    const probe_graph = if (try clamp_graph_prefix(
-        run.gpa,
+    const probe_graph = try clamp_deferred_probe_graph(
+        run,
         graph,
+        pg_opt,
         completed_states,
         r.fail_sid_passed_edges,
-        run.env.var_count(),
         &prefix_graph,
         &clamped_offsets,
-    )) &prefix_graph else graph;
+    );
     if (try pipe_live_report.probe_live_tableau_graph(run, low, probe_graph, rows, pg_opt)) |er| {
         reset_err_for_safety_hit(run.gpa, r);
         pipe_live_report.copy_failure_fields(r, er);

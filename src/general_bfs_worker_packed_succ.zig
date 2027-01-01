@@ -452,6 +452,30 @@ pub fn stage_packed_succ(
     fp_slot: u32,
     key: PackedFpKey,
 ) BfsError!bool {
+    return stage_packed_succ_with_old(
+        self,
+        ck,
+        t_slots,
+        dmask,
+        ai,
+        ordinal,
+        no_parent,
+        fp_slot,
+        key,
+    );
+}
+
+pub fn stage_packed_succ_with_old(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    t_slots: []const packed_row.LeafId,
+    dmask: packed_row.SlotMask,
+    ai: i32,
+    ordinal: u32,
+    old_id: u32,
+    fp_slot: u32,
+    key: PackedFpKey,
+) BfsError!bool {
     assert(t_slots.len <= packed_row.max_flat_slots);
     assert(self.initialized);
     const row_start: u32 = @intCast(self.staged_packed.items.len);
@@ -497,6 +521,7 @@ pub fn stage_packed_succ(
     try self.packed_succs.append(self.gpa, .{
         .ordinal = ordinal,
         .ai = ai,
+        .old_id = old_id,
         .fp_slot = fp_slot,
         .row_start = row_start,
         .has_local_leaf = has_local,

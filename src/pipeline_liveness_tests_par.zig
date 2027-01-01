@@ -413,3 +413,125 @@ test "T437-2-r4: clamp_graph_prefix keeps fail_sid passing succ 0 (ADV_R4_5/5b)"
     try expect_parity(tla, ca, .invariant, 12, "SafeBack", .{});
     try expect_trace_len(tla, ca, 3);
 }
+
+fn check_sym_live_parity(
+    src: []const u8,
+    cfg: []const u8,
+    want_status: types.CheckStatus,
+) !void {
+    const assert = std.debug.assert;
+    assert(src.len > 0);
+    assert(cfg.len > 0);
+    var ref = check_text(src, cfg, .{
+        .workers = 1,
+        .exact_keys = true,
+        .tier_mode = .force_general,
+    });
+    defer ref.deinit(testing.allocator);
+    try testing.expectEqual(want_status, ref.status);
+    for ([_]u32{ 1, 4 }) |workers| {
+        var r = check_text(src, cfg, .{
+            .workers = workers,
+            .tier_mode = .force_general,
+        });
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(ref.status, r.status);
+        try testing.expectEqual(ref.distinct, r.distinct);
+        try testing.expectEqual(ref.generated, r.generated);
+        try testing.expectEqual(ref.depth, r.depth);
+        try testing.expectEqual(ref.loop_to, r.loop_to);
+        const sub = r.perf.subtier;
+        try testing.expect(sub == .general_packed_jit or sub == .general_packed_vm);
+        if (want_status == .property) {
+            try testing.expect(r.trace_text != null);
+            try testing.expect(
+                std.mem.startsWith(u8, r.trace_text.?, "State 1: <Initial predicate>\n"),
+            );
+        }
+    }
+}
+
+test "T1682: packed SYMMETRY + liveness passing and failing lasso at w1 and w4" {
+    const rot_src =
+        \\---- MODULE SymLiveRot ----
+        \\EXTENDS TLC, Naturals
+        \\CONSTANTS Nodes
+        \\VARIABLES tok, done
+        \\vars == <<tok, done>>
+        \\Sym == Permutations(Nodes)
+        \\Init == tok \in Nodes /\ done = FALSE
+        \\Rotate == /\ ~done /\ \E n \in Nodes : n # tok /\ tok' = n /\ UNCHANGED done
+        \\Finish == /\ ~done /\ done' = TRUE /\ UNCHANGED tok
+        \\Stay == done /\ UNCHANGED vars
+        \\NextOk == Rotate \/ Finish \/ Stay
+        \\NextFail == Rotate \/ UNCHANGED vars
+        \\SpecOk == Init /\ [][NextOk]_vars /\ WF_vars(Finish)
+        \\SpecFail == Init /\ [][NextFail]_vars /\ WF_vars(Rotate)
+        \\SpecRotFair == Init /\ [][Rotate]_vars /\ WF_vars(Rotate)
+        \\Goal == <>done
+        \\EventuallyChanged == []<>(\E n \in Nodes : tok = n)
+        \\====
+    ;
+    const base_cfg = "CONSTANT Nodes = {n1, n2, n3}\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+    try check_sym_live_parity(rot_src, base_cfg ++ "SPECIFICATION SpecOk\nPROPERTY Goal\n", .ok);
+    try check_sym_live_parity(
+        rot_src,
+        base_cfg ++ "SPECIFICATION SpecFail\nPROPERTY Goal\n",
+        .property,
+    );
+    try check_sym_live_parity(
+        rot_src,
+        base_cfg ++ "SPECIFICATION SpecRotFair\nPROPERTY EventuallyChanged\n",
+        .ok,
+    );
+    const gen_live_src =
+        \\---- MODULE SymLive144 ----
+        \\EXTENDS TLC, Naturals
+        \\CONSTANTS A, B
+        \\VARIABLES a, b, phase
+        \\vars == <<a, b, phase>>
+        \\Sym == Permutations(A) \cup Permutations(B)
+        \\Init == a \in A /\ b \in B /\ phase = 0
+        \\Step == phase < 2 /\ phase' = phase + 1 /\ a' \in A /\ b' \in B
+        \\Done == phase = 2 /\ UNCHANGED vars
+        \\Spec == Init /\ [][Step \/ Done]_vars /\ WF_vars(Step)
+        \\SpecBad == Init /\ [][Step \/ UNCHANGED vars]_vars
+        \\Goal == <>(phase = 2)
+        \\====
+    ;
+    const gen_cfg = "CONSTANTS A = {a1,a2,a3,a4} B = {b1,b2,b3}\n" ++
+        "SYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+    try check_sym_live_parity(gen_live_src, gen_cfg ++ "SPECIFICATION Spec\nPROPERTY Goal\n", .ok);
+    try check_sym_live_parity(
+        gen_live_src,
+        gen_cfg ++ "SPECIFICATION SpecBad\nPROPERTY Goal\n",
+        .property,
+    );
+}
+
+test "T1682: packed direct_general + liveness + CONSTRAINT promotes edge leaves" {
+    const src =
+        \\---- MODULE SymLive144Con ----
+        \\EXTENDS TLC, Naturals, FiniteSets
+        \\CONSTANTS A, B
+        \\VARIABLES bag, b, phase
+        \\vars == <<bag, b, phase>>
+        \\Sym == Permutations(A) \cup Permutations(B)
+        \\Init == bag = {} /\ b \in B /\ phase = 0
+        \\Add == phase = 0 /\ \E x \in A \ bag : bag' = bag \cup {x} /\ b' \in B /\ phase' = 0
+        \\Swap == phase = 0 /\ Cardinality(bag) = 2 /\ \E x \in bag, y \in A \ bag :
+        \\  bag' = (bag \ {x}) \cup {y} /\ b' \in B /\ phase' = 0
+        \\Finish == phase = 0 /\ Cardinality(bag) = 2 /\ phase' = 1 /\ UNCHANGED <<bag, b>>
+        \\Done == phase = 1 /\ UNCHANGED vars
+        \\Con == Cardinality(bag) <= 2
+        \\SpecOk ==
+        \\  Init /\ [][Add \/ Swap \/ Finish \/ Done]_vars /\ WF_vars(Add) /\ WF_vars(Finish)
+        \\SpecBad == Init /\ [][Add \/ Swap \/ UNCHANGED vars]_vars /\ WF_vars(Swap)
+        \\Goal == <>(phase = 1)
+        \\====
+    ;
+    const cfg = "CONSTANTS A = {a1,a2,a3,a4} B = {b1,b2,b3}\n" ++
+        "SYMMETRY Sym\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n";
+    try check_sym_live_parity(src, cfg ++ "SPECIFICATION SpecOk\nPROPERTY Goal\n", .ok);
+    try check_sym_live_parity(src, cfg ++ "SPECIFICATION SpecBad\nPROPERTY Goal\n", .property);
+}
