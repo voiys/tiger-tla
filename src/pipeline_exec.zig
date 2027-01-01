@@ -397,17 +397,20 @@ fn run_simulate(
         .aril = opts.sim_aril,
         .max_depth = opts.sim_depth,
         .num_traces = opts.sim_num,
+        .workers = opts.workers,
         .check_deadlock = opts.check_deadlock,
         .stats = opts.sim_stats,
         .trace_file = opts.sim_file,
         .diff_trace = opts.diff_trace,
     };
+    var live_opts = opts;
+    live_opts.workers = 1;
     const run: Run = .{
         .gpa = gpa,
         .io = io,
         .env = &m.env,
         .enabled = &m.enabled,
-        .opts = opts,
+        .opts = live_opts,
     };
     var low: Lowered = undefined;
     var has_low = false;

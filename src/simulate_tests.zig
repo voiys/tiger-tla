@@ -2,6 +2,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const simulate = @import("simulate.zig");
+const simulate_fmt = @import("simulate_fmt.zig");
 const types = @import("types.zig");
 
 const testing = std.testing;
@@ -214,4 +215,166 @@ test "simulate: trace_file writes one TLA+ module per behaviour" {
     try testing.expect(std.mem.indexOf(u8, got, "STATE_3 == \n") != null);
     const footer = "\n=================================================\n";
     try testing.expect(std.mem.endsWith(u8, got, footer));
+}
+
+test "simulate: 100-seed differential parity between compiled/packed and AST paths" {
+    const tla =
+        \\---- MODULE Parity ----
+        \\EXTENDS Integers
+        \\VARIABLES f, phase, cnt
+        \\Init == /\ f = [i \in 1..3 |-> 0]
+        \\        /\ phase = "a"
+        \\        /\ cnt = 0
+        \\StepF(i) == /\ f[i] < 4
+        \\            /\ f' = [f EXCEPT ![i] = (@ + 1) % 5]
+        \\            /\ cnt' = cnt + 1
+        \\            /\ UNCHANGED phase
+        \\Flip == /\ phase' = IF phase = "a" THEN "b" ELSE "a"
+        \\        /\ UNCHANGED <<f, cnt>>
+        \\Next == (\E i \in 1..3 : StepF(i)) \/ Flip
+        \\Inv == (\A i \in 1..3 : f[i] < 5) /\ cnt < 10
+        \\Con == cnt <= 12
+        \\Mono == [][cnt' >= cnt]_<<f, phase, cnt>>
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Con\nPROPERTY Mono\n";
+    const m_fast = try TestModel.create(testing.allocator, tla, cfg);
+    defer m_fast.destroy(testing.allocator);
+    const m_ast = try TestModel.create(testing.allocator, tla, cfg);
+    defer m_ast.destroy(testing.allocator);
+    var seed: u64 = 1;
+    while (seed <= 100) : (seed += 1) {
+        const opts_fast: SimOptions = .{
+            .seed = seed,
+            .num_traces = 4,
+            .max_depth = 15,
+            .use_compiled = true,
+        };
+        const opts_ast: SimOptions = .{
+            .seed = seed,
+            .num_traces = 4,
+            .max_depth = 15,
+            .use_compiled = false,
+        };
+        var a = try simulate.run_general(testing.allocator, testing.io, &m_fast.env, opts_fast);
+        defer a.deinit(testing.allocator);
+        var b = try simulate.run_general(testing.allocator, testing.io, &m_ast.env, opts_ast);
+        defer b.deinit(testing.allocator);
+        try testing.expectEqual(b.result.status, a.result.status);
+        try testing.expectEqual(b.stats.states_generated, a.stats.states_generated);
+        try testing.expectEqual(b.stats.traces_completed, a.stats.traces_completed);
+        try testing.expectEqual(b.stats.max_depth_reached, a.stats.max_depth_reached);
+        try testing.expectEqual(b.stats.avg_depth, a.stats.avg_depth);
+        if (b.result.trace_text) |bt| {
+            try testing.expectEqualStrings(bt, a.result.trace_text.?);
+        } else {
+            try testing.expect(a.result.trace_text == null);
+        }
+    }
+}
+
+test "simulate: parallel workers determinism and violation detection" {
+    const ok_cfg = "INIT Init\nNEXT Next\n";
+    const par_opts: SimOptions = .{ .seed = 17, .num_traces = 40, .max_depth = 12, .workers = 4 };
+    var p1 = try simulate_text(counter_tla, ok_cfg, par_opts);
+    defer p1.deinit(testing.allocator);
+    var p2 = try simulate_text(counter_tla, ok_cfg, par_opts);
+    defer p2.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, p1.result.status);
+    try testing.expectEqual(p1.stats.traces_completed, p2.stats.traces_completed);
+    try testing.expectEqual(@as(u64, 40), p1.stats.traces_completed);
+    try testing.expectEqual(p1.stats.states_generated, p2.stats.states_generated);
+    try testing.expectEqual(p1.stats.max_depth_reached, p2.stats.max_depth_reached);
+    try testing.expectEqual(p1.stats.avg_depth, p2.stats.avg_depth);
+
+    const bad_cfg = "INIT Init\nNEXT Next\nINVARIANT Small\n";
+    var bad = try simulate_text(
+        counter_tla,
+        bad_cfg,
+        .{ .seed = 5, .num_traces = 80, .max_depth = 40, .workers = 4 },
+    );
+    defer bad.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.invariant, bad.result.status);
+    try testing.expectEqualStrings("Small", bad.result.violated_name.?);
+    try testing.expect(std.mem.indexOf(u8, bad.result.trace_text.?, "/\\ x = 4\n") != null);
+}
+
+test "simulate: lazy action eval never masks runtime error in untried action" {
+    const tla =
+        \\---- MODULE UntriedErr ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Good == x' = x + 1
+        \\Boom == x' = x \div 0
+        \\Next == Good \/ Boom
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\n";
+    var out = try simulate_text(tla, cfg, .{ .seed = 1, .num_traces = 5, .max_depth = 5 });
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.runtime_error, out.result.status);
+}
+
+test "simulate: mid-trace shape change degrades cleanly with exact AST parity" {
+    const tla =
+        \\---- MODULE ShapeShift ----
+        \\EXTENDS Sequences, Integers
+        \\VARIABLES q, x
+        \\Init == q = <<1, 2>> /\ x = 0
+        \\Grow == Len(q) < 4 /\ q' = Append(q, x) /\ x' = x + 1
+        \\Reset == Len(q) >= 4 /\ q' = <<1, 2>> /\ x' = x
+        \\Next == Grow \/ Reset
+        \\Inv == Len(q) <= 4
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    var fast = try simulate_text(
+        tla,
+        cfg,
+        .{ .seed = 42, .num_traces = 12, .max_depth = 10, .use_compiled = true },
+    );
+    defer fast.deinit(testing.allocator);
+    var ast_ref = try simulate_text(
+        tla,
+        cfg,
+        .{ .seed = 42, .num_traces = 12, .max_depth = 10, .use_compiled = false },
+    );
+    defer ast_ref.deinit(testing.allocator);
+    try testing.expectEqual(ast_ref.result.status, fast.result.status);
+    try testing.expectEqual(ast_ref.stats.states_generated, fast.stats.states_generated);
+    try testing.expectEqual(ast_ref.stats.traces_completed, fast.stats.traces_completed);
+    try testing.expectEqual(ast_ref.stats.max_depth_reached, fast.stats.max_depth_reached);
+}
+
+test "simulate: gated stats hashing and TLCGet detection" {
+    const cfg = "INIT Init\nNEXT Next\n";
+    const pure_m = try TestModel.create(testing.allocator, counter_tla, cfg);
+    defer pure_m.destroy(testing.allocator);
+    try testing.expect(!simulate_fmt.ast_uses_tlc_get(&pure_m.env));
+
+    const tlc_tla =
+        \\---- MODULE TlcGetProbe ----
+        \\EXTENDS Integers, TLC
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x' = (x + 1) % 3
+        \\Inv == TLCGet("stats").generated >= 0
+        \\====
+    ;
+    const tlc_m = try TestModel.create(
+        testing.allocator,
+        tlc_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    defer tlc_m.destroy(testing.allocator);
+    try testing.expect(simulate_fmt.ast_uses_tlc_get(&tlc_m.env));
+    var out = try simulate.run_general(
+        testing.allocator,
+        testing.io,
+        &tlc_m.env,
+        .{ .seed = 1, .num_traces = 5, .max_depth = 5, .stats = false },
+    );
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, out.result.status);
 }
