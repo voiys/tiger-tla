@@ -249,6 +249,7 @@ pub fn deinit(self: *Checker) void {
     self.perms.deinit(gpa);
     inline for (&.{
         "leaf_pred_cache",
+        "shared_imp_memo",
         "packed_code",
         "packed_dispatch",
         "packed_type_cache",
@@ -277,6 +278,7 @@ pub fn release_search_scratch(self: *Checker) void {
     inline for (&.{
         "fps",
         "leaf_pred_cache",
+        "shared_imp_memo",
         "packed_code",
         "packed_dispatch",
         "packed_type_cache",

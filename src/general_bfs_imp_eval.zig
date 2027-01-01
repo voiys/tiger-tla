@@ -555,31 +555,12 @@ pub const PreparedImpBatch = struct {
         if (!ir_vm_call.mix_imp_proj_fp(items, &self.pctx, self.pctx.cur_slots, t_slots, &key)) {
             return self.exec_bool_jit_fast(entry, orig_taddr, t_slots, cm, 0);
         }
-        vm.imp_memo_probes[site] += 1;
-        const s0: usize = @intCast(key.lo & (vm.imp_memo.len - 1));
-        const s1 = s0 ^ 1;
-        for ([_]usize{ s0, s1 }) |idx| {
-            const sl = &vm.imp_memo[idx];
-            if (sl.gen == vm.inv_memo_gen and sl.imp_idx == imp_idx and sl.key_fp.eql(key)) {
-                vm.imp_memo_hits[site] += 1;
-                return .{ .ok = sl.result };
-            }
+        if (ir_vm_call.probe_imp_memo(vm, self.pctx.shared_imp_memo, site, imp_idx, key)) |ok| {
+            return .{ .ok = ok };
         }
-        const victim = VmExec.pick_memo_victim(
-            vm.imp_memo,
-            vm.inv_memo_gen,
-            s0,
-            s1,
-            vm.imp_memo_probes[site],
-        );
         const res = try self.exec_bool_jit_fast(entry, orig_taddr, t_slots, cm, 0);
         if (res == .ok and vm.inv_memo_model == model and vm.inv_memo_pcode == pcode) {
-            vm.imp_memo[victim] = .{
-                .gen = vm.inv_memo_gen,
-                .key_fp = key,
-                .imp_idx = imp_idx,
-                .result = res.ok,
-            };
+            ir_vm_call.store_imp_memo(vm, self.pctx.shared_imp_memo, site, imp_idx, key, res.ok);
         }
         return res;
     }

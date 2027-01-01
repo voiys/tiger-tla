@@ -59,6 +59,19 @@ pub fn init_packed_tables(self: *Checker) BfsError!void {
         &self.env.pool,
         &self.env.def_cache,
     );
+    self.shared_imp_memo.deinit(self.gpa);
+    if (comptime general_ir.SharedImpMemo.supported) {
+        if (self.opts.workers > 1 and self.packed_code.imp_proj_masks.len > 0) {
+            var any_proj = false;
+            for (self.packed_code.imp_proj_masks) |pm| {
+                if (pm.active) {
+                    any_proj = true;
+                    break;
+                }
+            }
+            if (any_proj) try self.shared_imp_memo.init(self.gpa);
+        }
+    }
     try self.leaf_pred_cache.init_clauses(
         self.gpa,
         &self.packed_schema,
@@ -209,6 +222,7 @@ pub fn make_pred_pctx(
         .bitset_descs = self.packed_code.bitset_descs,
         .bitset_masks = self.packed_code.bitset_masks,
         .pcode = if (has_pc) &self.packed_code else null,
+        .shared_imp_memo = if (self.shared_imp_memo.active()) &self.shared_imp_memo else null,
         .type_cache = if (self.packed_code.type_sets.len > 0) &self.packed_type_cache else null,
     };
 }

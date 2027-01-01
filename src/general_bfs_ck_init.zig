@@ -288,6 +288,7 @@ pub fn deinit(self: *Checker) void {
     self.leaf_pred_cache.deinit(gpa);
     if (self.fast_con_slots.len > 0) gpa.free(self.fast_con_slots);
     self.packed_sym.deinit(gpa);
+    self.shared_imp_memo.deinit(gpa);
     self.packed_code.deinit(gpa);
     self.packed_dispatch.deinit(gpa);
     self.packed_type_cache.deinit(gpa);

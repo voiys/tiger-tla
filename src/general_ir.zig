@@ -36,7 +36,10 @@ const free_slice_fields = ir_common.free_slice_fields;
 const ir_comp = @import("general_ir_comp.zig");
 const Compiler = ir_comp.Compiler;
 const ir_packed = @import("general_ir_packed.zig");
+const ir_shared_memo = @import("general_ir_shared_memo.zig");
 const ir_vm = @import("general_ir_vm.zig");
+
+pub const SharedImpMemo = ir_shared_memo.SharedImpMemo;
 
 pub const invalid_pc = ir_types.invalid_pc;
 pub const invalid_u16 = ir_types.invalid_u16;
@@ -694,6 +697,7 @@ pub const PackedExecCtx = struct {
     bitset_descs: []const BitsetLoopDesc = &.{},
     bitset_masks: []const packed_row.LeafId = &.{},
     pcode: ?*const PackedCode = null,
+    shared_imp_memo: ?*const SharedImpMemo = null,
     live_jit: ?*const jit_backend.NativeJit = null,
     type_cache: ?*const packed_row.LeafRangeCache = null,
     dense_bits_ptr: usize = 0,
@@ -798,6 +802,7 @@ pub const VmExec = ir_vm.VmExec;
 // ==================================================================== tests
 
 test {
+    _ = ir_shared_memo;
     _ = @import("general_ir_tests_01.zig");
     _ = @import("general_ir_tests_02.zig");
     _ = @import("general_ir_tests_03.zig");

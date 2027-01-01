@@ -662,6 +662,7 @@ pub fn release_search_scratch(self: *Checker) void {
     }
     self.fast_con_mask = packed_row.slot_mask_empty;
     self.fast_constraints_only = false;
+    self.shared_imp_memo.deinit(self.gpa);
     self.packed_code.deinit(self.gpa);
     self.packed_dispatch.deinit(self.gpa);
     self.packed_type_cache.deinit(self.gpa);

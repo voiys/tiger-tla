@@ -105,6 +105,7 @@ pub const Checker = struct {
     packed_type_cache: packed_row.LeafRangeCache = .empty,
     packed_dispatch: PackedDispatchTable = .{},
     packed_code: general_ir.PackedCode = .empty,
+    shared_imp_memo: general_ir.SharedImpMemo = .{},
     packed_sym: PackedSymPlan = .{},
     leaf_pred_cache: LeafPredCache = .{},
     leaf_range_synced: u32 = 0,

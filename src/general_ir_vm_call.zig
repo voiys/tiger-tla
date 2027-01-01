@@ -243,6 +243,63 @@ pub fn ensure_imp_memo(
     }
 }
 
+pub inline fn probe_imp_memo(
+    self: *VmExec,
+    shared: ?*const general_ir.SharedImpMemo,
+    site: usize,
+    imp_idx: u16,
+    key: value.Fp128,
+) ?bool {
+    assert(site < imp_memo_sites);
+    assert(self.imp_memo.len > 0);
+    self.imp_memo_probes[site] += 1;
+    if (shared) |sm| {
+        if (sm.probe(key)) |ok| {
+            self.imp_memo_hits[site] += 1;
+            return ok;
+        }
+    }
+    assert(std.math.isPowerOfTwo(self.imp_memo.len));
+    const s0: usize = @intCast(key.lo & (self.imp_memo.len - 1));
+    for ([_]usize{ s0, s0 ^ 1 }) |idx| {
+        const sl = &self.imp_memo[idx];
+        if (sl.gen == self.inv_memo_gen and sl.imp_idx == imp_idx and sl.key_fp.eql(key)) {
+            self.imp_memo_hits[site] += 1;
+            return sl.result;
+        }
+    }
+    return null;
+}
+
+pub fn store_imp_memo(
+    self: *VmExec,
+    shared: ?*const general_ir.SharedImpMemo,
+    site: usize,
+    imp_idx: u16,
+    key: value.Fp128,
+    ok: bool,
+) void {
+    assert(site < imp_memo_sites);
+    assert(self.imp_memo.len > 0);
+    if (shared) |sm| {
+        if (sm.put(key, ok)) return;
+    }
+    const s0: usize = @intCast(key.lo & (self.imp_memo.len - 1));
+    const victim = pick_memo_victim(
+        self.imp_memo,
+        self.inv_memo_gen,
+        s0,
+        s0 ^ 1,
+        self.imp_memo_probes[site],
+    );
+    self.imp_memo[victim] = .{
+        .gen = self.inv_memo_gen,
+        .key_fp = key,
+        .imp_idx = imp_idx,
+        .result = ok,
+    };
+}
+
 pub fn eval_imp_packed_memo(
     self: *VmExec,
     model: *const CompiledModel,
@@ -281,33 +338,12 @@ pub fn eval_imp_packed_memo(
     if (!mix_imp_proj_fp(items, pctx, pctx.cur_slots, t_slots, &key)) {
         return self.eval_bool_packed(model, entry, env, pctx);
     }
-    self.imp_memo_probes[site] += 1;
-    assert(self.imp_memo.len > 0);
-    assert(std.math.isPowerOfTwo(self.imp_memo.len));
-    const s0: usize = @intCast(key.lo & (self.imp_memo.len - 1));
-    const s1 = s0 ^ 1;
-    for ([_]usize{ s0, s1 }) |idx| {
-        const sl = &self.imp_memo[idx];
-        if (sl.gen == self.inv_memo_gen and sl.imp_idx == imp_idx and sl.key_fp.eql(key)) {
-            self.imp_memo_hits[site] += 1;
-            return .{ .ok = sl.result };
-        }
+    if (probe_imp_memo(self, pctx.shared_imp_memo, site, imp_idx, key)) |ok| {
+        return .{ .ok = ok };
     }
-    const victim = pick_memo_victim(
-        self.imp_memo,
-        self.inv_memo_gen,
-        s0,
-        s1,
-        self.imp_memo_probes[site],
-    );
     const res = try self.eval_bool_packed(model, entry, env, pctx);
     if (res == .ok and self.inv_memo_model == model and self.inv_memo_pcode == pcode) {
-        self.imp_memo[victim] = .{
-            .gen = self.inv_memo_gen,
-            .key_fp = key,
-            .imp_idx = imp_idx,
-            .result = res.ok,
-        };
+        store_imp_memo(self, pctx.shared_imp_memo, site, imp_idx, key, res.ok);
     }
     return res;
 }
