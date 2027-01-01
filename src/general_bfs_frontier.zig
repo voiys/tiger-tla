@@ -3,9 +3,12 @@ const std = @import("std");
 const assert = std.debug.assert;
 const eval = @import("eval.zig");
 const fpset = @import("general_bfs_fpset.zig");
+const frontier_packed = @import("general_bfs_frontier_packed.zig");
 const mem_util = @import("mem_util.zig");
 const packed_row = @import("packed_row.zig");
 const value = @import("value.zig");
+
+pub const NarrowPackedLevel = frontier_packed.NarrowPackedLevel;
 
 const ValueId = value.ValueId;
 const ModelEnv = eval.ModelEnv;
@@ -120,6 +123,10 @@ pub const Frontier = struct {
     next_rows: std.ArrayList(ValueId) = .empty,
     curr_packed: std.ArrayList(packed_row.LeafId) = .empty,
     next_packed: std.ArrayList(packed_row.LeafId) = .empty,
+    curr_narrow: NarrowPackedLevel = .{},
+    next_narrow: NarrowPackedLevel = .{},
+    batch_parents: []packed_row.LeafId = &.{},
+    batch_cands: []frontier_packed.NarrowCand = &.{},
     curr_accs: std.ArrayList(value.Fp128) = .empty,
     next_accs: std.ArrayList(value.Fp128) = .empty,
     next_level_arena: ValueArena = .{},
@@ -151,15 +158,63 @@ pub const Frontier = struct {
         release_arena(&self.next_level_arena, env.gpa);
         self.curr_remap.deinit(gpa);
         self.temp_remap.deinit(gpa);
+        self.curr_narrow.deinit(gpa);
+        self.next_narrow.deinit(gpa);
+        if (self.batch_parents.len > 0) gpa.free(self.batch_parents);
+        self.batch_parents = &.{};
+        if (self.batch_cands.len > 0) gpa.free(self.batch_cands);
+        self.batch_cands = &.{};
         mem_util.deinit_fields(self, gpa);
+    }
+
+    pub fn ensure_batch_parents(
+        self: *Frontier,
+        gpa: std.mem.Allocator,
+        stride: usize,
+    ) error{OutOfMemory}!void {
+        assert(stride > 0);
+        assert(stride <= packed_row.max_flat_slots);
+        if (self.batch_cands.len < frontier_packed.narrow_cand_cap) {
+            self.batch_cands = try gpa.alloc(
+                frontier_packed.NarrowCand,
+                frontier_packed.narrow_cand_cap,
+            );
+        }
+        const need = frontier_packed.max_batch_parents * stride;
+        if (self.batch_parents.len >= need) return;
+        const next = try gpa.alloc(packed_row.LeafId, need);
+        if (self.batch_parents.len > 0) gpa.free(self.batch_parents);
+        self.batch_parents = next;
+    }
+
+    pub fn materialize_next_to_wide(
+        self: *Frontier,
+        gpa: std.mem.Allocator,
+    ) error{OutOfMemory}!void {
+        assert(self.first <= self.end);
+        assert(self.next_packed.items.len == 0 or !self.next_narrow.is_active());
+        if (!self.next_narrow.is_active()) return;
+        try self.next_narrow.append_all_to_wide(gpa, &self.next_packed);
+        self.next_narrow.deinit(gpa);
     }
 
     pub fn advance_packed(self: *Frontier, gpa: std.mem.Allocator, end: u32) void {
         assert(self.end <= end);
         assert(self.first <= self.end);
-        const empty = self.next_packed.items.len == 0;
-        reset_or_swap_list(packed_row.LeafId, gpa, &self.curr_packed, &self.next_packed, empty);
-        reset_or_swap_list(value.Fp128, gpa, &self.curr_accs, &self.next_accs, empty);
+        assert(self.next_packed.items.len == 0 or !self.next_narrow.is_active());
+        if (self.next_narrow.is_active()) {
+            self.curr_narrow.deinit(gpa);
+            self.curr_narrow = self.next_narrow;
+            self.next_narrow = .{};
+            reset_or_swap_list(packed_row.LeafId, gpa, &self.curr_packed, &self.next_packed, true);
+            reset_or_swap_list(value.Fp128, gpa, &self.curr_accs, &self.next_accs, false);
+        } else {
+            self.curr_narrow.deinit(gpa);
+            self.next_narrow.deinit(gpa);
+            const empty = self.next_packed.items.len == 0;
+            reset_or_swap_list(packed_row.LeafId, gpa, &self.curr_packed, &self.next_packed, empty);
+            reset_or_swap_list(value.Fp128, gpa, &self.curr_accs, &self.next_accs, empty);
+        }
         self.first = self.end;
         self.end = end;
         self.level += 1;
@@ -614,3 +669,7 @@ pub const AtomicLevelSet = struct {
         return self.probe_mode(fp, sid, true).need_stage;
     }
 };
+
+test {
+    _ = frontier_packed;
+}

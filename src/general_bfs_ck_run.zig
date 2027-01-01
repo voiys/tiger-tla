@@ -5,6 +5,8 @@ const assert = std.debug.assert;
 const disk_store = @import("disk_store.zig");
 const fpset_mod = @import("general_bfs_fpset.zig");
 const frontier_mod = @import("general_bfs_frontier.zig");
+const frontier_batch = @import("general_bfs_frontier_batch.zig");
+const packed_rec_serial = @import("general_bfs_packed_rec_serial.zig");
 const live_obs_mod = @import("live_dom_obs.zig");
 const plan = @import("plan.zig");
 const no_parent = fpset_mod.no_parent;
@@ -64,6 +66,25 @@ fn try_parallel_step(
     if (comptime !build_options.enable_threads) return .not_taken;
     if (self.opts.workers > 1) try prepare_narrow_search(self, level_end);
     if (!self.can_parallel_level(batch_end - self.head)) return .not_taken;
+    if (comptime build_options.enable_jit) {
+        const gt = plan.GeneralThresholds;
+        if (self.packed_active and self.live_obs == null and !self.active_jit_tried() and
+            (batch_end - self.head) >= gt.par_jit_frontier_min and
+            self.vm.interp_steps >= gt.jit_step_thresh / 2)
+        {
+            try self.packed_code.ensure_jit(
+                self.gpa,
+                &self.env.compiled,
+                &self.env.pool,
+                &self.packed_schema,
+            );
+        }
+    }
+    if (self.packed_active) {
+        if (self.frontier) |*front| {
+            if (front.next_narrow.is_active()) try front.materialize_next_to_wide(self.gpa);
+        }
+    }
     const par_f = if (self.packed_active)
         try self.run_parallel_level_packed(batch_end, level_end, lvl, deadlock)
     else
@@ -96,7 +117,12 @@ pub fn run_once(self: *Checker) BfsError!Failure {
             if (obs.disabled and obs.promoted_declined == null) {
                 self.live_obs = null;
             } else {
-                obs.record_work(self.vm.interp_steps, self.eval_fallbacks, self.init_generated);
+                obs.record_init_work(
+                    self.vm.interp_steps,
+                    self.eval_fallbacks,
+                    self.init_generated,
+                    self.init_distinct,
+                );
             }
         }
     }
@@ -114,9 +140,7 @@ pub fn run_once(self: *Checker) BfsError!Failure {
             if (try self.prepare_disk_state()) |f| return f;
         }
         const batch_end = self.current_batch_end(level_end);
-        if (comptime build_options.enable_jit) {
-            if (self.live_obs == null) try self.maybe_compile_jit(batch_end - self.head);
-        }
+        if (comptime build_options.enable_jit) try self.maybe_compile_jit(batch_end - self.head);
         switch (try try_parallel_step(self, lvl, batch_end, level_end, deadlock)) {
             .not_taken => {},
             .done => continue,
@@ -211,7 +235,23 @@ fn run_serial_step(
 ) BfsError!?Failure {
     assert(self.head < level_end);
     assert(lvl > 0);
-    return if (self.can_fast_serial_batch(level_end))
+    if (frontier_batch.can_narrow_serial_batch(self, level_end)) {
+        return frontier_batch.step_serial_packed_narrow(self, lvl, level_end, deadlock);
+    }
+    if (packed_rec_serial.can_fast_record_serial(self, level_end)) {
+        return packed_rec_serial.step_serial_packed_record(self, lvl, level_end, deadlock);
+    }
+    if (self.frontier) |*front| {
+        if (front.curr_narrow.is_active()) {
+            return self.step_serial_state(lvl, level_end, deadlock);
+        }
+    }
+    const gt = plan.GeneralThresholds;
+    const heavy_step = self.head > 0 and self.vm.interp_steps >= @as(u64, self.head) * 2_000;
+    const near_jit = (comptime build_options.enable_jit) and self.live_obs == null and
+        !self.active_jit_tried() and
+        (self.vm.interp_steps >= gt.jit_step_thresh / 2 or heavy_step);
+    return if (!near_jit and self.can_fast_serial_batch(level_end))
         self.step_serial_packed_batch(lvl, level_end, deadlock)
     else
         self.step_serial_state(lvl, level_end, deadlock);
@@ -239,14 +279,14 @@ pub fn fold_worker_interp_steps(self: *Checker, pool: *GeneralWorkerPool) void {
 pub fn maybe_compile_jit(self: *Checker, frontier_len: u32) BfsError!void {
     assert(self.metadata_valid());
     if (comptime !build_options.enable_jit) return;
-    if (self.live_obs != null) return;
+    if (self.live_obs) |obs| {
+        if (!obs.plan.auto_mode or obs.steps < obs.upgrade_at_steps) return;
+    }
     if (self.active_jit_tried()) return;
-    const jit_step_thresh: u64 = 300_000;
-    const jit_state_thresh: u32 = 4096;
-    const jit_frontier_thresh: u32 = 1024;
-    if (self.vm.interp_steps < jit_step_thresh and
-        self.count() < jit_state_thresh and
-        frontier_len < jit_frontier_thresh)
+    const gt = plan.GeneralThresholds;
+    if (self.vm.interp_steps < gt.jit_step_thresh and
+        self.count() < gt.jit_state_thresh and
+        frontier_len < gt.jit_frontier_thresh)
     {
         return;
     }
@@ -259,7 +299,7 @@ pub fn maybe_compile_jit(self: *Checker, frontier_len: u32) BfsError!void {
             &self.packed_schema,
         );
     } else {
-        try self.env.compiled.ensure_jit(self.gpa, &self.env.pool);
+        try self.env.compiled.ensure_jit(self.env.gpa, &self.env.pool);
     }
 }
 
@@ -279,7 +319,10 @@ pub fn maybe_handoff_live_obs(
     const front_end: u32 = if (self.frontier) |*fr| fr.end else self.count();
     assert(front_end == self.count());
     if (front_first >= front_end) return false;
-    if (!obs.ready_to_promote(self.count())) return false;
+    if (!obs.should_promote_level(self.count(), front_end - front_first)) {
+        if (obs.disabled and obs.promoted_declined == null) self.live_obs = null;
+        return false;
+    }
     const need_rows: usize = @as(usize, front_end) * self.n;
     if (obs.obs_visited_rows.items.len < need_rows) {
         obs.disable();

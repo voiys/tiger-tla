@@ -25,6 +25,8 @@ pub const max_shard_leaves: u32 = 1 << 24;
 pub const shard_id_shift: u5 = 24;
 pub const shard_id_mask: LeafId = 0x3F;
 pub const shard_slot_mask: LeafId = 0x00FF_FFFF;
+pub const max_indexed_leaf_id: LeafId =
+    shard_leaf_bit | ((@as(LeafId, max_leaf_shards - 1) << shard_id_shift) | shard_slot_mask);
 
 comptime {
     assert(shard_leaf_bit == local_leaf_bit);
@@ -32,6 +34,8 @@ comptime {
     assert(max_shard_leaves == (shard_slot_mask + 1));
     assert(max_leaf_shards == (shard_id_mask + 1));
     assert(max_global_leaves == max_shard_leaves);
+    assert(max_indexed_leaf_id == 0xBFFF_FFFF);
+    assert(max_indexed_leaf_id <= std.math.maxInt(u32) - 2);
 }
 
 pub inline fn is_base_leaf(lid: LeafId) bool {

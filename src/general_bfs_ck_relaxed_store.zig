@@ -55,6 +55,7 @@ pub const CanonState = struct {
     depth_flags: std.atomic.Value(u32),
     out_deg: std.atomic.Value(u32),
     last_gen: std.atomic.Value(u32),
+    fp_hi_lo: u32,
 
     pub inline fn depth(self: *const CanonState) u32 {
         return ld_mono(u32, &self.depth_flags) & depth_mask;
@@ -68,6 +69,8 @@ pub const CanonState = struct {
 comptime {
     assert(@sizeOf(CanonState) == 32);
     assert(total_canon_cap <= 0x00FF_FFFF);
+    assert(make_id(63, 0x00FF_FFFF) == 0x3FFF_FFFF);
+    assert(make_id(63, 0x00FF_FFFF) <= pr_shard.max_slot_id);
 }
 
 const CanonLoc = struct { slab: u16, inner: usize };
@@ -276,11 +279,9 @@ pub const RelaxedFpIndex = struct {
     table_grows: u32 = 0,
 
     pub fn alloc(gpa: std.mem.Allocator, min_keys: u64) error{OutOfMemory}!RelaxedFpIndex {
-        var cap: u64 = 1024;
-        while ((cap / 4) * 3 < min_keys) {
-            if (cap > std.math.maxInt(u32) / 2) return error.OutOfMemory;
-            cap *= 2;
-        }
+        assert(pr_shard.bucket_ways == 8);
+        const cap = try pr_shard.cap_for_min_keys(min_keys, 1024);
+        assert(std.math.isPowerOfTwo(cap));
         return .{ .idx = try pr_shard.ShardedLeafIndex.alloc_buckets(cap, gpa) };
     }
 
@@ -298,20 +299,25 @@ pub const RelaxedFpIndex = struct {
     }
 
     pub fn lookup(self: *const RelaxedFpIndex, fp: Fp128, shards: []const CanonShard) ?u32 {
+        assert(self.idx.buckets.len > 0);
+        assert(shards.len > 0);
+        const want_tag = pr_shard.fp_tag(fp.hi);
+        const want_hi_lo: u32 = @truncate(fp.hi);
         var b: usize = @intCast(fp.lo & self.idx.mask);
         var step: usize = 0;
         while (true) {
             const bkt = &self.idx.buckets[b];
-            inline for (0..4) |lane| {
+            inline for (0..pr_shard.bucket_ways) |lane| {
                 var cur = ld_acq(u64, &bkt.slots[lane].meta);
                 while (cur == slot_claiming) {
                     std.atomic.spinLoopHint();
                     cur = ld_acq(u64, &bkt.slots[lane].meta);
                 }
                 if (cur == slot_empty) return null;
-                if (ld_mono(u64, &bkt.slots[lane].fp_hi) == fp.hi) {
-                    const cid: u32 = @intCast(cur - 2);
-                    if (shards[id_wid(cid)].items.get_acq(id_slot(cid)).fp_lo == fp.lo) return cid;
+                if (pr_shard.slot_tag(cur) == want_tag) {
+                    const cid = pr_shard.slot_id(cur);
+                    const cs = shards[id_wid(cid)].items.get_acq(id_slot(cid));
+                    if (cs.fp_lo == fp.lo and cs.fp_hi_lo == want_hi_lo) return cid;
                 }
             }
             step += 1;
@@ -340,6 +346,9 @@ pub const RelaxedFpIndex = struct {
         rss: *std.atomic.Value(usize),
     ) (error{ OutOfMemory, IndexFull, LeafTableFull })!?InsertRes {
         assert(depth <= depth_mask);
+        assert(wid < shards.len);
+        const want_tag = pr_shard.fp_tag(fp.hi);
+        const want_hi_lo: u32 = @truncate(fp.hi);
         while (true) {
             var cur = ld_acq(u64, &sl.meta);
             while (cur == slot_claiming) {
@@ -347,9 +356,10 @@ pub const RelaxedFpIndex = struct {
                 cur = ld_acq(u64, &sl.meta);
             }
             if (cur >= 2) {
-                if (ld_mono(u64, &sl.fp_hi) == fp.hi) {
-                    const cid: u32 = @intCast(cur - 2);
-                    if (shards[id_wid(cid)].items.get_acq(id_slot(cid)).fp_lo == fp.lo) {
+                if (pr_shard.slot_tag(cur) == want_tag) {
+                    const cid = pr_shard.slot_id(cur);
+                    const cs = shards[id_wid(cid)].items.get_acq(id_slot(cid));
+                    if (cs.fp_lo == fp.lo and cs.fp_hi_lo == want_hi_lo) {
                         return .{ .cid = cid, .is_new = false };
                     }
                 }
@@ -366,9 +376,9 @@ pub const RelaxedFpIndex = struct {
                 .depth_flags = .init(depth),
                 .out_deg = .init(0),
                 .last_gen = .init(0),
+                .fp_hi_lo = want_hi_lo,
             }, rss);
-            st_mono(u64, &sl.fp_hi, fp.hi);
-            st_rel(u64, &sl.meta, @as(u64, cid) + 2);
+            st_rel(u64, &sl.meta, pr_shard.encode_slot(cid, fp.hi));
             self.idx.bump_local_ins(local_ins);
             return .{ .cid = cid, .is_new = true };
         }
@@ -395,7 +405,7 @@ pub const RelaxedFpIndex = struct {
         var step: usize = 0;
         while (true) {
             const bkt = &self.idx.buckets[b];
-            inline for (0..4) |lane| {
+            inline for (0..pr_shard.bucket_ways) |lane| {
                 const hit = try self.probe_lane(
                     &bkt.slots[lane],
                     gpa,
@@ -424,20 +434,23 @@ pub const RelaxedFpIndex = struct {
         shards: []const CanonShard,
         wcount: u32,
     ) error{OutOfMemory}!bool {
-        const cur_cap: u64 = @as(u64, self.idx.buckets.len) * 4;
+        assert(wcount >= 1);
+        assert(self.idx.buckets.len > 0);
+        const cur_cap = self.idx.capacity();
         if (cur_cap > std.math.maxInt(u32) / 2) return false;
         const guard: u64 = @as(u64, wcount) * (atomic_batch_sz + 1);
         const min_keys = @max(@as(u64, self.max_load()) * 2, self.idx.size + guard * 2 + 256);
         var next = try RelaxedFpIndex.alloc(gpa, min_keys);
         next.table_grows = self.table_grows + 1;
         for (self.idx.buckets) |*bkt| {
-            inline for (0..4) |lane| {
+            inline for (0..pr_shard.bucket_ways) |lane| {
                 const cur = bkt.slots[lane].meta.raw;
                 if (cur >= 2) {
-                    const cid: u32 = @intCast(cur - 2);
+                    const cid = pr_shard.slot_id(cur);
+                    const cs = shards[id_wid(cid)].items.get_acq(id_slot(cid));
                     const fp: Fp128 = .{
-                        .lo = shards[id_wid(cid)].items.get_acq(id_slot(cid)).fp_lo,
-                        .hi = bkt.slots[lane].fp_hi.raw,
+                        .lo = cs.fp_lo,
+                        .hi = (@as(u64, pr_shard.slot_tag(cur)) << 32) | @as(u64, cs.fp_hi_lo),
                     };
                     next.place_empty(fp, cid);
                 }
@@ -620,6 +633,8 @@ pub const RelaxedCtx = struct {
         fp: Fp128,
         idx: *usize,
     ) (error{ OutOfMemory, LeafTableFull })!void {
+        assert(self.wcount >= 1);
+        assert(self.canon_shards.len == self.wcount);
         const wid: u6 = @intCast(idx.* % self.wcount);
         idx.* += 1;
         const cid = try self.canon_shards[wid].append(self.ck.gpa, wid, .{
@@ -629,6 +644,7 @@ pub const RelaxedCtx = struct {
             .depth_flags = .init(flag_prev_expanded),
             .out_deg = .init(0),
             .last_gen = .init(0),
+            .fp_hi_lo = @truncate(fp.hi),
         }, &self.slab_rss);
         self.visited.place_empty(fp, cid);
     }
@@ -639,6 +655,7 @@ pub const RelaxedCtx = struct {
         assert(ck.frontier != null);
         assert(ck.head == ck.frontier.?.first);
         assert(ck.frontier.?.next_packed.items.len == 0);
+        assert(!ck.frontier.?.next_narrow.is_active());
         assert(lvl <= depth_mask);
         self.cur_bank = 0;
         self.cur_depth = lvl;
@@ -723,3 +740,66 @@ pub const RelaxedCtx = struct {
         _ = self.min_fail_depth.fetchMin(d_v, .acq_rel);
     }
 };
+
+test "relaxed_store: 8B RelaxedFpIndex full 128-bit collision, zero tag, and growth" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    try t.expectEqual(@as(usize, 32), @sizeOf(CanonState));
+    try t.expectEqual(@as(usize, 8), @sizeOf(RelaxedFpSlot));
+    try t.expectEqual(@as(usize, 64), @sizeOf(RelaxedFpBucket));
+    var shards = [_]CanonShard{.{}};
+    defer shards[0].deinit(gpa);
+    var rss: std.atomic.Value(usize) = .init(0);
+    var idx = try RelaxedFpIndex.alloc(gpa, 16);
+    defer idx.deinit(gpa);
+    var local_ins: u32 = 0;
+    const fps = [_]Fp128{
+        .{ .lo = 0x100, .hi = 0x0000_0000_0000_0001 },
+        .{ .lo = 0x100, .hi = 0x0000_0000_0000_0002 },
+        .{ .lo = 0x100, .hi = 0xDEAD_BEEF_1111_1111 },
+        .{ .lo = 0x100, .hi = 0xDEAD_BEEF_2222_2222 },
+        .{ .lo = 0x200, .hi = 0xFFFF_FFFF_FFFF_FFFF },
+    };
+    var cids: [fps.len]u32 = undefined;
+    for (fps, 0..) |fp, i| {
+        const res = try idx.get_or_insert(
+            gpa,
+            fp,
+            1,
+            no_parent,
+            -1,
+            0,
+            1,
+            &local_ins,
+            &shards,
+            &rss,
+        );
+        try t.expect(res.is_new);
+        cids[i] = res.cid;
+    }
+    idx.flush_local_ins(&local_ins);
+    idx.idx.size = idx.idx.atomic_size.load(.acquire);
+    for (fps, cids) |fp, cid| {
+        try t.expectEqual(@as(?u32, cid), idx.lookup(fp, &shards));
+    }
+    try t.expect(idx.lookup(.{ .lo = 0x100, .hi = 0xDEAD_BEEF_3333_3333 }, &shards) == null);
+    try t.expect(try idx.grow_from_buckets(gpa, &shards, 1));
+    for (fps, cids) |fp, cid| {
+        try t.expectEqual(@as(?u32, cid), idx.lookup(fp, &shards));
+        const res = try idx.get_or_insert(
+            gpa,
+            fp,
+            1,
+            no_parent,
+            -1,
+            0,
+            1,
+            &local_ins,
+            &shards,
+            &rss,
+        );
+        try t.expect(!res.is_new);
+        try t.expectEqual(cid, res.cid);
+    }
+    try t.expect(idx.lookup(.{ .lo = 0x100, .hi = 0x0000_0000_0000_0003 }, &shards) == null);
+}

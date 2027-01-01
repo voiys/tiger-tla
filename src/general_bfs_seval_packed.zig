@@ -92,6 +92,9 @@ pub inline fn first_false_packed_idx(
             if (preserve_mask != 0 and k < 64 and
                 preserve_mask & (@as(u64, 1) << @intCast(k)) != 0) continue;
         }
+        if (pred_cache) |pc| {
+            if (pc.can_skip_guarded_inv(k, p.node, pctx.cur_slots)) continue;
+        }
         const cp: ?general_ir.CompiledPred = if (k < compiled.len) compiled[k] else null;
         const pe = if (k < packed_entries.len) packed_entries[k] else general_ir.invalid_pc;
         const pm: ?packed_row.SlotMask = if (k < pred_slot_masks.len)

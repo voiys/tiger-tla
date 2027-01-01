@@ -198,7 +198,7 @@ pub fn init_in_place(
     var fp_cfg = try init_fp_cfg(gpa, env, opts, retain_rows, save_ids);
     errdefer deinit_fp_cfg(gpa, &fp_cfg);
     const want_sig = has_active_checkpoint(opts) or opts.recover_dir != null;
-    const ms = general_ir.VmExec.memo_shift_for_workers(@max(opts.workers, 1), opts.fp_mem_mib > 0);
+    const ms = general_ir.VmExec.memo_shift_for_workers(1, opts.fp_mem_mib > 0);
     self.* = .{
         .gpa = gpa,
         .env = env,

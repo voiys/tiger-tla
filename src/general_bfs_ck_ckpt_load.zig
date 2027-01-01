@@ -577,7 +577,7 @@ pub fn parallel_work_ready(self: *const Checker, frontier_len: u32) bool {
         .parallel_min_frontier = self.parallel_min_frontier,
         .frontier_len = frontier_len,
         .head = self.head,
-        .generated = self.generated,
+        .generated = self.generated -| self.init_generated,
         .n_actions = self.env.actions.items.len,
         .eval_fallbacks = self.eval_fallbacks,
         .workers = self.opts.workers,
@@ -610,7 +610,8 @@ pub fn can_relaxed_level(self: *const Checker, frontier_len: u32) bool {
     if (self.opts.cancel_flag != null) return false;
     if (self.max_distinct_cap > 0 or self.frontier == null or self.dense_active) return false;
     const front = &self.frontier.?;
-    if (self.head != front.first or front.next_packed.items.len != 0) return false;
+    if (self.head != front.first or front.next_packed.items.len != 0 or
+        front.next_narrow.is_active()) return false;
     if (self.narrow_streak < gb_common.relaxed_narrow_streak_min) return false;
     if (frontier_len >= gb_common.relaxed_narrow_per_worker * self.opts.workers) return false;
     if (self.count() > gb_common.relaxed_max_entry_states) return false;
@@ -627,6 +628,9 @@ pub inline fn read_packed_row(
     const stride: usize = self.packed_schema.total_slots;
     if (self.frontier) |*front| {
         assert(sid >= front.first);
+        if (front.curr_narrow.is_active()) {
+            return front.curr_narrow.read_row(sid - front.first, buf);
+        }
         return front.curr_packed.items[(sid - front.first) * stride ..][0..stride];
     }
     return self.packed_all.read_row(sid, buf);

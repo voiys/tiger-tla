@@ -284,6 +284,20 @@ pub const LeafPredEntry = struct {
     allow: std.ArrayList(u8) = .empty,
 };
 
+pub const InvNodeId = @FieldType(eval.Pred, "node");
+pub const invalid_inv_node: InvNodeId = std.math.maxInt(InvNodeId);
+
+pub const InvSlotGuard = struct {
+    source_node: InvNodeId = invalid_inv_node,
+    slot: u16 = general_ir.invalid_u16,
+    var_idx: u16 = general_ir.invalid_u16,
+    const_val: ValueId = none,
+    inv_read_mask: u64 = std.math.maxInt(u64),
+    skip_when_eq: bool = false,
+    is_set: bool = false,
+    skip_leaf: std.ArrayList(u8) = .empty,
+};
+
 /// Per-leaf truth cache for value-only `forall_fcn1` / `forall_fcn2` clauses (e.g.
 /// `clock[p] <= maxClock`, `Len(network[p][q]) <= 3`), synced on master for lock-free worker reads.
 pub fn node_all_direct_leaves(schema: *const packed_row.PackedSchema, ni: u16) bool {
@@ -303,6 +317,9 @@ pub fn node_all_direct_leaves(schema: *const packed_row.PackedSchema, ni: u16) b
 pub const LeafPredCache = struct {
     entries: []LeafPredEntry = &.{},
     clause_to_row: []u16 = &.{},
+    inv_guards: []InvSlotGuard = &.{},
+    unguarded_inv_read_mask: u64 = std.math.maxInt(u64),
+    has_inv_guards: bool = false,
 
     pub const unknown: u8 = 0;
     pub const violated: u8 = 1;
@@ -314,6 +331,8 @@ pub const LeafPredCache = struct {
         for (self.entries) |*e| e.allow.deinit(gpa);
         if (self.entries.len > 0) gpa.free(self.entries);
         if (self.clause_to_row.len > 0) gpa.free(self.clause_to_row);
+        for (self.inv_guards) |*g| g.skip_leaf.deinit(gpa);
+        if (self.inv_guards.len > 0) gpa.free(self.inv_guards);
         self.* = .{};
         assert(self.entries.len == 0);
     }
@@ -461,7 +480,10 @@ pub const LeafPredCache = struct {
         assert(env.pool.shared_perm == null);
         assert(schema.active);
         const n_leaves: usize = @min(leaves.count(), packed_row.max_leaf_cache_entries);
-        if (n_leaves == 0 or self.entries.len == 0) return;
+        if (n_leaves == 0 or (self.entries.len == 0 and !self.has_inv_guards)) return;
+        if (self.entries.len == 0) {
+            return self.sync_inv_guards(gpa, &env.pool, leaves, n_leaves);
+        }
         const err_len = env.pool.err_msg.items.len;
         defer env.pool.restore_err_len(err_len);
         const saved_rec_model = vm.rec_memo_model;
@@ -493,6 +515,116 @@ pub const LeafPredCache = struct {
                 n_leaves,
             );
         }
+        try self.sync_inv_guards(gpa, &env.pool, leaves, n_leaves);
+    }
+
+    pub fn init_inv_guards(
+        self: *LeafPredCache,
+        gpa: std.mem.Allocator,
+        schema: *const packed_row.PackedSchema,
+        env: *const ModelEnv,
+        pcode: *const general_ir.PackedCode,
+    ) error{OutOfMemory}!void {
+        assert(schema.active);
+        assert(self.inv_guards.len == 0);
+        const invs = env.invariants.items;
+        const compiled = env.compiled.invariants;
+        if (invs.len == 0 or compiled.len < invs.len) return;
+        const guards = try gpa.alloc(InvSlotGuard, invs.len);
+        errdefer gpa.free(guards);
+        @memset(guards, .{});
+        var any = false;
+        var unguarded_mask: u64 = 0;
+        for (invs, 0..) |inv, k| {
+            const ci = compiled[k];
+            const rmask: u64 = if (ci.source_node == inv.node and ci.masks_closed and
+                ci.is_pure_total)
+                (if (ci.all_covered) 0 else ci.read_cur_mask)
+            else
+                std.math.maxInt(u64);
+            if (match_inv_slot_guard(schema, &env.compiled, pcode, inv.node, ci, k)) |g| {
+                guards[k] = g;
+                guards[k].inv_read_mask = rmask;
+                any = true;
+            } else {
+                unguarded_mask |= rmask;
+            }
+        }
+        if (!any) {
+            gpa.free(guards);
+            return;
+        }
+        self.inv_guards = guards;
+        self.unguarded_inv_read_mask = unguarded_mask;
+        self.has_inv_guards = true;
+    }
+
+    fn sync_inv_guards(
+        self: *LeafPredCache,
+        gpa: std.mem.Allocator,
+        pool: *value.ValuePool,
+        leaves: *const packed_row.PackedLeafPool,
+        n_leaves: usize,
+    ) error{OutOfMemory}!void {
+        assert(pool.shared_perm == null);
+        assert(n_leaves <= packed_row.max_leaf_cache_entries);
+        if (!self.has_inv_guards) return;
+        const err_len = pool.err_msg.items.len;
+        defer pool.restore_err_len(err_len);
+        for (self.inv_guards) |*g| {
+            if (g.slot == general_ir.invalid_u16 or g.skip_leaf.items.len >= n_leaves) continue;
+            const start = g.skip_leaf.items.len;
+            try g.skip_leaf.ensureTotalCapacity(gpa, n_leaves);
+            const vbit = @as(u64, 1) << @intCast(g.var_idx);
+            const check_all = n_leaves <= 4096;
+            var lid: usize = start;
+            while (lid < n_leaves) : (lid += 1) {
+                if (!check_all and (leaves.var_mask_of(@intCast(lid)) & vbit) == 0) {
+                    g.skip_leaf.appendAssumeCapacity(0);
+                    continue;
+                }
+                const skip = try eval_guard_leaf_skip(pool, g, leaves.val_of(@intCast(lid)));
+                pool.restore_err_len(err_len);
+                g.skip_leaf.appendAssumeCapacity(@intFromBool(skip));
+            }
+        }
+    }
+
+    pub inline fn can_skip_guarded_inv(
+        self: *const LeafPredCache,
+        inv_idx: usize,
+        node: InvNodeId,
+        slots: []const packed_row.LeafId,
+    ) bool {
+        assert(slots.len <= packed_row.max_flat_slots);
+        assert(node != invalid_inv_node);
+        if (!self.has_inv_guards or inv_idx >= self.inv_guards.len) return false;
+        const g = &self.inv_guards[inv_idx];
+        if (g.slot >= slots.len or g.source_node != node) return false;
+        const lid = slots[g.slot];
+        return lid < g.skip_leaf.items.len and g.skip_leaf.items[lid] != 0;
+    }
+
+    pub inline fn any_inv_may_fail(
+        self: *const LeafPredCache,
+        changed_mask: u64,
+        inv_read_mask: u64,
+        t_slots: []const packed_row.LeafId,
+        n_invs: usize,
+    ) bool {
+        assert(t_slots.len <= packed_row.max_flat_slots);
+        assert(n_invs <= std.math.maxInt(u32));
+        if ((changed_mask & inv_read_mask) == 0) return false;
+        if (!self.has_inv_guards or n_invs != self.inv_guards.len) return true;
+        if ((changed_mask & self.unguarded_inv_read_mask) != 0) return true;
+        for (self.inv_guards) |*g| {
+            if (g.slot == general_ir.invalid_u16) continue;
+            if (g.slot >= t_slots.len) return true;
+            if ((changed_mask & g.inv_read_mask) == 0) continue;
+            const lid = t_slots[g.slot];
+            if (lid >= g.skip_leaf.items.len or g.skip_leaf.items[lid] == 0) return true;
+        }
+        return false;
     }
 
     fn sync_pred_entry(
@@ -577,3 +709,179 @@ pub const LeafPredCache = struct {
         return entry.allow.items[lid];
     }
 };
+
+fn slot_from_load_inst(schema: *const packed_row.PackedSchema, inst: general_ir.Inst) ?u16 {
+    assert(schema.active);
+    assert(schema.total_slots <= packed_row.max_flat_slots);
+    if (inst.op == .load_cur_slot and inst.flags == 0) {
+        if (inst.a < schema.total_slots and !schema.slot_is_raw[inst.a]) return inst.a;
+        return null;
+    }
+    if (inst.op == .load_cur_var and inst.flags == 0 and inst.a < schema.n_vars) {
+        if (schema.nodes[schema.var_roots[inst.a]].kind != .leaf) return null;
+        const s = schema.var_slot_start[inst.a];
+        if (s < schema.total_slots and !schema.slot_is_raw[s]) return s;
+    }
+    return null;
+}
+
+fn const_val_from_load_inst(
+    model: *const general_ir.CompiledModel,
+    pcode: *const general_ir.PackedCode,
+    use_pc: bool,
+    inst: general_ir.Inst,
+) ?ValueId {
+    assert(model.code.len == model.spans.len);
+    assert(pcode.code.len == pcode.spans.len);
+    if (inst.op == .load_const) {
+        if (inst.a >= model.consts.len) return null;
+        const v = model.consts[inst.a];
+        return if (v == none) null else v;
+    }
+    if (use_pc and inst.op == .load_packed_const) {
+        if (inst.a >= pcode.extra_consts.len) return null;
+        const v = pcode.extra_consts[inst.a];
+        return if (v == none) null else v;
+    }
+    return null;
+}
+
+fn match_inv_slot_guard(
+    schema: *const packed_row.PackedSchema,
+    model: *const general_ir.CompiledModel,
+    pcode: *const general_ir.PackedCode,
+    node: InvNodeId,
+    ci: general_ir.CompiledPred,
+    inv_idx: usize,
+) ?InvSlotGuard {
+    assert(schema.active);
+    assert(node != invalid_inv_node);
+    if (ci.source_node != node or ci.history_idx != general_ir.invalid_u16) return null;
+    const use_pc = pcode.code.len > 0 and inv_idx < pcode.inv_entries.len and
+        pcode.inv_entries[inv_idx] != general_ir.invalid_pc;
+    const code = if (use_pc) pcode.code else model.code;
+    const entry = if (use_pc) pcode.inv_entries[inv_idx] else ci.entry;
+    if (entry == general_ir.invalid_pc or @as(usize, entry) + 4 >= code.len) return null;
+    const op0 = code[entry];
+    const op1 = code[entry + 1];
+    const op2 = code[entry + 2];
+    const op3 = code[entry + 3];
+    if (op3.op != .imp_check and op3.op != .jmp_true_keep) return null;
+    const target: usize = @as(usize, entry) + op3.a;
+    if (target >= code.len or code[target].op != .ret_bool) return null;
+    const is_imp = op3.op == .imp_check;
+    var slot_opt: ?u16 = null;
+    var cval_opt: ?ValueId = null;
+    var is_set = false;
+    var positive = false;
+    if (op2.op == .eq or op2.op == .ne) {
+        positive = op2.op == .eq;
+        if (slot_from_load_inst(schema, op0)) |s| {
+            if (const_val_from_load_inst(model, pcode, use_pc, op1)) |cv| {
+                slot_opt = s;
+                cval_opt = cv;
+            }
+        } else if (const_val_from_load_inst(model, pcode, use_pc, op0)) |cv| {
+            if (slot_from_load_inst(schema, op1)) |s| {
+                slot_opt = s;
+                cval_opt = cv;
+            }
+        }
+    } else if (op2.op == .in_set or op2.op == .not_in_set) {
+        is_set = true;
+        positive = op2.op == .in_set;
+        if (slot_from_load_inst(schema, op0)) |s| {
+            if (const_val_from_load_inst(model, pcode, use_pc, op1)) |cv| {
+                slot_opt = s;
+                cval_opt = cv;
+            }
+        }
+    }
+    const slot = slot_opt orelse return null;
+    const cval = cval_opt orelse return null;
+    return .{
+        .source_node = node,
+        .slot = slot,
+        .var_idx = schema.slot_var_idx[slot],
+        .const_val = cval,
+        .skip_when_eq = if (is_imp) !positive else positive,
+        .is_set = is_set,
+    };
+}
+
+fn eval_guard_leaf_skip(
+    pool: *value.ValuePool,
+    g: *const InvSlotGuard,
+    lvid: ValueId,
+) error{OutOfMemory}!bool {
+    assert(lvid != none);
+    assert(g.const_val != none);
+    const matched: bool = if (g.is_set) blk: {
+        const m = (packed_row.fast_set_mem(pool, lvid, g.const_val) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return false,
+        }) orelse return false;
+        break :blk m;
+    } else blk: {
+        if (lvid == g.const_val) break :blk true;
+        break :blk pool.value_eq(lvid, g.const_val) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => return false,
+        };
+    };
+    return matched == g.skip_when_eq;
+}
+
+test "inv_slot_guard: skips var=Const=>Body safely, catches violations and type-mismatch errors" {
+    const t = std.testing;
+    const th = @import("general_bfs_test_helpers.zig");
+    const types = @import("types.zig");
+    const Helper = struct {
+        fn run(spec: []const u8, cfg_src: []const u8) !types.CheckResult {
+            var m: th.Model = undefined;
+            try th.open_model(&m, spec, cfg_src);
+            defer m.deinit();
+            return m.check(.{ .workers = 1, .check_deadlock = false });
+        }
+    };
+    const viol_spec =
+        \\---- MODULE GuardViol ----
+        \\EXTENDS Naturals
+        \\VARIABLES pc, x
+        \\Init == pc = "a" /\ x = 0
+        \\Step == /\ pc = "a"
+        \\        /\ IF x < 3 THEN x' = x + 1 /\ pc' = "a"
+        \\           ELSE x' = x /\ pc' = "Done"
+        \\Done == pc = "Done" /\ UNCHANGED <<pc, x>>
+        \\Next == Step \/ Done
+        \\TypeOK == pc \in {"a", "Done"} /\ x \in 0..3
+        \\Post == pc = "Done" => x = 99
+        \\====
+    ;
+    var r1 = try Helper.run(
+        viol_spec,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Post\nCHECK_DEADLOCK FALSE\n",
+    );
+    defer r1.deinit(t.allocator);
+    try t.expectEqual(types.CheckStatus.invariant, r1.status);
+    try t.expectEqualStrings("Post", r1.violated_name.?);
+    try t.expectEqual(@as(u32, 5), r1.depth);
+
+    // Type mismatch in guard (pc becomes integer 42 vs "Done") MUST raise runtime_error.
+    const err_spec =
+        \\---- MODULE GuardTypeErr ----
+        \\EXTENDS Naturals
+        \\VARIABLES pc, x
+        \\Init == pc = "a" /\ x = 0
+        \\Next == pc = "a" /\ pc' = 42 /\ x' = 1
+        \\Post == pc = "Done" => x = 0
+        \\====
+    ;
+    var r2 = try Helper.run(
+        err_spec,
+        "INIT Init\nNEXT Next\nINVARIANT Post\nCHECK_DEADLOCK FALSE\n",
+    );
+    defer r2.deinit(t.allocator);
+    try t.expectEqual(types.CheckStatus.runtime_error, r2.status);
+    try t.expectEqual(types.eval_code_invariant, r2.eval_code);
+}

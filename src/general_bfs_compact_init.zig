@@ -35,6 +35,28 @@ pub fn release_scratch_arena(ck: *Checker) void {
     ck.rows.clearAndFree(ck.env.gpa);
 }
 
+pub fn infer_init_schema(ck: *Checker, total: usize) BfsError!?packed_row.PackedSchema {
+    assert(total > 0);
+    assert(ck.n > 0);
+    assert(ck.n <= packed_row.max_vars);
+    const schema = packed_row.PackedSchema.infer_from_inits_ext(
+        ck.gpa,
+        &ck.env.pool,
+        ck.rows.items[0 .. total * ck.n],
+        ck.n,
+        &ck.env.compiled.var_subset_univ,
+        &ck.packed_var_max_depth,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => return null,
+    };
+    if (!schema.active) {
+        if (ck.packed_restarts > 0) ck.packed_disabled = true;
+        return null;
+    }
+    return schema;
+}
+
 pub fn try_init_compact_table(
     ck: *Checker,
     total: usize,
@@ -44,21 +66,7 @@ pub fn try_init_compact_table(
     assert(ck.n > 0);
     assert(ck.n <= packed_row.max_vars);
     if (total > gb_compact_tbl.max_state_id) return .fallback;
-    var schema = packed_row.PackedSchema.infer_from_inits_ext(
-        ck.gpa,
-        &ck.env.pool,
-        ck.rows.items[0 .. total * ck.n],
-        ck.n,
-        &ck.env.compiled.var_subset_univ,
-        &ck.packed_var_max_depth,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EvalFailed => return .fallback,
-    };
-    if (!schema.active) {
-        if (ck.packed_restarts > 0) ck.packed_disabled = true;
-        return .fallback;
-    }
+    var schema = (try infer_init_schema(ck, total)) orelse return .fallback;
     errdefer schema.deinit(ck.gpa);
     if (!gb_compact_tbl.can_fit_slots(schema.total_slots)) {
         schema.deinit(ck.gpa);
@@ -122,7 +130,7 @@ fn init_compact_tables_and_jit(ck: *Checker, total: usize, compile_jit: bool) Bf
     }
 }
 
-fn pack_all_init_rows(
+pub fn pack_all_init_rows(
     ck: *Checker,
     schema: *const packed_row.PackedSchema,
     leaves: *packed_row.PackedLeafPool,
@@ -169,7 +177,7 @@ fn pack_all_init_rows(
     return max_val;
 }
 
-fn shrink_row_store(store: *packed_row.PackedRowStore, keep: u32) void {
+pub fn shrink_row_store(store: *packed_row.PackedRowStore, keep: u32) void {
     assert(keep <= store.count);
     assert(store.stride > 0);
     const total = @as(usize, keep) * store.stride;
@@ -220,13 +228,72 @@ fn dedup_and_check_inits(
     return dedup_init_loop(ck, tbl, total);
 }
 
-fn dedup_init_loop(ck: *Checker, tbl: *CompactIdTable, total: usize) BfsError!?Failure {
+pub const InitCheckFlags = struct {
+    has_on_init: bool,
+    need_checks: bool,
+};
+
+pub inline fn init_check_flags(ck: *const Checker) InitCheckFlags {
     assert(ck.packed_active);
-    assert(ck.packed_all.count == total);
+    assert(ck.record);
     const has_on_init = if (ck.hooks) |h| h.on_init_fn != null else false;
     const need_checks = has_on_init or ck.env.invariants.items.len > 0 or
         ck.env.implied_inits.items.len > 0;
+    return .{ .has_on_init = has_on_init, .need_checks = need_checks };
+}
+
+pub fn append_unique_init_meta(
+    ck: *Checker,
+    id: u32,
+    k: usize,
+    row_slots: []const LeafId,
+) void {
+    assert(ck.packed_active);
+    assert(id <= k);
+    if (id < k) ck.packed_all.write_row(id, row_slots);
+    ck.parent.appendAssumeCapacity(no_parent);
+    ck.level.appendAssumeCapacity(1);
+    ck.act.appendAssumeCapacity(-1);
+    ck.inits.appendAssumeCapacity(id);
+    ck.init_distinct += 1;
+    ck.total_distinct += 1;
+}
+
+pub fn check_unique_init_row(
+    ck: *Checker,
+    id: u32,
+    k: usize,
+    unique: u32,
+    row_slots: []const LeafId,
+    has_on_init: bool,
+) BfsError!?Failure {
+    assert(ck.packed_active);
+    assert(unique == id + 1);
     const n = ck.n;
+    if (id < k and has_on_init) {
+        @memcpy(ck.rows.items[id * n ..][0..n], ck.rows.items[k * n ..][0..n]);
+    }
+    const row_off = if (has_on_init) id * n else k * n;
+    const saved_count = ck.packed_all.count;
+    ck.packed_all.count = unique;
+    const fail_opt = try initial_checks_compact(
+        ck,
+        id,
+        ck.rows.items[row_off..][0..n],
+        row_slots,
+    );
+    ck.packed_all.count = saved_count;
+    if (fail_opt) |f| {
+        shrink_row_store(&ck.packed_all, unique);
+        return f;
+    }
+    return null;
+}
+
+fn dedup_init_loop(ck: *Checker, tbl: *CompactIdTable, total: usize) BfsError!?Failure {
+    assert(ck.packed_active);
+    assert(ck.packed_all.count == total);
+    const flags = init_check_flags(ck);
     var slot_buf: [packed_row.max_flat_slots]LeafId = undefined;
     var unique: u32 = 0;
     var k: usize = 0;
@@ -238,30 +305,10 @@ fn dedup_init_loop(ck: *Checker, tbl: *CompactIdTable, total: usize) BfsError!?F
         const key = tbl.encode_key(row_slots).?;
         if ((try tbl.put_serial(ck.gpa, key, unique)) == .hit) continue;
         const id = unique;
-        if (id < k) ck.packed_all.write_row(id, row_slots);
-        ck.parent.appendAssumeCapacity(no_parent);
-        ck.level.appendAssumeCapacity(1);
-        ck.act.appendAssumeCapacity(-1);
-        ck.inits.appendAssumeCapacity(id);
-        ck.init_distinct += 1;
-        ck.total_distinct += 1;
+        append_unique_init_meta(ck, id, k, row_slots);
         unique += 1;
-        if (!need_checks) continue;
-        if (id < k and has_on_init) {
-            @memcpy(ck.rows.items[id * n ..][0..n], ck.rows.items[k * n ..][0..n]);
-        }
-        const row_off = if (has_on_init) id * n else k * n;
-        const saved_count = ck.packed_all.count;
-        ck.packed_all.count = unique;
-        const fail_opt = try initial_checks_compact(
-            ck,
-            id,
-            ck.rows.items[row_off..][0..n],
-            row_slots,
-        );
-        ck.packed_all.count = saved_count;
-        if (fail_opt) |f| {
-            shrink_row_store(&ck.packed_all, unique);
+        if (!flags.need_checks) continue;
+        if (try check_unique_init_row(ck, id, k, unique, row_slots, flags.has_on_init)) |f| {
             return f;
         }
     }
@@ -270,7 +317,7 @@ fn dedup_init_loop(ck: *Checker, tbl: *CompactIdTable, total: usize) BfsError!?F
     return null;
 }
 
-fn initial_checks_compact(
+pub fn initial_checks_compact(
     ck: *Checker,
     id: u32,
     r: []const ValueId,

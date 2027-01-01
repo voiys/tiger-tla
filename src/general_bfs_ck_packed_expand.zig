@@ -1,4 +1,5 @@
 //! Checker packed tables, master expansion and fast fingerprint sets.
+const build_options = @import("build_options");
 const std = @import("std");
 const assert = std.debug.assert;
 const dispatch_mod = @import("general_bfs_dispatch.zig");
@@ -79,7 +80,26 @@ pub fn init_packed_tables(self: *Checker) BfsError!void {
         self.env.compiled.inv_clauses,
         &self.packed_code,
     );
+    try self.leaf_pred_cache.init_inv_guards(
+        self.gpa,
+        &self.packed_schema,
+        self.env,
+        &self.packed_code,
+    );
     try self.build_fast_con_slots();
+    if (comptime build_options.enable_jit) {
+        if (self.live_obs == null and !self.packed_code.jit_tried and
+            self.leaf_pred_cache.entries.len > 0 and
+            self.packed_leaves.val_ids.items.len >= 256)
+        {
+            try self.packed_code.ensure_jit(
+                self.gpa,
+                &self.env.compiled,
+                &self.env.pool,
+                &self.packed_schema,
+            );
+        }
+    }
     const synced = try self.sync_leaf_range_cache();
     assert(synced);
 }
@@ -797,7 +817,7 @@ pub inline fn prefetch_fp_table(self: *const Checker, fp: value.Fp128) void {
         self.fast_fps.prefetch(fp);
     } else {
         const g: usize = @intCast(fp.lo & self.fps.group_mask);
-        @prefetch(&self.fps.groups[g], .{ .rw = .read, .locality = 0 });
+        @prefetch(&self.fps.groups[g], .{ .rw = .read, .locality = 3 });
     }
 }
 

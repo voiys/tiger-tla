@@ -25,6 +25,9 @@ pub const slab_base_cap: usize = pr_arena.slab_base_cap;
 pub const total_slab_cap: u32 = pr_arena.total_slab_cap;
 pub const pool_rss_limit_bytes: usize = pr_arena.pool_rss_limit_bytes;
 pub const node_none: u32 = pr_arena.node_none;
+pub const bucket_ways: usize = 8;
+pub const bucket_load_num: usize = 6;
+pub const max_slot_id: u32 = pr_types.max_indexed_leaf_id;
 pub const slot_empty: u64 = 0;
 pub const slot_claiming: u64 = 1;
 pub const atomic_batch_sz: u32 = 128;
@@ -47,9 +50,50 @@ pub const promote_shard_node = pr_arena.promote_shard_node;
 comptime {
     assert(max_leaf_shards == 64);
     assert(total_slab_cap <= pr_types.max_shard_leaves);
-    assert(@sizeOf(LeafIdxSlot) == 16);
+    assert(@sizeOf(LeafIdxSlot) == 8);
     assert(@sizeOf(LeafIdxBucket) == 64);
     assert(@alignOf(LeafIdxBucket) == 64);
+    assert(bucket_ways == 8);
+    assert(bucket_load_num * 4 == bucket_ways * 3);
+    assert(max_slot_id <= std.math.maxInt(u32) - 2);
+}
+
+pub inline fn fp_tag(fp_hi: u64) u32 {
+    comptime assert(@bitSizeOf(u64) == 64);
+    comptime assert(@bitSizeOf(u32) == 32);
+    return @truncate(fp_hi >> 32);
+}
+
+pub inline fn encode_slot(id: u32, fp_hi: u64) u64 {
+    assert(id <= max_slot_id);
+    const tag: u64 = fp_tag(fp_hi);
+    const word: u64 = (tag << 32) | (@as(u64, id) + 2);
+    assert(word >= 2);
+    return word;
+}
+
+pub inline fn slot_tag(word: u64) u32 {
+    assert(word >= 2);
+    assert(@as(u32, @truncate(word)) >= 2);
+    return @truncate(word >> 32);
+}
+
+pub inline fn slot_id(word: u64) u32 {
+    assert(word >= 2);
+    const lo: u32 = @truncate(word);
+    assert(lo >= 2);
+    return lo - 2;
+}
+
+pub fn cap_for_min_keys(min_keys: u64, init_cap: u64) error{OutOfMemory}!u64 {
+    assert(std.math.isPowerOfTwo(init_cap));
+    assert(init_cap >= bucket_ways);
+    var cap: u64 = init_cap;
+    while ((cap / bucket_ways) * bucket_load_num < min_keys) {
+        if (cap > std.math.maxInt(u32) / 2) return error.OutOfMemory;
+        cap *= 2;
+    }
+    return cap;
 }
 
 pub const ld_acq = pr_arena.ld_acq;
@@ -149,9 +193,8 @@ pub const LeafShard = struct {
 
 pub const LeafIdxSlot = struct {
     meta: std.atomic.Value(u64) = .init(slot_empty),
-    fp_hi: std.atomic.Value(u64) = .init(0),
 };
-pub const LeafIdxBucket = struct { slots: [4]LeafIdxSlot align(64) = @splat(.{}) };
+pub const LeafIdxBucket = struct { slots: [bucket_ways]LeafIdxSlot align(64) = @splat(.{}) };
 
 inline fn wait_past_claiming(meta: *const std.atomic.Value(u64), initial: u64) u64 {
     var cur = initial;
@@ -163,7 +206,7 @@ inline fn wait_past_claiming(meta: *const std.atomic.Value(u64), initial: u64) u
     return cur;
 }
 
-/// Global lock-free 64B cache-line 4-way index mapping `Fp128 -> LeafId`.
+/// Global lock-free 64B cache-line 8-way index mapping `Fp128 -> LeafId`.
 pub const ShardedLeafIndex = struct {
     buckets: []align(64) LeafIdxBucket = &.{},
     mask: usize = 0,
@@ -191,9 +234,9 @@ pub const ShardedLeafIndex = struct {
 
     pub fn alloc_buckets(cap: u64, gpa: std.mem.Allocator) error{OutOfMemory}!ShardedLeafIndex {
         assert(std.math.isPowerOfTwo(cap));
-        assert(cap >= 16);
-        const nb_u64 = cap / 4;
-        if (nb_u64 > std.math.maxInt(u32) / 4) return error.OutOfMemory;
+        assert(cap >= bucket_ways * 2);
+        const nb_u64 = cap / bucket_ways;
+        if (nb_u64 > std.math.maxInt(u32) / bucket_ways) return error.OutOfMemory;
         if (nb_u64 > std.math.maxInt(usize) / @sizeOf(LeafIdxBucket)) return error.OutOfMemory;
         const nb: usize = @intCast(nb_u64);
         const bytes = nb * @sizeOf(LeafIdxBucket);
@@ -219,23 +262,28 @@ pub const ShardedLeafIndex = struct {
         gpa.free(self.buckets);
         self.* = .{};
     }
+    pub inline fn capacity(self: *const ShardedLeafIndex) u64 {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(@sizeOf(LeafIdxBucket) == 64);
+        return @as(u64, self.buckets.len) * bucket_ways;
+    }
     pub inline fn max_load(self: *const ShardedLeafIndex) u32 {
         assert(self.buckets.len > 0);
         assert(self.buckets.len == self.mask + 1);
-        return @intCast(self.buckets.len * 3);
+        return @intCast(self.buckets.len * bucket_load_num);
     }
     pub fn place_empty(self: *ShardedLeafIndex, fp: Fp128, lid: LeafId) void {
         assert(self.buckets.len > 0);
-        assert(self.size < self.buckets.len * 4);
-        assert(lid != pr_types.leaf_none);
+        assert(self.size < self.buckets.len * bucket_ways);
+        assert(lid <= max_slot_id);
+        const encoded = encode_slot(lid, fp.hi);
         var b: usize = @intCast(fp.lo & self.mask);
         var step: usize = 0;
         while (true) {
             const bkt = &self.buckets[b];
-            inline for (0..4) |lane| {
+            inline for (0..bucket_ways) |lane| {
                 if (bkt.slots[lane].meta.raw == slot_empty) {
-                    bkt.slots[lane].fp_hi.raw = fp.hi;
-                    bkt.slots[lane].meta.raw = @as(u64, lid) + 2;
+                    bkt.slots[lane].meta.raw = encoded;
                     self.size += 1;
                     return;
                 }
@@ -284,11 +332,14 @@ pub const ShardedLeafIndex = struct {
         local_ins: *u32,
         ctx: anytype,
     ) (PackError || error{IndexFull})!?LeafId {
+        assert(!fp.is_zero());
+        assert(limit <= self.capacity());
+        const want_tag = fp_tag(fp.hi);
         while (true) {
             const cur = wait_past_claiming(&sl.meta, ld_acq(u64, &sl.meta));
             if (cur >= 2) {
-                if (ld_mono(u64, &sl.fp_hi) == fp.hi) {
-                    const lid: LeafId = @intCast(cur - 2);
+                if (slot_tag(cur) == want_tag) {
+                    const lid: LeafId = slot_id(cur);
                     if (ctx.fp_of(lid).eql(fp) and try ctx.eql(pool, vid, lid)) return lid;
                 }
                 return null;
@@ -307,9 +358,8 @@ pub const ShardedLeafIndex = struct {
                 st_rel(u64, &sl.meta, slot_empty);
             }
             const lid = try ctx.append(gpa, pool, vid, fp, shard_id);
-            st_mono(u64, &sl.fp_hi, fp.hi);
             dst_yield.yield_point(.leaf_idx_before_publish);
-            st_rel(u64, &sl.meta, @as(u64, lid) + 2);
+            st_rel(u64, &sl.meta, encode_slot(lid, fp.hi));
             self.bump_local_ins(local_ins);
             return lid;
         }
@@ -334,7 +384,7 @@ pub const ShardedLeafIndex = struct {
         var step: usize = 0;
         while (true) {
             const bkt = &self.buckets[b];
-            inline for (0..4) |lane| {
+            inline for (0..bucket_ways) |lane| {
                 if (try self.probe_or_claim_lane(
                     &bkt.slots[lane],
                     gpa,
@@ -386,16 +436,19 @@ pub const ShardedLeafPool = struct {
         vid: ValueId,
         vfp: Fp128,
     ) value.Error!?LeafId {
+        assert(vid != none);
+        assert(!vfp.is_zero());
         if (self.index.buckets.len == 0) return null;
+        const want_tag = fp_tag(vfp.hi);
         var b: usize = @intCast(vfp.lo & self.index.mask);
         var step: usize = 0;
         while (true) {
             const bkt = &self.index.buckets[b];
-            inline for (0..4) |lane| {
+            inline for (0..bucket_ways) |lane| {
                 const cur = ld_acq(u64, &bkt.slots[lane].meta);
                 if (cur == slot_claiming or cur == slot_empty) return null;
-                if (ld_mono(u64, &bkt.slots[lane].fp_hi) == vfp.hi) {
-                    const lid: LeafId = @intCast(cur - 2);
+                if (slot_tag(cur) == want_tag) {
+                    const lid: LeafId = slot_id(cur);
                     if (leaves.fp_of(lid).eql(vfp) and try leaves.value_eq_any(pool, vid, lid)) {
                         return lid;
                     }
@@ -412,11 +465,9 @@ pub const ShardedLeafPool = struct {
         base_fps: []const Fp128,
         min_cap: u64,
     ) error{OutOfMemory}!void {
-        var cap: u64 = 256;
-        while ((cap / 4) * 3 < min_cap) {
-            if (cap > std.math.maxInt(u32) / 2) return error.OutOfMemory;
-            cap *= 2;
-        }
+        assert(base_fps.len <= pr_types.max_global_leaves);
+        const cap = try cap_for_min_keys(min_cap, 256);
+        assert(std.math.isPowerOfTwo(cap));
         var next = try ShardedLeafIndex.alloc_buckets(cap, gpa);
         errdefer next.deinit(gpa);
         for (base_fps, 0..) |fp, lid| next.place_empty(fp, @intCast(lid));

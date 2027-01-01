@@ -225,19 +225,40 @@ fn build_materialized(
     };
 }
 
+pub const SlotSalt = struct {
+    mul_lo: u64,
+    salt_lo: u64,
+    mul_hi: u64,
+    salt_hi: u64,
+};
+
+pub const slot_salts: [max_flat_slots]SlotSalt = blk: {
+    @setEvalBranchQuota(4096);
+    var tbl: [max_flat_slots]SlotSalt = undefined;
+    for (0..max_flat_slots) |s| {
+        tbl[s] = .{
+            .mul_lo = ((@as(u64, s) *% 0x9E37_79B9_7F4A_7C15) +% 0xBF58_476D_1CE4_E5B9) | 1,
+            .salt_lo = @as(u64, s) *% 0x94D0_49BB_1331_11EB,
+            .mul_hi = ((@as(u64, s) *% 0x517C_C1B7_2722_0A95) +% 0x94D0_49BB_1331_11EB) | 1,
+            .salt_hi = @as(u64, s) *% 0xBF58_476D_1CE4_E5B9,
+        };
+    }
+    break :blk tbl;
+};
+
 pub inline fn slot_term_lo(slot: usize, fp_lo: u64) u64 {
     assert(slot < max_flat_slots);
     assert(fp_lo != 0);
-    const mul: u64 = ((@as(u64, slot) *% 0x9E37_79B9_7F4A_7C15) +% 0xBF58_476D_1CE4_E5B9) | 1;
-    const x = (fp_lo ^ (@as(u64, slot) *% 0x94D0_49BB_1331_11EB)) *% mul;
+    const sc = slot_salts[slot];
+    const x = (fp_lo ^ sc.salt_lo) *% sc.mul_lo;
     return x ^ (x >> 31);
 }
 
 pub inline fn slot_term_hi(slot: usize, fp_hi: u64) u64 {
     assert(slot < max_flat_slots);
     assert(fp_hi != 0);
-    const mul: u64 = ((@as(u64, slot) *% 0x517C_C1B7_2722_0A95) +% 0x94D0_49BB_1331_11EB) | 1;
-    const x = (fp_hi ^ (@as(u64, slot) *% 0xBF58_476D_1CE4_E5B9)) *% mul;
+    const sc = slot_salts[slot];
+    const x = (fp_hi ^ sc.salt_hi) *% sc.mul_hi;
     return x ^ (x >> 31);
 }
 
@@ -267,8 +288,11 @@ inline fn fp128_from_u128(v: u128) Fp128 {
 pub inline fn slot_term_u128(slot: usize, fp: Fp128) u128 {
     assert(slot < max_flat_slots);
     assert(!fp.is_zero());
-    const hi: u128 = slot_term_hi(slot, fp.hi);
-    const lo: u128 = slot_term_lo(slot, fp.lo);
+    const sc = slot_salts[slot];
+    const x_lo = (fp.lo ^ sc.salt_lo) *% sc.mul_lo;
+    const x_hi = (fp.hi ^ sc.salt_hi) *% sc.mul_hi;
+    const hi: u128 = x_hi ^ (x_hi >> 31);
+    const lo: u128 = x_lo ^ (x_lo >> 31);
     return (hi << 64) | lo;
 }
 
@@ -328,6 +352,7 @@ pub inline fn slot_fp_delta(
                 return slot_fp_delta_body(
                     raw,
                     true,
+                    false,
                     schema,
                     leaves,
                     wbuf,
@@ -339,6 +364,35 @@ pub inline fn slot_fp_delta(
             return slot_fp_delta_wide(raw, schema, leaves, wbuf, cur_slots, nxt_slots, cur_acc);
         },
     }
+}
+
+/// Fast-path `slot_fp_delta` for serial non-raw schemas with no sharded/local leaves.
+pub inline fn slot_fp_delta_plain(
+    schema: *const PackedSchema,
+    leaves: *const PackedLeafPool,
+    cur_slots: []const LeafId,
+    nxt_slots: []const LeafId,
+    cur_acc: Fp128,
+) SlotStepFp {
+    assert(schema.active);
+    assert(!schema.has_raw_slots);
+    assert(!leaves.sharded_active());
+    assert(cur_slots.len == schema.total_slots);
+    assert(nxt_slots.len == schema.total_slots);
+    if (cur_slots.len <= 64) {
+        return slot_fp_delta_body(
+            false,
+            true,
+            true,
+            schema,
+            leaves,
+            null,
+            cur_slots,
+            nxt_slots,
+            cur_acc,
+        );
+    }
+    return slot_fp_delta_wide(false, schema, leaves, null, cur_slots, nxt_slots, cur_acc);
 }
 
 noinline fn slot_fp_delta_wide(
@@ -353,7 +407,17 @@ noinline fn slot_fp_delta_wide(
     assert(schema.active);
     assert(cur_slots.len > 64);
     assert(schema.has_raw_slots == raw);
-    return slot_fp_delta_body(raw, false, schema, leaves, wbuf, cur_slots, nxt_slots, cur_acc);
+    return slot_fp_delta_body(
+        raw,
+        false,
+        false,
+        schema,
+        leaves,
+        wbuf,
+        cur_slots,
+        nxt_slots,
+        cur_acc,
+    );
 }
 
 /// Loop-invariant inputs of one `slot_fp_delta` pass.
@@ -363,6 +427,7 @@ const DeltaCtx = struct {
     wbuf: ?*const WorkerLeafBuf,
     gfps: []const Fp128,
     has_local: bool,
+    all_base: bool,
 };
 
 /// Running output of one pass; `narrow` (<= 64 slots) keeps the dirty mask in a single word.
@@ -377,6 +442,7 @@ fn DeltaState(comptime narrow: bool) type {
 inline fn apply_slot_delta(
     comptime raw: bool,
     comptime narrow: bool,
+    comptime plain_base: bool,
     ctx: *const DeltaCtx,
     st: *DeltaState(narrow),
     s: usize,
@@ -391,22 +457,55 @@ inline fn apply_slot_delta(
     st.changed |= vbit;
     if (narrow) st.dirty |= (@as(u64, 1) << @intCast(s)) else slot_mask_set(&st.dirty, s);
     if ((ctx.schema.view_var_mask & vbit) == 0) return;
-    const is_raw = raw and ctx.schema.slot_is_raw[s];
-    const of = if (is_raw)
+    const is_raw = !plain_base and raw and ctx.schema.slot_is_raw[s];
+    const of = if (plain_base)
+        ctx.gfps[old_lid]
+    else if (is_raw)
         raw_word_fp(old_lid)
-    else if ((old_lid & pr_types.local_leaf_bit) == 0)
+    else if (ctx.all_base or (old_lid & pr_types.local_leaf_bit) == 0)
         ctx.gfps[old_lid]
     else
         ctx.leaves.fp_of(old_lid);
-    const nf = if (is_raw)
-        raw_word_fp(new_lid)
-    else if ((new_lid & pr_types.local_leaf_bit) == 0)
+    const nf = if (plain_base)
         ctx.gfps[new_lid]
-    else if (ctx.has_local or ctx.leaves.sharded_active())
-        WorkerLeafBuf.fp_of(ctx.leaves, ctx.wbuf, new_lid)
+    else if (is_raw)
+        raw_word_fp(new_lid)
+    else if (ctx.all_base or (new_lid & pr_types.local_leaf_bit) == 0)
+        ctx.gfps[new_lid]
     else
-        ctx.gfps[new_lid];
-    st.acc = st.acc -% slot_term_u128(s, of) +% slot_term_u128(s, nf);
+        WorkerLeafBuf.fp_of(ctx.leaves, ctx.wbuf, new_lid);
+    const sc = slot_salts[s];
+    const o_lo = (of.lo ^ sc.salt_lo) *% sc.mul_lo;
+    const o_hi = (of.hi ^ sc.salt_hi) *% sc.mul_hi;
+    const n_lo = (nf.lo ^ sc.salt_lo) *% sc.mul_lo;
+    const n_hi = (nf.hi ^ sc.salt_hi) *% sc.mul_hi;
+    const old_t: u128 = (@as(u128, o_hi ^ (o_hi >> 31)) << 64) | @as(u128, o_lo ^ (o_lo >> 31));
+    const new_t: u128 = (@as(u128, n_hi ^ (n_hi >> 31)) << 64) | @as(u128, n_lo ^ (n_lo >> 31));
+    st.acc = st.acc -% old_t +% new_t;
+}
+
+inline fn delta_vec_chunk(
+    N: comptime_int,
+    comptime raw: bool,
+    comptime narrow: bool,
+    comptime plain_base: bool,
+    ctx: *const DeltaCtx,
+    st: *DeltaState(narrow),
+    cur_slots: []const LeafId,
+    nxt_slots: []const LeafId,
+    s_base: usize,
+) void {
+    assert(s_base + N <= cur_slots.len);
+    assert(cur_slots.len == nxt_slots.len);
+    const va: @Vector(N, u32) = cur_slots[s_base..][0..N].*;
+    const vb: @Vector(N, u32) = nxt_slots[s_base..][0..N].*;
+    const DiffMask = if (N == 8) u8 else u4;
+    var diff: DiffMask = @bitCast(va != vb);
+    while (diff != 0) {
+        const s = s_base + @ctz(diff);
+        diff &= diff - 1;
+        apply_slot_delta(raw, narrow, plain_base, ctx, st, s, cur_slots[s], nxt_slots[s]);
+    }
 }
 
 /// One body for the narrow/wide x plain/raw delta passes: `raw` and `narrow` are comptime so
@@ -414,6 +513,7 @@ inline fn apply_slot_delta(
 inline fn slot_fp_delta_body(
     comptime raw: bool,
     comptime narrow: bool,
+    comptime plain_base: bool,
     schema: *const PackedSchema,
     leaves: *const PackedLeafPool,
     wbuf: ?*const WorkerLeafBuf,
@@ -426,28 +526,33 @@ inline fn slot_fp_delta_body(
     assert(cur_slots.len == schema.total_slots);
     assert(nxt_slots.len == schema.total_slots);
     assert((cur_slots.len <= 64) == narrow);
+    const has_local = if (plain_base)
+        false
+    else if (wbuf) |wb|
+        wb.vals.items.len > 0 or wb.ephem_fps.items.len > 0
+    else
+        false;
     const ctx: DeltaCtx = .{
         .schema = schema,
         .leaves = leaves,
         .wbuf = wbuf,
         .gfps = leaves.val_fps.items,
-        .has_local = if (wbuf) |wb| wb.vals.items.len > 0 or wb.ephem_fps.items.len > 0 else false,
+        .has_local = has_local,
+        .all_base = plain_base or (!has_local and !leaves.sharded_active()),
     };
     var st: DeltaState(narrow) = .{ .acc = fp128_to_u128(cur_acc) };
     var s_base: usize = 0;
     while (s_base + 8 <= cur_slots.len) : (s_base += 8) {
-        const va: @Vector(8, u32) = cur_slots[s_base..][0..8].*;
-        const vb: @Vector(8, u32) = nxt_slots[s_base..][0..8].*;
-        var diff: u8 = @bitCast(va != vb);
-        while (diff != 0) {
-            const s = s_base + @ctz(diff);
-            diff &= diff - 1;
-            apply_slot_delta(raw, narrow, &ctx, &st, s, cur_slots[s], nxt_slots[s]);
-        }
+        delta_vec_chunk(8, raw, narrow, plain_base, &ctx, &st, cur_slots, nxt_slots, s_base);
+    }
+    if (s_base + 4 <= cur_slots.len) {
+        delta_vec_chunk(4, raw, narrow, plain_base, &ctx, &st, cur_slots, nxt_slots, s_base);
+        s_base += 4;
     }
     while (s_base < cur_slots.len) : (s_base += 1) {
-        if (cur_slots[s_base] == nxt_slots[s_base]) continue;
-        apply_slot_delta(raw, narrow, &ctx, &st, s_base, cur_slots[s_base], nxt_slots[s_base]);
+        const o = cur_slots[s_base];
+        const n = nxt_slots[s_base];
+        if (o != n) apply_slot_delta(raw, narrow, plain_base, &ctx, &st, s_base, o, n);
     }
     return .{
         .acc = fp128_from_u128(st.acc),

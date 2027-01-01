@@ -70,6 +70,7 @@ pub const StaticDomPlan = struct {
     known_bits: u32,
     need_obs_mask: u64,
     need_seq_mask: u64,
+    auto_mode: bool = false,
 
     pub fn deinit(self: *StaticDomPlan, gpa: Allocator) void {
         assert(self.vars.len > 0);
@@ -400,18 +401,6 @@ fn compile_extended_body(
     const total_bits = try layout_var_bits(pool, vars, sym_perms.len > 0, diag);
     const word_kind = ir.WordKind.from_bits(total_bits) catch return error.Bail;
     const state_mask = gpu_ir.word_low_mask(word_kind, total_bits);
-    if (ext_opts.pack_rows) |rows| {
-        assert(ext_opts.out_packed != null);
-        ext_opts.out_packed.?.* = try pack_rows_into_words(
-            scratch,
-            ctx,
-            &env.pool,
-            pool,
-            vars,
-            word_kind,
-            rows,
-        );
-    }
     var extras: ProgramExtras = .{ .view = try rules.compile_view(ctx, vars, word_kind, diag) };
     var tables: LayoutTables = .{};
     for (vars) |v| try tables.register_var(scratch, pool, ctx.pool, v.dom, v.offset);
@@ -615,23 +604,64 @@ fn compile_program_preds(
 ) lower_types.Err!?ir.Range {
     assert(comp.vars.len > 0);
     assert(invs.items.len == 0);
-    comp.compile_pred_list(.invariant, invs, null) catch |err| {
-        if (err == error.Bail) set_bail_diag(comp, diag, "an invariant did not lower to GPU IR");
+    comp.compile_pred_list(.implied_action, null, imp_acts) catch |err| {
+        if (err == error.Bail) set_bail_diag(comp, diag, "an implied action did not lower");
         return err;
     };
     comp.compile_pred_list(.implied_init, null, imp_inits) catch |err| {
         if (err == error.Bail) set_bail_diag(comp, diag, "an implied init did not lower");
         return err;
     };
-    comp.compile_pred_list(.implied_action, null, imp_acts) catch |err| {
-        if (err == error.Bail) set_bail_diag(comp, diag, "an implied action did not lower");
-        return err;
-    };
     const constraints = comp.compile_constraints() catch |err| {
         if (err == error.Bail) set_bail_diag(comp, diag, "a CONSTRAINT did not lower to GPU IR");
         return err;
     };
+    comp.compile_pred_list(.invariant, invs, null) catch |err| {
+        if (err == error.Bail) set_bail_diag(comp, diag, "an invariant did not lower to GPU IR");
+        return err;
+    };
     return constraints;
+}
+
+fn resolve_program_inits(
+    ss: SymStage,
+    scratch: Allocator,
+    env: *eval.ModelEnv,
+    total_bits: u32,
+    opts: types.CheckOptions,
+    ext_opts: ExtendedLowerOpts,
+    diag: *LowerDiag,
+) lower_types.Err!prog_asm.ProgramInits {
+    assert(total_bits < gpu_ir.kind_bits(ss.wk));
+    assert(ss.vars.len > 0);
+    if (ext_opts.pack_rows) |rows| {
+        assert(ext_opts.out_packed != null);
+        try validate_dom_fps(ss.ctx.pool, ss.pool);
+        const words = try pack_rows_into_words(
+            scratch,
+            ss.ctx,
+            &env.pool,
+            ss.pool,
+            ss.vars,
+            ss.wk,
+            rows,
+        );
+        if (words.len == 0) return error.Bail;
+        ext_opts.out_packed.?.* = words;
+        return .{ .words = words };
+    }
+    return pack_all_inits(.{
+        .gpa = ss.gpa,
+        .scratch = scratch,
+        .ctx = ss.ctx,
+        .pool = @constCast(ss.pool),
+        .vars = ss.vars,
+        .tables = @constCast(ss.tables),
+        .word_kind = ss.wk,
+        .total_bits = total_bits,
+        .state_mask = ss.state_mask,
+        .workers = opts.workers,
+    }, env, ext_opts.compact_inits, diag);
 }
 
 fn finish_extended_program(
@@ -656,32 +686,21 @@ fn finish_extended_program(
         .state_mask = ss.state_mask,
         .allow_host_regions = ext_opts.allow_host_regions,
     };
-    comp.compile_all_actions() catch |err| {
-        if (err == error.Bail) set_bail_diag(&comp, diag, "an action expression did not lower");
-        return err;
-    };
     var invs: std.ArrayList(gpu_ir.GpuInvariant) = .empty;
     var imp_inits: std.ArrayList(ir.Range) = .empty;
     var imp_acts: std.ArrayList(ir.Range) = .empty;
     const constraints = try compile_program_preds(&comp, &invs, &imp_inits, &imp_acts, diag);
+    comp.compile_all_actions() catch |err| {
+        if (err == error.Bail) set_bail_diag(&comp, diag, "an action expression did not lower");
+        return err;
+    };
     if (comp.ops.items.len > max_total_ops) {
         diag.reason = "JIT lowering budget exceeded (IR op count)";
         return error.Bail;
     }
     try comp.compute_action_inv_masks(invs.items);
     try rules.fold_bit_and_delta_rules(&comp, invs.items);
-    const inits = try pack_all_inits(.{
-        .gpa = ss.gpa,
-        .scratch = scratch,
-        .ctx = ss.ctx,
-        .pool = @constCast(ss.pool),
-        .vars = ss.vars,
-        .tables = @constCast(ss.tables),
-        .word_kind = ss.wk,
-        .total_bits = total_bits,
-        .state_mask = ss.state_mask,
-        .workers = opts.workers,
-    }, env, ext_opts.compact_inits, diag);
+    const inits = try resolve_program_inits(ss, scratch, env, total_bits, opts, ext_opts, diag);
     return assemble_extended_program(
         scratch,
         ss.ctx,

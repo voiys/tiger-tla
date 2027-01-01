@@ -598,9 +598,19 @@ fn accept_initial(self: *Checker, row: []const ValueId) BfsError!?Failure {
     return self.initial_one(row);
 }
 
+pub fn maybe_compile_init_jit(self: *Checker) BfsError!void {
+    assert(self.metadata_valid());
+    assert(self.head == 0);
+    if (comptime !@import("build_options").enable_jit) return;
+    if (self.live_obs != null or self.env.compiled.jit_tried) return;
+    if (self.vm.interp_steps < plan.GeneralThresholds.init_jit_step_thresh) return;
+    try self.env.compiled.ensure_jit(self.env.gpa, &self.env.pool);
+}
+
 pub fn initial_one(self: *Checker, r: []const ValueId) BfsError!?Failure {
     assert(r.len <= std.math.maxInt(u32));
     assert(self.metadata_valid());
+    try maybe_compile_init_jit(self);
     const env = self.env;
     var unseen = true;
     var id: u32 = no_parent;

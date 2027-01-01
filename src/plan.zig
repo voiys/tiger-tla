@@ -70,6 +70,11 @@ pub const GeneralThresholds = struct {
     pub const live_interval_max_ms: i64 = 30_000;
     pub const seen_cache_len: usize = 4096;
     pub const leaf_pool_rss_limit_bytes: usize = 128 * 1024 * 1024;
+    pub const jit_step_thresh: u64 = 50_000;
+    pub const jit_state_thresh: u32 = 1024;
+    pub const jit_frontier_thresh: u32 = 256;
+    pub const init_jit_step_thresh: u64 = 50_000;
+    pub const par_jit_frontier_min: u32 = 64;
 };
 pub const GpuThresholds = struct {
     pub const dense_visited_max_bits: u32 = 28;
@@ -407,17 +412,26 @@ pub fn parallel_work_ready(c: ParallelReadyCtx) bool {
     }
     const min_f = if (c.spawned) gt.parallel_packed_level_min else gt.parallel_packed_spawn_min;
     if (c.frontier_len < min_f) return false;
+    const w_eff: u64 = @min(@as(u64, c.workers), 8);
+    // Do not assume `n_actions` fanout before observing 16 transitions (even if parallel Init
+    // already spawned the pool): PlusCal models with many pc labels have true avg_gen == 1.
+    if (c.head < 16) {
+        return @as(u64, c.frontier_len) >= @as(u64, gt.parallel_packed_large_frontier) * w_eff;
+    }
+    const avg_gen: u64 = @max(c.generated / c.head, 1);
     const large_f = if (c.spawned)
         gt.parallel_packed_large_level
     else
         gt.parallel_packed_large_frontier;
-    if (c.frontier_len >= large_f) return true;
-    const avg_gen: u64 = if (c.head >= 16)
-        @max(c.generated / c.head, 1)
-    else
-        @max(@as(u64, c.n_actions), 4);
-    const w_eff: u64 = @min(@as(u64, c.workers), 8);
+    if (avg_gen > 1 and c.frontier_len >= large_f) return true;
     const bias: u64 = if (c.spawned) 0 else 65_536;
+    if (avg_gen <= 1) {
+        const min_narrow: u64 = if (w_eff <= 2)
+            16_384 * w_eff
+        else
+            @max(@as(u64, 8_192), 1_024 * w_eff);
+        return @as(u64, c.frontier_len) >= bias + min_narrow;
+    }
     return @as(u64, c.frontier_len) * avg_gen >= bias + 8_192 * w_eff;
 }
 
@@ -669,6 +683,25 @@ test "plan: choose_plan, layout, live obs, 511-bit, and parallel_work_ready" {
     var pr2 = pr;
     pr2.frontier_len = 63;
     try t.expect(!parallel_work_ready(pr2));
+    // Narrow fanout (avg_gen == 1) and unobserved Level 1 must not pay w=2 parallel overhead,
+    // even when parallel Init already spawned the worker pool; w>=4 still amortizes >=8192 states.
+    var pr_narrow = pr;
+    pr_narrow.has_implied_actions = false;
+    pr_narrow.spawned = true;
+    pr_narrow.frontier_len = 9_841;
+    pr_narrow.head = 0;
+    pr_narrow.generated = 0;
+    pr_narrow.n_actions = 13;
+    pr_narrow.workers = 2;
+    try t.expect(!parallel_work_ready(pr_narrow));
+    pr_narrow.head = 16;
+    pr_narrow.generated = 16;
+    try t.expect(!parallel_work_ready(pr_narrow));
+    pr_narrow.workers = 4;
+    try t.expect(parallel_work_ready(pr_narrow));
+    pr_narrow.workers = 2;
+    pr_narrow.generated = 40;
+    try t.expect(parallel_work_ready(pr_narrow));
 }
 test "plan: MemAccountant reserve, rollback, release, pressure, and degrade" {
     const t = std.testing;

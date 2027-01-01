@@ -726,3 +726,128 @@ test "packed_row: grow_seen_inv retry invalidates seen_fp_cache (1w == 4w)" {
         try testing.expectEqual(r1.distinct, r4.distinct);
     }
 }
+
+test "packed_row: 8B ShardedLeafIndex slot encoding, zero tags, max IDs, and tag collisions" {
+    try testing.expectEqual(@as(usize, 8), @sizeOf(pr_shard.LeafIdxSlot));
+    try testing.expectEqual(@as(usize, 64), @sizeOf(pr_shard.LeafIdxBucket));
+    const cases = [_]struct { id: LeafId, hi: u64 }{
+        .{ .id = 0, .hi = 0 },
+        .{ .id = 0, .hi = 0x0000_0000_FFFF_FFFF },
+        .{ .id = 1, .hi = 0xFFFF_FFFF_0000_0000 },
+        .{ .id = pr_shard.max_slot_id, .hi = 0 },
+        .{ .id = pr_shard.max_slot_id, .hi = std.math.maxInt(u64) },
+    };
+    for (cases) |c| {
+        const w = pr_shard.encode_slot(c.id, c.hi);
+        try testing.expect(w != pr_shard.slot_empty);
+        try testing.expect(w != pr_shard.slot_claiming);
+        try testing.expectEqual(c.id, pr_shard.slot_id(w));
+        try testing.expectEqual(pr_shard.fp_tag(c.hi), pr_shard.slot_tag(w));
+    }
+    const Ctx = struct {
+        fps: [4]Fp128,
+        next_id: u32 = 0,
+        pub fn fp_of(self: *const @This(), lid: LeafId) Fp128 {
+            return self.fps[lid];
+        }
+        pub fn eql(_: *const @This(), _: *ValuePool, vid: ValueId, lid: LeafId) value.Error!bool {
+            return vid == lid;
+        }
+        pub fn append(
+            self: *@This(),
+            _: std.mem.Allocator,
+            _: *ValuePool,
+            _: ValueId,
+            _: Fp128,
+            _: u6,
+        ) packed_row.PackError!LeafId {
+            const id = self.next_id;
+            self.next_id += 1;
+            return id;
+        }
+    };
+    // Equal tag32, same fp.lo, distinct low 32 bits of fp.hi, plus zero tag.
+    var ctx: Ctx = .{ .fps = .{
+        .{ .lo = 0x42, .hi = 0xABCD_1234_0000_0001 },
+        .{ .lo = 0x42, .hi = 0xABCD_1234_0000_0002 },
+        .{ .lo = 0x42, .hi = 0x0000_0000_0000_0003 },
+        .{ .lo = 0x42, .hi = 0x0000_0000_0000_0004 },
+    } };
+    var idx = try pr_shard.ShardedLeafIndex.alloc_buckets(1024, testing.allocator);
+    defer idx.deinit(testing.allocator);
+    var local_ins: u32 = 0;
+    for (ctx.fps, 0..) |fp, i| {
+        const lid = try idx.get_or_insert(
+            testing.allocator,
+            undefined,
+            @intCast(i),
+            fp,
+            0,
+            1,
+            &local_ins,
+            &ctx,
+        );
+        try testing.expectEqual(@as(LeafId, @intCast(i)), lid);
+    }
+    for (ctx.fps, 0..) |fp, i| {
+        const lid = try idx.get_or_insert(
+            testing.allocator,
+            undefined,
+            @intCast(i),
+            fp,
+            0,
+            1,
+            &local_ins,
+            &ctx,
+        );
+        try testing.expectEqual(@as(LeafId, @intCast(i)), lid);
+    }
+    try testing.expectEqual(@as(u32, 4), ctx.next_id);
+}
+
+test "packed_row: precomputed slot salts match exact formula and 4-wide SIMD delta tail" {
+    const fp: Fp128 = .{ .lo = 0x1234_5678_9ABC_DEF1, .hi = 0xFEDC_BA98_7654_3211 };
+    for (0..max_flat_slots) |s| {
+        const mul_lo: u64 = ((@as(u64, s) *% 0x9E37_79B9_7F4A_7C15) +% 0xBF58_476D_1CE4_E5B9) | 1;
+        const x_lo = (fp.lo ^ (@as(u64, s) *% 0x94D0_49BB_1331_11EB)) *% mul_lo;
+        const want_lo = x_lo ^ (x_lo >> 31);
+        const mul_hi: u64 = ((@as(u64, s) *% 0x517C_C1B7_2722_0A95) +% 0x94D0_49BB_1331_11EB) | 1;
+        const x_hi = (fp.hi ^ (@as(u64, s) *% 0xBF58_476D_1CE4_E5B9)) *% mul_hi;
+        const want_hi = x_hi ^ (x_hi >> 31);
+        try testing.expectEqual(want_lo, packed_row.slot_term_lo(s, fp.lo));
+        try testing.expectEqual(want_hi, packed_row.slot_term_hi(s, fp.hi));
+        try testing.expectEqual(
+            (@as(u128, want_hi) << 64) | @as(u128, want_lo),
+            slot_term_u128(s, fp),
+        );
+    }
+    var strs: intern.StringPool = undefined;
+    try strs.init_in_place(testing.allocator);
+    defer strs.deinit(testing.allocator);
+    var pool: ValuePool = undefined;
+    try pool.init_in_place(testing.allocator, &strs);
+    defer pool.deinit();
+    var leaves: PackedLeafPool = .empty;
+    defer leaves.deinit(testing.allocator);
+    for (0..8) |i| {
+        _ = try leaves.intern_master(testing.allocator, &pool, try pool.mk_int(@intCast(i)));
+    }
+    const lens = [_]u16{ 1, 3, 4, 5, 7, 8, 9, 12, 13, 17, 64, 65, 70 };
+    for (lens) |slen| {
+        var schema: PackedSchema = .{ .active = true, .n_vars = 1, .total_slots = slen };
+        for (0..slen) |si| schema.slot_var_idx[si] = @intCast(si % 64);
+        var cur: [max_flat_slots]LeafId = @splat(0);
+        var nxt: [max_flat_slots]LeafId = @splat(0);
+        for (0..slen) |si| {
+            cur[si] = @intCast(si % 4);
+            nxt[si] = if (si % 3 == 0) @intCast((si + 5) % 8) else cur[si];
+        }
+        const cur_acc = slot_fp_full(&schema, &leaves, cur[0..slen]);
+        const want_acc = slot_fp_full(&schema, &leaves, nxt[0..slen]);
+        const d = slot_fp_delta(&schema, &leaves, null, cur[0..slen], nxt[0..slen], cur_acc);
+        try testing.expect(d.acc.eql(want_acc));
+        for (0..slen) |si| {
+            try testing.expectEqual(cur[si] != nxt[si], packed_row.slot_mask_has(d.dirty_mask, si));
+        }
+    }
+}

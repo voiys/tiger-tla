@@ -231,7 +231,7 @@ pub const FastFpSet128 = struct {
         assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
         if (fp.lo <= 1 or self.buckets.len == 0) return;
         const b: usize = @intCast(fp.lo & self.mask);
-        @prefetch(&self.buckets[b], .{ .rw = .read, .locality = 0 });
+        @prefetch(&self.buckets[b], .{ .rw = .read, .locality = 3 });
     }
 
     /// Inserts `fp`. Returns `true` if already present, `false` if newly inserted.
@@ -242,6 +242,7 @@ pub const FastFpSet128 = struct {
         if (self.buckets.len == 0) try self.ensureTotalCapacity(gpa, 16);
         assert(self.buckets.len > 0);
         assert(self.size < self.buckets.len * 4);
+        const limit = self.max_load();
         var b: usize = @intCast(fp.lo & self.mask);
         var step: usize = 0;
         while (true) {
@@ -250,7 +251,7 @@ pub const FastFpSet128 = struct {
                 const e = bkt.fps[lane];
                 if (e.lo == fp.lo and e.hi == fp.hi) return true;
                 if (e.lo == slot_empty) {
-                    if (self.size >= self.max_load()) {
+                    if (self.size >= limit) {
                         try self.grow(gpa);
                         self.place_empty(fp);
                     } else {

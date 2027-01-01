@@ -2,14 +2,17 @@
 //!
 //! Avoids promoting initial compound values into `arenas[0]`, reclaims `arenas[1]` immediately
 //! after Init, and replaces `FpSet128` + `record_curr_accs` with a compact exact ID table.
+const build_options = @import("build_options");
 const std = @import("std");
 const assert = std.debug.assert;
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
+const plan = @import("plan.zig");
 const value = @import("value.zig");
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_ck_packed_serial = @import("general_bfs_ck_packed_serial.zig");
 const gb_common = @import("general_bfs_common.zig");
+const gb_compact_fps_init = @import("general_bfs_compact_fps_init.zig");
 const gb_compact_init = @import("general_bfs_compact_init.zig");
 const gb_compact_par = @import("general_bfs_compact_par.zig");
 const gb_compact_tbl = @import("general_bfs_compact_tbl.zig");
@@ -111,6 +114,13 @@ fn commit_prefix(ck: *Checker, total: usize) BfsError!?Failure {
 fn finish_fallback_from_rows(ck: *Checker, total: usize) BfsError!CompactRunOutcome {
     assert(ck.head == 0);
     assert(!ck.packed_active);
+    if (total >= gb_compact_fps_init.min_packed_fps_inits) {
+        switch (try gb_compact_fps_init.try_init_packed_fps_inits(ck, total)) {
+            .ready => return .delegated,
+            .finished => |f| return .{ .finished = f },
+            .fallback => {},
+        }
+    }
     if (try commit_prefix(ck, total)) |f| return .{ .finished = f };
     ck.perm_memo.clear();
     ck.env.reset_scratch();
@@ -134,7 +144,9 @@ fn run_compact_bfs(ck: *Checker, tbl: *CompactIdTable) BfsError!CompactRunOutcom
         const level_start = ck.head;
         const level_end = ck.current_level_end(lvl);
         if (ck.evidence) |e| try e.reserve(ck.gpa, level_end);
-        try ck.maybe_compile_jit(level_end - level_start);
+        if (compact_jit_ready(ck, level_end - level_start)) {
+            try ck.maybe_compile_jit(level_end - level_start);
+        }
         ck.fps.table_grows = tbl.table_grows;
         ck.fps.compact_bytes = tbl.allocated_bytes();
         if (ck.can_parallel_level(level_end - level_start)) {
@@ -217,6 +229,43 @@ fn init_level_imp_batch(
     return dst;
 }
 
+fn compact_jit_ready(ck: *const Checker, rem: u32) bool {
+    assert(ck.packed_active);
+    assert(rem > 0);
+    if (ck.env.invariants.items.len == 0) return true;
+    if (rem >= plan.GeneralThresholds.jit_frontier_thresh) return true;
+    // Let clause inv_memo warm past its initial probe window before JIT raises the hit-rate gate.
+    return ck.count() >= 512 or ck.head >= 64;
+}
+
+const SerialLevelState = struct {
+    pctx: general_ir.PackedExecCtx,
+    batch_opt: ?general_ir.VmExec.PackedActionBatch,
+    bp_opt: ?*general_ir.VmExec.PackedActionBatch = null,
+    imp_buf: gb_imp_eval.PreparedImpBatch = undefined,
+    imp_opt: ?*gb_imp_eval.PreparedImpBatch = null,
+};
+
+fn maybe_midlevel_jit(ck: *Checker, lvl: u32, rem: u32, st: *SerialLevelState) BfsError!void {
+    assert(ck.packed_active);
+    assert(rem > 0);
+    if (comptime !build_options.enable_jit) return;
+    if (st.bp_opt != null or ck.active_jit_tried()) return;
+    if (!compact_jit_ready(ck, rem)) return;
+    if (ck.vm.interp_steps < plan.GeneralThresholds.jit_step_thresh) return;
+    try ck.maybe_compile_jit(rem);
+    st.batch_opt = ck.vm.prepare_action_batch(
+        &ck.env.compiled,
+        ck.env,
+        &st.pctx,
+        ck.n,
+        &ck.acts,
+        false,
+    );
+    st.bp_opt = if (st.batch_opt != null) &st.batch_opt.? else null;
+    st.imp_opt = init_level_imp_batch(ck, lvl, ck.packed_schema.total_slots, &st.imp_buf);
+}
+
 fn run_serial_level(
     ck: *Checker,
     tbl: *CompactIdTable,
@@ -241,23 +290,25 @@ fn run_serial_level(
         .intern_fn = Checker.intern_leaf_master_cb,
     };
     const stride: usize = ck.packed_schema.total_slots;
-    var pctx = ck.init_batch_pctx(ck.packed_cur_buf[0..stride], interner);
-    var batch_opt = ck.vm.prepare_action_batch(
+    var st: SerialLevelState = .{
+        .pctx = ck.init_batch_pctx(ck.packed_cur_buf[0..stride], interner),
+        .batch_opt = null,
+    };
+    st.batch_opt = ck.vm.prepare_action_batch(
         &ck.env.compiled,
         ck.env,
-        &pctx,
+        &st.pctx,
         ck.n,
         &ck.acts,
         false,
     );
-    const bp_opt: ?*general_ir.VmExec.PackedActionBatch =
-        if (batch_opt != null) &batch_opt.? else null;
-    var level_imp_batch: gb_imp_eval.PreparedImpBatch = undefined;
-    const imp_opt = init_level_imp_batch(ck, lvl, stride, &level_imp_batch);
+    st.bp_opt = if (st.batch_opt != null) &st.batch_opt.? else null;
+    st.imp_opt = init_level_imp_batch(ck, lvl, stride, &st.imp_buf);
     while (ck.head < level_end) {
         if ((ck.head & 4095) == 0 and ck.should_stop_search()) {
             return .{ .finished = try ck.finish_ok() };
         }
+        try maybe_midlevel_jit(ck, lvl, level_end - ck.head, &st);
         const out = try process_serial_parent(
             ck,
             tbl,
@@ -267,9 +318,9 @@ fn run_serial_level(
             lvl,
             deadlock,
             interner,
-            &pctx,
-            bp_opt,
-            imp_opt,
+            &st.pctx,
+            st.bp_opt,
+            st.imp_opt,
         );
         switch (out) {
             .ok => {},
@@ -464,6 +515,14 @@ fn append_dedup_edge(ck: *Checker, sid: u32, edge_start: usize, dst_id: u32, ai:
     ck.edge_deg.items[sid] += 1;
 }
 
+inline fn mark_serial_passed(ck: *Checker, sid: u32) void {
+    assert(ck.packed_active);
+    assert(ck.record);
+    if (ck.skip_step_hooks) return;
+    ck.fail_sid_passed_step = true;
+    if (sid < ck.edge_deg.items.len) ck.fail_sid_passed_edges = ck.edge_deg.items[sid];
+}
+
 fn check_serial_cand_preds(
     ck: *Checker,
     sid: u32,
@@ -479,23 +538,17 @@ fn check_serial_cand_preds(
     assert(ck.packed_active);
     assert(cur_slots.len == t_slots.len);
     if ((!unseen or !has_invs) and !has_imp) {
-        if (!ck.skip_step_hooks) {
-            ck.fail_sid_passed_step = true;
-            if (ck.record and sid < ck.edge_deg.items.len) {
-                ck.fail_sid_passed_edges = ck.edge_deg.items[sid];
-            }
-        }
+        mark_serial_passed(ck, sid);
         return null;
     }
     const changes = ck.changed_masks_fast(cur_slots, t_slots);
-    const need_inv = unseen and has_invs and (changes.cm & ck.packed_inv_read_mask) != 0;
+    const n_invs = ck.env.invariants.items.len;
+    const need_inv = unseen and has_invs and (if (!ck.opts.continue_on_error)
+        ck.leaf_pred_cache.any_inv_may_fail(changes.cm, ck.packed_inv_read_mask, t_slots, n_invs)
+    else
+        (changes.cm & ck.packed_inv_read_mask) != 0);
     if (!need_inv and !has_imp) {
-        if (!ck.skip_step_hooks) {
-            ck.fail_sid_passed_step = true;
-            if (ck.record and sid < ck.edge_deg.items.len) {
-                ck.fail_sid_passed_edges = ck.edge_deg.items[sid];
-            }
-        }
+        mark_serial_passed(ck, sid);
         return null;
     }
     if (!need_inv and imp_batch != null) {
@@ -511,12 +564,7 @@ fn check_serial_cand_preds(
             null,
             imp_batch,
         )) |f| return f;
-        if (!ck.skip_step_hooks) {
-            ck.fail_sid_passed_step = true;
-            if (ck.record and sid < ck.edge_deg.items.len) {
-                ck.fail_sid_passed_edges = ck.edge_deg.items[sid];
-            }
-        }
+        mark_serial_passed(ck, sid);
         return null;
     }
     return gb_ck_packed_serial.check_serial_packed_preds_with(

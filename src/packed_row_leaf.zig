@@ -238,8 +238,10 @@ pub const PackedLeafPool = struct {
         gpa: std.mem.Allocator,
         wcount: u32,
     ) error{OutOfMemory}!bool {
+        assert(wcount >= 1);
+        assert(wcount <= pr_types.max_leaf_shards);
         const sh = self.sharded orelse return false;
-        const cur_cap: u64 = @as(u64, sh.index.buckets.len) * 4;
+        const cur_cap = sh.index.capacity();
         if (cur_cap > std.math.maxInt(u32) / 2) return false;
         const guard: u64 = @as(u64, wcount) * (pr_leaf_shard.atomic_batch_sz + 1);
         const n_all: u64 = self.val_fps.items.len + sh.total_shard_leaves();

@@ -79,6 +79,7 @@ pub const slot_term_u128 = pr_pack.slot_term_u128;
 pub const slot_fp_full = pr_pack.slot_fp_full;
 pub const SlotStepFp = pr_pack.SlotStepFp;
 pub const slot_fp_delta = pr_pack.slot_fp_delta;
+pub const slot_fp_delta_plain = pr_pack.slot_fp_delta_plain;
 
 pub fn slot_mask_from_var_mask(schema: *const PackedSchema, vmask: u64) SlotMask {
     assert(schema.active);

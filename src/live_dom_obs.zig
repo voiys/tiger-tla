@@ -20,6 +20,7 @@ const ObsShape = obs_mod.ObsShape;
 
 pub const upgrade_at_steps_default: u64 = 100_000;
 pub const upgrade_min_states: u32 = 128;
+pub const auto_min_front_len: u32 = 64;
 pub const max_obs_visited_rows: usize = 1 << 20;
 
 /// Exact BFS level-boundary snapshot passed from `general_bfs` to `aot_handoff`.
@@ -65,6 +66,7 @@ pub const LiveObs = struct {
     record_rows: bool,
     /// Maintained directly by `general_bfs` (never tied to `vm.interp_steps` folding).
     steps: u64 = 0,
+    prev_front_len: u32 = 0,
     upgrade_at_steps: u64,
     disabled: bool = false,
     attempted: bool = false,
@@ -142,6 +144,38 @@ pub const LiveObs = struct {
         if (self.disabled or self.attempted or !self.record_rows) return false;
         if (self.promote_fn == null) return false;
         return self.steps >= self.upgrade_at_steps and total_states >= upgrade_min_states;
+    }
+
+    /// Evaluates level-boundary promotion eligibility. Under `--tier auto`, disables observation
+    /// on small or non-growing frontiers so `general_bfs` immediately unlocks JIT and batching.
+    pub fn should_promote_level(self: *LiveObs, total_states: u32, front_len: u32) bool {
+        assert(self.nvars > 0);
+        assert(front_len <= total_states);
+        const prev = self.prev_front_len;
+        self.prev_front_len = front_len;
+        if (!self.ready_to_promote(total_states)) return false;
+        if (!self.plan.auto_mode) return true;
+        const growing = front_len >= auto_min_front_len and
+            @as(u64, front_len) * 4 >= @as(u64, prev) * 5;
+        if (!growing) {
+            self.disable();
+            return false;
+        }
+        return true;
+    }
+
+    pub fn record_init_work(
+        self: *LiveObs,
+        vm_delta: u64,
+        fb_delta: u64,
+        gen_delta: u64,
+        init_distinct: u64,
+    ) void {
+        assert(self.nvars > 0);
+        assert(init_distinct <= gen_delta or gen_delta == 0);
+        if (self.disabled) return;
+        self.prev_front_len = @intCast(@min(init_distinct, std.math.maxInt(u32)));
+        if (!self.plan.auto_mode) self.record_work(vm_delta, fb_delta, gen_delta);
     }
 
     pub fn record_work(self: *LiveObs, vm_delta: u64, fb_delta: u64, gen_delta: u64) void {

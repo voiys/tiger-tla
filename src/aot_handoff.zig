@@ -192,7 +192,9 @@ fn try_run_mode(
     )) {
         .declined => |why| return .{ .declined = why },
         .needs_obs => |plan_opt| {
-            return .{ .needs_obs = plan_opt orelse return .{ .declined = no_lower } };
+            var pl = plan_opt orelse return .{ .declined = no_lower };
+            pl.auto_mode = auto_mode;
+            return .{ .needs_obs = pl };
         },
         .ok => |p| p,
     };
@@ -341,10 +343,16 @@ fn merge_handoff_stats(
     stats.outdegree = aot.outdegree_stats(&hist, expanded, deg_sum);
 }
 
-fn can_handoff_state(hs: live_obs_mod.HandoffState) bool {
+fn can_handoff_state(obs: *const live_obs_mod.LiveObs, hs: live_obs_mod.HandoffState) bool {
+    assert(obs.nvars > 0);
+    assert(hs.front_first <= hs.front_end);
     if (hs.outdeg.len > aot.deg_cap) return false;
     if (hs.front_end == 0 or hs.front_first >= hs.front_end) return false;
     if (hs.front_end > gpu_ir.max_init_states) return false;
+    if (obs.plan.auto_mode) {
+        const rem = hs.front_end - hs.front_first;
+        if (rem < live_obs_mod.auto_min_front_len) return false;
+    }
     return true;
 }
 
@@ -361,7 +369,7 @@ pub fn try_handoff(
     assert(env.frozen);
     assert(opts.workers >= 1);
     obs.attempted = true;
-    if (!can_handoff_state(hs)) return .fallback;
+    if (!can_handoff_state(obs, hs)) return .fallback;
     var ext_sym: ?rt_types.JitSym = null;
     defer if (ext_sym) |*s| s.deinit(gpa);
     var packed_words: []gpu_ir.WordVal = &.{};

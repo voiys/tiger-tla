@@ -297,6 +297,14 @@ pub const FpSet128 = struct {
         }
     }
 
+    pub inline fn prefetch_fp(self: *const FpSet128, fp: value.Fp128) void {
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.size < self.capacity());
+        if (self.groups.len == 0) return;
+        const g: usize = @intCast(fp.lo & self.group_mask);
+        @prefetch(&self.groups[g], .{ .rw = .read, .locality = 3 });
+    }
+
     pub fn get(self: *const FpSet128, fp: value.Fp128) ?u32 {
         assert(self.groups.len == self.group_mask + 1);
         assert(self.size < self.capacity());
