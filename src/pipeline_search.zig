@@ -182,7 +182,7 @@ fn search_auto_native(run: *Run) OomError!types.CheckResult {
     if (!run.allow_jit_run) return general(run.*);
     if (try jit_caller_decline(run, jit_opts)) |why| {
         var res = try general(run.*);
-        res.jit_decline_reason = why;
+        if (!res.used_jit and res.jit_decline_reason == null) res.jit_decline_reason = why;
         return res;
     }
     if (!run.assumptions_verified) {
@@ -799,4 +799,82 @@ fn compare(run: Run) OomError!Outcome {
         );
     }
     return .{ .result = r };
+}
+
+fn run_search_buf(
+    gpa: Allocator,
+    io: std.Io,
+    tla: []const u8,
+    cfg: []const u8,
+    tier: types.TierMode,
+) !types.CheckResult {
+    assert(tla.len > 0);
+    assert(cfg.len > 0);
+    const parser = @import("parser.zig");
+    const pipe_load = @import("pipeline_load.zig");
+    const m = try pipe_base.Model.create(gpa);
+    defer m.destroy(gpa);
+    m.root = try parser.parse_module(gpa, &m.strings, &m.store, tla);
+    if (try pipe_load.parse_cfg(gpa, m, cfg)) |err_res| return err_res;
+    try pipe_load.synthesize_enabled(gpa, m);
+    if (try pipe_load.init_env(gpa, io, m, null, false)) |err_res| return err_res;
+    var opts: types.CheckOptions = .{ .tier_mode = tier };
+    opts.record_graph = m.env.live_props.items.len > 0;
+    const out = try search(.{
+        .gpa = gpa,
+        .io = io,
+        .env = &m.env,
+        .enabled = &m.enabled,
+        .opts = opts,
+    });
+    return out.result;
+}
+
+test "pipeline_search: init-pruned temporal specs use Pure-JIT and fall back on violations" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const base_tla =
+        \\---- MODULE InitPruneJit ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\vars == <<x, y>>
+        \\Init == x \in 0..3 /\ y = 0
+        \\Next ==
+        \\  \/ (x = 0 /\ x' = 0 /\ y' = IF y < 2 THEN y + 1 ELSE 0)
+        \\  \/ (x > 0 /\ x' = x /\ y' = IF y < 3 THEN y + 1 ELSE 0)
+        \\Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+        \\TypeOK == x \in 0..3 /\ y \in 0..3
+        \\PropOk == (x = 0) => [](y # 3)
+        \\PropDead == (x = 1) => <>(y = 0)
+        \\PropBad == (x = 0) => [](y # 2)
+        \\InvBad == y # 3
+        \\====
+    ;
+    const ok_cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTIES PropOk PropDead\n";
+    var r_auto = try run_search_buf(gpa, io, base_tla, ok_cfg, .auto);
+    defer r_auto.deinit(gpa);
+    var r_gen = try run_search_buf(gpa, io, base_tla, ok_cfg, .force_general);
+    defer r_gen.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r_auto.status);
+    try testing.expectEqual(r_gen.distinct, r_auto.distinct);
+    try testing.expectEqual(r_gen.generated, r_auto.generated);
+    try testing.expectEqual(r_gen.depth, r_auto.depth);
+    if (comptime pipe_base.allow_jit) {
+        try testing.expect(r_auto.used_jit);
+        try testing.expectEqual(types.SubTier.jit_pure, r_auto.perf.subtier);
+        try testing.expect(r_auto.jit_decline_reason == null);
+    }
+
+    const fp_cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTIES PropBad\n";
+    var r_fp = try run_search_buf(gpa, io, base_tla, fp_cfg, .auto);
+    defer r_fp.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.property, r_fp.status);
+    try testing.expectEqualStrings("PropBad", r_fp.violated_name.?);
+
+    const fi_cfg = "SPECIFICATION Spec\nINVARIANT InvBad\nPROPERTIES PropOk\n";
+    var r_fi = try run_search_buf(gpa, io, base_tla, fi_cfg, .auto);
+    defer r_fi.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, r_fi.status);
+    try testing.expectEqualStrings("InvBad", r_fi.violated_name.?);
 }

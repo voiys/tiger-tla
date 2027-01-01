@@ -6,6 +6,8 @@
 //! No function here calls itself.
 const std = @import("std");
 const assert = std.debug.assert;
+const aot = @import("aot.zig");
+const aot_handoff = @import("aot_handoff.zig");
 const auto_symmetry = @import("auto_symmetry.zig");
 const general_bfs = @import("general_bfs.zig");
 const general_ir = @import("general_ir.zig");
@@ -313,11 +315,56 @@ fn scan_sub_graph_bad_state(
     return true;
 }
 
+const PrunedJitOutcome = union(enum) {
+    checked: types.CheckResult,
+    violation,
+    fallback,
+};
+
+fn try_init_pruned_jit(run: Run, main_opts: types.CheckOptions) OomError!PrunedJitOutcome {
+    if (comptime !pipe_base.allow_jit) return .fallback;
+    assert(run.env.frozen);
+    assert(!main_opts.record_graph);
+    if (!run.allow_jit_run or run.opts.tier_mode != .auto) return .fallback;
+    if (run.stage2_out != null or run.opts.cancel_flag != null or run.opts.por) return .fallback;
+    if (main_opts.max_states != 0) return .fallback;
+    var jit_opts = main_opts;
+    jit_opts.tier_mode = .auto;
+    jit_opts.por = false;
+    jit_opts.skip_teardown = false;
+    const saved_live = run.env.live_props.items.len;
+    run.env.live_props.items.len = 0;
+    defer run.env.live_props.items.len = saved_live;
+    if (aot.jit_pre_decline(run.env, jit_opts) != null) return .fallback;
+    switch (try aot_handoff.try_run_static(run.gpa, run.env, jit_opts, true)) {
+        .checked => |r_in| {
+            var res = r_in;
+            if (res.status != .ok or res.hit_state_limit) {
+                res.deinit(run.gpa);
+                return .fallback;
+            }
+            res.used_jit = true;
+            return .{ .checked = res };
+        },
+        .needs_obs => |pl| {
+            var pm = pl;
+            pm.deinit(run.gpa);
+            return .fallback;
+        },
+        .declined => |why| {
+            if (std.mem.startsWith(u8, why, "AOT found ")) return .violation;
+            return .fallback;
+        },
+        .skip_to_general => return .fallback,
+    }
+}
+
 /// Initial-state tableau pruning + `P => []Q` initial-gated safety decomposition (W23-4B).
 /// When every liveness group is either dead at `Init` or `P /\ <>R` over a small subset of
-/// `Init`, runs the main BFS without recording the state graph (`record_graph = false`) and
-/// verifies each `P /\ <>R` by a tiny seeded sub-BFS. On any hit, cap, or error, returns null
-/// so the caller falls back to the full recorded liveness check with 100% exact parity.
+/// `Init`, runs the main BFS without recording the state graph (`record_graph = false`,
+/// preferring Pure-JIT when eligible) and verifies each `P /\ <>R` by a tiny seeded sub-BFS.
+/// On any hit, cap, or error, returns null so the caller falls back to full recorded liveness
+/// with 100% exact parity.
 pub fn try_init_pruned_general(run: Run, low: *Lowered) OomError!?types.CheckResult {
     assert(run.env.frozen);
     assert(!low.is_tautology());
@@ -334,7 +381,11 @@ pub fn try_init_pruned_general(run: Run, low: *Lowered) OomError!?types.CheckRes
     }
     var main_opts = run.opts;
     main_opts.record_graph = false;
-    var r = try general_bfs.run_general_bfs(run.gpa, run.env, main_opts, null);
+    var r = switch (try try_init_pruned_jit(run, main_opts)) {
+        .checked => |jr| jr,
+        .violation => return null,
+        .fallback => try general_bfs.run_general_bfs(run.gpa, run.env, main_opts, null),
+    };
     errdefer r.deinit(run.gpa);
     try auto_symmetry.refine_invariant_eval_nested(run.gpa, run.env, &r);
     var empty_graph = types.CsrGraph.init_empty();

@@ -61,6 +61,16 @@ pub fn is_assignment_term(self: *ExtCompiler, tm: Term) Err!bool {
 }
 
 pub fn compile_assignment(self: *ExtCompiler, tm: Term) Err!void {
+    var assigned: u64 = 0;
+    try compile_assignment_masked(self, tm, &assigned);
+    assert(assigned != 0);
+}
+
+pub fn compile_assignment_masked(
+    self: *ExtCompiler,
+    tm: Term,
+    assigned_mask: *u64,
+) Err!void {
     const n = self.ctx.expr(tm);
     assert(n == .op);
     assert(n.op.kind == .eq);
@@ -70,10 +80,17 @@ pub fn compile_assignment(self: *ExtCompiler, tm: Term) Err!void {
     if (ln != .state_var or !self.ctx.is_assignable_var(lhs)) {
         const rhs = try self.ctx.expand_lhs(tm.with(n.op.args[1]));
         assert((try unchanged_tuple_eq_mask(self, lhs, rhs)) != null);
-        return self.compile_unchanged_assign(rhs);
+        return compile_unchanged_assign_masked(self, rhs, assigned_mask);
     }
     assert(ln.state_var.primed);
     const vi = ln.state_var.idx;
+    assert(vi < self.vars.len);
+    const bit = @as(u64, 1) << @intCast(vi);
+    if ((assigned_mask.* & bit) != 0) {
+        try self.compile_bool_expr(tm);
+        try self.emit(.guard_bail_if_false);
+        return;
+    }
     const pl: Place = .{
         .dom = self.vars[vi].dom,
         .off = self.vars[vi].offset,
@@ -81,25 +98,52 @@ pub fn compile_assignment(self: *ExtCompiler, tm: Term) Err!void {
         .var_idx = @intCast(vi),
     };
     try self.assign_place(pl, tm.with(n.op.args[1]), false);
+    assigned_mask.* |= bit;
 }
 
 pub fn compile_unchanged_assign(self: *ExtCompiler, root: Term) Err!void {
+    var assigned: u64 = 0;
+    try compile_unchanged_assign_masked(self, root, &assigned);
+    assert(assigned != 0);
+}
+
+pub fn compile_unchanged_assign_masked(
+    self: *ExtCompiler,
+    root: Term,
+    assigned_mask: *u64,
+) Err!void {
     assert(root.node < self.ctx.node_count());
+    assert(self.vars.len <= 64);
     const t = try self.ctx.expand_lhs(root);
     const n = self.ctx.expr(t);
     if (n == .op and n.op.kind == .tuple) {
         for (n.op.args) |a| {
             const elem = try self.ctx.expand_lhs(t.with(a));
-            if (!self.ctx.is_assignable_var(elem)) return error.Bail;
-            const vi = self.ctx.variable_of(elem) orelse return error.Bail;
-            try self.emit(.{ .unchanged = self.var_mask(vi) });
+            try compile_one_unchanged_elem(self, elem, assigned_mask);
         }
         return;
     }
-    if (!self.ctx.is_assignable_var(t)) return error.Bail;
-    const vi = self.ctx.variable_of(t) orelse return error.Bail;
-    try self.emit(.{ .unchanged = self.var_mask(vi) });
+    try compile_one_unchanged_elem(self, t, assigned_mask);
+}
+
+fn compile_one_unchanged_elem(
+    self: *ExtCompiler,
+    elem: Term,
+    assigned_mask: *u64,
+) Err!void {
+    assert(elem.node < self.ctx.node_count());
+    if (!self.ctx.is_assignable_var(elem)) return error.Bail;
+    const vi = self.ctx.variable_of(elem) orelse return error.Bail;
     assert(vi < self.vars.len);
+    const bit = @as(u64, 1) << @intCast(vi);
+    if ((assigned_mask.* & bit) == 0) {
+        try self.emit(.{ .unchanged = self.var_mask(vi) });
+        assigned_mask.* |= bit;
+        return;
+    }
+    const v = self.vars[vi];
+    try self.emit_word_chunks_eq(v.offset, .next, v.offset, .current, v.width, false);
+    try self.emit(.guard_bail_if_false);
 }
 
 /// Compiles `place := rhs` iteratively (EXCEPT, functions, records, sequences, bitsets).
@@ -474,4 +518,56 @@ pub fn assign_fcn_def_one(
         };
         try self.push_assign(work, sub, bt.with(fd.body), patch);
     }
+}
+
+test "gpu_lower_assign: repeated primed eq guards match, reject, and bail on missing var" {
+    const testing = std.testing;
+    const gpu_ir = @import("gpu_ir.zig");
+    const gpu_sim = @import("gpu_sim.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // (1) Contradictory x'=e1 /\ x'=e2 with y unassigned rejects cleanly; matching x'=e1 /\ x'=e1
+    // with y assigned emits exact successor; partial UNCHANGED <<x, y>> guards x and keeps y.
+    const tla =
+        \\---- MODULE RepeatedPrimeGuard ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\Next ==
+        \\  \/ (x = 0 /\ x' = 1 /\ x' = 2)
+        \\  \/ (x = 0 /\ x' = 1 /\ x' = 1 /\ y' = 1)
+        \\  \/ (x = 1 /\ x' = 1 /\ UNCHANGED <<x, y>>)
+        \\  \/ (x = 1 /\ x' = 0 /\ UNCHANGED <<x, y>>)
+        \\TypeOK == x \in 0..2 /\ y \in 0..1
+        \\====
+    ;
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
+    defer loaded.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog = try lower.try_lower_extended(gpa, &loaded.env, .{}, &diag);
+    defer prog.deinit(gpa);
+    const res = try gpu_sim.run_sim(gpa, &prog, .{});
+    try testing.expectEqual(gpu_sim.GpuViolationKind.none, res.violation);
+    try testing.expectEqual(@as(u64, 2), res.distinct);
+    try testing.expectEqual(@as(u64, 3), res.generated);
+
+    // (2) Reachable arm where repeated x'=e1 /\ x'=e1 passes but y' is left unassigned must bail
+    // so the general tier surfaces TLC's missing-variable error.
+    const bad_tla =
+        \\---- MODULE RepeatedPrimeMissingVar ----
+        \\EXTENDS Naturals
+        \\VARIABLES x, y
+        \\Init == x = 0 /\ y = 0
+        \\Next == x' = 1 /\ x' = 1
+        \\TypeOK == x \in 0..1 /\ y \in 0..1
+        \\====
+    ;
+    var bad: gpu_ir.LoadedEnv = undefined;
+    try bad.load_buffers(gpa, io, bad_tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
+    defer bad.deinit(gpa);
+    var bad_prog = try lower.try_lower_extended(gpa, &bad.env, .{}, &diag);
+    defer bad_prog.deinit(gpa);
+    const bad_res = try gpu_sim.run_sim(gpa, &bad_prog, .{});
+    try testing.expectEqual(gpu_sim.GpuViolationKind.runtime_bail, bad_res.violation);
 }

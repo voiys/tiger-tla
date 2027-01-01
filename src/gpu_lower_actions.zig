@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const BranchWork = std.ArrayList(ActionBranch);
 const ExprWork = std.ArrayList(ExprTask);
+const assign_mod = @import("gpu_lower_assign.zig");
 const intern = @import("intern.zig");
 const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
@@ -381,9 +382,10 @@ pub fn compile_flat_branch(self: *ExtCompiler, br: ActionBranch) Err!void {
 pub fn compile_ordered_terms(self: *ExtCompiler, ordered: []const ActionTerm) Err!void {
     assert(self.tape_start <= self.ops.items.len);
     assert(ordered.len <= max_work);
+    var assigned_mask: u64 = 0;
     for (ordered) |at| {
         if (!at.negated and try self.is_assignment_term(at.term)) {
-            try self.compile_assignment(at.term);
+            try assign_mod.compile_assignment_masked(self, at.term, &assigned_mask);
         } else {
             try self.compile_bool_expr(at.term);
             if (at.negated) try self.emit(.bool_not);
