@@ -337,11 +337,64 @@ test "gpu_msl: asgn conflict/patch checks, unassigned next-reads, and indirect d
         defer gpa.free(msl_src);
         try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_write_range(") != null);
         try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_write_mask(") != null);
-        try testing.expect(
-            std.mem.indexOf(u8, msl_src, "if (!vm_write_mask(st, asgn, cur,") != null,
-        );
-        try testing.expect(std.mem.indexOf(u8, msl_src, "if (!vm_write_range(st, asgn,") != null);
         try testing.expect(std.mem.indexOf(u8, msl_src, "if (get_field(asgn,") != null);
+
+        // Synthetic overlapping writes in direct IR must still emit both write conflict guards.
+        const Field = @FieldType(gpu_ir.GpuOp, "assign_field");
+        const xf: Field = .{
+            .offset = prog.vars[0].offset,
+            .width = @intCast(prog.vars[0].width),
+            .max_code = 2,
+            .int_base = 0,
+        };
+        const yf: Field = .{
+            .offset = prog.vars[1].offset,
+            .width = @intCast(prog.vars[1].width),
+            .max_code = 2,
+            .int_base = 0,
+        };
+        const xmask = gpu_ir.word_set_field(
+            prog.word_kind,
+            gpu_ir.word_zero,
+            xf.offset,
+            xf.width,
+            (@as(u64, 1) << @intCast(xf.width)) - 1,
+        );
+        const conflict_ops = [_]gpu_ir.GpuOp{
+            .{ .push = 1 },
+            .{ .assign_field = xf },
+            .{ .unchanged = xmask },
+            .{ .push = 1 },
+            .{ .assign_field = yf },
+            .emit_state,
+            .{ .push = 1 },
+            .{ .assign_field = xf },
+            .{ .push = 2 },
+            .{ .assign_field = xf },
+            .{ .push = 0 },
+            .{ .assign_field = yf },
+            .emit_state,
+        };
+        const conflict_acts = [_]gpu_ir.GpuAction{
+            .{ .ops = .{ .start = 0, .len = 6 }, .action_id = 0 },
+            .{ .ops = .{ .start = 6, .len = 7 }, .action_id = 1 },
+        };
+        var cprog = prog;
+        cprog.ops = &conflict_ops;
+        cprog.actions = &conflict_acts;
+        cprog.delta_rules = &.{};
+        cprog.bit_rules = &.{};
+        cprog.invariants = &.{};
+        cprog.action_inv_indices = &.{};
+        cprog.constraints = null;
+        cprog.constraints_fast = null;
+        cprog.state_domain = null;
+        const c_msl = try gpu_msl.emit_kernel_mode(gpa, &cprog, .msl, .dense_bitmap);
+        defer gpa.free(c_msl);
+        try testing.expect(
+            std.mem.indexOf(u8, c_msl, "if (!vm_write_mask(st, asgn, cur,") != null,
+        );
+        try testing.expect(std.mem.indexOf(u8, c_msl, "if (!vm_write_range(st, asgn,") != null);
 
         // Moderate #2: dist += (u64)add runs before early violation exit in bfs_advance_indirect.
         const adv_hdr = "kernel void bfs_advance_indirect(";

@@ -735,15 +735,17 @@ test "gpu_metal: Critical #2 conflicting writes and unassigned next-reads bail m
     ;
     const wide_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
 
-    const bail_specs = [_][2][]const u8{
-        .{ repro1_tla, repro1_cfg },
-        .{ repro2_tla, repro2_cfg },
-        .{ repro3_tla, repro3_cfg },
-        .{ vm_repro1_tla, vm_repro1_cfg },
-        .{ vm_repro3_tla, repro3_cfg },
-        .{ fcn_next_tla, repro3_cfg },
+    // Repeated primed writes lower as guarded equality checks (`expected_distinct != null`);
+    // unassigned `.next` reads still bail (`expected_distinct == null`).
+    const specs = [_]struct { []const u8, []const u8, ?u64, bool }{
+        .{ repro1_tla, repro1_cfg, 1, false },
+        .{ repro2_tla, repro2_cfg, 3, false },
+        .{ repro3_tla, repro3_cfg, null, false },
+        .{ vm_repro1_tla, vm_repro1_cfg, null, true },
+        .{ vm_repro3_tla, repro3_cfg, null, true },
+        .{ fcn_next_tla, repro3_cfg, null, false },
     };
-    for (bail_specs, 0..) |spec, si| {
+    for (specs) |spec| {
         for ([_]gpu_sim.VisitedPref{ .auto, .hash }) |pref| {
             var loaded: gpu_ir.LoadedEnv = undefined;
             try loaded.load_buffers(gpa, testing.io, spec[0], spec[1]);
@@ -751,7 +753,7 @@ test "gpu_metal: Critical #2 conflicting writes and unassigned next-reads bail m
             var diag: gpu_ir.LowerDiag = .{};
             var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
             defer prog.deinit(gpa);
-            if (si == 3 or si == 4) {
+            if (spec[3]) {
                 const src = try gpu_msl.emit_kernel_mode(gpa, &prog, .msl, .hash);
                 defer gpa.free(src);
                 try testing.expect(std.mem.indexOf(u8, src, "void vm_exec_action(") != null);
@@ -762,10 +764,74 @@ test "gpu_metal: Critical #2 conflicting writes and unassigned next-reads bail m
                 .max_table_pow2 = max_metal_table_pow2,
                 .visited_mode = pref,
             }, .none, null);
-            try testing.expectEqual(types.CheckStatus.runtime_error, sim.status);
-            try testing.expectEqual(gpu_sim.GpuViolationKind.runtime_bail, sim.violation);
             try testing.expectEqual(sim.status, gpu.status);
-            try testing.expectEqual(sim.violation, gpu.violation);
+            if (spec[2]) |want_distinct| {
+                try testing.expectEqual(types.CheckStatus.ok, sim.status);
+                try testing.expectEqual(want_distinct, sim.distinct);
+                try testing.expectEqual(sim.distinct, gpu.distinct);
+            } else {
+                try testing.expectEqual(types.CheckStatus.runtime_error, sim.status);
+                try testing.expectEqual(gpu_sim.GpuViolationKind.runtime_bail, sim.violation);
+                try testing.expectEqual(sim.violation, gpu.violation);
+            }
+        }
+    }
+
+    // Synthetic overlapping-write IR tapes still trigger Metal `vm_write_mask`/`vm_write_range`
+    // runtime conflict bails matching `gpu_sim`.
+    {
+        var loaded: gpu_ir.LoadedEnv = undefined;
+        try loaded.load_buffers(gpa, testing.io, repro1_tla, repro1_cfg);
+        defer loaded.deinit(gpa);
+        var diag: gpu_ir.LowerDiag = .{};
+        var base = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
+        defer base.deinit(gpa);
+        const f0: @FieldType(gpu_ir.GpuOp, "assign_field") = .{
+            .offset = base.vars[0].offset,
+            .width = @intCast(base.vars[0].width),
+            .max_code = 2,
+            .int_base = 0,
+        };
+        const f0_mask = gpu_ir.word_set_field(
+            base.word_kind,
+            gpu_ir.word_zero,
+            f0.offset,
+            f0.width,
+            (@as(u64, 1) << @intCast(f0.width)) - 1,
+        );
+        const cases = [_][]const gpu_ir.GpuOp{
+            &.{ .{ .push = 1 }, .{ .assign_field = f0 }, .{ .unchanged = f0_mask }, .emit_state },
+            &.{
+                .{ .push = 1 },          .{ .assign_field = f0 }, .{ .push = 2 },
+                .{ .assign_field = f0 }, .emit_state,
+            },
+        };
+        for (cases) |tape| {
+            const acts = [_]gpu_ir.GpuAction{
+                .{ .ops = .{ .start = 0, .len = @intCast(tape.len) }, .action_id = 0 },
+            };
+            var synth = base;
+            synth.ops = tape;
+            synth.actions = &acts;
+            synth.delta_rules = &.{};
+            synth.bit_rules = &.{};
+            synth.invariants = &.{};
+            synth.action_inv_indices = &.{};
+            synth.constraints = null;
+            synth.constraints_fast = null;
+            synth.state_domain = null;
+            for ([_]gpu_sim.VisitedPref{ .auto, .hash }) |pref| {
+                const sim = try gpu_sim.run_sim(gpa, &synth, .{ .visited_mode = pref });
+                const gpu = try run_metal_archive(gpa, &synth, .{
+                    .initial_table_pow2 = 8,
+                    .max_table_pow2 = max_metal_table_pow2,
+                    .visited_mode = pref,
+                }, .none, null);
+                try testing.expectEqual(types.CheckStatus.runtime_error, sim.status);
+                try testing.expectEqual(gpu_sim.GpuViolationKind.runtime_bail, sim.violation);
+                try testing.expectEqual(sim.status, gpu.status);
+                try testing.expectEqual(sim.violation, gpu.violation);
+            }
         }
     }
     try expect_metal_matches_sim(wide_conflict_tla, wide_cfg, .hash);
