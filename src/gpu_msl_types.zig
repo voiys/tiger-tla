@@ -32,6 +32,7 @@ pub const Target = enum {
 };
 
 pub const max_direct_ops: usize = 512;
+pub const max_direct_value_ops: usize = 16384;
 
 pub const max_pat_opt: usize = 512;
 
@@ -53,11 +54,19 @@ pub const DirectActPlan = struct {
     uses_at: bool = false,
     uses_loops: bool = false,
     uses_jumps: bool = false,
-    labels: [max_direct_ops + 1]bool = @splat(false),
-    sp_at: [max_direct_ops + 1]?u8 = @splat(null),
-    loop_depth: [max_direct_ops]u8 = @splat(0),
-    loop_mode_at: [max_direct_ops]u8 = @splat(0),
-    fast_chk: [max_direct_ops]bool = @splat(false),
+    has_nxt: bool = false,
+    labels: []bool = &.{},
+    sp_at: []?u8 = &.{},
+    fast_chk: []bool = &.{},
+
+    pub fn deinit(self: *DirectActPlan, gpa: std.mem.Allocator) void {
+        assert(self.labels.len == self.sp_at.len);
+        assert(self.fast_chk.len == 0 or self.fast_chk.len + 1 == self.labels.len);
+        if (self.labels.len > 0) gpa.free(self.labels);
+        if (self.sp_at.len > 0) gpa.free(self.sp_at);
+        if (self.fast_chk.len > 0) gpa.free(self.fast_chk);
+        self.* = .{};
+    }
 };
 
 pub const ProgUsage = struct {

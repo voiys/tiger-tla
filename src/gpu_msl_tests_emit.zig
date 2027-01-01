@@ -155,10 +155,27 @@ test "gpu_msl: record_violation and exact visited_insert retry weak CAS on expec
     try testing.expect(std.mem.indexOf(u8, vi_fn, "if (exp == 0xFFFFFFFFu) continue;") == null);
 }
 
+fn emit_hash_src_for_test(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    tla_src: []const u8,
+    cfg_src: []const u8,
+    target: gpu_msl.Target,
+) ![]u8 {
+    std.debug.assert(tla_src.len > 0);
+    std.debug.assert(cfg_src.len > 0);
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
+    defer loaded.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
+    defer prog.deinit(gpa);
+    return gpu_msl.emit_kernel_mode(gpa, &prog, target, .hash);
+}
+
 test "gpu_msl: div/mod zero, i32 overflow, and tri-state predicate bail emit TTLA_VIOL_BAIL" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const io = testing.io;
     const tla_src =
         \\---- MODULE DivZeroBailSpec ----
         \\EXTENDS Integers
@@ -179,25 +196,20 @@ test "gpu_msl: div/mod zero, i32 overflow, and tri-state predicate bail emit TTL
         \\CHECK_DEADLOCK FALSE
         \\
     ;
-    var loaded: gpu_ir.LoadedEnv = undefined;
-    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
-    defer loaded.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-    defer prog.deinit(gpa);
-
-    const msl_src = try gpu_msl.emit_kernel_mode(gpa, &prog, .msl, .hash);
+    const msl_src = try emit_hash_src_for_test(gpa, testing.io, tla_src, cfg_src, .msl);
     defer gpa.free(msl_src);
 
-    // Checked i32 narrowing & overflow helpers emitted and used by arithmetic ops.
+    // Checked i32 narrowing & overflow helpers emitted and used by direct value/action ops.
     try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_as_i32(") != null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "bool vm_fit_i32(") != null);
-    try testing.expect(std.mem.indexOf(u8, msl_src, "vm_fit_i32((i64)l + (i64)r, res)") != null);
+    try testing.expect(std.mem.indexOf(u8, msl_src, "vm_fit_i32((i64)l - (i64)r, s") != null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "vm_div_floor((i64)l, (i64)r)") != null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "vm_mod_euclid((i64)l, (i64)r)") != null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "(i32)(l + r)") == null);
 
     // Tri-state predicate returns (-1 = bail, 0 = false, 1 = true) propagate to TTLA_VIOL_BAIL.
+    try testing.expect(std.mem.indexOf(u8, msl_src, "int check_constraint_direct(") != null);
+    try testing.expect(std.mem.indexOf(u8, msl_src, "int inv_direct_0(") != null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "int check_constraints(StateWord s)") != null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "int eval_invariant(StateWord s,") != null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "int check_all_invariants(") != null);
@@ -206,18 +218,45 @@ test "gpu_msl: div/mod zero, i32 overflow, and tri-state predicate bail emit TTL
     try testing.expect(std.mem.indexOf(u8, msl_src, "if (inv_rc < 0)") != null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "TTLA_VIOL_BAIL") != null);
 
-    // Cold bytecode interpreter stays noinline to avoid Metal compiler OOM.
-    try testing.expect(std.mem.indexOf(
-        u8,
-        msl_src,
-        "__attribute__((noinline)) static bool vm_eval_value(",
-    ) != null);
+    // Direct value compilation drops both vm_eval_value and K_OPS when unused.
+    try testing.expect(std.mem.indexOf(u8, msl_src, "vm_eval_value(") == null);
+    try testing.expect(std.mem.indexOf(u8, msl_src, "K_OPS[") == null);
+}
+
+test "gpu_msl: direct-emits quantified/branching invariants and implied actions without K_OPS" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const tla_src =
+        \\---- MODULE DirectValSpec ----
+        \\EXTENDS Naturals
+        \\VARIABLES f, x
+        \\TypeOK == f \in [1..3 -> 0..3] /\ x \in 0..3
+        \\Init == f = [i \in 1..3 |-> 0] /\ x = 0
+        \\Next == /\ \E i \in 1..3 : f' = [f EXCEPT ![i] = (@ + 1) % 4]
+        \\        /\ x' = (x + 1) % 4
+        \\Inv == (f[1] + f[2] <= 6) /\ (x = 0 \/ f[3] <= 3)
+        \\Monotone == [][x' + x >= 0]_<<f, x>>
+        \\====
+    ;
+    const cfg_src =
+        \\INIT Init
+        \\NEXT Next
+        \\INVARIANTS TypeOK Inv
+        \\PROPERTY Monotone
+        \\CHECK_DEADLOCK FALSE
+        \\
+    ;
+    const msl_src = try emit_hash_src_for_test(gpa, testing.io, tla_src, cfg_src, .msl);
+    defer gpa.free(msl_src);
+    try testing.expect(std.mem.indexOf(u8, msl_src, "int inv_direct_0(StateWord cur)") != null);
+    try testing.expect(std.mem.indexOf(u8, msl_src, "int implied_act_direct_0(") != null);
+    try testing.expect(std.mem.indexOf(u8, msl_src, "vm_eval_value(") == null);
+    try testing.expect(std.mem.indexOf(u8, msl_src, "K_OPS[") == null);
 }
 
 test "gpu_msl: MSL SIMD-group ballot compaction, indirect commit kernels, and CUDA wide spin bail" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const io = testing.io;
     const tla_src =
         \\---- MODULE WideCompactSpec ----
         \\EXTENDS Naturals
@@ -231,14 +270,7 @@ test "gpu_msl: MSL SIMD-group ballot compaction, indirect commit kernels, and CU
         \\====
     ;
     const cfg_src = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
-    var loaded: gpu_ir.LoadedEnv = undefined;
-    try loaded.load_buffers(gpa, io, tla_src, cfg_src);
-    defer loaded.deinit(gpa);
-    var diag: gpu_ir.LowerDiag = .{};
-    var prog = try gpu_ir.lower_env(gpa, &loaded.env, .{}, &diag);
-    defer prog.deinit(gpa);
-
-    const msl_src = try gpu_msl.emit_kernel_mode(gpa, &prog, .msl, .hash);
+    const msl_src = try emit_hash_src_for_test(gpa, testing.io, tla_src, cfg_src, .msl);
     defer gpa.free(msl_src);
     try testing.expect(std.mem.indexOf(u8, msl_src, "simd_ballot(") != null);
     try testing.expect(std.mem.indexOf(u8, msl_src, "simd_prefix_exclusive_sum(") != null);
@@ -254,7 +286,7 @@ test "gpu_msl: MSL SIMD-group ballot compaction, indirect commit kernels, and CU
     try testing.expect(std.mem.indexOf(u8, msl_src, "kernel void commit_step_indirect(") != null);
 
     // CUDA wide table: coherent slot helpers and clean -1 bail on 4096-spin timeout.
-    const cuda_src = try gpu_msl.emit_kernel_mode(gpa, &prog, .cuda, .hash);
+    const cuda_src = try emit_hash_src_for_test(gpa, testing.io, tla_src, cfg_src, .cuda);
     defer gpa.free(cuda_src);
     try testing.expect(std.mem.indexOf(u8, cuda_src, "store_slot_cuda(") != null);
     try testing.expect(std.mem.indexOf(u8, cuda_src, "eql_slot_cuda(") != null);

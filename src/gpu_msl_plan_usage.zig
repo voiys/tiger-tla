@@ -13,11 +13,17 @@ const plan_pat = @import("gpu_msl_plan_pat.zig");
 const types = @import("gpu_msl_types.zig");
 
 const analyze_direct_action = plan_direct.analyze_direct_action;
+const analyze_direct_value = plan_direct.analyze_direct_value;
 const fast_pred_needs_patterns = plan_pat.fast_pred_needs_patterns;
 const DirectActPlan = types.DirectActPlan;
 const ProgUsage = types.ProgUsage;
 
-pub fn scan_ops_usage(prog: *const GpuProgram, ops: []const GpuOp, u: *ProgUsage) void {
+pub fn scan_ops_usage(
+    prog: *const GpuProgram,
+    ops: []const GpuOp,
+    is_direct: bool,
+    u: *ProgUsage,
+) void {
     assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
     assert(ops.len <= prog.ops.len);
     for (ops) |op| {
@@ -27,13 +33,13 @@ pub fn scan_ops_usage(prog: *const GpuProgram, ops: []const GpuOp, u: *ProgUsage
                 u.needs_k_seqs = true;
             },
             .fcn_index => |r| {
-                u.needs_k_fcns = true;
+                if (!is_direct) u.needs_k_fcns = true;
                 if (r.layout < prog.functions.len and prog.functions[r.layout].keys != null) {
                     u.needs_k_values = true;
                 }
             },
             .except_update => |l| {
-                u.needs_k_fcns = true;
+                if (!is_direct) u.needs_k_fcns = true;
                 if (l < prog.functions.len and prog.functions[l].keys != null) {
                     u.needs_k_values = true;
                 }
@@ -58,11 +64,11 @@ pub fn scan_actions_usage(
         if (direct_plans[idx] != null) {
             has_direct = true;
             const start = act.ops.start + act.entry;
-            scan_ops_usage(prog, prog.ops[start .. act.ops.start + act.ops.len], u);
+            scan_ops_usage(prog, prog.ops[start .. act.ops.start + act.ops.len], true, u);
         } else {
             u.needs_vm_act = true;
             const slice = prog.ops[act.ops.start..][0..act.ops.len];
-            scan_ops_usage(prog, slice, u);
+            scan_ops_usage(prog, slice, false, u);
             for (slice) |op| {
                 if (op == .loop_int or op == .loop_idx or op == .loop_set_bit) {
                     u.vm_act_has_loops = true;
@@ -73,31 +79,62 @@ pub fn scan_actions_usage(
     return has_direct;
 }
 
+pub const DirectValuePlans = struct {
+    constraint: *?DirectActPlan,
+    invs: []?DirectActPlan,
+    implied: []?DirectActPlan,
+};
+
+fn plan_value_tape(
+    gpa: Allocator,
+    prog: *const GpuProgram,
+    range: @import("bitpack_ir.zig").Range,
+    has_nxt: bool,
+    out_plan: *?DirectActPlan,
+    u: *ProgUsage,
+) Allocator.Error!bool {
+    assert(range.start + range.len <= prog.ops.len);
+    assert(out_plan.* == null);
+    out_plan.* = try analyze_direct_value(gpa, prog, range, has_nxt);
+    const slice = prog.ops[range.start..][0..range.len];
+    if (out_plan.* != null) {
+        scan_ops_usage(prog, slice, true, u);
+        return true;
+    }
+    u.needs_vm_eval = true;
+    scan_ops_usage(prog, slice, false, u);
+    return false;
+}
+
 pub fn compute_prog_usage(
     gpa: Allocator,
     prog: *const GpuProgram,
     direct_plans: []?DirectActPlan,
+    val_plans: DirectValuePlans,
 ) Allocator.Error!ProgUsage {
     assert(direct_plans.len == prog.actions.len);
-    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    assert(val_plans.invs.len == prog.invariants.len);
+    assert(val_plans.implied.len == prog.implied_actions.len);
     var u: ProgUsage = .{};
+    var has_direct_val = false;
     if (prog.constraints_fast) |cf| {
         if (fast_pred_needs_patterns(prog, cf)) u.needs_k_patterns = true;
     } else if (prog.constraints) |cr| {
-        u.needs_vm_eval = true;
-        scan_ops_usage(prog, prog.ops[cr.start..][0..cr.len], &u);
-    }
-    for (prog.invariants) |inv| {
-        if (inv.fast) |fp| {
-            if (fast_pred_needs_patterns(prog, fp)) u.needs_k_patterns = true;
-        } else {
-            u.needs_vm_eval = true;
-            scan_ops_usage(prog, prog.ops[inv.ops.start..][0..inv.ops.len], &u);
+        if (try plan_value_tape(gpa, prog, cr, false, val_plans.constraint, &u)) {
+            has_direct_val = true;
         }
     }
-    for (prog.implied_actions) |r| {
-        u.needs_vm_eval = true;
-        scan_ops_usage(prog, prog.ops[r.start..][0..r.len], &u);
+    for (prog.invariants, 0..) |inv, idx| {
+        if (inv.fast) |fp| {
+            if (fast_pred_needs_patterns(prog, fp)) u.needs_k_patterns = true;
+        } else if (try plan_value_tape(gpa, prog, inv.ops, false, &val_plans.invs[idx], &u)) {
+            has_direct_val = true;
+        }
+    }
+    for (prog.implied_actions, 0..) |r, idx| {
+        if (try plan_value_tape(gpa, prog, r, true, &val_plans.implied[idx], &u)) {
+            has_direct_val = true;
+        }
     }
     for (prog.rule_guards) |rg| {
         if (fast_pred_needs_patterns(prog, rg)) u.needs_k_patterns = true;
@@ -123,6 +160,6 @@ pub fn compute_prog_usage(
     }
     const has_direct = try scan_actions_usage(gpa, prog, direct_plans, &u);
     u.needs_k_ops = u.needs_vm_eval or u.needs_vm_act;
-    u.needs_vm_helpers = u.needs_vm_helpers or u.needs_k_ops or has_direct;
+    u.needs_vm_helpers = u.needs_vm_helpers or u.needs_k_ops or has_direct or has_direct_val;
     return u;
 }

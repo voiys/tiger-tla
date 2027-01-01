@@ -78,11 +78,17 @@ fn emit_kernel_full(
     };
     errdefer em.deinit();
     em.direct_plans = try gpa.alloc(?DirectActPlan, prog.actions.len);
-    defer {
-        gpa.free(em.direct_plans);
-        em.direct_plans = &.{};
-    }
-    em.usage = try plan_usage.compute_prog_usage(gpa, prog, em.direct_plans);
+    @memset(em.direct_plans, null);
+    em.inv_plans = try gpa.alloc(?DirectActPlan, prog.invariants.len);
+    @memset(em.inv_plans, null);
+    em.implied_plans = try gpa.alloc(?DirectActPlan, prog.implied_actions.len);
+    @memset(em.implied_plans, null);
+    defer em.free_plans();
+    em.usage = try plan_usage.compute_prog_usage(gpa, prog, em.direct_plans, .{
+        .constraint = &em.constraint_plan,
+        .invs = em.inv_plans,
+        .implied = em.implied_plans,
+    });
     try em.emit_banner();
     try em.emit_preamble();
     try em.emit_word_type_and_ops();

@@ -17,6 +17,7 @@ const DirectActPlan = types.DirectActPlan;
 const LoopAnaInfo = types.LoopAnaInfo;
 const NeGuardMatch = types.NeGuardMatch;
 const max_direct_ops = types.max_direct_ops;
+const max_direct_value_ops = types.max_direct_value_ops;
 
 pub fn match_ne_guard5(tape: []const GpuOp, plan: *const DirectActPlan, pc: usize) ?NeGuardMatch {
     assert(pc + 5 <= tape.len);
@@ -40,15 +41,28 @@ pub fn match_ne_guard5(tape: []const GpuOp, plan: *const DirectActPlan, pc: usiz
     return .{ .off = rf.field.offset, .w = rf.field.width, .val = val };
 }
 
+fn loop_of_op(op: GpuOp) ir.Loop {
+    assert(op == .loop_int or op == .loop_idx or op == .loop_set_bit);
+    const l: ir.Loop = switch (op) {
+        .loop_int => |x| x,
+        .loop_idx => |x| x.loop,
+        .loop_set_bit => |x| x.loop,
+        else => unreachable,
+    };
+    assert(l.slot < 16);
+    return l;
+}
+
 pub fn analyze_direct_loops(
     tape: []const GpuOp,
     entry: u32,
-    loop_id_at: *[max_direct_ops + 1]u16,
+    allow_emit: bool,
+    loop_id_at: []u16,
     plan: *DirectActPlan,
 ) bool {
     assert(entry < tape.len);
-    assert(tape.len <= max_direct_ops);
-    assert(loop_id_at.len == max_direct_ops + 1);
+    assert(tape.len <= max_direct_value_ops);
+    assert(loop_id_at.len == tape.len + 1);
     var lstack: [8]LoopAnaInfo = undefined;
     var lc: u8 = 0;
     var next_id: u16 = 1;
@@ -56,17 +70,11 @@ pub fn analyze_direct_loops(
     while (pc < tape.len) : (pc += 1) {
         const cur_id: u16 = if (lc > 0) lstack[lc - 1].id else 0;
         loop_id_at[pc] = cur_id;
-        plan.loop_depth[pc] = lc;
-        plan.loop_mode_at[pc] = if (lc > 0) @backingInt(lstack[lc - 1].mode) else 0;
         switch (tape[pc]) {
             .loop_int, .loop_idx, .loop_set_bit => {
                 if (lc >= 8) return false;
-                const l: ir.Loop = switch (tape[pc]) {
-                    .loop_int => |x| x,
-                    .loop_idx => |x| x.loop,
-                    .loop_set_bit => |x| x.loop,
-                    else => unreachable,
-                };
+                const l = loop_of_op(tape[pc]);
+                if (!allow_emit and l.mode == .emit) return false;
                 if (l.end <= pc + 1 or l.end > tape.len) return false;
                 if (tape[l.end - 1] != .loop_end) return false;
                 plan.uses_loops = true;
@@ -335,10 +343,10 @@ pub fn merge_asgn_edge(
     may: WordVal,
     must: WordVal,
     log: u64,
-    seen: *[max_direct_ops + 1]bool,
+    seen: []bool,
     may_arr: []WordVal,
     must_arr: []WordVal,
-    log_arr: *[max_direct_ops + 1]u64,
+    log_arr: []u64,
 ) void {
     assert(target < may_arr.len);
     assert(may_arr.len == must_arr.len);
@@ -371,8 +379,12 @@ pub fn analyze_direct_asgn_cfg(
     defer gpa.free(may_arr);
     const must_arr = try gpa.alloc(WordVal, tape.len + 1);
     defer gpa.free(must_arr);
-    var seen: [max_direct_ops + 1]bool = @splat(false);
-    var log_arr: [max_direct_ops + 1]u64 = @splat(0);
+    const seen = try gpa.alloc(bool, tape.len + 1);
+    defer gpa.free(seen);
+    @memset(seen, false);
+    const log_arr = try gpa.alloc(u64, tape.len + 1);
+    defer gpa.free(log_arr);
+    @memset(log_arr, 0);
     seen[entry] = true;
     may_arr[entry] = gpu_ir.word_zero;
     must_arr[entry] = gpu_ir.word_zero;
@@ -390,14 +402,14 @@ pub fn analyze_direct_asgn_cfg(
                 may,
                 must,
                 log,
-                &seen,
+                seen,
                 may_arr,
                 must_arr,
-                &log_arr,
+                log_arr,
             ),
             .jump_if_false, .jump_if_true => |t| {
-                merge_asgn_edge(kind, t, may, must, log, &seen, may_arr, must_arr, &log_arr);
-                merge_asgn_edge(kind, pc + 1, may, must, log, &seen, may_arr, must_arr, &log_arr);
+                merge_asgn_edge(kind, t, may, must, log, seen, may_arr, must_arr, log_arr);
+                merge_asgn_edge(kind, pc + 1, may, must, log, seen, may_arr, must_arr, log_arr);
             },
             .emit_state, .emit_state_mult, .bail => {},
             else => merge_asgn_edge(
@@ -406,10 +418,10 @@ pub fn analyze_direct_asgn_cfg(
                 may,
                 must,
                 log,
-                &seen,
+                seen,
                 may_arr,
                 must_arr,
-                &log_arr,
+                log_arr,
             ),
         }
     }
@@ -454,6 +466,23 @@ pub fn analyze_direct_asgn_linear(
     }
 }
 
+fn alloc_plan(gpa: Allocator, n: usize, need_fast_chk: bool) Allocator.Error!DirectActPlan {
+    assert(n > 0);
+    assert(n <= max_direct_value_ops);
+    const labels = try gpa.alloc(bool, n + 1);
+    errdefer gpa.free(labels);
+    @memset(labels, false);
+    const sp_at = try gpa.alloc(?u8, n + 1);
+    errdefer gpa.free(sp_at);
+    @memset(sp_at, null);
+    const fast_chk: []bool = if (need_fast_chk) blk: {
+        const fc = try gpa.alloc(bool, n);
+        @memset(fc, false);
+        break :blk fc;
+    } else &.{};
+    return .{ .labels = labels, .sp_at = sp_at, .fast_chk = fast_chk };
+}
+
 pub fn analyze_direct_action(
     gpa: Allocator,
     prog: *const GpuProgram,
@@ -465,15 +494,53 @@ pub fn analyze_direct_action(
         return null;
     }
     const tape = prog.ops[act.ops.start..][0..act.ops.len];
-    var plan: DirectActPlan = .{};
-    var loop_id_at: [max_direct_ops + 1]u16 = @splat(0);
-    if (!analyze_direct_loops(tape, act.entry, &loop_id_at, &plan)) return null;
-    if (!analyze_direct_stack(prog, tape, act.entry, &loop_id_at, &plan)) return null;
-    if (plan.uses_jumps and plan.uses_loops) return null;
+    var plan = try alloc_plan(gpa, tape.len, true);
+    errdefer plan.deinit(gpa);
+    const loop_id_at = try gpa.alloc(u16, tape.len + 1);
+    defer gpa.free(loop_id_at);
+    @memset(loop_id_at, 0);
+    if (!analyze_direct_loops(tape, act.entry, true, loop_id_at, &plan) or
+        !analyze_direct_stack(prog, tape, act.entry, true, loop_id_at, &plan) or
+        (plan.uses_jumps and plan.uses_loops))
+    {
+        plan.deinit(gpa);
+        return null;
+    }
     if (plan.uses_jumps) {
         try analyze_direct_asgn_cfg(gpa, prog, tape, act.entry, &plan);
     } else {
         analyze_direct_asgn_linear(prog, tape, act.entry, &plan);
+    }
+    return plan;
+}
+
+pub fn analyze_direct_value(
+    gpa: Allocator,
+    prog: *const GpuProgram,
+    range: ir.Range,
+    has_nxt: bool,
+) Allocator.Error!?DirectActPlan {
+    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
+    assert(range.start + range.len <= prog.ops.len);
+    if (range.len == 0 or range.len > max_direct_value_ops) return null;
+    const tape = prog.ops[range.start..][0..range.len];
+    var plan = try alloc_plan(gpa, tape.len, false);
+    errdefer plan.deinit(gpa);
+    plan.has_nxt = has_nxt;
+    const loop_id_at = try gpa.alloc(u16, tape.len + 1);
+    defer gpa.free(loop_id_at);
+    @memset(loop_id_at, 0);
+    if (!analyze_direct_loops(tape, 0, false, loop_id_at, &plan) or
+        !analyze_direct_stack(prog, tape, 0, false, loop_id_at, &plan))
+    {
+        plan.deinit(gpa);
+        return null;
+    }
+    if (plan.sp_at[tape.len]) |end_sp| {
+        if (end_sp != 1) {
+            plan.deinit(gpa);
+            return null;
+        }
     }
     return plan;
 }
@@ -483,16 +550,17 @@ pub fn step_direct_stack_op(
     tape: []const GpuOp,
     pc: usize,
     sp: u8,
+    is_action: bool,
     lstack: *[8]LoopAnaInfo,
     lc: *u8,
-    loop_id_at: *const [max_direct_ops + 1]u16,
+    loop_id_at: []const u16,
     plan: *DirectActPlan,
 ) bool {
     assert(pc < tape.len);
-    assert(tape.len <= max_direct_ops);
+    assert(tape.len <= max_direct_value_ops);
     assert(lc.* <= 8);
     const floor: u8 = if (lc.* > 0) lstack[lc.* - 1].entry_sp else 0;
-    const can_emit = lc.* == 0 or lstack[lc.* - 1].mode == .emit;
+    const can_emit = is_action and (lc.* == 0 or lstack[lc.* - 1].mode == .emit);
     switch (tape[pc]) {
         .jump => |t| {
             if (t <= pc or t > tape.len or loop_id_at[t] != loop_id_at[pc]) return false;
@@ -507,18 +575,13 @@ pub fn step_direct_stack_op(
             plan.labels[t] = true;
             return merge_sp(&plan.sp_at[t], sp - 1) and merge_sp(&plan.sp_at[pc + 1], sp - 1);
         },
-        .guard_bail_if_false => return sp >= floor + 1 and can_emit and
+        .guard_bail_if_false => return is_action and sp >= floor + 1 and can_emit and
             merge_sp(&plan.sp_at[pc + 1], sp - 1),
         .loop_int, .loop_idx, .loop_set_bit => {
             const pops: u8 = if (tape[pc] == .loop_int) 2 else @intFromBool(
                 tape[pc] == .loop_set_bit,
             );
-            const l: ir.Loop = switch (tape[pc]) {
-                .loop_int => |x| x,
-                .loop_idx => |x| x.loop,
-                .loop_set_bit => |x| x.loop,
-                else => unreachable,
-            };
+            const l = loop_of_op(tape[pc]);
             if (sp < floor + pops or (l.mode == .emit and !can_emit)) return false;
             lstack[lc.*] = .{ .end_pc = l.end, .mode = l.mode, .entry_sp = sp - pops, .id = 0 };
             lc.* += 1;
@@ -532,12 +595,13 @@ pub fn step_direct_stack_op(
             plan.max_sp = @max(plan.max_sp, want);
             return merge_sp(&plan.sp_at[pc + 1], want);
         },
-        .emit_state => return lc.* == 0 or
-            (can_emit and merge_sp(&plan.sp_at[pc + 1], sp)),
-        .emit_state_mult => return sp >= floor + 1 and
+        .emit_state => return is_action and (lc.* == 0 or
+            (can_emit and merge_sp(&plan.sp_at[pc + 1], sp))),
+        .emit_state_mult => return is_action and sp >= floor + 1 and
             (lc.* == 0 or (can_emit and merge_sp(&plan.sp_at[pc + 1], sp - 1))),
         .bail => return true,
         else => {
+            if (!is_action and (tape[pc] == .at or tape[pc] == .save_at)) return false;
             if (!can_emit and is_direct_write_op(tape[pc])) return false;
             const io = op_stack_io(tape[pc]) orelse return false;
             if (!validate_direct_op_refs(prog, tape[pc], plan) or sp < floor + io[0]) return false;
@@ -553,11 +617,12 @@ pub fn analyze_direct_stack(
     prog: *const GpuProgram,
     tape: []const GpuOp,
     entry: u32,
-    loop_id_at: *const [max_direct_ops + 1]u16,
+    is_action: bool,
+    loop_id_at: []const u16,
     plan: *DirectActPlan,
 ) bool {
     assert(entry < tape.len);
-    assert(tape.len <= max_direct_ops);
+    assert(tape.len <= max_direct_value_ops);
     assert(plan.sp_at[entry] == null);
     var lstack: [8]LoopAnaInfo = undefined;
     var lc: u8 = 0;
@@ -570,7 +635,17 @@ pub fn analyze_direct_stack(
                 else => continue,
             }
         };
-        if (!step_direct_stack_op(prog, tape, pc, sp, &lstack, &lc, loop_id_at, plan)) return false;
+        if (!step_direct_stack_op(
+            prog,
+            tape,
+            pc,
+            sp,
+            is_action,
+            &lstack,
+            &lc,
+            loop_id_at,
+            plan,
+        )) return false;
     }
     return lc == 0;
 }

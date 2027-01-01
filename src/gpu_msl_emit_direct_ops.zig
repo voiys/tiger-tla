@@ -43,8 +43,10 @@ pub fn emit_direct_op_lo(
             }
         },
         .read_next_bit => |b| {
-            if (b >= self.prog.total_bits) {
+            if (b >= self.prog.total_bits or (self.in_value_mode and !self.val_has_nxt)) {
                 try self.str("    TTLA_VM_BAIL();\n");
+            } else if (self.in_value_mode) {
+                try self.fmt("    s{d} = test_bit(nxt, {d}u) ? 1ULL : 0ULL;\n", .{ sp, b });
             } else if (fast) {
                 try self.fmt("    s{d} = test_bit(st, {d}u) ? 1ULL : 0ULL;\n", .{ sp, b });
             } else {
@@ -78,12 +80,13 @@ pub fn emit_direct_read_field(
     assert(self.buf.items.len <= self.buf.capacity);
     const f = r.field;
     if (f.width > 64 or f.offset > self.prog.total_bits or
-        f.width > self.prog.total_bits - f.offset)
+        f.width > self.prog.total_bits - f.offset or
+        (self.in_value_mode and r.source == .next and !self.val_has_nxt))
     {
         try self.str("    TTLA_VM_BAIL();\n");
         return;
     }
-    if (r.source == .next and !fast) {
+    if (r.source == .next and !fast and !self.in_value_mode) {
         if (f.width > 0) {
             try self.fmt(
                 "    if (get_field(asgn, {d}u, {d}u) != 0x{x}ULL) TTLA_VM_BAIL();\n",
@@ -96,7 +99,10 @@ pub fn emit_direct_read_field(
             );
         }
     }
-    const sw = if (r.source == .next) "st" else "cur";
+    const sw = if (r.source == .next)
+        (if (self.in_value_mode) "nxt" else "st")
+    else
+        "cur";
     if (f.int_base == null and f.max_code == ir.mask64(f.width)) {
         try self.fmt("    s{d} = get_field({s}, {d}u, {d}u);\n", .{
             sp, sw, f.offset, f.width,
@@ -177,6 +183,65 @@ pub fn emit_direct_int_bin(
     );
 }
 
+fn emit_direct_int_in_slice(
+    self: *Emitter,
+    r: ir.Range,
+    sp: u8,
+) Allocator.Error!void {
+    assert(sp >= 1);
+    assert(r.start + r.len <= self.prog.values.len);
+    const vals = self.prog.values[r.start..][0..r.len];
+    if (vals.len == 0) {
+        try self.fmt(
+            "    {{ i32 v = 0; if (!vm_as_i32(s{d}, v)) TTLA_VM_BAIL(); s{d} = 0ULL; }}\n",
+            .{ sp - 1, sp - 1 },
+        );
+        return;
+    }
+    var min_v: i64 = @as(i32, @truncate(@as(i64, @bitCast(vals[0]))));
+    var max_v: i64 = min_v;
+    for (vals[1..]) |raw| {
+        const iv: i64 = @as(i32, @truncate(@as(i64, @bitCast(raw))));
+        if (iv < min_v) min_v = iv;
+        if (iv > max_v) max_v = iv;
+    }
+    if (max_v - min_v < 64) {
+        var mask: u64 = 0;
+        for (vals) |raw| {
+            const iv: i64 = @as(i32, @truncate(@as(i64, @bitCast(raw))));
+            mask |= @as(u64, 1) << @intCast(iv - min_v);
+        }
+        try self.fmt(
+            "    {{ i32 v = 0; if (!vm_as_i32(s{d}, v)) TTLA_VM_BAIL();\n" ++
+                "      i64 d = (i64)v - ({d}LL);\n" ++
+                "      bool hit = d >= 0LL && d < 64LL && ((0x{x}ULL >> (u32)d) & 1ULL);\n" ++
+                "      s{d} = hit ? 1ULL : 0ULL; }}\n",
+            .{ sp - 1, min_v, mask, sp - 1 },
+        );
+        return;
+    }
+    if (vals.len <= 8) {
+        try self.fmt(
+            "    {{ i32 v = 0; if (!vm_as_i32(s{d}, v)) TTLA_VM_BAIL();\n      s{d} = (",
+            .{ sp - 1, sp - 1 },
+        );
+        for (vals, 0..) |raw, idx| {
+            const iv: i32 = @truncate(@as(i64, @bitCast(raw)));
+            if (idx > 0) try self.str(" || ");
+            try self.fmt("v == {d}", .{iv});
+        }
+        try self.str(") ? 1ULL : 0ULL; }\n");
+        return;
+    }
+    try self.fmt(
+        "    {{ i32 v = 0; u64 hit = 0ULL; if (!vm_as_i32(s{d}, v)) TTLA_VM_BAIL();\n" ++
+            "      for (u32 i = 0u; i < {d}u; ++i)\n" ++
+            "          if (v == (i32)(i64)K_VALUES[{d}u + i]) {{ hit = 1ULL; break; }}\n" ++
+            "      s{d} = hit; }}\n",
+        .{ sp - 1, r.len, r.start, sp - 1 },
+    );
+}
+
 pub fn emit_direct_op_mid(
     self: *Emitter,
     op: GpuOp,
@@ -199,13 +264,7 @@ pub fn emit_direct_op_mid(
                 "      s{d} = hit ? 1ULL : 0ULL; }}\n",
             .{ sp - 1, m.base, m.mask, sp - 1 },
         ),
-        .int_in_slice => |r| try self.fmt(
-            "    {{ i32 v = 0; u64 hit = 0ULL; if (!vm_as_i32(s{d}, v)) TTLA_VM_BAIL();\n" ++
-                "      for (u32 i = 0u; i < {d}u; ++i)\n" ++
-                "          if (v == (i32)(i64)K_VALUES[{d}u + i]) {{ hit = 1ULL; break; }}\n" ++
-                "      s{d} = hit; }}\n",
-            .{ sp - 1, r.len, r.start, sp - 1 },
-        ),
+        .int_in_slice => |r| try emit_direct_int_in_slice(self, r, sp),
         .set_union => try self.fmt("    s{d} |= s{d};\n", .{ sp - 2, sp - 1 }),
         .set_inter => try self.fmt("    s{d} &= s{d};\n", .{ sp - 2, sp - 1 }),
         .set_diff => try self.fmt("    s{d} &= ~s{d};\n", .{ sp - 2, sp - 1 }),
@@ -250,22 +309,27 @@ pub fn emit_direct_op_seq(
 ) Allocator.Error!void {
     assert(sp <= 64);
     assert(self.buf.items.len <= self.buf.capacity);
+    const nxt_s: []const u8 = if (!self.in_value_mode)
+        "st, asgn, true, true"
+    else if (self.val_has_nxt)
+        "nxt, word_zero(), true, false"
+    else
+        "word_zero(), word_zero(), false, false";
     switch (op) {
         .seq_len => |r| try self.fmt(
-            "    if (!vm_seq_read(0u, {d}u, {d}u, 0, cur, st, asgn, true, true, s{d}))\n" ++
+            "    if (!vm_seq_read(0u, {d}u, {d}u, 0, cur, {s}, s{d}))\n" ++
                 "        TTLA_VM_BAIL();\n",
-            .{ @as(u8, @intFromBool(r.source == .next)), r.layout, sp },
+            .{ @as(u8, @intFromBool(r.source == .next)), r.layout, nxt_s, sp },
         ),
         .seq_head => |r| try self.fmt(
-            "    if (!vm_seq_read(1u, {d}u, {d}u, 0, cur, st, asgn, true, true, s{d}))\n" ++
+            "    if (!vm_seq_read(1u, {d}u, {d}u, 0, cur, {s}, s{d}))\n" ++
                 "        TTLA_VM_BAIL();\n",
-            .{ @as(u8, @intFromBool(r.source == .next)), r.layout, sp },
+            .{ @as(u8, @intFromBool(r.source == .next)), r.layout, nxt_s, sp },
         ),
         .seq_index => |r| try self.fmt(
             "    {{ i32 idx = 0; if (!vm_as_i32(s{d}, idx)) TTLA_VM_BAIL();\n" ++
-                "      if (!vm_seq_read(2u, {d}u, {d}u, idx, cur, st, asgn,\n" ++
-                "          true, true, s{d})) TTLA_VM_BAIL(); }}\n",
-            .{ sp - 1, @as(u8, @intFromBool(r.source == .next)), r.layout, sp - 1 },
+                "      if (!vm_seq_read(2u, {d}u, {d}u, idx, cur, {s}, s{d})) TTLA_VM_BAIL(); }}\n",
+            .{ sp - 1, @as(u8, @intFromBool(r.source == .next)), r.layout, nxt_s, sp - 1 },
         ),
         .seq_tail => |w| try self.fmt(
             "    if (!vm_seq_write(0u, {d}u, {d}u, {d}u, 0ULL, cur, st, asgn, logical))\n" ++

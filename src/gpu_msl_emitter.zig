@@ -12,6 +12,7 @@ const kernel = @import("gpu_msl_emit_kernel.zig");
 const tables = @import("gpu_msl_emit_tables.zig");
 const types = @import("gpu_msl_types.zig");
 const direct = @import("gpu_msl_emit_direct.zig");
+const direct_val = @import("gpu_msl_emit_direct_val.zig");
 const update = @import("gpu_msl_emit_update.zig");
 const vm = @import("gpu_msl_emit_vm.zig");
 const words = @import("gpu_msl_emit_words.zig");
@@ -34,11 +35,32 @@ pub const Emitter = struct {
     trace_parents: bool = false,
     usage: ProgUsage = .{},
     direct_plans: []?DirectActPlan = &.{},
+    constraint_plan: ?DirectActPlan = null,
+    inv_plans: []?DirectActPlan = &.{},
+    implied_plans: []?DirectActPlan = &.{},
+    in_value_mode: bool = false,
+    val_has_nxt: bool = false,
+
+    pub fn free_plans(self: *Emitter) void {
+        assert(self.prog.total_bits < gpu_ir.kind_bits(self.prog.word_kind));
+        if (self.constraint_plan) |*cp| cp.deinit(self.gpa);
+        self.constraint_plan = null;
+        for (self.inv_plans) |*p| if (p.*) |*ip| ip.deinit(self.gpa);
+        if (self.inv_plans.len > 0) self.gpa.free(self.inv_plans);
+        self.inv_plans = &.{};
+        for (self.implied_plans) |*p| if (p.*) |*ip| ip.deinit(self.gpa);
+        if (self.implied_plans.len > 0) self.gpa.free(self.implied_plans);
+        self.implied_plans = &.{};
+        for (self.direct_plans) |*p| if (p.*) |*dp| dp.deinit(self.gpa);
+        if (self.direct_plans.len > 0) self.gpa.free(self.direct_plans);
+        self.direct_plans = &.{};
+        assert(self.direct_plans.len == 0);
+    }
 
     pub fn deinit(self: *Emitter) void {
         assert(self.buf.items.len <= self.buf.capacity);
         assert(self.prog.total_bits < gpu_ir.kind_bits(self.prog.word_kind));
-        if (self.direct_plans.len > 0) self.gpa.free(self.direct_plans);
+        self.free_plans();
         self.buf.deinit(self.gpa);
     }
 
@@ -179,6 +201,7 @@ pub const Emitter = struct {
     pub const emit_direct_action_fn = direct.emit_direct_action_fn;
     pub const emit_direct_action_body = direct.emit_direct_action_body;
     pub const emit_direct_action_cfg = direct.emit_direct_action_cfg;
+    pub const emit_direct_value_fn = direct_val.emit_direct_value_fn;
     pub const try_emit_direct_ne_run = direct.try_emit_direct_ne_run;
     pub const emit_direct_loop_hdr = direct.emit_direct_loop_hdr;
     pub const emit_direct_loop_open = direct.emit_direct_loop_open;

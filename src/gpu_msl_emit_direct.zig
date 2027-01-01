@@ -18,6 +18,7 @@ const DirectActPlan = types.DirectActPlan;
 const DirectLoopEmit = types.DirectLoopEmit;
 const MaskPat = types.MaskPat;
 const max_direct_ops = types.max_direct_ops;
+const max_direct_value_ops = types.max_direct_value_ops;
 
 pub fn emit_direct_action_sig(self: *Emitter, idx: usize) Allocator.Error!void {
     const fq = self.fn_qual();
@@ -230,7 +231,7 @@ pub fn emit_direct_loop_hdr(
     sp: u8,
     slot: u4,
 ) Allocator.Error!void {
-    assert(pc < max_direct_ops);
+    assert(pc < max_direct_value_ops);
     assert(sp <= 64);
     switch (op) {
         .loop_int => try self.fmt(
@@ -284,7 +285,7 @@ pub fn emit_direct_loop_open(
     plan: *const DirectActPlan,
 ) Allocator.Error!DirectLoopEmit {
     assert(depth < 8);
-    assert(pc < max_direct_ops);
+    assert(pc < max_direct_value_ops);
     const l: ir.Loop = switch (op) {
         .loop_int => |x| x,
         .loop_idx => |x| x.loop,
@@ -336,7 +337,7 @@ pub fn emit_direct_loop_open(
 }
 
 pub fn emit_direct_loop_close(self: *Emitter, le: DirectLoopEmit, sp: u8) Allocator.Error!void {
-    assert(le.pc < max_direct_ops);
+    assert(le.pc < max_direct_value_ops);
     assert(le.mode == .emit or sp == le.base_sp + 1);
     if (le.mode != .emit) {
         const sc_cond = if (le.mode == .any) "pred != 0ULL" else "pred == 0ULL";

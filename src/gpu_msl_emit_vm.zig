@@ -14,30 +14,6 @@ const src_helpers = @import("gpu_msl_src_helpers.zig");
 const types = @import("gpu_msl_types.zig");
 
 const Emitter = @import("gpu_msl_emitter.zig").Emitter;
-const k_vm_act_body_a = src_act.k_vm_act_body_a;
-const k_vm_act_end_noloop = src_act.k_vm_act_end_noloop;
-const k_vm_act_fcns_keys = src_act.k_vm_act_fcns_keys;
-const k_vm_act_fcns_nokeys = src_act.k_vm_act_fcns_nokeys;
-const k_vm_act_loops_core = src_act.k_vm_act_loops_core;
-const k_vm_act_loops_decl = src_act.k_vm_act_loops_decl;
-const k_vm_act_loops_end = src_act.k_vm_act_loops_end;
-const k_vm_act_loops_idx = src_act.k_vm_act_loops_idx;
-const k_vm_act_popgrid = src_act.k_vm_act_popgrid;
-const k_vm_act_seqs = src_act.k_vm_act_seqs;
-const k_vm_cases_values = src_act.k_vm_cases_values;
-const k_vm_cases_common = src_core.k_vm_cases_common;
-const k_vm_cases_seqs = src_core.k_vm_cases_seqs;
-const k_vm_eval_body_a = src_core.k_vm_eval_body_a;
-const k_vm_eval_fcns_keys = src_core.k_vm_eval_fcns_keys;
-const k_vm_eval_fcns_nokeys = src_core.k_vm_eval_fcns_nokeys;
-const k_vm_eval_loops_head = src_core.k_vm_eval_loops_head;
-const k_vm_eval_loops_idx_step = src_core.k_vm_eval_loops_idx_step;
-const k_vm_eval_loops_tail = src_core.k_vm_eval_loops_tail;
-const k_vm_eval_vals = src_core.k_vm_eval_vals;
-const k_vm_core_helpers = src_helpers.k_vm_core_helpers;
-const k_vm_int_helpers = src_helpers.k_vm_int_helpers;
-const k_vm_seq_read_helper = src_helpers.k_vm_seq_read_helper;
-const k_vm_write_helpers = src_helpers.k_vm_write_helpers;
 const cmp_str = types.cmp_str;
 
 pub fn emit_pred_test_expr(self: *Emitter, pt: GpuPredTest, svar: []const u8) Allocator.Error!void {
@@ -144,12 +120,12 @@ pub fn emit_vm_helpers(self: *Emitter) Allocator.Error!void {
     if (!self.usage.needs_vm_helpers) return;
     assert(self.usage.needs_vm_helpers);
     assert(self.buf.items.len > 0);
-    try self.emit_tpl_table(&k_vm_core_helpers, 0);
-    try self.emit_tpl_table(&k_vm_int_helpers, 0);
-    try self.emit_tpl_table(&k_vm_write_helpers, 0);
+    try self.emit_tpl_table(&src_helpers.k_vm_core_helpers, 0);
+    try self.emit_tpl_table(&src_helpers.k_vm_int_helpers, 0);
+    try self.emit_tpl_table(&src_helpers.k_vm_write_helpers, 0);
     if (self.usage.needs_k_seqs) {
         assert(self.prog.sequences.len > 0);
-        try self.emit_tpl_table(&k_vm_seq_read_helper, 0);
+        try self.emit_tpl_table(&src_helpers.k_vm_seq_read_helper, 0);
         try self.emit_seq_write_helper();
     }
     if (self.usage.needs_vm_eval) try self.emit_vm_eval_fn();
@@ -238,9 +214,9 @@ pub fn emit_vm_shared_cases(
     assert(seq_ctx.len > 0);
     assert(self.buf.items.len > 0);
     try self.str("#define VM_FAIL() " ++ fail ++ "\n#define VM_SEQ_CTX " ++ seq_ctx ++ "\n");
-    try self.str(k_vm_cases_common);
-    if (self.usage.needs_k_values) try self.str(k_vm_cases_values);
-    if (self.usage.needs_k_seqs) try self.str(k_vm_cases_seqs);
+    try self.str(src_core.k_vm_cases_common);
+    if (self.usage.needs_k_values) try self.str(src_act.k_vm_cases_values);
+    if (self.usage.needs_k_seqs) try self.str(src_core.k_vm_cases_seqs);
     try self.str("#undef VM_FAIL\n#undef VM_SEQ_CTX\n");
 }
 
@@ -262,17 +238,20 @@ pub fn emit_vm_eval_fn(self: *Emitter) Allocator.Error!void {
             ") {{\n",
         .{ fq, tr },
     );
-    try self.str(k_vm_eval_body_a);
+    try self.str(src_core.k_vm_eval_body_a);
     try self.emit_vm_shared_cases("return false", "cur, nxt, word_zero(), has_nxt, false");
-    if (self.usage.needs_k_values) try self.str(k_vm_eval_vals);
+    if (self.usage.needs_k_values) try self.str(src_core.k_vm_eval_vals);
     if (self.usage.needs_k_fcns) {
         try self.str(
-            if (self.usage.needs_k_values) k_vm_eval_fcns_keys else k_vm_eval_fcns_nokeys,
+            if (self.usage.needs_k_values)
+                src_core.k_vm_eval_fcns_keys
+            else
+                src_core.k_vm_eval_fcns_nokeys,
         );
     }
-    try self.str(k_vm_eval_loops_head);
-    if (self.usage.needs_k_values) try self.str(k_vm_eval_loops_idx_step);
-    try self.str(k_vm_eval_loops_tail);
+    try self.str(src_core.k_vm_eval_loops_head);
+    if (self.usage.needs_k_values) try self.str(src_core.k_vm_eval_loops_idx_step);
+    try self.str(src_core.k_vm_eval_loops_tail);
 }
 
 /// `vm_exec_action` is the general bytecode interpreter invoked once per VM action; forcing
@@ -344,24 +323,73 @@ pub fn emit_vm_action_fn(self: *Emitter) Allocator.Error!void {
     if (!self.usage.needs_vm_act) return;
     const has_loops = self.usage.vm_act_has_loops;
     try self.emit_vm_action_sig(has_loops);
-    if (has_loops) try self.str(k_vm_act_loops_decl);
-    try self.str(k_vm_act_body_a);
+    if (has_loops) try self.str(src_act.k_vm_act_loops_decl);
+    try self.str(src_act.k_vm_act_body_a);
     try self.emit_vm_shared_cases("TTLA_VM_BAIL()", "cur, st, asgn, true, true");
-    if (self.usage.needs_k_seqs) try self.str(k_vm_act_seqs);
+    if (self.usage.needs_k_seqs) try self.str(src_act.k_vm_act_seqs);
     if (self.usage.needs_k_fcns) {
         try self.str(
-            if (self.usage.needs_k_values) k_vm_act_fcns_keys else k_vm_act_fcns_nokeys,
+            if (self.usage.needs_k_values)
+                src_act.k_vm_act_fcns_keys
+            else
+                src_act.k_vm_act_fcns_nokeys,
         );
     }
-    if (self.prog.pop_grid_cells.len > 0) try self.str(k_vm_act_popgrid);
+    if (self.prog.pop_grid_cells.len > 0) try self.str(src_act.k_vm_act_popgrid);
     if (has_loops) {
-        if (self.usage.needs_k_values) try self.str(k_vm_act_loops_idx);
-        try self.str(k_vm_act_loops_core);
-        if (self.usage.needs_k_values) try self.str(k_vm_eval_loops_idx_step);
-        try self.str(k_vm_act_loops_end);
+        if (self.usage.needs_k_values) try self.str(src_act.k_vm_act_loops_idx);
+        try self.str(src_act.k_vm_act_loops_core);
+        if (self.usage.needs_k_values) try self.str(src_core.k_vm_eval_loops_idx_step);
+        try self.str(src_act.k_vm_act_loops_end);
     } else {
-        try self.str(k_vm_act_end_noloop);
+        try self.str(src_act.k_vm_act_end_noloop);
     }
+}
+
+fn has_any_direct_value(self: *const Emitter) bool {
+    assert(self.inv_plans.len == self.prog.invariants.len);
+    assert(self.implied_plans.len == self.prog.implied_actions.len);
+    if (self.constraint_plan != null) return true;
+    for (self.inv_plans) |p| if (p != null) return true;
+    for (self.implied_plans) |p| if (p != null) return true;
+    return false;
+}
+
+fn emit_direct_value_fns(self: *Emitter) Allocator.Error!void {
+    const p = self.prog;
+    assert(self.inv_plans.len == p.invariants.len);
+    assert(self.implied_plans.len == p.implied_actions.len);
+    if (!has_any_direct_value(self)) return;
+    try self.str("#undef TTLA_VM_BAIL\n#define TTLA_VM_BAIL() return -1\n\n");
+    if (self.constraint_plan) |*cp| {
+        try self.emit_direct_value_fn("check_constraint_direct", p.constraints.?, cp);
+    }
+    for (p.invariants, 0..) |inv, idx| {
+        if (self.inv_plans[idx]) |*ip| {
+            var nbuf: [48]u8 = undefined;
+            const name = std.fmt.bufPrint(&nbuf, "inv_direct_{d}", .{idx}) catch unreachable;
+            try self.emit_direct_value_fn(name, inv.ops, ip);
+        }
+    }
+    for (p.implied_actions, 0..) |r, idx| {
+        if (self.implied_plans[idx]) |*ip| {
+            var nbuf: [48]u8 = undefined;
+            const name = std.fmt.bufPrint(
+                &nbuf,
+                "implied_act_direct_{d}",
+                .{idx},
+            ) catch unreachable;
+            try self.emit_direct_value_fn(name, r, ip);
+        }
+    }
+    try self.str(
+        "#undef TTLA_VM_BAIL\n" ++
+            "#define TTLA_VM_BAIL() do { \\\n" ++
+            "    record_violation(violation_flag, violation_out, TTLA_VIOL_BAIL, " ++
+            "cur, cur, 0xFFFFFFFFu); \\\n" ++
+            "    return; \\\n" ++
+            "} while (0)\n\n",
+    );
 }
 
 pub fn emit_invariants_and_constraints(self: *Emitter) Allocator.Error!void {
@@ -370,10 +398,13 @@ pub fn emit_invariants_and_constraints(self: *Emitter) Allocator.Error!void {
     assert(fq.len > 0);
     assert(p.total_bits < gpu_ir.kind_bits(p.word_kind));
 
+    try emit_direct_value_fns(self);
     if (p.constraints_fast) |cf| try self.emit_fast_pred_fn("check_constraint_fast", cf);
     try self.fmt("{s} int check_constraints(StateWord s) {{\n", .{fq});
     if (p.constraints_fast != null) {
         try self.str("    return check_constraint_fast(s) ? 1 : 0;\n");
+    } else if (self.constraint_plan != null) {
+        try self.str("    return check_constraint_direct(s);\n");
     } else if (p.constraints) |cr| {
         try self.fmt(
             "    u64 r = 0ULL;\n" ++
@@ -403,6 +434,11 @@ pub fn emit_invariants_and_constraints(self: *Emitter) Allocator.Error!void {
             if (inv.fast != null) {
                 try self.fmt(
                     "        case {d}u: return inv_fast_{d}(s) ? 1 : 0;\n",
+                    .{ idx, idx },
+                );
+            } else if (self.inv_plans[idx] != null) {
+                try self.fmt(
+                    "        case {d}u: return inv_direct_{d}(s);\n",
                     .{ idx, idx },
                 );
             } else {
@@ -463,14 +499,22 @@ pub fn emit_implied_actions_and_key(self: *Emitter) Allocator.Error!void {
     if (p.implied_actions.len == 0) {
         try self.str("    (void)cur; (void)nxt; return 1;\n}\n\n");
     } else {
-        for (p.implied_actions) |r| {
-            try self.fmt(
-                "    {{ u64 ok = 0ULL;\n" ++
-                    "      if (!vm_eval_value({d}u, {d}u, cur, nxt, true, ok) ||\n" ++
-                    "          ok > 1ULL) return -1;\n" ++
-                    "      if (ok == 0ULL) return 0; }}\n",
-                .{ r.start, r.len },
-            );
+        for (p.implied_actions, 0..) |r, idx| {
+            if (self.implied_plans[idx] != null) {
+                try self.fmt(
+                    "    {{ int rc = implied_act_direct_{d}(cur, nxt);\n" ++
+                        "      if (rc < 0) return -1; if (rc == 0) return 0; }}\n",
+                    .{idx},
+                );
+            } else {
+                try self.fmt(
+                    "    {{ u64 ok = 0ULL;\n" ++
+                        "      if (!vm_eval_value({d}u, {d}u, cur, nxt, true, ok) ||\n" ++
+                        "          ok > 1ULL) return -1;\n" ++
+                        "      if (ok == 0ULL) return 0; }}\n",
+                    .{ r.start, r.len },
+                );
+            }
         }
         try self.str("    return 1;\n}\n\n");
     }

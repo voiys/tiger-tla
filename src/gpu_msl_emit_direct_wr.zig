@@ -177,8 +177,15 @@ pub fn emit_direct_fcn_key_lookup(
 pub fn emit_direct_fcn_index(self: *Emitter, r: ir.FunctionRead, sp: u8) Allocator.Error!void {
     assert(r.layout < self.prog.functions.len);
     assert(sp >= 1);
+    if (self.in_value_mode and r.source == .next and !self.val_has_nxt) {
+        try self.str("    TTLA_VM_BAIL();\n");
+        return;
+    }
     const fc = self.prog.functions[r.layout];
-    const sw = if (r.source == .next) "st" else "cur";
+    const sw = if (r.source == .next)
+        (if (self.in_value_mode) "nxt" else "st")
+    else
+        "cur";
     const stride = if (fc.stride == 0) fc.first.width else fc.stride;
     try self.emit_direct_fcn_key_lookup(fc, sp - 1);
     try self.fmt(
@@ -187,7 +194,7 @@ pub fn emit_direct_fcn_index(self: *Emitter, r: ir.FunctionRead, sp: u8) Allocat
             "          {d}u > K_TOTAL_BITS - off) TTLA_VM_BAIL();\n",
         .{ fc.first.offset, stride, fc.first.width, fc.first.width },
     );
-    if (r.source == .next) {
+    if (r.source == .next and !self.in_value_mode) {
         if (fc.first.width > 0) {
             try self.fmt(
                 "      if (get_field(asgn, off, {d}u) != 0x{x}ULL) TTLA_VM_BAIL();\n",
