@@ -15,6 +15,8 @@ const rehash_entry = rt_work.rehash_entry;
 const seed_entry = rt_work.seed_entry;
 const work_entry = rt_work.work_entry;
 
+pub const is_wasm_or_freestanding: bool = builtin.target.cpu.arch == .wasm32 or
+    builtin.target.os.tag == .freestanding;
 pub const page_size: usize = std.heap.page_size_min;
 pub const supported: bool = (builtin.target.cpu.arch == .x86_64 and
     builtin.target.os.tag == .linux) or
@@ -179,6 +181,7 @@ pub const ExecCtx = extern struct {
     bail_slot: u32 = 0,
     pend_st: [ring_cap * 8]u64 = undefined,
     pend_h: [ring_cap]u64 = undefined,
+    pend_h2: [ring_cap]u64 = undefined,
     pend_im: [ring_cap]u64 = undefined,
     pend_sid: [ring_cap]u8 = undefined,
     st_cur: [ring_cap][*]const u64 = undefined,
@@ -189,6 +192,10 @@ pub const ExecCtx = extern struct {
     scratch_out: u64 = 0,
     inv_ok: u32 = 0,
     cur_seg_id: u32 = 0,
+    st_u32_buf: [ring_cap]u64 = @splat(0),
+    filt_cache_ptr: ?[*]u64 = null,
+    filt_cache_mask: u32 = 0,
+    filt_cache_pad: u32 = 0,
 };
 
 /// Only native multiword tables can use padding as a hash filter. WASM emits its own probes.
@@ -243,6 +250,9 @@ pub const JitProg = struct {
         assert(self.lanes >= 1);
         assert(self.lanes <= 8);
         assert(self.code_ptr != null or self.is_wasm_jit);
+        const native = !self.is_wasm_jit and
+            builtin.target.cpu.arch != .wasm32 and
+            builtin.target.os.tag != .freestanding;
         return .{
             .work = work_entry,
             .seed = seed_entry,
@@ -252,6 +262,10 @@ pub const JitProg = struct {
             else
                 last_lane_mask(self.lanes, self.prog.total_bits),
             .lanes = self.lanes,
+            .total_bits = self.prog.total_bits,
+            .use_compact_tab = native,
+            .compact_front_u32 = native and self.prog.word_kind == .w32,
+            .has_valid_prog = native,
         };
     }
 };

@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const bag = @import("aot_frontier_bag.zig");
+const compact = @import("aot_compact.zig");
 const eval = @import("eval.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const gpu_jit_a64 = @import("gpu_jit_a64.zig");
@@ -12,6 +13,7 @@ const gpu_jit_rt = @import("gpu_jit_rt.zig");
 const gpu_jit_x64 = @import("gpu_jit_x64.zig");
 const gpu_lower = @import("gpu_lower.zig");
 const host_rt = @import("gpu_host_rt.zig");
+const inv_plan_mod = @import("gpu_jit_inv_plan.zig");
 const plan = @import("plan.zig");
 const simulate = @import("simulate.zig");
 const types = @import("types.zig");
@@ -127,6 +129,7 @@ pub const reserve_block: u32 = max_fresh;
 pub const seg_cap: u32 = bag.seg_cap;
 pub const Morsel = bag.Morsel;
 pub const BagPool = bag.BagPool;
+pub const TabMode = compact.TabMode;
 
 comptime {
     assert(seg_cap >= max_fresh * 2);
@@ -190,66 +193,9 @@ pub fn try_run_jit(
     return try run_jit_program(gpa, env, &lib, &lw.prog, opts, &jp);
 }
 
-pub fn jit_budget_decline(env: *const eval.ModelEnv, prog: *const gpu_ir.GpuProgram) ?[]const u8 {
-    assert(env.frozen);
-    assert(prog.vars.len > 0);
-    const high_host = prog.host_regions.len > 0 and
-        (env.actions.items.len >= gpu_lower.max_host_root_actions or
-            prog.host_regions.len > gpu_lower.max_host_regions or
-            prog.actions.len > plan.AotThresholds.host_rt_max_actions or
-            prog.ops.len > plan.AotThresholds.host_rt_max_ops);
-    if (high_host) return "JIT lowering budget exceeded (high-action host-runtime spec)";
-    if (prog.actions.len > gpu_lower.max_total_branches or prog.ops.len > gpu_lower.max_total_ops)
-        return "JIT lowering budget exceeded (IR graph size)";
-    return null;
-}
-pub fn jit_pre_decline(env: *const eval.ModelEnv, opts: types.CheckOptions) ?[]const u8 {
-    assert(env.frozen);
-    assert(opts.workers >= 1);
-    if (opts.record_graph) return "state-graph recording needs the default engine";
-    if (opts.force_zero_fp or opts.fp_spill_threshold > 0 or opts.exact_keys)
-        return "exact-key, spill, or zero-fp mode needs the default engine";
-    if (env.any_shadowed_ops != 0) return "shadowed standard-library operators need default engine";
-    return options_decline(opts) orelse env_decline(env);
-}
-/// Options whose semantics the AOT tier does not reproduce.
-pub fn options_decline(opts: types.CheckOptions) ?[]const u8 {
-    assert(opts.workers >= 1);
-    assert(opts.dump_traces.len <= 64);
-    if (opts.simulate) return "-simulate is not compiled ahead of time";
-    if (opts.dump_path != null or opts.dump_traces.len > 0 or opts.capture_graph_max > 0)
-        return "state-graph and trace dumps need the default engine";
-    if (opts.load_trace_path != null) return "-loadTrace needs the default engine";
-    if (opts.por or opts.symbolic or opts.auto_symmetry or opts.prove)
-        return "--por/--symbolic/--auto-symmetry/--prove need the default engine";
-    if (opts.dfid_depth > 0 or opts.store_dir != null or opts.recover_dir != null or
-        opts.checkpoint_dir != null or opts.checkpoint_mins > 0 or opts.checkpoint_levels > 0)
-        return "-dfid/-store/-checkpoint/-recover need the default engine";
-    if (opts.tier_mode != .auto) return "--tier forces a default-engine tier";
-    if (opts.continue_on_error or opts.apply_view or opts.use_cache or opts.max_set_size > 0)
-        return "-continue/-view/--cache/-maxSetSize need the default engine";
-    return null;
-}
-
-fn env_decline(env: *const eval.ModelEnv) ?[]const u8 {
-    assert(env.frozen);
-    assert(env.cfg.invariants.items.len < std.math.maxInt(u32));
-    const invalid = @import("intern.zig").invalid_id;
-    if (env.cfg.spec_name == invalid and env.cfg.init_name == invalid)
-        return "constant-only models need the default engine";
-    if (env.var_count() == 0) return "a spec without variables needs the default engine";
-    if (env.live_props.items.len != 0) return "temporal properties need the default engine";
-    if (env.action_constraints.items.len != 0 or env.postconditions.items.len != 0 or
-        env.cfg.postconditions.items.len != 0)
-        return "ACTION_CONSTRAINT/POSTCONDITION need the default engine";
-    if (env.view != null) return if (env.symmetry != null)
-        "SYMMETRY + VIEW need the default engine"
-    else
-        "VIEW needs the default engine";
-    if (env.possible.items.len != 0 or env.rl_reward != null)
-        return "POSSIBLE/RL_REWARD need the default engine";
-    return null;
-}
+pub const jit_budget_decline = compact.jit_budget_decline;
+pub const jit_pre_decline = compact.jit_pre_decline;
+pub const options_decline = compact.options_decline;
 
 // ====================================================================== native module
 
@@ -291,6 +237,23 @@ pub const Shared = extern struct {
     seed_min_fail: ?*u64 = null,
     max_states: u64 = 0,
     tab_last_mask: u64 = std.math.maxInt(u63),
+    tab_mode: u8 = 0,
+    old_tab_mode: u8 = 0,
+    tab_pow2: u8 = 0,
+    old_tab_pow2: u8 = 0,
+    compact_front_u32: u8 = 0,
+    pad_compact: [3]u8 = .{ 0, 0, 0 },
+    total_bits: u32 = 0,
+    pad_bits: u32 = 0,
+    ovf_tab: ?[*]u64 = null,
+    ovf_mask: u64 = 0,
+    ovf_used: ?*u64 = null,
+    inv_plan: ?*const anyopaque = null,
+    valid_key_mask: u64 = std.math.maxInt(u63),
+    quot_sh: [3]u8 = .{ 0, 0, 0 },
+    pad_quot: [5]u8 = .{ 0, 0, 0, 0, 0 },
+    filt_caches: ?[*]u64 = null,
+    filt_cache_stride: u64 = 0,
 };
 
 pub const Worker = extern struct {
@@ -331,6 +294,10 @@ pub const Library = struct {
     rehash: RehashFn,
     tab_last_mask: u64 = std.math.maxInt(u63),
     lanes: u32,
+    total_bits: u32 = 0,
+    use_compact_tab: bool = false,
+    compact_front_u32: bool = false,
+    has_valid_prog: bool = false,
 };
 
 // ====================================================================== engine
@@ -396,7 +363,7 @@ pub fn run_jit_program(
         .declined => |why| return .{ .declined = why },
     }
     const subtier: types.SubTier = if (prog.host_regions.len > 0) .jit_host_rt else .jit_pure;
-    const peak_bytes = @as(u64, eng.tab.len) * @sizeOf(u64);
+    const peak_bytes = eng.peak_table_bytes;
     return .{ .checked = .{
         .status = .ok,
         .hit_state_limit = end == .state_limit,
@@ -417,15 +384,18 @@ const rehash_pol = plan.RehashPolicy.for_preset(.aot);
 const grow_quad_max_bytes: u64 = plan.AotThresholds.grow_quad_max_bytes;
 const rehash_chunk_bytes: u64 = rehash_pol.chunk_bytes;
 const rehash_dontneed_min_bytes: u64 = rehash_pol.dontneed_min_bytes;
-const dense_load_min_bytes: u64 = plan.AotThresholds.dense_load_min_bytes;
 const par_seed_min_inits: usize = plan.AotThresholds.par_seed_min_inits;
+const NativeJit = if (gpu_jit_a64.supported) gpu_jit_a64 else gpu_jit_x64;
 
 pub const Engine = struct {
     gpa: Allocator,
     lib: *const Library,
     lanes: usize,
+    tab_mode: TabMode = .u64_lanes,
     shared: Shared,
     tab: []u64,
+    ovf_tab: []u64 = &.{},
+    ovf_used: u64 align(64) = 0,
     reserved: u64 align(64) = 0,
     stop: u32 align(64) = 0,
     cursor: u64 align(64) = 0,
@@ -444,6 +414,10 @@ pub const Engine = struct {
     rehash_cursor: std.atomic.Value(u32) = .init(0),
     rehash_failed: std.atomic.Value(u32) = .init(0),
     grows: u32 = 0,
+    peak_table_bytes: u64 = 0,
+    inv_plan: ?inv_plan_mod.InvPlan = null,
+    inv_plan_tried: bool = false,
+    filt_caches: []u64 = &.{},
 
     pub fn init(
         self: *Engine,
@@ -456,37 +430,44 @@ pub const Engine = struct {
         assert(workers >= 1);
         assert(workers <= workers_max);
         assert(lib.lanes >= 1);
-        const n_slots = table_slots(workers, n_init);
+        const mode = compact.select_initial_mode(
+            @intCast(lib.lanes),
+            lib.total_bits,
+            n_init,
+            !lib.use_compact_tab,
+        );
+        const n_slots = compact.initial_slots(mode, workers, n_init, lib.total_bits);
+        const words = compact.tab_words(mode, n_slots, lib.lanes, lib.total_bits);
         self.* = .{
             .gpa = gpa,
             .lib = lib,
             .lanes = lib.lanes,
+            .tab_mode = mode,
             .shared = undefined,
-            .tab = try table.alloc(gpa, n_slots * lib.lanes),
+            .tab = try table.alloc(gpa, words),
             .ws = &.{},
             .bags = undefined,
             .pool = undefined,
         };
         errdefer table.free(gpa, self.tab);
-        self.shared = .{
-            .tab = self.tab.ptr,
-            .tab_mask = n_slots - 1,
-            .tab_last_mask = lib.tab_last_mask,
-            .grow_at = grow_limit(n_slots, lib.lanes),
-            .reserved = &self.reserved,
-            .stop = &self.stop,
-            .front = self.tab.ptr,
-            .front_len = 0,
-            .cursor = &self.cursor,
-            .chunk = 1,
-            .roll_ctx = @ptrCast(self),
-            .roll_out = roll_out_cb,
-            .seed_min_fail = &self.seed_min_fail,
-        };
+        if (compact.needs_ovf(mode)) {
+            self.ovf_tab = try table.alloc(gpa, compact.ovf_tab_words);
+        }
+        errdefer if (self.ovf_tab.len > 0) table.free(gpa, self.ovf_tab);
+        compact.init_engine_shared(self, mode, n_slots, roll_out_cb);
         self.ws = try gpa.alignedAlloc(Worker, .@"64", workers);
         errdefer gpa.free(self.ws);
-        self.bags = try BagPool.init(gpa, workers, lib.lanes);
+        self.bags = try BagPool.init_mode(gpa, workers, lib.lanes, lib.compact_front_u32);
         errdefer self.bags.deinit();
+        self.init_workers(deadlock);
+        self.pool = try WorkerPool.init(gpa, workers, null, worker_stack_size);
+        self.peak_table_bytes = @as(u64, self.tab.len) * @sizeOf(u64);
+        self.mem.set_usage(.seen, self.peak_table_bytes);
+    }
+
+    fn init_workers(self: *Engine, deadlock: bool) void {
+        assert(self.ws.len >= 1);
+        assert(self.tab.len > 0);
         for (self.ws, 0..) |*w, wid| {
             w.* = std.mem.zeroes(Worker);
             w.sh = &self.shared;
@@ -495,30 +476,43 @@ pub const Engine = struct {
             w.worker_id = @intCast(wid);
             w.seed_fail_idx = std.math.maxInt(u64);
         }
-        self.pool = try WorkerPool.init(gpa, workers, null, worker_stack_size);
-        self.mem.set_usage(.seen, @as(u64, self.tab.len) * @sizeOf(u64));
     }
 
     pub fn deinit(self: *Engine) void {
         assert(self.ws.len == self.bags.out_bags.len);
         assert(self.tab.len > 0);
+        if (self.inv_plan) |*ip| ip.deinit(NativeJit, self.gpa);
+        if (self.filt_caches.len > 0) self.gpa.free(self.filt_caches);
         self.pool.deinit();
         self.bags.deinit();
         if (self.front_buf.len > 0) self.gpa.free(self.front_buf);
         self.gpa.free(self.ws);
+        if (self.ovf_tab.len > 0) table.free(self.gpa, self.ovf_tab);
         table.free(self.gpa, self.tab);
         self.* = undefined;
     }
 
     pub fn slots(self: *const Engine) u64 {
-        assert(self.tab.len % self.lanes == 0);
-        assert(std.math.isPowerOfTwo(self.tab.len / self.lanes));
-        return self.tab.len / self.lanes;
+        assert(self.tab.len > 0);
+        const s = compact.slots_from_words(
+            self.tab_mode,
+            self.tab.len,
+            self.lanes,
+            self.lib.total_bits,
+        );
+        assert(std.math.isPowerOfTwo(s));
+        return s;
+    }
+
+    fn current_grow_limit(self: *const Engine) u64 {
+        assert(self.tab.len > 0);
+        return compact.grow_limit(self.tab_mode, self.slots(), self.lanes);
     }
 
     fn run_seed(self: *Engine, inits: gpu_ir.InitSeedSlice, stats: *Stats) Error!RunEnd {
         assert(self.ws.len >= 1);
         assert(stats.distinct == 0);
+        try self.ensure_inv_plan();
         switch (try self.seed_packed(inits)) {
             .state_limit => unreachable,
             .ok => {},
@@ -683,9 +677,32 @@ pub const Engine = struct {
         return self.run_bag_level();
     }
 
+    fn ensure_inv_plan(self: *Engine) Error!void {
+        assert(self.ws.len >= 1);
+        assert(self.lanes >= 1);
+        if (self.inv_plan_tried or !self.lib.has_valid_prog) return;
+        self.inv_plan_tried = true;
+        if (comptime is_wasm_or_freestanding or !NativeJit.supported) return;
+        const raw = self.shared.jit_ctx orelse return;
+        const jp: *const gpu_jit_rt.JitProg = @ptrCast(@alignCast(raw));
+        self.inv_plan = try inv_plan_mod.InvPlan.build(NativeJit, self.gpa, jp);
+        if (self.inv_plan != null) self.shared.inv_plan = @ptrCast(&self.inv_plan.?);
+        if (self.lanes <= 2 and jp.cons_fn != null and
+            jp.impl_fns.len == 0 and jp.inv_fns.len > 0)
+        {
+            const stride: usize = 8192;
+            const buf = try self.gpa.alloc(u64, self.ws.len * stride);
+            @memset(buf, 0);
+            self.filt_caches = buf;
+            self.shared.filt_caches = buf.ptr;
+            self.shared.filt_cache_stride = stride;
+        }
+    }
+
     /// Expands every state in `bags.curr_bag` exactly once using zero-copy morsels.
     pub fn run_bag_level(self: *Engine) Error!RunEnd {
         assert(self.bags.curr_bag.len > 0);
+        try self.ensure_inv_plan();
         var remaining: u64 = self.bags.curr_bag.len;
         if (self.bags.morsels.items.len == 0) {
             try self.bags.build_morsels(self.active_workers(remaining));
@@ -716,7 +733,7 @@ pub const Engine = struct {
         assert(self.bags.morsels.items.len > 0);
         const block: u64 = reserve_block;
         while (self.total_distinct() + @as(u64, active) * 2 * block >
-            grow_limit(self.slots(), self.lanes))
+            self.current_grow_limit())
         {
             try self.grow();
         }
@@ -739,7 +756,7 @@ pub const Engine = struct {
         self.shared.segs = self.bags.seg_ptrs.items.ptr;
         self.shared.chunk = 1;
         const cap = self.shared.max_states;
-        const threshold = grow_limit(self.slots(), self.lanes);
+        const threshold = self.current_grow_limit();
         self.shared.grow_at = if (cap == 0) threshold else @min(cap, threshold);
         assert(self.shared.grow_at >= self.reserved);
     }
@@ -779,44 +796,90 @@ pub const Engine = struct {
     /// Grows the table (4x <16 MiB, 2x >=16 MiB) and stream-rehashes (reclaiming old chunks).
     pub fn grow(self: *Engine) Error!void {
         const old = self.tab;
+        const old_mode = self.tab_mode;
+        const old_slots = self.slots();
+        const old_ovf = self.ovf_tab;
+        const old_ovf_used = self.ovf_used;
         const old_bytes: u64 = @as(u64, old.len) * @sizeOf(u64);
         const factor = self.mem.grow_factor_for_pressure(old_bytes, grow_quad_max_bytes);
-        const new_slots = self.slots() * factor;
-        assert(new_slots <= 1 << 40);
-        const parallel = self.ws.len > 1 and old.len / self.lanes >= 32768;
+        const gp = compact.plan_grow(
+            old_mode,
+            old_slots,
+            factor,
+            self.lanes,
+            self.lib.total_bits,
+            old_ovf_used,
+            self.lib.use_compact_tab,
+        );
+        assert(gp.slots <= 1 << 40);
+        const parallel = self.ws.len > 1 and old_slots >= 32768;
         if (parallel) try self.pool.ensure_threads();
-        const fresh = try table.alloc(self.gpa, new_slots * self.lanes);
+        const new_words = compact.tab_words(gp.mode, gp.slots, self.lanes, self.lib.total_bits);
+        const fresh = try table.alloc(self.gpa, new_words);
+        errdefer table.free(self.gpa, fresh);
+        const new_ovf: []u64 = if (compact.needs_ovf(gp.mode))
+            try table.alloc(self.gpa, compact.ovf_tab_words)
+        else
+            &.{};
+        errdefer if (new_ovf.len > 0) table.free(self.gpa, new_ovf);
         var reclaim: table.ChunkReclaim = undefined;
-        reclaim.init_in_place(self.gpa, old) catch |err| {
-            table.free(self.gpa, fresh);
-            return err;
-        };
+        try reclaim.init_in_place(self.gpa, old);
         self.tab = fresh;
-        self.shared.tab = fresh.ptr;
-        self.shared.tab_mask = new_slots - 1;
-        self.shared.grow_at = grow_limit(new_slots, self.lanes);
+        self.tab_mode = gp.mode;
+        self.ovf_tab = new_ovf;
+        self.ovf_used = 0;
+        compact.apply_shared_table(
+            &self.shared,
+            old_mode,
+            old_slots,
+            gp.mode,
+            gp.slots,
+            self.lanes,
+            fresh.ptr,
+            new_ovf,
+        );
         self.old_tab = old;
         self.rehash_reclaim = &reclaim;
         self.rehash_cursor.store(0, .monotonic);
         self.rehash_failed.store(0, .monotonic);
-        {
-            defer {
-                self.rehash_reclaim = null;
-                self.old_tab = &.{};
-                reclaim.finish(self.gpa, old);
-            }
-            if (parallel) {
-                self.shared.single_worker = 0;
-                try self.dispatch_job(.rehash);
-            } else {
-                self.shared.single_worker = 1;
-                self.job = .rehash;
-                self.run_job(0);
-            }
-        }
-        self.mem.set_usage(.seen, @as(u64, self.tab.len) * @sizeOf(u64));
+        try self.run_grow_rehash(old, old_mode, old_ovf, old_ovf_used, &reclaim, parallel);
+        const cur_bytes = @as(u64, self.tab.len) * @sizeOf(u64);
+        if (cur_bytes > self.peak_table_bytes) self.peak_table_bytes = cur_bytes;
+        self.mem.set_usage(.seen, cur_bytes);
         self.grows += 1;
         assert(self.rehash_failed.load(.monotonic) == 0);
+    }
+
+    fn run_grow_rehash(
+        self: *Engine,
+        old: []u64,
+        old_mode: TabMode,
+        old_ovf: []u64,
+        old_ovf_used: u64,
+        reclaim: *table.ChunkReclaim,
+        parallel: bool,
+    ) Error!void {
+        assert(old.len > 0);
+        assert(self.old_tab.len == old.len);
+        defer {
+            self.rehash_reclaim = null;
+            self.old_tab = &.{};
+            if (old_ovf.len > 0) table.free(self.gpa, old_ovf);
+            reclaim.finish(self.gpa, old);
+        }
+        if (parallel) {
+            self.shared.single_worker = 0;
+            try self.dispatch_job(.rehash);
+        } else {
+            self.shared.single_worker = 1;
+            self.job = .rehash;
+            self.run_job(0);
+        }
+        if (old_ovf.len > 0 and old_ovf_used > 0 and self.rehash_failed.load(.acquire) == 0) {
+            if (gpu_jit_rt.rehash_overflow(&self.shared, old_mode, old_ovf) != 0) {
+                self.rehash_failed.store(1, .release);
+            }
+        }
     }
 
     fn run_job(self: *Engine, id: u32) void {
@@ -833,8 +896,10 @@ pub const Engine = struct {
     }
 
     fn run_rehash(self: *Engine, id: u32) void {
-        const slots_old: u64 = self.old_tab.len / self.lanes;
+        const old_mode = compact.decode_mode(self.shared.old_tab_mode);
+        const slot_bytes: u64 = compact.slot_bytes(old_mode, self.lanes);
         const old_bytes: u64 = @as(u64, self.old_tab.len) * @sizeOf(u64);
+        const slots_old: u64 = old_bytes / slot_bytes;
         assert(slots_old > 0);
         assert(std.math.isPowerOfTwo(slots_old));
         assert(id < self.ws.len);
@@ -847,7 +912,6 @@ pub const Engine = struct {
             }
             return;
         }
-        const slot_bytes: u64 = @as(u64, self.lanes) * @sizeOf(u64);
         const chunk_slots: u64 = rehash_chunk_bytes / slot_bytes;
         const n_chunks: u32 = @intCast(old_bytes / rehash_chunk_bytes);
         assert(chunk_slots * n_chunks == slots_old);
@@ -876,7 +940,7 @@ pub const Engine = struct {
         var hist: [deg_cap]u64 = @splat(0);
         var expanded: u64 = 0;
         var deg_sum: u64 = 0;
-        for (self.ws) |*w| {
+        for (self.ws) |w| {
             stats.generated += w.generated;
             stats.distinct += w.distinct;
             expanded += w.expanded;
@@ -915,46 +979,17 @@ fn status_end(r: c_int, w: *const Worker) RunEnd {
 }
 
 fn status_reason(r: c_int, w: *const Worker) []const u8 {
-    assert(r == status_violation or r == status_bail);
-    assert(w.viol_kind <= 255);
-    if (r == status_bail) {
-        return "the compiled module bailed (a runtime value left the bit-packed domain)";
-    }
-    return switch (w.viol_kind) {
-        viol_invariant => "AOT found an invariant violation; " ++
-            "the default engine renders the TLC trace",
-        viol_deadlock => "AOT found a deadlock; the default engine renders the TLC trace",
-        else => "AOT found an action-property violation; the default engine renders the TLC trace",
-    };
+    return compact.status_reason(r, w.viol_kind);
 }
 
-pub fn grow_limit(n_slots: u64, lanes: usize) u64 {
-    assert(n_slots >= 8);
-    assert(lanes >= 1);
-    assert(lanes <= 8);
-    assert(std.math.isPowerOfTwo(n_slots));
-    const bytes = n_slots * lanes * @sizeOf(u64);
-    return if (bytes >= dense_load_min_bytes) (n_slots >> 3) * 5 else n_slots >> 1;
-}
-
-pub fn grow_factor(table_bytes: u64) u64 {
-    assert(table_bytes > 0);
-    assert(table_bytes % @sizeOf(u64) == 0);
-    return if (table_bytes < grow_quad_max_bytes) 4 else 2;
-}
-
-pub fn table_slots(workers: u32, n_init: usize) u64 {
-    assert(workers >= 1);
-    assert(n_init <= gpu_ir.max_init_states);
-    const per_worker: u64 = @as(u64, workers) * reserve_block * 2;
-    const need = @max(@as(u64, 1) << 16, @as(u64, n_init) * 4, per_worker);
-    const slots = std.math.ceilPowerOfTwo(u64, need) catch unreachable;
-    assert(slots >= need);
-    return slots;
-}
+pub const grow_limit = compact.legacy_grow_limit;
+pub const grow_factor = compact.grow_factor;
+pub const table_slots = compact.table_slots;
 
 const worker_stack_size: usize = plan.AotThresholds.worker_stack_size;
 
 test {
     _ = @import("aot_tests.zig");
+    _ = @import("aot_compact.zig");
+    _ = inv_plan_mod;
 }

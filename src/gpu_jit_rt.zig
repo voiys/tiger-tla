@@ -12,6 +12,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const aot = @import("aot.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const rt_compact = @import("gpu_jit_rt_compact.zig");
 const rt_mask = @import("gpu_jit_rt_mask.zig");
 const rt_ops = @import("gpu_jit_rt_ops.zig");
 const rt_sym = @import("gpu_jit_rt_sym.zig");
@@ -33,6 +34,7 @@ pub const JitProg = rt_types.JitProg;
 pub const work_entry = rt_work.work_entry;
 pub const seed_entry = rt_work.seed_entry;
 pub const rehash_entry = rt_work.rehash_entry;
+pub const rehash_overflow = rt_compact.rehash_overflow;
 pub const action_can_skip_cons = rt_mask.action_can_skip_cons;
 pub const canonicalize_lanes = rt_sym.canonicalize_lanes;
 pub const cons_read_mask = rt_mask.cons_read_mask;
@@ -558,4 +560,8 @@ test "wide visited table preserves padded, partial and full keys through growth"
             try wide_table_test(L, mask, false);
         }
     }
+}
+
+test {
+    _ = @import("gpu_jit_w2b_tests.zig");
 }

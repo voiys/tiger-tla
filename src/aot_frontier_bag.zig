@@ -30,6 +30,13 @@ pub fn seg_bytes(lanes: usize) usize {
     return @as(usize, seg_cap) * lanes * @sizeOf(u64);
 }
 
+pub fn seg_bytes_mode(lanes: usize, compact_u32: bool) usize {
+    assert(lanes >= 1);
+    assert(lanes <= 8);
+    assert(!compact_u32 or lanes == 1);
+    return if (compact_u32) @as(usize, seg_cap) * @sizeOf(u32) else seg_bytes(lanes);
+}
+
 pub const Morsel = extern struct {
     seg_id: u32,
     lo: u32,
@@ -96,6 +103,7 @@ pub fn seed_morsel(n: u64, active: usize) u64 {
 pub const BagPool = struct {
     gpa: Allocator,
     lanes: usize,
+    compact_u32: bool = false,
     active_segs: []?*Seg,
     out_bags: []SegBag,
     curr_bag: SegBag = .{},
@@ -109,9 +117,19 @@ pub const BagPool = struct {
     alloc_lock: std.atomic.Value(u8) = .init(0),
 
     pub fn init(gpa: Allocator, workers: usize, lanes: usize) error{OutOfMemory}!BagPool {
+        return init_mode(gpa, workers, lanes, false);
+    }
+
+    pub fn init_mode(
+        gpa: Allocator,
+        workers: usize,
+        lanes: usize,
+        compact_u32: bool,
+    ) error{OutOfMemory}!BagPool {
         assert(workers >= 1);
         assert(lanes >= 1);
         assert(lanes <= 8);
+        assert(!compact_u32 or lanes == 1);
         const active = try gpa.alloc(?*Seg, workers);
         errdefer gpa.free(active);
         @memset(active, null);
@@ -121,6 +139,7 @@ pub const BagPool = struct {
         return .{
             .gpa = gpa,
             .lanes = lanes,
+            .compact_u32 = compact_u32,
             .active_segs = active,
             .out_bags = bags,
         };
@@ -151,7 +170,16 @@ pub const BagPool = struct {
         assert(self.lanes >= 1);
         assert(self.lanes <= 8);
         const used = @min(self.free_cursor.load(.acquire), self.free_segs.items.len);
-        return (self.free_segs.items.len - used) * seg_bytes(self.lanes);
+        return (self.free_segs.items.len - used) * seg_bytes_mode(self.lanes, self.compact_u32);
+    }
+
+    fn seg_word_cap(self: *const BagPool) usize {
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
+        return if (self.compact_u32)
+            @as(usize, seg_cap) / 2
+        else
+            @as(usize, seg_cap) * self.lanes;
     }
 
     fn alloc_seg(self: *BagPool) error{OutOfMemory}!*Seg {
@@ -163,13 +191,14 @@ pub const BagPool = struct {
         defer self.alloc_lock.store(0, .release);
         const seg = try self.gpa.create(Seg);
         errdefer self.gpa.destroy(seg);
-        const data = try self.gpa.alloc(u64, @as(usize, seg_cap) * self.lanes);
+        const data = try self.gpa.alloc(u64, self.seg_word_cap());
         seg.* = .{ .data = data, .len = 0, .next = null };
         return seg;
     }
 
     fn destroy_seg(self: *BagPool, seg: *Seg) void {
-        assert(seg.data.len == @as(usize, seg_cap) * self.lanes);
+        assert(seg.data.len == self.seg_word_cap());
+        assert(self.lanes >= 1);
         self.gpa.free(seg.data);
         self.gpa.destroy(seg);
     }
@@ -269,7 +298,7 @@ pub const BagPool = struct {
         }
         self.free_segs.items.len = rem;
         self.free_cursor.store(0, .release);
-        const max_segs = cap_bytes / seg_bytes(self.lanes);
+        const max_segs = cap_bytes / seg_bytes_mode(self.lanes, self.compact_u32);
         while (self.free_segs.items.len > max_segs) {
             self.destroy_seg(self.free_segs.pop().?);
         }
@@ -369,8 +398,17 @@ pub const BagPool = struct {
             const take: u32 = @intCast(@min(@as(usize, seg_cap), total_states - at));
             const seg = try self.acquire_seg();
             errdefer self.destroy_seg(seg);
-            const n_words: usize = @as(usize, take) * self.lanes;
-            @memcpy(seg.data[0..n_words], flat[at * self.lanes ..][0..n_words]);
+            if (self.compact_u32) {
+                assert(self.lanes == 1);
+                const dst32: [*]u32 = @ptrCast(seg.data.ptr);
+                for (0..take) |j| {
+                    assert((flat[at + j] >> 32) == 0);
+                    dst32[j] = @truncate(flat[at + j]);
+                }
+            } else {
+                const n_words: usize = @as(usize, take) * self.lanes;
+                @memcpy(seg.data[0..n_words], flat[at * self.lanes ..][0..n_words]);
+            }
             seg.len = take;
             try self.curr_segs.append(self.gpa, seg);
             errdefer _ = self.curr_segs.pop();
@@ -384,7 +422,12 @@ pub const BagPool = struct {
     pub fn first_front_slice(self: *const BagPool) []const u64 {
         assert(self.curr_segs.items.len == self.curr_bag.seg_count);
         const head = self.curr_bag.head orelse return &.{};
-        return head.data[0 .. @as(usize, head.len) * self.lanes];
+        const words: usize = if (self.compact_u32)
+            (@as(usize, head.len) + 1) / 2
+        else
+            @as(usize, head.len) * self.lanes;
+        assert(words > 0);
+        return head.data[0..words];
     }
 
     pub fn begin_leftovers(self: *BagPool) void {

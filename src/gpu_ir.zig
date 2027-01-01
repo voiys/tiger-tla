@@ -655,8 +655,32 @@ pub const quot_d_bits: u5 = 7;
 pub const quot_q_bits: u5 = 25;
 pub const quot_max_disp: u32 = (@as(u32, 1) << quot_d_bits) - 2;
 pub const quot_disp_mask: u32 = (@as(u32, 1) << quot_d_bits) - 1;
+/// CPU triangular-probed 32-bit quotient layout: `5b disp` (`d in 0..30`) + `27b quotient`.
+pub const quot_cpu_d_bits: u5 = 5;
+pub const quot_cpu_q_bits: u5 = 27;
+pub const quot_cpu_max_disp: u32 = (@as(u32, 1) << quot_cpu_d_bits) - 2;
+pub const quot_cpu_disp_mask: u32 = (@as(u32, 1) << quot_cpu_d_bits) - 1;
 pub const quot_mul1: u64 = 0xbf58476d1ce4e5b9;
 pub const quot_mul2: u64 = 0x94d049bb133111eb;
+
+fn inv_odd_u64(a: u64) u64 {
+    assert((a & 1) == 1);
+    var x: u64 = a;
+    inline for (0..5) |_| x = x *% (2 -% a *% x);
+    assert(x *% a == 1);
+    return x;
+}
+
+fn unxorshift_right(v_in: u64, shift: u6, total_bits: u32, mask: u64) u64 {
+    assert(shift >= 1);
+    assert(shift < total_bits);
+    var v = v_in & mask;
+    var s: u32 = shift;
+    while (s < total_bits) : (s <<= 1) {
+        v = (v ^ (v >> @intCast(s))) & mask;
+    }
+    return v;
+}
 
 /// True iff `prog` fits in the single-pass 32-bit bijective quotiented table at `<= 2^max_pow2`.
 pub fn quotient_u32_eligible(prog: *const GpuProgram, max_pow2: u6) bool {
@@ -705,6 +729,23 @@ pub fn quotient_mix(total_bits: u32, x: u64) u64 {
     v = (v ^ (v >> sh[1])) & mask;
     v = (v *% quot_mul2) & mask;
     return (v ^ (v >> sh[2])) & mask;
+}
+
+/// Exact inverse of `quotient_mix` on `[0, 2^total_bits)`:
+/// `quotient_unmix(B, quotient_mix(B, x)) == x`.
+pub fn quotient_unmix(total_bits: u32, y: u64) u64 {
+    assert(total_bits >= 2);
+    assert(total_bits <= 63);
+    const mask: u64 = (@as(u64, 1) << @intCast(total_bits)) - 1;
+    assert((y & ~mask) == 0);
+    const sh = quotient_shifts(total_bits);
+    const inv1 = comptime inv_odd_u64(quot_mul1);
+    const inv2 = comptime inv_odd_u64(quot_mul2);
+    var v = unxorshift_right(y, sh[2], total_bits, mask);
+    v = (v *% inv2) & mask;
+    v = unxorshift_right(v, sh[1], total_bits, mask);
+    v = (v *% inv1) & mask;
+    return unxorshift_right(v, sh[0], total_bits, mask);
 }
 
 /// True iff every canonical visited key of `prog` is an exact u32 in `0 .. 2^total_bits`.

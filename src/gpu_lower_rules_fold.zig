@@ -3,6 +3,7 @@
 const gpu_ir = @import("gpu_ir.zig");
 const intern = @import("intern.zig");
 const ir = @import("bitpack_ir.zig");
+const kleene = @import("gpu_lower_rules_kleene.zig");
 const lower = @import("gpu_lower.zig");
 const std = @import("std");
 
@@ -38,46 +39,19 @@ const RuleFoldVal = union(enum) {
     head: u32,
 };
 
-fn fast_proven_by_post(
-    wk: WordKind,
-    fast: gpu_ir.GpuFastPred,
-    post_mask: WordVal,
-    post_val: WordVal,
-    pat_masks: []const WordVal,
-    pat_vals: []const WordVal,
-) bool {
-    assert(gpu_ir.word_eql(wk, gpu_ir.word_and(wk, post_mask, post_val), post_val));
-    assert(pat_masks.len == pat_vals.len);
-    switch (fast) {
-        .constant => |c| return c,
-        .reject_patterns => |rg| {
-            const masks = pat_masks[rg.start..][0..rg.len];
-            const vals = pat_vals[rg.start..][0..rg.len];
-            const empty_w = gpu_ir.word_empty(wk);
-            for (masks, vals) |pm, pv| {
-                if (gpu_ir.word_eql(wk, pm, empty_w)) continue;
-                const common = gpu_ir.word_and(wk, post_mask, pm);
-                const lhs = gpu_ir.word_and(wk, post_val, common);
-                const rhs = gpu_ir.word_and(wk, pv, common);
-                if (gpu_ir.word_eql(wk, lhs, rhs)) return false;
-            }
-            return true;
-        },
-        .test_ => |t| {
-            const m = switch (t) {
-                .mask => |m| m,
-                else => return false,
-            };
-            const common = gpu_ir.word_and(wk, post_mask, m.mask);
-            if (m.negate) {
-                const lhs = gpu_ir.word_and(wk, post_val, common);
-                return !gpu_ir.word_eql(wk, lhs, gpu_ir.word_and(wk, m.value, common));
-            }
-            return gpu_ir.word_eql(wk, common, m.mask) and
-                gpu_ir.word_eql(wk, gpu_ir.word_and(wk, post_val, m.mask), m.value);
-        },
-        else => return false,
-    }
+fn inv_may_error_domain(self: *const ExtCompiler, inv: gpu_ir.GpuInvariant) bool {
+    assert(self.total_bits < gpu_ir.kind_bits(self.word_kind));
+    assert(inv.ops.start <= self.ops.items.len);
+    if (!inv.may_error) return false;
+    if (inv.ops.len == 0 or inv.ops.len > self.ops.items.len - inv.ops.start) return true;
+    return kleene.tape_may_error_bounds(
+        self.ctx.gpa,
+        self.ops.items[inv.ops.start..][0..inv.ops.len],
+        self.tables.functions.items,
+        self.tables.values.items,
+        self.total_bits,
+        vars_trusted(self.vars),
+    );
 }
 
 fn seq_fold_compatible(src: ir.Sequence, dst: ir.Sequence) bool {
@@ -494,9 +468,14 @@ pub fn fold_bit_and_delta_rules(self: *ExtCompiler, invs: []const gpu_ir.GpuInva
     assert(self.actions.items.len > 0);
     assert(self.total_bits < gpu_ir.kind_bits(self.word_kind));
     if (invs.len > 64) return;
+    const trusted = vars_trusted(self.vars);
     var kept: usize = 0;
-    for (self.actions.items) |act| {
-        if (try fold_action(self, act, invs)) continue;
+    for (self.actions.items) |act_in| {
+        if (try fold_action(self, act_in, invs)) continue;
+        var act = act_in;
+        if (trusted and act.has_write_mask and act.except_layout == null and act.pop_grid == null) {
+            act.inv_mask = prune_action_invs(self, act, invs);
+        }
         self.actions.items[kept] = act;
         kept += 1;
     }
@@ -692,7 +671,71 @@ fn emit_folded(
     });
 }
 
-/// Clears invariant bits proven true by the rule's static post-state bits alone.
+fn prune_mask_with_post(
+    self: *const ExtCompiler,
+    init_mask: u64,
+    post_mask: WordVal,
+    post_val: WordVal,
+    write_mask: WordVal,
+    invs: []const gpu_ir.GpuInvariant,
+) u64 {
+    assert(invs.len <= 64);
+    assert(self.total_bits < gpu_ir.kind_bits(self.word_kind));
+    const wk = self.word_kind;
+    var mask = init_mask;
+    var bits = mask;
+    while (bits != 0) {
+        const i: usize = @ctz(bits);
+        bits &= bits - 1;
+        if (i >= invs.len or inv_may_error_domain(self, invs[i])) continue;
+        if (invs[i].has_read_mask and
+            gpu_ir.word_eql(
+                wk,
+                gpu_ir.word_and(wk, invs[i].read_mask, write_mask),
+                gpu_ir.word_zero,
+            ))
+        {
+            mask &= ~(@as(u64, 1) << @intCast(i));
+            continue;
+        }
+        const fast = invs[i].fast orelse continue;
+        if (!kleene.fast_proven_by_post_frame(
+            wk,
+            self.total_bits,
+            true,
+            fast,
+            post_mask,
+            post_val,
+            write_mask,
+            self.pred_ops.items,
+            self.pattern_masks.items,
+            self.pattern_values.items,
+        )) continue;
+        mask &= ~(@as(u64, 1) << @intCast(i));
+    }
+    return mask;
+}
+
+fn prune_action_invs(
+    self: *const ExtCompiler,
+    act: gpu_ir.GpuAction,
+    invs: []const gpu_ir.GpuInvariant,
+) u64 {
+    assert(act.has_write_mask);
+    assert(invs.len <= 64);
+    const wk = self.word_kind;
+    const post_mask = if (act.has_guard_mask)
+        gpu_ir.word_and(wk, act.guard_mask, gpu_ir.word_not(wk, act.write_mask))
+    else
+        gpu_ir.word_zero;
+    const post_val = if (act.has_guard_mask)
+        gpu_ir.word_and(wk, act.guard_val, post_mask)
+    else
+        gpu_ir.word_zero;
+    return prune_mask_with_post(self, act.inv_mask, post_mask, post_val, act.write_mask, invs);
+}
+
+/// Clears invariant bits proven true by the rule's static post-state and frame preservation.
 fn prune_proven_invs(
     self: *const ExtCompiler,
     rule: gpu_ir.GpuBitRule,
@@ -701,37 +744,15 @@ fn prune_proven_invs(
 ) u64 {
     assert(invs.len <= 64);
     assert(self.total_bits < gpu_ir.kind_bits(self.word_kind));
-    const wk = self.word_kind;
-    const static_bits = gpu_ir.word_and(wk, self.state_mask, gpu_ir.word_not(wk, dynamic));
-    const kept = gpu_ir.word_and(wk, rule.write_keep, gpu_ir.word_not(wk, rule.write_set));
-    const preserved = gpu_ir.word_and(wk, kept, static_bits);
-    const from_guard = gpu_ir.word_and(wk, rule.guard_mask, preserved);
-    const written = gpu_ir.word_or(wk, gpu_ir.word_not(wk, rule.write_keep), rule.write_set);
-    const from_write = gpu_ir.word_and(wk, written, static_bits);
-    const post_mask = gpu_ir.word_or(wk, from_guard, from_write);
-    const post_val = gpu_ir.word_or(
-        wk,
-        gpu_ir.word_and(wk, rule.guard_val, from_guard),
-        gpu_ir.word_and(wk, rule.write_set, from_write),
+    const post = kleene.compute_rule_post(self.word_kind, self.state_mask, rule, dynamic);
+    return prune_mask_with_post(
+        self,
+        rule.check_inv_mask,
+        post.post_mask,
+        post.post_val,
+        post.write_mask,
+        invs,
     );
-    var mask = rule.check_inv_mask;
-    var bits = mask;
-    while (bits != 0) {
-        const i: usize = @ctz(bits);
-        bits &= bits - 1;
-        if (i >= invs.len or invs[i].may_error) continue;
-        const fast = invs[i].fast orelse continue;
-        if (!fast_proven_by_post(
-            wk,
-            fast,
-            post_mask,
-            post_val,
-            self.pattern_masks.items,
-            self.pattern_values.items,
-        )) continue;
-        mask &= ~(@as(u64, 1) << @intCast(i));
-    }
-    return mask;
 }
 
 test "gpu_lower_rules_fold: bitwise set_union/set_diff, next-read, and neq-guard fold to rules" {
@@ -787,4 +808,8 @@ test "gpu_lower_rules_fold: bitwise set_union/set_diff, next-read, and neq-guard
     try testing.expectEqual(@as(usize, 0), prog.actions.len);
     try testing.expect(prog.bit_rules.len >= 8);
     try testing.expect(prog.delta_rules.len >= 2);
+}
+
+test {
+    _ = kleene;
 }

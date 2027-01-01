@@ -1,16 +1,20 @@
 //! Lock-free visited table insertion, prefetch ring draining, and candidate emission kernels.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
-const is_wasm_or_freestanding = builtin.target.cpu.arch == .wasm32 or
-    builtin.target.os.tag == .freestanding;
+
 const aot = @import("aot.zig");
+const compact = @import("aot_compact.zig");
+const TabMode = compact.TabMode;
+
 const gpu_ir = @import("gpu_ir.zig");
-const ir = @import("bitpack_ir.zig");
+const inv_plan_mod = @import("gpu_jit_inv_plan.zig");
+const inv_opt = @import("gpu_jit_inv_plan_opt.zig");
+const rt_compact = @import("gpu_jit_rt_compact.zig");
 const rt_sym = @import("gpu_jit_rt_sym.zig");
 const rt_types = @import("gpu_jit_rt_types.zig");
 
+const is_wasm_or_freestanding = rt_types.is_wasm_or_freestanding;
 const ExecCtx = rt_types.ExecCtx;
 const JitProg = rt_types.JitProg;
 const PredFn = rt_types.PredFn;
@@ -22,42 +26,7 @@ const ring_cap = rt_types.ring_cap;
 const ring_mask = rt_types.ring_mask;
 const topk = rt_types.topk;
 
-const wy_s0: u64 = 0xa076_1d64_78bd_642f;
-const wy_s1: u64 = 0xe703_7ed1_a0b4_28db;
-
-inline fn wymix(a: u64, b: u64) u64 {
-    comptime assert((wy_s0 & 1) == 1);
-    comptime assert((wy_s1 & 1) == 1);
-    const p: u128 = @as(u128, a) * @as(u128, b);
-    return @as(u64, @truncate(p)) ^ @as(u64, @truncate(p >> 64));
-}
-
-pub inline fn hash_lanes(comptime L: usize, k: *const [L]u64) u64 {
-    comptime assert(L == 1 or L == 2 or L == 4 or L == 8);
-    comptime assert((wy_s0 & 1) == 1);
-    if (comptime is_wasm_or_freestanding) {
-        var h: u64 = ir.mix64(k[0] ^ 0x9e3779b97f4a7c15);
-        inline for (1..L) |i| h = ir.mix64(h ^ k[i]);
-        return h;
-    }
-    return switch (L) {
-        1 => wymix(k[0] ^ wy_s0, wy_s1),
-        2 => wymix(k[0] ^ wy_s0, wy_s1) ^ wymix(k[1] ^ wy_s1, wy_s0),
-        4 => blk: {
-            const a = wymix(k[0] ^ wy_s0, k[1] ^ wy_s1);
-            const b = wymix(k[2] ^ ~wy_s0, k[3] ^ ~wy_s1);
-            break :blk wymix(a ^ b, wy_s0);
-        },
-        8 => blk: {
-            const a = wymix(k[0] ^ wy_s0, k[1] ^ wy_s1);
-            const b = wymix(k[2] ^ ~wy_s0, k[3] ^ ~wy_s1);
-            const c = wymix(k[4] ^ (wy_s0 +% 2), k[5] ^ (wy_s1 +% 2));
-            const d = wymix(k[6] ^ ~(wy_s0 +% 2), k[7] ^ ~(wy_s1 +% 2));
-            break :blk wymix((a ^ b) ^ (c ^ d), wy_s0);
-        },
-        else => comptime unreachable,
-    };
-}
+pub const hash_lanes = rt_compact.hash_lanes;
 
 /// Loop-invariant snapshot of the visited table hoisted once per drain batch / insert.
 const TabView = struct {
@@ -65,24 +34,39 @@ const TabView = struct {
     mask: usize,
     last_mask: u64,
     tag_mask: u64,
+    pow2_u6: u6,
+    fp_rsh: u6,
 
     inline fn init(comptime L: usize, sh: *const aot.Shared) TabView {
         comptime assert(L == 1 or L == 2 or L == 4 or L == 8);
         assert(sh.tab_mask > 0);
         assert(std.math.isPowerOfTwo(sh.tab_mask + 1));
-        assert(sh.tab_mask < std.math.maxInt(usize) / L);
+        const mode = compact.decode_mode(sh.tab_mode);
+        if (mode == .u64_lanes) assert(sh.tab_mask < std.math.maxInt(usize) / L);
+        if (mode == .quotient_u32) {
+            assert(sh.total_bits >= 2);
+            assert(@as(u32, sh.tab_pow2) + gpu_ir.quot_cpu_q_bits >= sh.total_bits);
+        }
+        if (mode == .fp_quot64) {
+            assert(sh.tab_pow2 >= compact.fp_quot64_min_pow2);
+            assert(sh.tab_pow2 < 63);
+        }
         const last_mask = if (L == 1) ~topk else sh.tab_last_mask;
         assert((last_mask & topk) == 0);
+        const p2: u6 = @truncate(sh.tab_pow2);
+        const fp_rsh: u6 = if (mode == .fp_quot64) @intCast(64 - sh.tab_pow2) else 0;
         return .{
             .tab = sh.tab,
             .mask = @intCast(sh.tab_mask),
             .last_mask = last_mask,
             .tag_mask = ~topk & ~last_mask,
+            .pow2_u6 = p2,
+            .fp_rsh = fp_rsh,
         };
     }
 };
 
-pub fn tab_insert_lanes(
+pub fn tab_insert_u64_lanes(
     comptime L: usize,
     sh: *aot.Shared,
     k: *const [L]u64,
@@ -97,6 +81,36 @@ pub fn tab_insert_lanes(
     }
     if (single_worker) return tab_insert_view(L, false, false, tv, {}, k, {}, h);
     return tab_insert_view(L, true, false, tv, {}, k, {}, h);
+}
+
+pub fn tab_insert_lanes(
+    comptime L: usize,
+    sh: *aot.Shared,
+    k: *const [L]u64,
+    h: u64,
+    single_worker: bool,
+) c_int {
+    if (comptime is_wasm_or_freestanding) {
+        return tab_insert_u64_lanes(L, sh, k, h, single_worker);
+    }
+    const mode = compact.decode_mode(sh.tab_mode);
+    if (mode == .u64_lanes) return tab_insert_u64_lanes(L, sh, k, h, single_worker);
+    if (comptime L == 1) return rt_compact.insert_1lane_any(sh, k[0], single_worker);
+    const mask: usize = @intCast(sh.tab_mask);
+    const fp = rt_compact.hash_fp128_lanes(L, k);
+    if (mode == .fp128) {
+        return if (single_worker)
+            rt_compact.insert_fp128(false, sh.tab, mask, fp[0], fp[1])
+        else
+            rt_compact.insert_fp128(true, sh.tab, mask, fp[0], fp[1]);
+    }
+    assert(mode == .fp_quot64);
+    const y = rt_compact.y82_from_fp128(fp[0], fp[1]);
+    const pow2: u7 = @intCast(sh.tab_pow2);
+    return if (single_worker)
+        rt_compact.insert_fp_quot64(false, sh, sh.tab, mask, pow2, y)
+    else
+        rt_compact.insert_fp_quot64(true, sh, sh.tab, mask, pow2, y);
 }
 
 pub inline fn call_pred_safe(
@@ -285,6 +299,119 @@ pub fn check_invs_mask(ctx: *ExecCtx, st: [*]const u64, im: u64, out_bad: *i32) 
     return 0;
 }
 
+noinline fn check_invs_plan_calls(
+    comptime L: usize,
+    ctx: *ExecCtx,
+    plan: *const inv_plan_mod.InvPlan,
+    st: [*]const u64,
+    mask_in: u64,
+    out_bad: *i32,
+) c_int {
+    assert(ctx.jp.lanes == L);
+    assert(mask_in != 0);
+    const has_extra = plan.extra_guard_mask != 0;
+    const pure_mask = plan.pure_conj_mask;
+    var m = mask_in;
+    while (m != 0) {
+        const k: usize = @ctz(m);
+        const cbit: u64 = @as(u64, 1) << @intCast(k);
+        m &= m - 1;
+        if (has_extra and !plan.guards[k].holds(L, st)) continue;
+        var ok: u32 = 0;
+        const rc = if ((pure_mask & cbit) != 0)
+            plan.conj_fns[k](ctx, st, null, &ok)
+        else
+            call_pred_safe(ctx, plan.conj_fns[k], st, null, &ok);
+        if (rc != 0) return aot.status_bail;
+        if (ok == 0) {
+            out_bad.* = plan.conj_to_orig[k];
+            return 0;
+        }
+    }
+    return 0;
+}
+
+inline fn check_invs_plan_mask(
+    comptime L: usize,
+    ctx: *ExecCtx,
+    plan: *const inv_plan_mod.InvPlan,
+    st: [*]const u64,
+    m: u64,
+    out_bad: *i32,
+) c_int {
+    comptime assert(L == 1 or L == 2 or L == 4 or L == 8);
+    assert(ctx.jp.lanes == L);
+    if (m == 0) return 0;
+    var inl = m & plan.inline_body_mask;
+    if (plan.wide_body_mask == 0 and plan.inline_extra_guard_mask == 0) {
+        while (inl != 0) {
+            const k: usize = @ctz(inl);
+            inl &= inl - 1;
+            const b = plan.bodies[k];
+            const v: u6 = @intCast(inv_opt.read_bits_lanes(L, st, b.off, b.width));
+            if (((b.imm >> v) & 1) == 0) {
+                out_bad.* = plan.conj_to_orig[k];
+                return 0;
+            }
+        }
+    } else {
+        const has_inl_extra = plan.inline_extra_guard_mask != 0;
+        while (inl != 0) {
+            const k: usize = @ctz(inl);
+            inl &= inl - 1;
+            if (has_inl_extra and !plan.guards[k].holds(L, st)) continue;
+            if (!plan.bodies[k].holds(L, st)) {
+                out_bad.* = plan.conj_to_orig[k];
+                return 0;
+            }
+        }
+    }
+    const fm = m & ~plan.inline_body_mask;
+    if (fm != 0) return check_invs_plan_calls(L, ctx, plan, st, fm, out_bad);
+    return 0;
+}
+
+/// Checks all invariants on an initial state (no parent `cur`, so no bit-diffing) while applying
+/// `InvPlan`'s branchless `GuardField` active mask and inline bodies.
+pub fn check_invs_init(comptime L: usize, ctx: *ExecCtx, st: [*]const u64, out_bad: *i32) c_int {
+    assert(ctx.jp.lanes == L);
+    out_bad.* = -1;
+    if (ctx.jp.inv_fns.len == 0) return 0;
+    if (comptime !is_wasm_or_freestanding) {
+        if (ctx.sh.inv_plan) |raw| {
+            const plan: *const inv_plan_mod.InvPlan = @ptrCast(@alignCast(raw));
+            const m = plan.active_mask(L, st);
+            return check_invs_plan_mask(L, ctx, plan, st, m, out_bad);
+        }
+    }
+    return check_invs_mask(ctx, st, gpu_ir.all_invariants, out_bad);
+}
+
+/// Checks invariants on transition `cur -> st` using `InvPlan`'s branchless `GuardField` mask,
+/// bit-diff dirty mask, and inline bodies, falling back to `check_invs_mask`.
+pub fn check_invs_diff(
+    comptime L: usize,
+    ctx: *ExecCtx,
+    cur: [*]const u64,
+    st: [*]const u64,
+    im: u64,
+    out_bad: *i32,
+) c_int {
+    assert(ctx.jp.lanes == L);
+    out_bad.* = -1;
+    if (ctx.jp.inv_fns.len == 0 or im == 0) return 0;
+    if (comptime !is_wasm_or_freestanding) {
+        if (ctx.sh.inv_plan) |raw| {
+            const plan: *const inv_plan_mod.InvPlan = @ptrCast(@alignCast(raw));
+            const cand = plan.active_mask(L, st) & plan.orig_mask_to_conj(im);
+            if (cand == 0) return 0;
+            const m = cand & plan.dirty_mask(L, cur, st);
+            return check_invs_plan_mask(L, ctx, plan, st, m, out_bad);
+        }
+    }
+    return check_invs_mask(ctx, st, im, out_bad);
+}
+
 pub fn retire_states(ctx: *ExecCtx) void {
     const w = ctx.w;
     assert(ctx.st_tail -% ctx.st_head <= ring_cap);
@@ -319,6 +446,28 @@ inline fn ensure_out_slot(ctx: *ExecCtx, sid: usize) c_int {
     return aot.status_out_full;
 }
 
+pub inline fn write_out_state(
+    comptime L: usize,
+    sh: *const aot.Shared,
+    w: *aot.Worker,
+    st: [*]const u64,
+) void {
+    comptime assert(L == 1 or L == 2 or L == 4 or L == 8);
+    assert(w.out_len < w.out_cap);
+    if (comptime L == 1) {
+        if (sh.compact_front_u32 != 0) {
+            const dst32: [*]u32 = @ptrCast(w.out);
+            dst32[@intCast(w.out_len)] = @intCast(st[0]);
+        } else {
+            w.out[@intCast(w.out_len)] = st[0];
+        }
+    } else {
+        const dst = w.out + @as(usize, @intCast(w.out_len)) * L;
+        inline for (0..L) |i| dst[i] = st[i];
+    }
+    w.out_len += 1;
+}
+
 noinline fn drain_fresh_hit(comptime L: usize, ctx: *ExecCtx, sid: usize, idx: usize) c_int {
     const w = ctx.w;
     assert(sid < ring_cap);
@@ -341,20 +490,69 @@ noinline fn drain_fresh_hit(comptime L: usize, ctx: *ExecCtx, sid: usize, idx: u
     w.budget -= 1;
     if (ctx.jp.inv_fns.len > 0) {
         var vi: i32 = -1;
-        if (check_invs_mask(ctx, st, ctx.pend_im[idx], &vi) != 0) {
+        if (check_invs_diff(L, ctx, ctx.st_cur[sid], st, ctx.pend_im[idx], &vi) != 0) {
             ctx.bail_slot = @intCast(sid);
             return aot.status_bail;
         }
         if (vi >= 0) return record_viol(L, ctx, aot.viol_invariant, vi, st);
     }
-    const dst = w.out + @as(usize, @intCast(w.out_len)) * L;
-    inline for (0..L) |i| dst[i] = st[i];
-    w.out_len += 1;
+    write_out_state(L, ctx.sh, w, st);
     return 0;
+}
+
+inline fn drain_probe_one(
+    comptime L: usize,
+    comptime mode: TabMode,
+    comptime atomic: bool,
+    comptime checked: bool,
+    ctx: *ExecCtx,
+    tv: TabView,
+    key_base: [*]const u64,
+    idx: usize,
+) c_int {
+    const k: *const [L]u64 = @ptrCast(key_base + idx * L);
+    const h = ctx.pend_h[idx];
+    if (comptime mode == .u64_lanes) {
+        return if (checked)
+            tab_insert_view(L, atomic, true, tv, ctx, k, ctx.pend_st[idx * L ..][0..L], h)
+        else
+            tab_insert_view(L, atomic, false, tv, {}, k, {}, h);
+    }
+    const ins = switch (mode) {
+        .dense_bitmap => rt_compact.insert_dense_bitmap(atomic, tv.tab, k[0]),
+        .exact_u32 => rt_compact.insert_exact_u32(atomic, tv.tab, tv.mask, k[0], h),
+        .quotient_u32 => rt_compact.insert_quotient_u32(
+            atomic,
+            ctx.sh,
+            tv.tab,
+            tv.mask,
+            tv.pow2_u6,
+            k[0],
+            h,
+        ),
+        .fp128 => rt_compact.insert_fp128(atomic, tv.tab, tv.mask, h, ctx.pend_h2[idx]),
+        .fp_quot64 => rt_compact.insert_fp_quot64_parts(
+            atomic,
+            ctx.sh,
+            tv.tab,
+            tv.mask,
+            tv.pow2_u6,
+            tv.fp_rsh,
+            h,
+            ctx.pend_h2[idx],
+        ),
+        .u64_lanes => comptime unreachable,
+    };
+    if (checked and ins == 1) {
+        const chk = check_miss_dom(L, ctx, ctx.pend_st[idx * L ..][0..L]);
+        if (chk != 1) return chk;
+    }
+    return ins;
 }
 
 fn drain_loop(
     comptime L: usize,
+    comptime mode: TabMode,
     comptime atomic: bool,
     comptime checked: bool,
     ctx: *ExecCtx,
@@ -374,12 +572,7 @@ fn drain_loop(
         head +%= 1;
         const sid: usize = ctx.pend_sid[idx] & ring_mask;
         ctx.st_rem[sid] -%= 1;
-        const k: *const [L]u64 = @ptrCast(key_base + idx * L);
-        const h = ctx.pend_h[idx];
-        const r = if (checked)
-            tab_insert_view(L, atomic, true, tv, ctx, k, ctx.pend_st[idx * L ..][0..L], h)
-        else
-            tab_insert_view(L, atomic, false, tv, {}, k, {}, h);
+        const r = drain_probe_one(L, mode, atomic, checked, ctx, tv, key_base, idx);
         if (r == 0 and !has_impl) continue;
         ctx.pend_head = head;
         if (r < 0) {
@@ -405,6 +598,35 @@ fn drain_loop(
     return 0;
 }
 
+fn drain_mode_dispatch(
+    comptime L: usize,
+    comptime mode: TabMode,
+    ctx: *ExecCtx,
+    tv: TabView,
+    count: u32,
+    single: bool,
+    defer_dom: bool,
+) c_int {
+    assert(count <= ring_cap);
+    assert(ctx.jp.lanes == L);
+    if (comptime is_wasm_or_freestanding) {
+        return if (defer_dom)
+            drain_loop(L, mode, false, true, ctx, tv, count)
+        else
+            drain_loop(L, mode, false, false, ctx, tv, count);
+    }
+    if (single) {
+        return if (defer_dom)
+            drain_loop(L, mode, false, true, ctx, tv, count)
+        else
+            drain_loop(L, mode, false, false, ctx, tv, count);
+    }
+    return if (defer_dom)
+        drain_loop(L, mode, true, true, ctx, tv, count)
+    else
+        drain_loop(L, mode, true, false, ctx, tv, count);
+}
+
 noinline fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
     const jp = ctx.jp;
     const tv = TabView.init(L, ctx.sh);
@@ -412,21 +634,40 @@ noinline fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
     const defer_dom = jp.dom_fn != null and jp.cons_fn == null and jp.impl_fns.len == 0;
     assert(count <= ring_cap);
     if (comptime is_wasm_or_freestanding) {
-        return if (defer_dom)
-            drain_loop(L, false, true, ctx, tv, count)
-        else
-            drain_loop(L, false, false, ctx, tv, count);
+        return drain_mode_dispatch(L, .u64_lanes, ctx, tv, count, true, defer_dom);
     }
-    if (single) {
-        return if (defer_dom)
-            drain_loop(L, false, true, ctx, tv, count)
-        else
-            drain_loop(L, false, false, ctx, tv, count);
+    const mode = compact.decode_mode(ctx.sh.tab_mode);
+    if (comptime L == 1) {
+        return switch (mode) {
+            .u64_lanes => drain_mode_dispatch(1, .u64_lanes, ctx, tv, count, single, defer_dom),
+            .dense_bitmap => drain_mode_dispatch(
+                1,
+                .dense_bitmap,
+                ctx,
+                tv,
+                count,
+                single,
+                defer_dom,
+            ),
+            .exact_u32 => drain_mode_dispatch(1, .exact_u32, ctx, tv, count, single, defer_dom),
+            .quotient_u32 => drain_mode_dispatch(
+                1,
+                .quotient_u32,
+                ctx,
+                tv,
+                count,
+                single,
+                defer_dom,
+            ),
+            .fp128, .fp_quot64 => unreachable,
+        };
     }
-    return if (defer_dom)
-        drain_loop(L, true, true, ctx, tv, count)
-    else
-        drain_loop(L, true, false, ctx, tv, count);
+    return switch (mode) {
+        .u64_lanes => drain_mode_dispatch(L, .u64_lanes, ctx, tv, count, single, defer_dom),
+        .fp128 => drain_mode_dispatch(L, .fp128, ctx, tv, count, single, defer_dom),
+        .fp_quot64 => drain_mode_dispatch(L, .fp_quot64, ctx, tv, count, single, defer_dom),
+        .dense_bitmap, .exact_u32, .quotient_u32 => unreachable,
+    };
 }
 
 pub fn drain_all_lanes(comptime L: usize, ctx: *ExecCtx) c_int {
@@ -442,15 +683,28 @@ pub fn drain_all_lanes(comptime L: usize, ctx: *ExecCtx) c_int {
 }
 
 /// Checks a constraint-filtered successor in exact TLC order: invariants first, then implied
-/// actions. Evaluates pure read-only predicates on `nx` before draining the prefetch ring, and
-/// drains earlier pending ring entries only on a bail or violation so constraint-heavy specs keep
-/// their full 64-entry prefetch pipeline intact.
+/// actions. Uses a per-worker L1 direct-mapped exact-key pass cache when `impl_fns.len == 0`
+/// (never caches violations/bails, never inserts into `sh.tab`).
 fn check_filtered_cand(comptime L: usize, ctx: *ExecCtx, nx: [*]const u64, im: u64) c_int {
     const jp = ctx.jp;
     assert(jp.lanes == L);
     assert((nx[L - 1] & topk) == 0);
+    var fc_slot: usize = 0;
+    const use_fc = comptime (!is_wasm_or_freestanding and L <= 2);
+    if (use_fc) {
+        if (ctx.filt_cache_ptr) |fc| {
+            assert(jp.impl_fns.len == 0);
+            const raw: *const [L]u64 = @ptrCast(nx);
+            fc_slot = @as(usize, @truncate(hash_lanes(L, raw))) & ctx.filt_cache_mask;
+            if (comptime L == 1) {
+                if (fc[fc_slot] == (nx[0] | topk)) return 0;
+            } else {
+                if (fc[fc_slot * 2 + 1] == (nx[1] | topk) and fc[fc_slot * 2] == nx[0]) return 0;
+            }
+        }
+    }
     var vi: i32 = -1;
-    if (check_invs_mask(ctx, nx, im, &vi) != 0) {
+    if (check_invs_diff(L, ctx, ctx.cur, nx, im, &vi) != 0) {
         const dr = drain_all_lanes(L, ctx);
         if (dr != 0) return dr;
         ctx.bail_slot = ctx.cur_st_slot;
@@ -473,6 +727,17 @@ fn check_filtered_cand(comptime L: usize, ctx: *ExecCtx, nx: [*]const u64, im: u
             const dr = drain_all_lanes(L, ctx);
             if (dr != 0) return dr;
             return record_viol(L, ctx, aot.viol_implied, -1, nx);
+        }
+        return 0;
+    }
+    if (use_fc) {
+        if (ctx.filt_cache_ptr) |fc| {
+            if (comptime L == 1) {
+                fc[fc_slot] = nx[0] | topk;
+            } else {
+                fc[fc_slot * 2] = nx[0];
+                fc[fc_slot * 2 + 1] = nx[1] | topk;
+            }
         }
     }
     return 0;
@@ -529,23 +794,113 @@ inline fn cand_check_slow(
     return null;
 }
 
-inline fn ring_enqueue_hash(comptime L: usize, ctx: *ExecCtx, idx: usize, h: u64, im: u64) c_int {
+inline fn ring_commit(comptime L: usize, ctx: *ExecCtx, idx: usize, im: u64) c_int {
     comptime assert(L == 1 or L == 2 or L == 4 or L == 8);
     assert(idx < ring_cap);
     const next_tail = ctx.pend_tail +% 1;
     ctx.pend_tail = next_tail;
-    ctx.pend_h[idx] = h;
     ctx.pend_im[idx] = im;
     const sid: usize = ctx.cur_st_slot & ring_mask;
     ctx.pend_sid[idx] = @truncate(sid);
     ctx.st_rem[sid] +%= 1;
-    const sh = ctx.sh;
-    const mask: usize = @truncate(sh.tab_mask);
-    const slot_ptr = sh.tab + ((@as(usize, @truncate(h)) & mask) *% L);
-    @prefetch(&slot_ptr[L - 1], .{ .rw = .read, .locality = 3, .cache = .data });
     const pend_n = next_tail -% ctx.pend_head;
     if (pend_n == ring_cap) return drain_lanes(L, ctx, drain_step);
     return 0;
+}
+
+/// Out-of-line tail for `dense_bitmap` and `quotient_u32` so `jit_emit_cand_fast_1` stays a
+/// zero-frame leaf function on the hot `exact_u32` / `u64_lanes` paths.
+noinline fn ring_enqueue_special_1(
+    ctx: *ExecCtx,
+    idx: usize,
+    key: *const [1]u64,
+    im: u64,
+) c_int {
+    assert(idx < ring_cap);
+    const sh = ctx.sh;
+    if ((key[0] & ~sh.valid_key_mask) != 0) {
+        ctx.bail_slot = ctx.cur_st_slot;
+        return aot.status_bail;
+    }
+    if (sh.tab_mode == @backingInt(TabMode.quotient_u32)) {
+        const mask: usize = @truncate(sh.tab_mask);
+        const y = rt_compact.quotient_mix_pre(key[0], sh.valid_key_mask, sh.quot_sh);
+        ctx.pend_h[idx] = y;
+        const t32: [*]const u32 = @ptrCast(sh.tab);
+        @prefetch(
+            &t32[@as(usize, @truncate(y)) & mask],
+            .{ .rw = .read, .locality = 3, .cache = .data },
+        );
+    } else {
+        assert(sh.tab_mode == @backingInt(TabMode.dense_bitmap));
+        ctx.pend_h[idx] = key[0];
+        const wi: usize = @intCast(key[0] >> 6);
+        @prefetch(&sh.tab[wi], .{ .rw = .read, .locality = 3, .cache = .data });
+    }
+    return ring_commit(1, ctx, idx, im);
+}
+
+/// Out-of-line tail for legacy `u64_lanes` on `L >= 2` so `jit_emit_cand_fast_{2,4,8}` stay
+/// zero-frame leaf functions for native `fp128` / `fp_quot64`.
+noinline fn ring_enqueue_wide_u64(
+    comptime L: usize,
+    ctx: *ExecCtx,
+    idx: usize,
+    key: *const [L]u64,
+    im: u64,
+) c_int {
+    comptime assert(L == 2 or L == 4 or L == 8);
+    assert(idx < ring_cap);
+    const sh = ctx.sh;
+    const mask: usize = @truncate(sh.tab_mask);
+    const h = hash_lanes(L, key);
+    ctx.pend_h[idx] = h;
+    const slot_ptr = sh.tab + ((@as(usize, @truncate(h)) & mask) *% L);
+    @prefetch(&slot_ptr[L - 1], .{ .rw = .read, .locality = 3, .cache = .data });
+    return ring_commit(L, ctx, idx, im);
+}
+
+inline fn ring_enqueue_key(
+    comptime L: usize,
+    ctx: *ExecCtx,
+    idx: usize,
+    key: *const [L]u64,
+    im: u64,
+) c_int {
+    comptime assert(L == 1 or L == 2 or L == 4 or L == 8);
+    comptime assert(ring_cap == 64);
+    const sh = ctx.sh;
+    const mask: usize = @truncate(sh.tab_mask);
+    if (comptime is_wasm_or_freestanding) {
+        ctx.pend_h[idx] = hash_lanes(L, key);
+        return ring_commit(L, ctx, idx, im);
+    }
+    if (comptime L == 1) {
+        if ((sh.tab_mode & 1) != 0) return ring_enqueue_special_1(ctx, idx, key, im);
+        const h = hash_lanes(1, key);
+        ctx.pend_h[idx] = h;
+        const off = (@as(usize, @truncate(h)) & mask) <<
+            (if (sh.tab_mode == @backingInt(TabMode.exact_u32)) @as(u6, 2) else @as(u6, 3));
+        const raw_bytes: [*]const u8 = @ptrCast(sh.tab);
+        @prefetch(&raw_bytes[off], .{ .rw = .read, .locality = 3, .cache = .data });
+        return ring_commit(1, ctx, idx, im);
+    }
+    if (sh.tab_mode < @backingInt(TabMode.fp128)) {
+        return ring_enqueue_wide_u64(L, ctx, idx, key, im);
+    }
+    const fp = rt_compact.hash_fp128_lanes(L, key);
+    ctx.pend_h[idx] = fp[0];
+    ctx.pend_h2[idx] = fp[1];
+    if (sh.tab_mode == @backingInt(TabMode.fp128)) {
+        const b: usize = @as(usize, @truncate(fp[0] >> 2)) & (mask >> 2);
+        @prefetch(&sh.tab[b *% 8], .{ .rw = .read, .locality = 3, .cache = .data });
+    } else {
+        @prefetch(
+            &sh.tab[@as(usize, @truncate(fp[0])) & mask],
+            .{ .rw = .read, .locality = 3, .cache = .data },
+        );
+    }
+    return ring_commit(L, ctx, idx, im);
 }
 
 /// Out-of-line symmetry canonicalization tail so the common non-sym `cand_lanes` fast path
@@ -561,8 +916,7 @@ noinline fn cand_sym_finish(comptime L: usize, ctx: *ExecCtx, im: u64) c_int {
         ctx.bail_slot = ctx.cur_st_slot;
         return aot.status_bail;
     }
-    const h = hash_lanes(L, dst_key);
-    return ring_enqueue_hash(L, ctx, idx, h, im);
+    return ring_enqueue_key(L, ctx, idx, dst_key, im);
 }
 
 pub inline fn cand_lanes(
@@ -594,6 +948,5 @@ pub inline fn cand_lanes(
     const st = ctx.pend_st[idx * L ..][0..L];
     inline for (0..L) |i| st[i] = raw[i];
     if (jp.sym != null) return cand_sym_finish(L, ctx, im);
-    const h = hash_lanes(L, &raw);
-    return ring_enqueue_hash(L, ctx, idx, h, im);
+    return ring_enqueue_key(L, ctx, idx, st, im);
 }

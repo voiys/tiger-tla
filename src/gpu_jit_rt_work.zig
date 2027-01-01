@@ -1,19 +1,19 @@
 //! BFS worker entry points (`work`, `seed`, `rehash`) specialized by lane count `1, 2, 4, 8`.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
-const is_wasm_or_freestanding = builtin.target.cpu.arch == .wasm32 or
-    builtin.target.os.tag == .freestanding;
 const aot = @import("aot.zig");
 const gpu_ir = @import("gpu_ir.zig");
+const rt_compact = @import("gpu_jit_rt_compact.zig");
 const rt_tab = @import("gpu_jit_rt_tab.zig");
 const rt_types = @import("gpu_jit_rt_types.zig");
+
+const is_wasm_or_freestanding = rt_types.is_wasm_or_freestanding;
 
 const ExecCtx = rt_types.ExecCtx;
 const JitProg = rt_types.JitProg;
 const canon_key_lanes = rt_tab.canon_key_lanes;
-const check_invs_mask = rt_tab.check_invs_mask;
+const check_invs_init = rt_tab.check_invs_init;
 const check_preds = rt_tab.check_preds;
 const drain_all_lanes = rt_tab.drain_all_lanes;
 const emptyk = rt_types.emptyk;
@@ -68,6 +68,15 @@ pub fn seed_entry(
 pub fn rehash_entry(sh: *aot.Shared, old: [*]const u64, lo: u64, hi: u64) callconv(.c) c_int {
     const jp = jp_of(sh);
     assert(lo <= hi);
+    if (sh.old_tab_mode != 0 or sh.tab_mode != 0) {
+        return switch (jp.lanes) {
+            1 => rt_compact.rehash_compact(1, sh, old, lo, hi),
+            2 => rt_compact.rehash_compact(2, sh, old, lo, hi),
+            4 => rt_compact.rehash_compact(4, sh, old, lo, hi),
+            8 => rt_compact.rehash_compact(8, sh, old, lo, hi),
+            else => unreachable,
+        };
+    }
     return switch (jp.lanes) {
         1 => rehash_lanes(1, sh, old, lo, hi),
         2 => rehash_lanes(2, sh, old, lo, hi),
@@ -178,6 +187,28 @@ pub fn work_chunk(comptime L: usize, ctx: *ExecCtx, lo: u64, hi: u64) c_int {
     return work_chunk_seg(L, ctx, ctx.sh.front, lo, hi);
 }
 
+inline fn load_cur_state(
+    comptime L: usize,
+    ctx: *ExecCtx,
+    seg_ptr: [*]const u64,
+    slot: u32,
+    i: u64,
+) void {
+    assert(slot < ring_cap);
+    assert(ctx.jp.lanes == L);
+    if (comptime L == 1) {
+        if (ctx.sh.compact_front_u32 != 0) {
+            const seg32: [*]const u32 = @ptrCast(seg_ptr);
+            ctx.st_u32_buf[slot] = seg32[@intCast(i)];
+            ctx.cur = @ptrCast(&ctx.st_u32_buf[slot]);
+        } else {
+            ctx.cur = seg_ptr + @as(usize, @intCast(i));
+        }
+    } else {
+        ctx.cur = seg_ptr + @as(usize, @intCast(i)) * L;
+    }
+}
+
 pub fn work_chunk_seg(
     comptime L: usize,
     ctx: *ExecCtx,
@@ -223,7 +254,7 @@ pub fn work_chunk_seg(
         ctx.st_tail +%= 1;
         ctx.cur_st_slot = slot;
         ctx.bail_slot = slot;
-        ctx.cur = seg_ptr + @as(usize, @intCast(i)) * L;
+        load_cur_state(L, ctx, seg_ptr, slot, i);
         ctx.st_cur[slot] = ctx.cur;
         ctx.st_fresh[slot] = 0;
         ctx.st_rem[slot] = 0;
@@ -256,6 +287,13 @@ fn work_lanes(comptime L: usize, sh: *aot.Shared, w: *aot.Worker, jp: *const Jit
         .wid = w.worker_id,
         .single_worker = @intFromBool(single),
     };
+    if (comptime !is_wasm_or_freestanding and L <= 2) {
+        if (sh.filt_caches) |base| {
+            const stride: usize = @intCast(sh.filt_cache_stride);
+            ctx.filt_cache_ptr = base + @as(usize, w.worker_id) * stride;
+            ctx.filt_cache_mask = @intCast((stride / L) - 1);
+        }
+    }
     while (true) {
         const idx = if (is_wasm_or_freestanding or single) blk_c: {
             assert(single);
@@ -381,7 +419,7 @@ pub fn seed_lanes(
 inline fn check_init_preds(comptime L: usize, ctx: *ExecCtx, st: [*]const u64) c_int {
     const jp = ctx.jp;
     var vi: i32 = -1;
-    if (check_invs_mask(ctx, st, gpu_ir.all_invariants, &vi) != 0) return aot.status_bail;
+    if (check_invs_init(L, ctx, st, &vi) != 0) return aot.status_bail;
     if (vi >= 0) return record_viol(L, ctx, aot.viol_invariant, vi, st);
     if (jp.impl_init_fns.len > 0) {
         var bad: i32 = -1;
@@ -436,11 +474,7 @@ fn cand_init_lanes(comptime L: usize, ctx: *ExecCtx, st: [*]const u64) c_int {
         const pr = check_init_preds(L, ctx, st);
         if (pr != 0) return pr;
     }
-    if (allowed != 0) {
-        const dst = w.out + @as(usize, @intCast(w.out_len)) * L;
-        inline for (0..L) |i| dst[i] = st[i];
-        w.out_len += 1;
-    }
+    if (allowed != 0) rt_tab.write_out_state(L, ctx.sh, w, st);
     assert(w.out_len <= w.out_cap);
     return 0;
 }

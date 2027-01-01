@@ -8,7 +8,9 @@ const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const ir = @import("bitpack_ir.zig");
+const kleene = @import("gpu_lower_rules_kleene.zig");
 const lower_bitrules = @import("gpu_jit_lower_bitrules.zig");
+const lower_rules_opt = @import("gpu_jit_lower_rules_opt.zig");
 const lower_write = @import("gpu_jit_lower_write.zig");
 
 const Error = common.Error;
@@ -352,6 +354,9 @@ pub fn emit_action_pre_guards(
 }
 
 pub fn compile_bit_rules(self: anytype) Error!?u32 {
+    if (kleene.any_bit_rule_skips_cons(self.gpa, self.prog, self.cons_mask)) {
+        return lower_rules_opt.compile_bit_rules_cons(self);
+    }
     return lower_bitrules.compile_bit_rules_opt(self);
 }
 
@@ -387,7 +392,20 @@ pub fn compile_delta_rule(self: anytype, dr: gpu_ir.GpuDeltaRule) Error!u32 {
     for (updates, dr.update_start..) |u, i| {
         try emit_rule_update(C, self, u, @intCast(i), &bails);
     }
-    try lower_bitrules.emit_call_cand_rule(C, self, dr.rule.action_id, dr.rule.check_inv_mask);
+    const skip_cons = kleene.rule_can_skip_cons(
+        self.gpa,
+        prog,
+        dr.rule,
+        kleene.delta_dynamic_mask(prog, dr),
+        self.cons_mask,
+    );
+    try lower_rules_opt.emit_call_cand_opt(
+        C,
+        self,
+        dr.rule.action_id,
+        dr.rule.check_inv_mask,
+        skip_cons,
+    );
     const j_ret = try M.jump_fwd(&self.a, null);
     const skip_pos = self.a.pos();
     for (skips.items) |p| M.patch_fwd(&self.a, p, skip_pos);
