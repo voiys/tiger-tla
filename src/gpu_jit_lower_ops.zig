@@ -36,7 +36,7 @@ pub fn emit_op(C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: u32) Error!
         .set_bit_test, .set_add_int, .set_rem_int => |dom| {
             try emit_set_elem_op(C, self, t, op, dom, h);
         },
-        .read_bit, .read_next_bit, .read_field => try lower_read.emit_read_op(C, self, t, op, h),
+        .read_bit, .read_next_bit, .read_field => try emit_read_dispatch(C, self, t, op, h),
         .pop_count => |m| try lower_read.emit_pop_count(C, self, t, m, h),
         .test_mask_any, .test_mask_all, .test_mask_none => {
             try lower_read.emit_mask_test(C, self, t, op, h);
@@ -76,10 +76,93 @@ pub fn emit_op(C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: u32) Error!
         .emit_state_mult,
         .host_eval_scalar,
         .host_write_place,
-        => try lower_write.emit_write_op(C, self, t, op, h),
+        => try lower_write.emit_write_op(C, self, t, pc, op, h),
         else => return error.Unsupported,
     }
-    assert(self.a.pos() > at or op == .drop or op == .unchanged or op == .write_zero_mask);
+    assert(self.a.pos() >= at);
+}
+
+fn emit_read_dispatch(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
+    assert(h <= max_stack);
+    assert(t.ops.len > 0);
+    switch (op) {
+        .read_bit => try lower_read.emit_read_op(C, self, t, op, h),
+        .read_next_bit => |bit| {
+            if (t.is_action and t.static_oa.elide_oa) {
+                try emit_read_next_bit_static(C, self, t, bit, h);
+            } else {
+                try lower_read.emit_read_op(C, self, t, op, h);
+            }
+        },
+        .read_field => |rf| {
+            if (t.is_action and rf.source == .next and t.static_oa.elide_oa) {
+                try emit_read_next_field_static(C, self, t, rf.field, h);
+            } else {
+                try lower_read.emit_read_op(C, self, t, op, h);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+fn emit_read_next_bit_static(C: type, self: *C, t: anytype, bit: u16, h: u32) Error!void {
+    const M = C.mac;
+    assert(t.is_action);
+    assert(t.static_oa.elide_oa);
+    if (bit >= self.prog.total_bits) {
+        t.cache_slot = .{ -1, -1 };
+        return self.emit_bail_jmp(t);
+    }
+    const ln: usize = bit >> 6;
+    const sh: u6 = @truncate(bit);
+    if (comptime M.caps.is_a64) {
+        if (t.os_in_regs) {
+            try self.a.ubfx64(M.R.acc, M.R.os_regs[ln], sh, 1);
+            return self.store_slot(t, h, M.R.acc);
+        }
+        try M.ld64(&self.a, M.R.acc, M.R.ctx, arch.off_os + @as(i32, @intCast(ln * 8)));
+        try self.a.ubfx64(M.R.acc, M.R.acc, sh, 1);
+    } else {
+        try M.ld64(&self.a, M.R.acc, M.R.ctx, arch.off_os + @as(i32, @intCast(ln * 8)));
+        try M.shr_i64(&self.a, M.R.acc, M.R.acc, sh);
+        try self.a.alu_ri32(.and_op, M.R.acc, 1);
+    }
+    try self.store_slot(t, h, M.R.acc);
+}
+
+fn emit_read_next_field_static(C: type, self: *C, t: anytype, f: ir.Field, h: u32) Error!void {
+    const M = C.mac;
+    assert(t.is_action);
+    assert(t.static_oa.elide_oa);
+    if (@as(u32, f.offset) + f.width > self.prog.total_bits or f.width > 64) {
+        t.cache_slot = .{ -1, -1 };
+        return self.emit_bail_jmp(t);
+    }
+    if (f.width == 0) {
+        try M.set_bool(&self.a, M.R.acc, false);
+    } else if (comptime M.caps.is_a64) {
+        if (t.os_in_regs) {
+            const ln: usize = f.offset >> 6;
+            const sh: u6 = @truncate(f.offset);
+            if (@as(u32, sh) + f.width <= 64) {
+                if (sh == 0 and f.width == 64) {
+                    try self.a.mov_rr64(M.R.acc, M.R.os_regs[ln]);
+                } else {
+                    try self.a.ubfx64(M.R.acc, M.R.os_regs[ln], sh, @intCast(f.width));
+                }
+            } else {
+                try self.a.extr64(M.R.acc, M.R.os_regs[ln + 1], M.R.os_regs[ln], sh);
+                if (f.width < 64) try self.a.ubfx64(M.R.acc, M.R.acc, 0, @intCast(f.width));
+            }
+        } else {
+            try M.lea64(&self.a, M.R.pacc, M.R.ctx, arch.off_os);
+            try M.gf(&self.a, M.R.pacc, f.offset, f.width, M.R.acc, M.R.t1);
+        }
+    } else {
+        try M.lea64(&self.a, M.R.pacc, M.R.ctx, arch.off_os);
+        try M.gf(&self.a, M.R.pacc, f.offset, f.width, M.R.acc, M.R.t1);
+    }
+    try lower_read.finish_read(self, t, f, h);
 }
 
 fn emit_stack_op(C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: u32) Error!void {

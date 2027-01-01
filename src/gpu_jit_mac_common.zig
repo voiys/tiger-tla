@@ -57,6 +57,68 @@ pub fn mtest_fail(
     assert(a.pos() > 0);
 }
 
+/// Static-knowledge fast paths for `write_lane`: skips conflict/assignment checks and `ctx.oa`
+/// updates when the forward dataflow proves the lane bits are unassigned or already assigned.
+pub fn write_lane_fast(
+    M: type,
+    a: *M.Asm,
+    lanes: u8,
+    ln: usize,
+    mask: u64,
+    val_reg: M.Reg,
+    patch: bool,
+    elide_oa: bool,
+    first_touch: bool,
+) Error!void {
+    assert(ln < lanes);
+    assert(mask != 0);
+    assert(val_reg == M.R.wval);
+    const at = a.pos();
+    const d: i32 = @intCast(ln * 8);
+    if (comptime M.caps.is_a64) {
+        if (!patch and first_touch) {
+            try M.and_imm64(a, .x5, val_reg, mask);
+            try a.str_u64(.x5, M.R.ctx, arch.off_os + d);
+        } else {
+            try a.ldr_u64(.x6, M.R.ctx, arch.off_os + d);
+            if (patch) try M.bic_imm64(a, .x6, .x6, mask);
+            try M.and_imm64(a, .x5, val_reg, mask);
+            try a.orr_rr64(.x6, .x6, .x5);
+            try a.str_u64(.x6, M.R.ctx, arch.off_os + d);
+        }
+        if (!patch and !elide_oa) {
+            if (first_touch) {
+                try M.movi64(a, .x3, mask);
+                try a.str_u64(.x3, M.R.ctx, arch.off_oa + d);
+            } else {
+                try M.or_mem64_imm(a, M.R.ctx, arch.off_oa + d, .x3, mask);
+            }
+        }
+    } else {
+        if (!patch and first_touch) {
+            try a.mov_rr64(.r9, val_reg);
+            try M.and_imm64(a, .r9, .r9, mask);
+            try a.mov_mr64(M.R.ctx, arch.off_os + d, .r9);
+        } else {
+            try a.mov_rm64(.r9, M.R.ctx, arch.off_os + d);
+            if (patch) try M.bic_imm64(a, .r9, .r9, mask);
+            try a.mov_rr64(.rdx, val_reg);
+            try M.and_imm64(a, .rdx, .rdx, mask);
+            try a.alu_rr64(.or_op, .r9, .rdx);
+            try a.mov_mr64(M.R.ctx, arch.off_os + d, .r9);
+        }
+        if (!patch and !elide_oa) {
+            if (first_touch) {
+                try M.movi64(a, .rdx, mask);
+                try a.mov_mr64(M.R.ctx, arch.off_oa + d, .rdx);
+            } else {
+                try M.or_mem64_imm(a, M.R.ctx, arch.off_oa + d, .rcx, mask);
+            }
+        }
+    }
+    assert(a.pos() > at);
+}
+
 pub fn write_lane(
     M: type,
     a: *M.Asm,
@@ -227,6 +289,28 @@ pub fn Ops(M: type) type {
                 fails,
             );
         }
+        pub fn write_lane_fast(
+            a: *M.Asm,
+            lanes: u8,
+            ln: usize,
+            mask: u64,
+            val_reg: M.Reg,
+            patch: bool,
+            elide_oa: bool,
+            first_touch: bool,
+        ) Error!void {
+            return @import("gpu_jit_mac_common.zig").write_lane_fast(
+                M,
+                a,
+                lanes,
+                ln,
+                mask,
+                val_reg,
+                patch,
+                elide_oa,
+                first_touch,
+            );
+        }
         pub fn write_lane(
             a: *M.Asm,
             lanes: u8,
@@ -261,6 +345,17 @@ pub fn Ops(M: type) type {
         }
         pub fn clear_out_pair(a: *M.Asm, base: M.Reg, off_a: i32, off_b: i32) Error!void {
             return @import("gpu_jit_mac_common.zig").clear_out_pair(M, a, base, off_a, off_b);
+        }
+        pub fn call_abs(a: *M.Asm, addr: usize) Error!void {
+            assert(addr != 0);
+            const at = a.pos();
+            try a.call_abs(addr);
+            assert(a.pos() > at);
+        }
+        pub fn ret(a: *M.Asm) Error!void {
+            const at = a.pos();
+            try a.ret();
+            assert(a.pos() > at);
         }
     };
 }

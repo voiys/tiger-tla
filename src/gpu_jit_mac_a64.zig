@@ -4,8 +4,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const a64 = @import("a64_asm.zig");
+const a64_imm = @import("gpu_jit_a64_imm.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
+const gpu_ir = @import("gpu_ir.zig");
 const mc = @import("gpu_jit_mac_common.zig");
 
 pub const mul_idx64 = @import("jit_mac_a64.zig").mul_idx64;
@@ -25,6 +27,8 @@ pub const R = struct {
     pub const nx: Reg = .x21;
     pub const val: Reg = .x21;
     pub const out_ok: Reg = .x22;
+    pub const os_regs = [4]Reg{ .x21, .x22, .x23, .x24 };
+    pub const cur_regs = [4]Reg{ .x23, .x24, .x25, .x26 };
     pub const tos = [2]Reg{ .x14, .x15 };
     pub const arg = [7]Reg{ .x0, .x1, .x2, .x3, .x4, .x5, .x6 };
     pub const acc: Reg = .x0;
@@ -208,6 +212,13 @@ pub fn movi32(a: *Asm, dst: Reg, v: u32) Error!void {
 pub fn movi64(a: *Asm, dst: Reg, v: u64) Error!void {
     assert(dst != .sp_zr);
     const at = a.pos();
+    if (!a64_imm.fits_single_mov_wide(v)) {
+        if (a64_imm.encode_logical_imm64(v)) |enc| {
+            try a64_imm.emit_mov_bitmask64(a, dst, enc);
+            assert(a.pos() == at + 4);
+            return;
+        }
+    }
     try a.mov_ri64(dst, v);
     assert(a.pos() > at);
 }
@@ -250,7 +261,7 @@ pub fn add_i64_imm(a: *Asm, dst: Reg, src: Reg, delta: i64) Error!void {
     } else if (delta < 0 and delta >= -4095) {
         try a.sub_ri64(dst, src, @intCast(-delta));
     } else {
-        try a.mov_ri64(.x17, @bitCast(delta));
+        try movi64(a, .x17, @bitCast(delta));
         try a.add_rr64(dst, src, .x17);
     }
     assert(a.pos() > at);
@@ -267,12 +278,20 @@ fn logic_imm(a: *Asm, comptime op: LogicOp, dst: Reg, src: Reg, v: u64) Error!vo
         return;
     }
     const at = a.pos();
-    if (op == .and_ and v == 0) {
+    if ((op == .and_ and v == 0) or (op == .bic and v == std.math.maxInt(u64))) {
         try a.movz(false, dst, 0, 0);
+    } else if (op == .orr and v == std.math.maxInt(u64)) {
+        try a.movn(true, dst, 0, 0);
+    } else if (op == .and_ and a64_imm.encode_logical_imm64(v) != null) {
+        try a64_imm.emit_and_imm64(a, dst, src, a64_imm.encode_logical_imm64(v).?);
+    } else if (op == .orr and a64_imm.encode_logical_imm64(v) != null) {
+        try a64_imm.emit_orr_imm64(a, dst, src, a64_imm.encode_logical_imm64(v).?);
+    } else if (op == .bic and a64_imm.encode_logical_imm64(~v) != null) {
+        try a64_imm.emit_and_imm64(a, dst, src, a64_imm.encode_logical_imm64(~v).?);
     } else if (op == .sub and v <= 4095) {
         try a.sub_ri64(dst, src, @intCast(v));
     } else {
-        try a.mov_ri64(.x17, v);
+        try movi64(a, .x17, v);
         switch (op) {
             .and_ => try a.and_rr64(dst, src, .x17),
             .orr => try a.orr_rr64(dst, src, .x17),
@@ -329,7 +348,7 @@ pub fn cmp_u64_imm(a: *Asm, reg: Reg, v: u64) Error!void {
     if (v <= 4095) {
         try a.cmp_ri64(reg, @intCast(v));
     } else {
-        try a.mov_ri64(.x17, v);
+        try movi64(a, .x17, v);
         try a.cmp_rr64(reg, .x17);
     }
     assert(a.pos() > at);
@@ -458,6 +477,33 @@ pub fn patch_cond(a: *Asm, p: u32, target: u32) void {
     a.patch_cond_to(p, target);
 }
 
+/// True iff a signed 19-bit word offset (`b.cond`/`cbz`/`cbnz`, ±1 MiB) fits.
+pub fn cond_in_range(from_off: u32, to_off: u32) bool {
+    assert((from_off & 3) == 0);
+    assert((to_off & 3) == 0);
+    const words = @divExact(@as(i64, to_off) - @as(i64, from_off), 4);
+    const lim: i64 = 1 << 18;
+    return words >= -lim and words < lim;
+}
+
+/// True iff a signed 14-bit word offset (`tbz`/`tbnz`, ±32 KiB) fits.
+pub fn tb_in_range(from_off: u32, to_off: u32) bool {
+    assert((from_off & 3) == 0);
+    assert((to_off & 3) == 0);
+    const words = @divExact(@as(i64, to_off) - @as(i64, from_off), 4);
+    const lim: i64 = 1 << 13;
+    return words >= -lim and words < lim;
+}
+
+/// True iff a signed 26-bit word offset (`b`/`bl`, ±128 MiB) fits.
+pub fn b_in_range(from_off: u32, to_off: u32) bool {
+    assert((from_off & 3) == 0);
+    assert((to_off & 3) == 0);
+    const words = @divExact(@as(i64, to_off) - @as(i64, from_off), 4);
+    const lim: i64 = 1 << 25;
+    return words >= -lim and words < lim;
+}
+
 pub fn patch_handle(a: *Asm, p: Patch, target: u32) void {
     assert((p.pos & 3) == 0);
     assert((target & 3) == 0);
@@ -471,23 +517,10 @@ pub inline fn bail_patch_from_fwd(p: u32) Patch {
     return .{ .pos = p, .is_cond = false };
 }
 
-pub fn call_abs(a: *Asm, addr: usize) Error!void {
-    assert(addr != 0);
-    const at = a.pos();
-    try a.call_abs(addr);
-    assert(a.pos() > at);
-}
-
 pub fn call_reg(a: *Asm, r: Reg) Error!void {
     assert(r != .sp_zr);
     const at = a.pos();
     try a.blr(r);
-    assert(a.pos() == at + 4);
-}
-
-pub fn ret(a: *Asm) Error!void {
-    const at = a.pos();
-    try a.ret();
     assert(a.pos() == at + 4);
 }
 
@@ -530,6 +563,111 @@ pub fn gf(a: *Asm, base: Reg, off: u16, width: u8, dst: Reg, tmp: Reg) Error!voi
     try a.extr64(dst, tmp, dst, sh);
     if (width < 64) try a.ubfx64(dst, dst, 0, @intCast(width));
     assert(a.pos() > at);
+}
+
+/// Extracts `(off, width)` directly from register-cached `R.cur_regs[0..3]` (zero loads).
+pub fn gf_pinned(a: *Asm, off: u16, width: u8, dst: Reg) Error!void {
+    assert(dst != .sp_zr);
+    assert(width <= 64);
+    const at = a.pos();
+    if (width == 0) {
+        try a.movz(false, dst, 0, 0);
+        return;
+    }
+    const ln: usize = off >> 6;
+    const sh: u6 = @truncate(off);
+    assert(ln < 4);
+    if (@as(u32, sh) + width <= 64) {
+        if (sh == 0 and width == 64) {
+            try a.mov_rr64(dst, R.cur_regs[ln]);
+        } else {
+            try a.ubfx64(dst, R.cur_regs[ln], sh, @intCast(width));
+        }
+        assert(a.pos() > at);
+        return;
+    }
+    assert(ln + 1 < 4);
+    try a.extr64(dst, R.cur_regs[ln + 1], R.cur_regs[ln], sh);
+    if (width < 64) try a.ubfx64(dst, dst, 0, @intCast(width));
+    assert(a.pos() > at);
+}
+
+/// Tests `(cur_regs[ln] & mask[ln]) == val[ln]` across lanes using register-cached `cur`.
+pub fn mtest_fail_pinned(
+    a: *Asm,
+    gpa: std.mem.Allocator,
+    lanes: u8,
+    mask: gpu_ir.WordVal,
+    val: gpu_ir.WordVal,
+    fails: *std.ArrayList(u32),
+) Error!void {
+    assert(lanes >= 1);
+    assert(lanes <= 4);
+    for (0..lanes) |ln| {
+        const m = mask[ln];
+        const v = val[ln];
+        if (m == 0) {
+            if (v != 0) {
+                try fails.append(gpa, try jump_fwd(a, null));
+                return;
+            }
+            continue;
+        }
+        const cr = R.cur_regs[ln];
+        if (v == 0) {
+            if (a64_imm.encode_logical_imm64(m)) |enc| {
+                try a64_imm.emit_tst_imm64(a, cr, enc);
+                try fails.append(gpa, try jcc_far(a, .ne));
+                continue;
+            }
+        }
+        if (m == std.math.maxInt(u64)) {
+            if (v == 0) {
+                try fails.append(gpa, try cb_far(a, .nz, true, cr));
+            } else {
+                try cmp_u64_imm(a, cr, v);
+                try fails.append(gpa, try jcc_far(a, .ne));
+            }
+            continue;
+        }
+        try and_imm64(a, R.acc, cr, m);
+        if (v == 0) {
+            try fails.append(gpa, try cb_far(a, .nz, true, R.acc));
+        } else {
+            try cmp_u64_imm(a, R.acc, v);
+            try fails.append(gpa, try jcc_far(a, .ne));
+        }
+    }
+    assert(a.pos() > 0);
+}
+
+/// Bit-test skip directly from register-cached `cur_regs[0..3]`.
+pub fn bit_test_skip_pinned(a: *Asm, lanes: u8, bt: common.BitTest) Error!u32 {
+    assert(lanes >= 1);
+    assert(lanes <= 4);
+    const ln: usize = bt.bit >> 6;
+    assert(ln < lanes);
+    const sh: u6 = @truncate(bt.bit);
+    try a.ubfx64(.x0, R.cur_regs[ln], sh, 1);
+    const p = if (bt.want == 1)
+        try cb_far(a, .z, false, .x0)
+    else
+        try cb_far(a, .nz, false, .x0);
+    assert(p + 4 == a.pos());
+    return p;
+}
+
+/// Widens `kp` with unused bits `~state_mask` (always 0 in valid `cur` words) when doing so
+/// yields all-ones (0-insn no-op) or a 1-insn AArch64 logical immediate.
+pub fn effective_keep_mask(kp: u64, state_mask: u64) u64 {
+    if (kp == 0 or (kp & ~state_mask) != 0) return kp;
+    if (kp == state_mask) return std.math.maxInt(u64);
+    if (a64_imm.encode_logical_imm64(kp) != null) return kp;
+    const wide = kp | ~state_mask;
+    const res = if (a64_imm.encode_logical_imm64(wide) != null) wide else kp;
+    assert((res & state_mask) == kp);
+    assert((res & kp) == kp);
+    return res;
 }
 
 pub fn setf_os(a: *Asm, off: u16, width: u8, val: Reg) Error!void {
@@ -577,6 +715,7 @@ pub fn jtab_dispatch(a: *Asm) Error!u32 {
 const shared = mc.Ops(@This());
 pub const mtest_fail = shared.mtest_fail;
 pub const write_lane = shared.write_lane;
+pub const write_lane_fast = shared.write_lane_fast;
 
 pub fn set_host_out(a: *Asm, slot_disp_val: ?i32) Error!void {
     assert(slot_disp_val == null or slot_disp_val.? >= 0);
@@ -615,7 +754,32 @@ pub fn cmp_mem_zero(a: *Asm, base: Reg, disp: i32) Error!u32 {
 }
 
 pub const clear_out_pair = shared.clear_out_pair;
+pub const call_abs = shared.call_abs;
+pub const ret = shared.ret;
 
 comptime {
     arch.conform_mac(@This());
+}
+
+test {
+    _ = a64_imm;
+}
+
+test "gpu_jit_mac_a64: branch range boundaries match ARM64 19-bit, 14-bit, and 26-bit limits" {
+    const testing = std.testing;
+    // Signed 19-bit words: [-262144, +262143] words -> [-1048576, +1048572] bytes.
+    try testing.expect(cond_in_range(0, 1048572));
+    try testing.expect(!cond_in_range(0, 1048576));
+    try testing.expect(cond_in_range(1048576, 0));
+    try testing.expect(!cond_in_range(1048580, 0));
+    // Signed 14-bit words: [-8192, +8191] words -> [-32768, +32764] bytes.
+    try testing.expect(tb_in_range(0, 32764));
+    try testing.expect(!tb_in_range(0, 32768));
+    try testing.expect(tb_in_range(32768, 0));
+    try testing.expect(!tb_in_range(32772, 0));
+    // Signed 26-bit words: [-33554432, +33554431] words -> [-134217728, +134217724] bytes.
+    try testing.expect(b_in_range(0, 134217724));
+    try testing.expect(!b_in_range(0, 134217728));
+    try testing.expect(b_in_range(134217728, 0));
+    try testing.expect(!b_in_range(134217732, 0));
 }

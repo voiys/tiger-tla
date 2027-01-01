@@ -40,6 +40,10 @@ pub fn try_emit_fused(C: type, self: *C, t: anytype, i: usize, h: u32) Error!usi
         },
         .push => |v| return try_fuse_push(C, self, t, i, h, v, op1),
         .read_bit => |bit| if (common.is_branch_op(op1)) {
+            if (op1 == .jump_if_false and h >= 1) {
+                const run_adv = try try_emit_bit_gather_run(C, self, t, i, h);
+                if (run_adv > 0) return run_adv;
+            }
             try emit_fused_read_bit_br(C, self, t, pc1, bit, op1, h);
             return 2;
         },
@@ -63,16 +67,18 @@ pub fn try_emit_fused(C: type, self: *C, t: anytype, i: usize, h: u32) Error!usi
             return 2;
         },
         .int_cmp => |cmp| if (common.is_branch_op(op1)) {
-            try self.load_slot(t, M.R.acc, h - 2);
-            try M.as_int_jcc(&self.a, M.R.acc, M.R.t2);
-            try self.emit_bail_cond(t, .ne);
-            try self.load_slot(t, M.R.t1, h - 1);
-            try M.as_int_jcc(&self.a, M.R.t1, M.R.t2);
-            try self.emit_bail_cond(t, .ne);
-            common.discard_above(t, h - 2);
-            if (op1 != .guard_bail_if_false) try self.flush_cache(t, h - 2);
-            try M.cmp32(&self.a, M.R.acc, M.R.t1);
-            try emit_branch_cc(C, self, t, pc1, op1, arch.cmp_cond(cmp));
+            try emit_fused_int_cmp_br(C, self, t, pc1, cmp, op1, h);
+            return 2;
+        },
+        .int_in_slice => |r| if (common.is_branch_op(op1)) {
+            if (try try_emit_int_slice_br(C, self, t, pc1, r, op1, h)) return 2;
+        },
+        .int_in_range => |r| if (common.is_branch_op(op1)) {
+            try emit_fused_int_range_br(C, self, t, pc1, r, op1, h);
+            return 2;
+        },
+        .set_subseteq => if (common.is_branch_op(op1)) {
+            try emit_fused_subseteq_br(C, self, t, pc1, op1, h);
             return 2;
         },
         .test_mask_any, .test_mask_none => if (common.is_branch_op(op1)) {
@@ -320,4 +326,269 @@ pub fn emit_branch_cc(
         else => unreachable,
     }
     assert(self.a.pos() > 0);
+}
+
+const GatherItem = struct {
+    lane: u8,
+    src_sh: u6,
+    delta: i8,
+};
+
+const GatherBlock = struct {
+    item: GatherItem,
+    end_pc: usize,
+};
+
+fn gather_step_ok(C: type, t: anytype, pc: usize) bool {
+    assert(pc <= t.ops.len);
+    if (pc >= t.ops.len or t.in_h[pc] < 0) return false;
+    if (t.is_action and pc == t.first_write_pc) return false;
+    if (comptime C.mac.caps.has_loops) {
+        if (t.bail_at[pc] or t.ops[pc] == .loop_end) return false;
+    }
+    return true;
+}
+
+fn gather_skip_jumps(C: type, t: anytype, start: usize, limit: usize) ?usize {
+    assert(limit <= t.ops.len);
+    var p = start;
+    for (0..6) |_| {
+        if (p == limit) return p;
+        if (p > limit or !gather_step_ok(C, t, p) or t.pred_cnt[p] != 1) return null;
+        if (t.ops[p] != .jump) return p;
+        const nxt = t.ops[p].jump;
+        if (nxt <= p or nxt > limit) return null;
+        p = nxt;
+    }
+    return null;
+}
+
+fn match_bit_gather_block(C: type, self: *C, t: anytype, p0: usize) ?GatherBlock {
+    assert(t.pred_cnt.len == t.ops.len + 1);
+    if (!gather_step_ok(C, t, p0) or t.ops[p0] != .read_bit) return null;
+    const bit = t.ops[p0].read_bit;
+    if (bit >= self.prog.total_bits) return null;
+    const p1 = p0 + 1;
+    if (!gather_step_ok(C, t, p1) or t.pred_cnt[p1] != 1 or t.ops[p1] != .jump_if_false) {
+        return null;
+    }
+    const tgt: usize = t.ops[p1].jump_if_false;
+    if (tgt <= p1 + 1 or tgt > t.ops.len) return null;
+    const p_push = gather_skip_jumps(C, t, p1 + 1, tgt) orelse return null;
+    if (p_push >= tgt or t.ops[p_push] != .push) return null;
+    const mask = t.ops[p_push].push;
+    if (mask == 0 or (mask & (mask - 1)) != 0) return null;
+    const p_union = p_push + 1;
+    if (p_union >= tgt or !gather_step_ok(C, t, p_union) or t.pred_cnt[p_union] != 1 or
+        t.ops[p_union] != .set_union) return null;
+    const p_end = gather_skip_jumps(C, t, p_union + 1, tgt) orelse return null;
+    if (p_end != tgt) return null;
+    const src_sh: u6 = @truncate(bit);
+    const dst_sh: u6 = @intCast(@ctz(mask));
+    return .{
+        .item = .{
+            .lane = @intCast(bit >> 6),
+            .src_sh = src_sh,
+            .delta = @as(i8, @intCast(dst_sh)) - @as(i8, @intCast(src_sh)),
+        },
+        .end_pc = tgt,
+    };
+}
+
+/// Fuses one or more `read_bit k; jif L; push (1<<d); set_union; L` blocks into branchless
+/// lane-grouped mask+shift+OR updates on TOS slot `h - 1`.
+fn try_emit_bit_gather_run(C: type, self: *C, t: anytype, i: usize, h: u32) Error!usize {
+    const M = C.mac;
+    assert(h >= 1);
+    if (t.pred_cnt.len != t.ops.len + 1) return 0;
+    const first = match_bit_gather_block(C, self, t, i) orelse return 0;
+    var items: [64]GatherItem = undefined;
+    var count: usize = 1;
+    items[0] = first.item;
+    var end_pc = first.end_pc;
+    while (count < items.len and end_pc < t.ops.len) {
+        if (t.pred_cnt[end_pc] != 2) break;
+        const blk = match_bit_gather_block(C, self, t, end_pc) orelse break;
+        items[count] = blk.item;
+        count += 1;
+        end_pc = blk.end_pc;
+    }
+    try self.load_slot(t, M.R.acc, h - 1);
+    var used: [64]bool = @splat(false);
+    for (0..self.lanes) |ln| {
+        var lane_loaded = false;
+        for (0..count) |a| {
+            if (used[a] or items[a].lane != ln) continue;
+            if (!lane_loaded) {
+                try M.ld64(&self.a, M.R.t3, M.R.cur, @intCast(ln * 8));
+                lane_loaded = true;
+            }
+            const delta = items[a].delta;
+            var src_mask: u64 = 0;
+            for (a..count) |b| {
+                if (!used[b] and items[b].lane == ln and items[b].delta == delta) {
+                    used[b] = true;
+                    src_mask |= @as(u64, 1) << items[b].src_sh;
+                }
+            }
+            try M.mov64(&self.a, M.R.t2, M.R.t3);
+            try M.and_imm64(&self.a, M.R.t2, M.R.t2, src_mask);
+            if (delta > 0) {
+                try M.shl_i64(&self.a, M.R.t2, M.R.t2, @intCast(delta));
+            } else if (delta < 0) {
+                try M.shr_i64(&self.a, M.R.t2, M.R.t2, @intCast(-delta));
+            }
+            try M.or64(&self.a, M.R.acc, M.R.acc, M.R.t2);
+        }
+    }
+    try self.store_slot(t, h - 1, M.R.acc);
+    assert(end_pc > i);
+    return end_pc - i;
+}
+
+fn try_emit_int_slice_br(
+    C: type,
+    self: *C,
+    t: anytype,
+    br_pc: u32,
+    r: ir.Range,
+    br: GpuOp,
+    h: u32,
+) Error!bool {
+    const M = C.mac;
+    assert(h >= 1);
+    const vals = self.prog.values;
+    if (r.len > 8 or r.start > vals.len or r.len > vals.len - r.start) return false;
+    var ivs: [8]i32 = undefined;
+    for (vals[r.start..][0..r.len], 0..) |code, k| {
+        ivs[k] = std.math.cast(i32, @as(i64, @bitCast(code))) orelse return false;
+    }
+    try self.load_slot(t, M.R.acc, h - 1);
+    try M.as_int_jcc(&self.a, M.R.acc, M.R.t2);
+    try self.emit_bail_cond(t, .ne);
+    common.discard_above(t, h - 1);
+    if (br != .guard_bail_if_false) try self.flush_cache(t, h - 1);
+    if (br == .jump_if_true) {
+        for (ivs[0..r.len]) |iv| {
+            try M.cmp_i32_imm(&self.a, M.R.acc, iv);
+            try emit_branch_cc(C, self, t, br_pc, br, .eq);
+        }
+        return true;
+    }
+    var hits: [8]u32 = undefined;
+    for (ivs[0..r.len], 0..) |iv, k| {
+        try M.cmp_i32_imm(&self.a, M.R.acc, iv);
+        hits[k] = try M.jcc_fwd(&self.a, .eq);
+    }
+    try emit_uncond_false_branch(C, self, t, br_pc, br);
+    const hit_pos = self.a.pos();
+    for (hits[0..r.len]) |p| M.patch_cond(&self.a, p, hit_pos);
+    return true;
+}
+
+fn emit_uncond_false_branch(C: type, self: *C, t: anytype, br_pc: u32, br: GpuOp) Error!void {
+    const M = C.mac;
+    assert(br == .jump_if_false or br == .guard_bail_if_false);
+    if (br == .jump_if_false) {
+        const p = try M.jump_fwd(&self.a, null);
+        try t.jmp_patches.append(
+            self.gpa,
+            C.make_jmp_patch(M.bail_patch_from_fwd(p), br.jump_if_false),
+        );
+        return;
+    }
+    if (comptime M.caps.has_loops) {
+        if (!t.can_emit(br_pc)) return self.emit_bail_jmp(t);
+        const k = t.ctx[br_pc];
+        if (k >= 0) {
+            const loop = t.loops.items[@intCast(k)];
+            const p = try M.jump_fwd(&self.a, null);
+            try t.jmp_patches.append(
+                self.gpa,
+                C.make_jmp_patch(M.bail_patch_from_fwd(p), loop.end - 1),
+            );
+            return;
+        }
+    }
+    try M.set_bool(&self.a, M.R.acc, false);
+    try self.emit_done_jmp(t);
+}
+
+fn load_int_checked(C: type, self: *C, t: anytype, dst: C.mac.Reg, slot: u32) Error!void {
+    const M = C.mac;
+    assert(slot < max_stack);
+    assert(t.ops.len > 0);
+    try self.load_slot(t, dst, slot);
+    try M.as_int_jcc(&self.a, dst, M.R.t2);
+    try self.emit_bail_cond(t, .ne);
+}
+
+fn emit_fused_int_range_br(
+    C: type,
+    self: *C,
+    t: anytype,
+    br_pc: u32,
+    r: ir.IntRange,
+    br: GpuOp,
+    h: u32,
+) Error!void {
+    const M = C.mac;
+    assert(h >= 1);
+    assert(common.is_branch_op(br));
+    try load_int_checked(C, self, t, M.R.acc, h - 1);
+    common.discard_above(t, h - 1);
+    if (br != .guard_bail_if_false) try self.flush_cache(t, h - 1);
+    if (r.lo > r.hi) {
+        if (br != .jump_if_true) try emit_uncond_false_branch(C, self, t, br_pc, br);
+        return;
+    }
+    const span: u64 = @intCast(@as(i64, r.hi) - @as(i64, r.lo));
+    try M.add_i64_imm(&self.a, M.R.acc, M.R.acc, -@as(i64, r.lo));
+    try M.cmp_u64_imm(&self.a, M.R.acc, span);
+    try emit_branch_cc(C, self, t, br_pc, br, .ls);
+}
+
+fn emit_fused_subseteq_br(
+    C: type,
+    self: *C,
+    t: anytype,
+    br_pc: u32,
+    br: GpuOp,
+    h: u32,
+) Error!void {
+    const M = C.mac;
+    assert(h >= 2);
+    assert(common.is_branch_op(br));
+    try self.load_slot(t, M.R.acc, h - 2);
+    try self.load_slot(t, M.R.t1, h - 1);
+    common.discard_above(t, h - 2);
+    if (br != .guard_bail_if_false) try self.flush_cache(t, h - 2);
+    if (comptime M.caps.is_a64) {
+        try M.bic64(&self.a, M.R.acc, M.R.acc, M.R.t1);
+        try M.test64(&self.a, M.R.acc);
+    } else {
+        try self.a.not_r64(M.R.t1);
+        try self.a.test_rr64(M.R.acc, M.R.t1);
+    }
+    try emit_branch_cc(C, self, t, br_pc, br, .eq);
+}
+
+fn emit_fused_int_cmp_br(
+    C: type,
+    self: *C,
+    t: anytype,
+    br_pc: u32,
+    cmp: ir.IntCmp,
+    br: GpuOp,
+    h: u32,
+) Error!void {
+    const M = C.mac;
+    assert(h >= 2);
+    assert(common.is_branch_op(br));
+    try load_int_checked(C, self, t, M.R.acc, h - 2);
+    try load_int_checked(C, self, t, M.R.t1, h - 1);
+    common.discard_above(t, h - 2);
+    if (br != .guard_bail_if_false) try self.flush_cache(t, h - 2);
+    try M.cmp32(&self.a, M.R.acc, M.R.t1);
+    try emit_branch_cc(C, self, t, br_pc, br, arch.cmp_cond(cmp));
 }

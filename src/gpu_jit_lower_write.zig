@@ -120,40 +120,81 @@ fn emit_update_copy_delta(
     assert(self.a.pos() > at);
 }
 
-pub fn emit_write_op(C: type, self: *C, t: anytype, op: GpuOp, h: u32) Error!void {
+pub fn emit_write_op(C: type, self: *C, t: anytype, pc: u32, op: GpuOp, h: u32) Error!void {
     const M = C.mac;
     assert(t.ops.len > 0);
     assert(h <= common.max_stack);
     const at = self.a.pos();
     switch (op) {
-        .assign_field => |f| try emit_write_field(C, self, t, f, h, false),
-        .patch_field => |f| try emit_write_field(C, self, t, f, h, true),
-        .or_bit => |b| try emit_const_bit(C, self, t, b, 1, false),
-        .clear_bit => |b| try emit_const_bit(C, self, t, b, 0, false),
-        .patch_bit_set => |b| try emit_const_bit(C, self, t, b, 1, true),
-        .patch_bit_clear => |b| try emit_const_bit(C, self, t, b, 0, true),
-        .unchanged => |m| try emit_mask_lanes(C, self, t, m, true),
+        .assign_field => |f| try emit_write_field(C, self, t, pc, f, h, false),
+        .patch_field => |f| try emit_write_field(C, self, t, pc, f, h, true),
+        .or_bit => |b| try emit_const_bit(C, self, t, pc, b, 1, false),
+        .clear_bit => |b| try emit_const_bit(C, self, t, pc, b, 0, false),
+        .patch_bit_set => |b| try emit_const_bit(C, self, t, pc, b, 1, true),
+        .patch_bit_clear => |b| try emit_const_bit(C, self, t, pc, b, 0, true),
+        .unchanged => |m| try emit_mask_lanes(C, self, t, pc, m, true),
         .copy_unchanged => |cu| {
-            try emit_mask_lanes(C, self, t, cu.mask, true);
-            try M.or_mem64_imm(&self.a, M.R.ctx, arch.off_lg, M.R.acc, cu.logical);
+            try emit_mask_lanes(C, self, t, pc, cu.mask, true);
+            if (!t.static_oa.elide_oa) {
+                try M.or_mem64_imm(&self.a, M.R.ctx, arch.off_lg, M.R.acc, cu.logical);
+            }
         },
         .mark_assigned => |a| {
-            try M.or_mem64_imm(&self.a, M.R.ctx, arch.off_lg, M.R.acc, @as(u64, 1) << a);
+            if (!t.static_oa.elide_oa) {
+                try M.or_mem64_imm(&self.a, M.R.ctx, arch.off_lg, M.R.acc, @as(u64, 1) << a);
+            }
         },
-        .write_zero_mask => |m| try emit_mask_lanes(C, self, t, m, false),
-        .emit_state => try emit_emit_state(C, self, t, null, h),
-        .emit_state_mult => try emit_emit_state(C, self, t, h - 1, h - 1),
+        .write_zero_mask => |m| try emit_mask_lanes(C, self, t, pc, m, false),
+        .emit_state => try emit_emit_state(C, self, t, pc, null, h),
+        .emit_state_mult => try emit_emit_state(C, self, t, pc, h - 1, h - 1),
         .host_eval_scalar => |rid| try emit_host_call(C, self, t, rid, h, h),
         .host_write_place => |rid| try emit_host_call(C, self, t, rid, null, h),
         else => unreachable,
     }
-    assert(self.a.pos() > at or op == .unchanged or op == .write_zero_mask);
+    assert(self.a.pos() >= at);
+}
+
+fn emit_lane_write(
+    C: type,
+    self: *C,
+    t: anytype,
+    pc: u32,
+    ln: usize,
+    mask: u64,
+    patch: bool,
+) Error!void {
+    const M = C.mac;
+    assert(ln < self.lanes);
+    assert(mask != 0);
+    if (t.static_oa.has_facts(pc)) {
+        const may_w = t.static_oa.may_oa[pc][ln];
+        const must_w = t.static_oa.must_oa[pc][ln];
+        const unassigned = !patch and (may_w & mask) == 0;
+        const patch_ok = patch and (must_w & mask) == mask;
+        if (unassigned or patch_ok) {
+            const first_touch = unassigned and may_w == 0;
+            try M.write_lane_fast(
+                &self.a,
+                self.lanes,
+                ln,
+                mask,
+                M.R.wval,
+                patch,
+                t.static_oa.elide_oa,
+                first_touch,
+            );
+            return;
+        }
+    }
+    const sink = BailSink(C, @TypeOf(t)){ .self = self, .t = t };
+    try M.write_lane(&self.a, self.lanes, ln, mask, M.R.wval, patch, sink);
 }
 
 fn emit_write_field(
     C: type,
     self: *C,
     t: anytype,
+    pc: u32,
     f: ir.Field,
     h: u32,
     patch: bool,
@@ -180,9 +221,11 @@ fn emit_write_field(
         try M.cmp_u64_imm(&self.a, M.R.acc, limit);
         try self.emit_bail_cond(t, .hi);
     }
-    if (f.width > 0) try emit_write_field_lanes(C, self, t, f, patch);
-    if (f.assignment) |a| {
-        try M.or_mem64_imm(&self.a, M.R.ctx, arch.off_lg, M.R.t2, @as(u64, 1) << a);
+    if (f.width > 0) try emit_write_field_lanes(C, self, t, pc, f, patch);
+    if (!t.static_oa.elide_oa) {
+        if (f.assignment) |a| {
+            try M.or_mem64_imm(&self.a, M.R.ctx, arch.off_lg, M.R.t2, @as(u64, 1) << a);
+        }
     }
     assert(self.a.pos() > 0);
 }
@@ -191,6 +234,7 @@ fn emit_write_field_lanes(
     C: type,
     self: *C,
     t: anytype,
+    pc: u32,
     f: ir.Field,
     patch: bool,
 ) Error!void {
@@ -206,28 +250,46 @@ fn emit_write_field_lanes(
         t.cache_slot = .{ -1, -1 };
         return self.emit_bail_jmp(t);
     }
-    const sink = BailSink(C, @TypeOf(t)){ .self = self, .t = t };
+    const cross = @as(u32, sh) + f.width > 64;
+    const hi_m: u64 = if (cross) m >> @as(u6, @intCast(64 - @as(u32, sh))) else 0;
+    if (cross and (hi_m & ~self.prog.state_mask[ln + 1]) != 0) {
+        t.cache_slot = .{ -1, -1 };
+        return self.emit_bail_jmp(t);
+    }
     if (comptime M.caps.is_a64) {
+        if (t.os_in_regs) {
+            const os_lo = M.R.os_regs[ln];
+            if (!cross) {
+                if (sh == 0 and f.width == 64) {
+                    try self.a.mov_rr64(os_lo, M.R.acc);
+                } else {
+                    try self.a.bfi64(os_lo, M.R.acc, sh, @intCast(f.width));
+                }
+            } else {
+                const lo_w: u6 = @intCast(64 - @as(u32, sh));
+                const hi_w: u7 = @intCast(@as(u32, f.width) - lo_w);
+                try self.a.bfi64(os_lo, M.R.acc, sh, lo_w);
+                try self.a.lsr_ri64(.x1, M.R.acc, lo_w);
+                try self.a.bfi64(M.R.os_regs[ln + 1], .x1, 0, hi_w);
+            }
+            assert(self.a.pos() > at);
+            return;
+        }
         try M.shl_i64(&self.a, M.R.wval, M.R.acc, sh);
     } else {
         try M.mov64(&self.a, M.R.wval, M.R.acc);
         try M.shl_i64(&self.a, M.R.wval, M.R.wval, sh);
     }
-    try M.write_lane(&self.a, self.lanes, ln, lo_m, M.R.wval, patch, sink);
-    if (@as(u32, sh) + f.width > 64) {
+    try emit_lane_write(C, self, t, pc, ln, lo_m, patch);
+    if (cross) {
         const rem: u6 = @intCast(64 - @as(u32, sh));
-        const hi_m = m >> rem;
-        if ((hi_m & ~self.prog.state_mask[ln + 1]) != 0) {
-            t.cache_slot = .{ -1, -1 };
-            return self.emit_bail_jmp(t);
-        }
         if (comptime M.caps.is_a64) {
             try M.shr_i64(&self.a, M.R.wval, M.R.acc, rem);
         } else {
             try M.mov64(&self.a, M.R.wval, M.R.acc);
             try M.shr_i64(&self.a, M.R.wval, M.R.wval, rem);
         }
-        try M.write_lane(&self.a, self.lanes, ln + 1, hi_m, M.R.wval, patch, sink);
+        try emit_lane_write(C, self, t, pc, ln + 1, hi_m, patch);
     }
     assert(self.a.pos() > at);
 }
@@ -236,6 +298,7 @@ fn emit_const_bit(
     C: type,
     self: *C,
     t: anytype,
+    pc: u32,
     bit: u16,
     val: u1,
     patch: bool,
@@ -255,9 +318,20 @@ fn emit_const_bit(
         t.cache_slot = .{ -1, -1 };
         return self.emit_bail_jmp(t);
     }
+    if (comptime M.caps.is_a64) {
+        if (t.os_in_regs) {
+            const os_r = M.R.os_regs[ln];
+            if (val == 1) {
+                try M.or_imm64(&self.a, os_r, os_r, m);
+            } else if (patch) {
+                try M.bic_imm64(&self.a, os_r, os_r, m);
+            }
+            assert(ln < self.lanes);
+            return;
+        }
+    }
     try M.movi64(&self.a, M.R.wval, if (val == 1) m else 0);
-    const sink = BailSink(C, @TypeOf(t)){ .self = self, .t = t };
-    try M.write_lane(&self.a, self.lanes, ln, m, M.R.wval, patch, sink);
+    try emit_lane_write(C, self, t, pc, ln, m, patch);
     assert(ln < self.lanes);
     assert(self.a.pos() > at);
 }
@@ -266,6 +340,7 @@ fn emit_mask_lanes(
     C: type,
     self: *C,
     t: anytype,
+    pc: u32,
     mask: WordVal,
     comptime from_cur: bool,
 ) Error!void {
@@ -273,27 +348,62 @@ fn emit_mask_lanes(
     assert(t.is_action);
     assert(self.lanes >= 1);
     assert(self.lanes <= 8);
-    const sink = BailSink(C, @TypeOf(t)){ .self = self, .t = t };
     for (0..self.lanes) |ln| {
         if (mask[ln] == 0) continue;
         if ((mask[ln] & ~self.prog.state_mask[ln]) != 0) {
             t.cache_slot = .{ -1, -1 };
             return self.emit_bail_jmp(t);
         }
+        if (comptime M.caps.is_a64) {
+            if (t.os_in_regs) {
+                if (!from_cur) continue;
+                const os_r = M.R.os_regs[ln];
+                const first_touch = t.static_oa.has_facts(pc) and t.static_oa.may_oa[pc][ln] == 0;
+                const m_eff = M.effective_keep_mask(mask[ln], self.prog.state_mask[ln]);
+                if (first_touch) {
+                    try M.ld64(&self.a, os_r, M.R.cur, @intCast(ln * 8));
+                    if (m_eff != std.math.maxInt(u64)) try M.and_imm64(&self.a, os_r, os_r, m_eff);
+                } else {
+                    try M.ld64(&self.a, M.R.wval, M.R.cur, @intCast(ln * 8));
+                    if (m_eff != std.math.maxInt(u64)) {
+                        try M.and_imm64(&self.a, M.R.wval, M.R.wval, m_eff);
+                    }
+                    try M.or64(&self.a, os_r, os_r, M.R.wval);
+                }
+                continue;
+            }
+        }
+        if (!from_cur and t.static_oa.elide_oa) continue;
         if (from_cur) {
             try M.ld64(&self.a, M.R.wval, M.R.cur, @intCast(ln * 8));
         } else {
             try M.set_bool(&self.a, M.R.wval, false);
         }
-        try M.write_lane(&self.a, self.lanes, ln, mask[ln], M.R.wval, false, sink);
+        try emit_lane_write(C, self, t, pc, ln, mask[ln], false);
     }
     assert(t.cache_slot[0] <= @as(i32, common.max_stack));
+}
+
+fn spill_os_regs(C: type, self: *C) Error!void {
+    const M = C.mac;
+    assert(self.lanes >= 1);
+    assert(self.lanes <= 4);
+    if (comptime !M.caps.is_a64) unreachable;
+    if (self.lanes == 1) {
+        try self.a.str_u64(M.R.os_regs[0], M.R.ctx, arch.off_os);
+    } else {
+        try self.a.stp_off(M.R.os_regs[0], M.R.os_regs[1], M.R.ctx, arch.off_os);
+        if (self.lanes == 4) {
+            try self.a.stp_off(M.R.os_regs[2], M.R.os_regs[3], M.R.ctx, arch.off_os + 16);
+        }
+    }
 }
 
 fn emit_emit_state(
     C: type,
     self: *C,
     t: anytype,
+    pc: u32,
     mult_slot: ?u32,
     live_h: u32,
 ) Error!void {
@@ -305,17 +415,28 @@ fn emit_emit_state(
     try self.flush_cache(t, live_h);
     var j_zero: ?u32 = null;
     if (mult_slot != null) j_zero = try M.jz_far(&self.a, true, M.R.mult_tmp);
-    for (0..self.lanes) |ln| {
-        try M.ld64(&self.a, M.R.acc, M.R.ctx, arch.off_oa + @as(i32, @intCast(ln * 8)));
-        try M.cmp_u64_imm(&self.a, M.R.acc, self.prog.state_mask[ln]);
-        try self.emit_bail_cond(t, .ne);
+    const has_oa = t.static_oa.has_facts(pc);
+    if (!t.static_oa.elide_oa) {
+        for (0..self.lanes) |ln| {
+            if (has_oa and t.static_oa.must_oa[pc][ln] == self.prog.state_mask[ln]) continue;
+            try M.ld64(&self.a, M.R.acc, M.R.ctx, arch.off_oa + @as(i32, @intCast(ln * 8)));
+            try M.cmp_u64_imm(&self.a, M.R.acc, self.prog.state_mask[ln]);
+            try self.emit_bail_cond(t, .ne);
+        }
+        const need_lg = self.prog.required_assignments != 0 and
+            !(has_oa and
+                (t.static_oa.must_lg[pc] & self.prog.required_assignments) ==
+                    self.prog.required_assignments);
+        if (need_lg) {
+            try M.ld64(&self.a, M.R.acc, M.R.ctx, arch.off_lg);
+            try M.movi64(&self.a, M.R.t1, self.prog.required_assignments);
+            try M.and64(&self.a, M.R.acc, M.R.acc, M.R.t1);
+            try M.cmp64(&self.a, M.R.acc, M.R.t1);
+            try self.emit_bail_cond(t, .ne);
+        }
     }
-    if (self.prog.required_assignments != 0) {
-        try M.ld64(&self.a, M.R.acc, M.R.ctx, arch.off_lg);
-        try M.movi64(&self.a, M.R.t1, self.prog.required_assignments);
-        try M.and64(&self.a, M.R.acc, M.R.acc, M.R.t1);
-        try M.cmp64(&self.a, M.R.acc, M.R.t1);
-        try self.emit_bail_cond(t, .ne);
+    if (comptime M.caps.is_a64) {
+        if (t.os_in_regs) try spill_os_regs(C, self);
     }
     if (mult_slot != null) {
         if (M.R.mult_tmp != M.R.arg[3]) try M.mov64(&self.a, M.R.arg[3], M.R.mult_tmp);
@@ -334,7 +455,7 @@ fn emit_emit_state(
     };
     try self.emit_done_jmp(t);
     M.patch_cond(&self.a, j_ok, self.a.pos());
-    try M.inc_mem32(&self.a, M.R.ctx, arch.off_emit_cnt, M.R.acc);
+    if (!t.static_oa.elide_tail) try M.inc_mem32(&self.a, M.R.ctx, arch.off_emit_cnt, M.R.acc);
     if (j_zero) |jz| M.patch_fwd(&self.a, jz, self.a.pos());
     assert(self.a.pos() > at);
 }

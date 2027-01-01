@@ -16,6 +16,7 @@ const lower_read = @import("gpu_jit_lower_read.zig");
 const lower_rules = @import("gpu_jit_lower_rules.zig");
 const lower_tape = @import("gpu_jit_lower_tape.zig");
 const lower_sym = @import("gpu_jit_lower_sym.zig");
+const static_oa = @import("gpu_jit_static_oa.zig");
 const M = @import("gpu_jit_mac_x64.zig");
 const x64 = @import("x64_asm.zig");
 const exec_mem = @import("jit_exec_mem.zig");
@@ -61,7 +62,9 @@ pub fn compile_with_sym(
 }
 
 pub fn program_decline_reason(prog: *const GpuProgram) ?[]const u8 {
-    return common.base_program_decline_reason("x86_64 JIT: ", prog);
+    if (common.base_program_decline_reason("x86_64 JIT: ", prog)) |why| return why;
+    if (lower_tape.tapes_decline_reason("x86_64 JIT: ", false, prog)) |why| return why;
+    return null;
 }
 
 /// Driver hook for `common.compile_program`.
@@ -102,6 +105,9 @@ pub const TapeCtx = struct {
     skip_cons: bool = false,
     /// 2-register TOS cache (`r10`, `r11`): logical stack slot index per register, or `-1`.
     cache_slot: [2]i32 = .{ -1, -1 },
+    pred_cnt: []const u32 = &.{},
+    static_oa: static_oa.StaticOa = .{},
+    os_in_regs: bool = false,
     bail_patches: std.ArrayList(u32) = .empty,
     done_patches: std.ArrayList(u32) = .empty,
     jmp_patches: std.ArrayList(JumpPatch) = .empty,
@@ -243,6 +249,36 @@ pub const Compiler = struct {
         assert(self.a.pos() > at);
     }
 
+    /// Native hardware TLA+ floor division (`a \div b`) or Euclidean modulo (`a % b`).
+    pub fn emit_divmod_inline(self: *Compiler, t: *TapeCtx, is_div: bool, h: u32) Error!void {
+        assert(h >= 2);
+        const at = self.a.pos();
+        try self.load_slot(t, .rax, h - 2);
+        try M.as_int_jcc(&self.a, .rax, .rdx);
+        try self.emit_bail_cond(t, .ne);
+        try self.load_slot(t, .rcx, h - 1);
+        try M.as_int_jcc(&self.a, .rcx, .rdx);
+        try self.emit_bail_cond(t, .ne);
+        common.discard_above(t, h - 2);
+        try self.a.test_rr64(.rcx, .rcx);
+        try self.emit_bail_cond(t, .le);
+        try M.cqo(&self.a);
+        try M.idiv64(&self.a, .rcx);
+        if (is_div) {
+            try self.a.shift_ri64(.sar, .rdx, 63);
+            try self.a.alu_rr64(.add, .rax, .rdx);
+            try M.as_int_jcc(&self.a, .rax, .rdx);
+            try self.emit_bail_cond(t, .ne);
+        } else {
+            try self.a.mov_rr64(.rax, .rdx);
+            try self.a.alu_rr64(.add, .rdx, .rcx);
+            try self.a.test_rr64(.rax, .rax);
+            try self.a.cmovcc64(.s, .rax, .rdx);
+        }
+        try self.store_slot(t, h - 2, .rax);
+        assert(self.a.pos() > at);
+    }
+
     pub fn emit_store_local_reg(
         self: *Compiler,
         t: *TapeCtx,
@@ -259,6 +295,14 @@ pub const Compiler = struct {
     }
 
     pub const emit_read_field = lower_read.emit_read_field;
+
+    pub fn emit_ctx_prologue_cur(self: *Compiler, save_r13: bool, _: bool) Error!void {
+        return self.emit_ctx_prologue(save_r13);
+    }
+
+    pub fn emit_ctx_epilogue_cur(self: *Compiler, save_r13: bool, _: bool) Error!void {
+        return self.emit_ctx_epilogue(save_r13);
+    }
 
     pub fn emit_ctx_prologue(self: *Compiler, save_r13: bool) Error!void {
         assert(self.lanes >= 1);
@@ -310,7 +354,7 @@ pub const Compiler = struct {
         assert(self.a.pos() > at);
     }
 
-    pub fn emit_epilogue(self: *Compiler, t: *TapeCtx, fsz: i32, bail_code: u32) Error!void {
+    pub fn emit_epilogue(self: *Compiler, t: *TapeCtx, fsz: i32, bail_code: u32) Error!bool {
         assert(fsz >= 24);
         assert(@mod(fsz, 16) == 8);
         const bail_pos = self.a.pos();
@@ -328,6 +372,7 @@ pub const Compiler = struct {
         try self.a.pop_r(.rbx);
         try self.a.ret();
         assert(self.a.pos() > bail_pos);
+        return true;
     }
 
     pub fn emit_sym_prologue(self: *Compiler, regs: SymRegs, active: usize) Error!void {
@@ -408,6 +453,7 @@ pub const Compiler = struct {
     }
 
     pub fn deinit_tape(self: *Compiler, t: *TapeCtx) void {
+        t.static_oa.deinit(self.gpa);
         common.deinit_tape_base(self.gpa, t);
     }
 
@@ -434,4 +480,111 @@ pub fn host_has_popcnt() bool {
         : .{ .eax = true, .ebx = true, .edx = true });
     const has = (ecx & (@as(u32, 1) << 23)) != 0;
     return has;
+}
+
+test "gpu_jit_x64: inline div/mod emits cqo+idiv, jtab engages at 4 cases, and math matches jrt" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ir = @import("bitpack_ir.zig");
+    const dummy_vars = [_]gpu_ir.VarInfo{.{ .name = "x", .offset = 0, .width = 8 }};
+    const div_ops = [_]GpuOp{
+        .{ .push = 17 }, .{ .push = 3 }, .int_div_floor,
+        .{ .push = 5 },  .int_mod,       .{ .push = 0 },
+        .eq,
+    };
+    const prog = common.test_prog(
+        "DivModX64",
+        .w64,
+        8,
+        .{ 0xff, 0, 0, 0, 0, 0, 0, 0 },
+        &dummy_vars,
+        &div_ops,
+    );
+    var c = Compiler.init(gpa, &prog, 1);
+    defer c.deinit();
+    const off = try c.compile_pred(.{ .start = 0, .len = div_ops.len });
+    const code = c.a.buf.items[off..];
+    // Emits inline `cqo; idiv rcx` (`48 99 48 F7 F9`) and no helper call (`FF D3`).
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x48, 0x99, 0x48, 0xF7, 0xF9 }) != null);
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0xFF, 0xD3 }) == null);
+
+    // 4 dense cases now emit an O(1) jump table (`lea rcx, [rip+disp32]` + `jmp rax`).
+    c.a.buf.clearRetainingCapacity();
+    try c.a.ret();
+    const act_offs = [_]u32{ 0, 0, 0, 0 };
+    var fails: std.ArrayList(u32) = .empty;
+    defer fails.deinit(gpa);
+    const dense4 = [_]common.ValCase{
+        .{ .val = 0, .lo = 0, .hi = 1 },
+        .{ .val = 1, .lo = 1, .hi = 2 },
+        .{ .val = 2, .lo = 2, .hi = 3 },
+        .{ .val = 3, .lo = 3, .hi = 4 },
+    };
+    const jt_start = c.a.pos();
+    try lower_tape.emit_val_dispatch(Compiler, &c, &act_offs, &dense4, &fails);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        c.a.buf.items[jt_start..],
+        &.{ 0x48, 0x8D, 0x0D },
+    ) != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        c.a.buf.items[jt_start..],
+        &.{ 0xFF, 0xE0 },
+    ) != null);
+
+    // Exhaustively verify branchless idiv floor-div & Euclidean-mod math vs jrt helpers.
+    const edges = [_]i32{
+        std.math.minInt(i32), std.math.minInt(i32) + 1,
+        -17,                  -7,
+        -6,                   -1,
+        0,                    1,
+        6,                    7,
+        17,                   std.math.maxInt(i32),
+    };
+    const divs = [_]i32{ std.math.minInt(i32), -3, -1, 0, 1, 2, 3, 5, 7, std.math.maxInt(i32) };
+    for (edges) |a| {
+        for (divs) |b| {
+            var q_ref: u64 = 0;
+            var r_ref: u64 = 0;
+            const rc_q = jrt.jit_int_div_floor(ir.int_value(a), ir.int_value(b), &q_ref);
+            const rc_r = jrt.jit_int_mod(ir.int_value(a), ir.int_value(b), &r_ref);
+            if (b <= 0) {
+                try testing.expectEqual(@as(c_int, 1), rc_q);
+                try testing.expectEqual(@as(c_int, 1), rc_r);
+                continue;
+            }
+            try testing.expectEqual(@as(c_int, 0), rc_q);
+            try testing.expectEqual(@as(c_int, 0), rc_r);
+            const a64: i64 = a;
+            const b64: i64 = b;
+            const q_trunc = @divTrunc(a64, b64);
+            const r_trunc = @rem(a64, b64);
+            const q_sim = q_trunc + (r_trunc >> 63);
+            const r_sim = if (r_trunc < 0) r_trunc + b64 else r_trunc;
+            try testing.expectEqual(q_ref, @as(u64, @bitCast(q_sim)));
+            try testing.expectEqual(r_ref, @as(u64, @bitCast(r_sim)));
+        }
+    }
+    // Verify loop ops are explicitly declined on x86_64.
+    const loop_ops = [_]GpuOp{
+        .{ .push = 0 },
+        .{ .push = 1 },
+        .{ .loop_int = .{ .slot = 0, .mode = .all, .end = 4 } },
+        .loop_end,
+    };
+    var lprog = common.test_prog(
+        "LoopX64",
+        .w64,
+        8,
+        .{ 0xff, 0, 0, 0, 0, 0, 0, 0 },
+        &dummy_vars,
+        &loop_ops,
+    );
+    const invs = [_]gpu_ir.GpuInvariant{.{
+        .name = "I",
+        .ops = .{ .start = 0, .len = loop_ops.len },
+    }};
+    lprog.invariants = &invs;
+    try testing.expect(program_decline_reason(&lprog) != null);
 }

@@ -54,13 +54,13 @@ pub const caps = struct {
     pub const is_a64 = false;
     pub const has_loops = false;
     pub const use_far_patches = false;
-    pub const inline_divmod = false;
+    pub const inline_divmod = true;
     pub const int_in_range_unsigned = true;
     pub const set_rem_oob_nop = false;
     pub const zero_action_on_empty_tail = true;
     pub const action_id_24bit = false;
     pub const linear_cap: usize = 16;
-    pub const linear_below: usize = 12;
+    pub const linear_below: usize = 4;
 };
 
 pub fn cc(c: Cond) Cc {
@@ -209,6 +209,23 @@ pub fn lea_rip(a: *Asm, dst: Reg) Error!u32 {
     try a.buf.appendSlice(a.gpa, &.{ rex, 0x8D, modrm, 0, 0, 0, 0 });
     assert(a.pos() == before + 7);
     return before + 3;
+}
+
+/// Emits `cqo` (`48 99`): sign-extends `rax` into `rdx:rax`.
+pub fn cqo(a: *Asm) Error!void {
+    const before = a.pos();
+    try a.buf.appendSlice(a.gpa, &.{ 0x48, 0x99 });
+    assert(a.pos() == before + 2);
+}
+
+/// Emits 64-bit signed `idiv reg` (`REX.W F7 /7`): `rax = rdx:rax / reg`, `rdx = remainder`.
+pub fn idiv64(a: *Asm, reg: Reg) Error!void {
+    assert(reg != .rsp);
+    const before = a.pos();
+    const rex: u8 = 0x48 | @as(u8, reg.hi());
+    const modrm: u8 = 0xF8 | @as(u8, reg.lo());
+    try a.buf.appendSlice(a.gpa, &.{ rex, 0xF7, modrm });
+    assert(a.pos() == before + 3);
 }
 
 /// Emits native 64-bit `popcnt dst, src` (`F3 REX.W 0F B8 /r`).
@@ -482,24 +499,11 @@ pub inline fn bail_patch_from_fwd(p: u32) Patch {
     return p;
 }
 
-pub fn call_abs(a: *Asm, addr: usize) Error!void {
-    assert(addr != 0);
-    const at = a.pos();
-    try a.call_abs(addr);
-    assert(a.pos() > at);
-}
-
 pub fn call_reg(a: *Asm, r: Reg) Error!void {
     assert(r != .rsp);
     const at = a.pos();
     try a.call_r(r);
     assert(a.pos() > at);
-}
-
-pub fn ret(a: *Asm) Error!void {
-    const at = a.pos();
-    try a.ret();
-    assert(a.pos() == at + 1);
 }
 
 pub fn as_bool_jcc(a: *Asm, reg: Reg) Error!void {
@@ -596,6 +600,7 @@ pub fn jtab_dispatch(a: *Asm) Error!u32 {
 const shared = mc.Ops(@This());
 pub const mtest_fail = shared.mtest_fail;
 pub const write_lane = shared.write_lane;
+pub const write_lane_fast = shared.write_lane_fast;
 
 pub fn set_host_out(a: *Asm, slot_disp_val: ?i32) Error!void {
     assert(slot_disp_val == null or slot_disp_val.? >= 0);
@@ -637,7 +642,23 @@ pub fn cmp_mem_zero(a: *Asm, base: Reg, disp: i32) Error!u32 {
 
 /// Zeroes two 64-bit slots; caller must have zeroed `rax` (`R.acc`) first.
 pub const clear_out_pair = shared.clear_out_pair;
+pub const call_abs = shared.call_abs;
+pub const ret = shared.ret;
 
 comptime {
     arch.conform_mac(@This());
+}
+
+test "gpu_jit_mac_x64: cqo and idiv64 encodings are byte-exact" {
+    const testing = std.testing;
+    var a = Asm.init(testing.allocator);
+    defer a.deinit();
+    try cqo(&a);
+    try testing.expectEqualSlices(u8, &.{ 0x48, 0x99 }, a.buf.items);
+    a.buf.clearRetainingCapacity();
+    try idiv64(&a, .rcx);
+    try testing.expectEqualSlices(u8, &.{ 0x48, 0xF7, 0xF9 }, a.buf.items);
+    a.buf.clearRetainingCapacity();
+    try idiv64(&a, .r8);
+    try testing.expectEqualSlices(u8, &.{ 0x49, 0xF7, 0xF8 }, a.buf.items);
 }

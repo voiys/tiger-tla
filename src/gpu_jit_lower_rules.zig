@@ -8,6 +8,7 @@ const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
 const gpu_ir = @import("gpu_ir.zig");
 const ir = @import("bitpack_ir.zig");
+const lower_bitrules = @import("gpu_jit_lower_bitrules.zig");
 const lower_write = @import("gpu_jit_lower_write.zig");
 
 const Error = common.Error;
@@ -298,36 +299,9 @@ fn emit_compact_guards_fail(
     const all = self.prog.compact_guards;
     if (@as(usize, start) + len > all.len) return error.Unsupported;
     assert(base == M.R.cur);
-    for (all[start..][0..len]) |cg| switch (cg.kind) {
-        .membership => {
-            const j_oob = try M.mem_bit_test(&self.a, base, cg.off_a, cg.width_a, cg.imm);
-            try fails.append(self.gpa, j_oob);
-            try fails.append(self.gpa, try M.test_bit_skip(&self.a, M.R.acc));
-        },
-        .limit_lt => {
-            try M.gf(&self.a, base, cg.off_a, cg.width_a, M.R.acc, M.R.t1);
-            try M.cmp_u64_imm(&self.a, M.R.acc, cg.imm);
-            try fails.append(self.gpa, try M.jcc_far(&self.a, .hs));
-        },
-        .limit_ge => {
-            try M.gf(&self.a, base, cg.off_a, cg.width_a, M.R.acc, M.R.t1);
-            try M.cmp_u64_imm(&self.a, M.R.acc, cg.imm);
-            try fails.append(self.gpa, try M.jcc_far(&self.a, .lo));
-        },
-        .rel_eq, .rel_ne, .rel_lt, .rel_le => {
-            try M.gf(&self.a, base, cg.off_a, cg.width_a, M.R.acc, M.R.t1);
-            try M.gf(&self.a, base, cg.off_b, cg.width_b, M.R.rel_rhs, M.R.t1);
-            try M.cmp64(&self.a, M.R.acc, M.R.rel_rhs);
-            const fail_cond: arch.Cond = switch (cg.kind) {
-                .rel_eq => .ne,
-                .rel_ne => .eq,
-                .rel_lt => .hs,
-                .rel_le => .hi,
-                else => unreachable,
-            };
-            try fails.append(self.gpa, try M.jcc_far(&self.a, fail_cond));
-        },
-    };
+    for (all[start..][0..len]) |cg| {
+        try lower_bitrules.emit_compact_guard_one(C, self, false, cg, fails);
+    }
     assert(self.a.pos() > 0);
 }
 
@@ -377,112 +351,8 @@ pub fn emit_action_pre_guards(
     assert(self.a.pos() > 0);
 }
 
-fn emit_write_base_os(C: type, self: *C, keep: WordVal, set: WordVal) Error!void {
-    const M = C.mac;
-    assert(self.lanes >= 1);
-    assert(self.lanes <= 8);
-    for (0..self.lanes) |ln| {
-        const d: i32 = @intCast(ln * 8);
-        const kp = keep[ln];
-        const st = set[ln];
-        if (kp == 0) {
-            try M.movi64(&self.a, M.R.acc, st);
-        } else {
-            try M.ld64(&self.a, M.R.acc, M.R.cur, d);
-            try M.and_imm64(&self.a, M.R.acc, M.R.acc, kp);
-            try M.or_imm64(&self.a, M.R.acc, M.R.acc, st);
-        }
-        try M.st64(&self.a, M.R.ctx, arch.off_os + d, M.R.acc);
-    }
-    assert(self.a.pos() > 0);
-}
-
-fn emit_call_cand_rule(C: type, self: *C, action_id: u32, inv_mask: u64) Error!void {
-    const M = C.mac;
-    assert(self.lanes >= 1);
-    assert(self.lanes <= 8);
-    try M.mov64(&self.a, M.R.arg[0], M.R.ctx);
-    try M.movi32(&self.a, M.R.arg[1], action_id);
-    try M.movi64(&self.a, M.R.arg[2], inv_mask);
-    try M.movi32(&self.a, M.R.arg[3], 1);
-    try M.call_abs(&self.a, common.cand_fn_addr(self.prog, self.lanes, false));
-    assert(self.a.pos() > 0);
-}
-
 pub fn compile_bit_rules(self: anytype) Error!?u32 {
-    const C = @TypeOf(self.*);
-    const M = C.mac;
-    assert(self.lanes >= 1);
-    assert(self.lanes <= 8);
-    if (self.prog.bit_rules.len == 0) return null;
-    const start = self.a.pos();
-    try self.emit_ctx_prologue(true);
-    if (self.lanes == 1) try M.ld64(&self.a, M.R.val, M.R.cur, 0);
-    var fails: std.ArrayList(u32) = .empty;
-    defer fails.deinit(self.gpa);
-    for (self.prog.bit_rules) |br| {
-        var skips: std.ArrayList(u32) = .empty;
-        defer skips.deinit(self.gpa);
-        if (self.lanes == 1) {
-            try emit_bit_rule_l1(C, self, br, &skips);
-        } else {
-            try M.mtest_fail(
-                &self.a,
-                self.gpa,
-                self.lanes,
-                M.R.cur,
-                br.guard_mask,
-                br.guard_val,
-                &skips,
-            );
-            try emit_write_base_os(C, self, br.write_keep, br.write_set);
-        }
-        try emit_call_cand_rule(C, self, br.action_id, br.check_inv_mask);
-        try fails.append(self.gpa, try M.jnz_far(&self.a, false, M.R.acc));
-        const next_pos = self.a.pos();
-        for (skips.items) |p| M.patch_fwd(&self.a, p, next_pos);
-    }
-    try M.set_bool(&self.a, M.R.acc, false);
-    const done_pos = self.a.pos();
-    for (fails.items) |p| M.patch_fwd(&self.a, p, done_pos);
-    try self.emit_ctx_epilogue(true);
-    assert(self.a.pos() > start);
-    return start;
-}
-
-fn emit_bit_rule_l1(
-    C: type,
-    self: *C,
-    br: gpu_ir.GpuBitRule,
-    skips: *std.ArrayList(u32),
-) Error!void {
-    const M = C.mac;
-    assert(self.lanes == 1);
-    const gm = br.guard_mask[0];
-    const gv = br.guard_val[0];
-    if (gm != 0) {
-        try M.mov64(&self.a, M.R.acc, M.R.val);
-        try M.and_imm64(&self.a, M.R.acc, M.R.acc, gm);
-        if (gv == 0) {
-            try skips.append(self.gpa, try M.jnz_far(&self.a, true, M.R.acc));
-        } else {
-            try M.cmp_u64_imm(&self.a, M.R.acc, gv);
-            try skips.append(self.gpa, try M.jcc_far(&self.a, .ne));
-        }
-    } else if (gv != 0) {
-        try skips.append(self.gpa, try M.jump_fwd(&self.a, null));
-    }
-    const kp = br.write_keep[0];
-    const st = br.write_set[0];
-    if (kp == 0) {
-        try M.movi64(&self.a, M.R.acc, st);
-    } else {
-        try M.mov64(&self.a, M.R.acc, M.R.val);
-        try M.and_imm64(&self.a, M.R.acc, M.R.acc, kp);
-        try M.or_imm64(&self.a, M.R.acc, M.R.acc, st);
-    }
-    try M.st64(&self.a, M.R.ctx, arch.off_os, M.R.acc);
-    assert(self.a.pos() > 0);
+    return lower_bitrules.compile_bit_rules_opt(self);
 }
 
 pub fn compile_delta_rule(self: anytype, dr: gpu_ir.GpuDeltaRule) Error!u32 {
@@ -506,12 +376,18 @@ pub fn compile_delta_rule(self: anytype, dr: gpu_ir.GpuDeltaRule) Error!u32 {
         try emit_fast_pred_inline(C, self, M.R.cur, fp, &bails);
         try skips.append(self.gpa, try M.jz_far(&self.a, false, M.R.acc));
     }
-    try emit_write_base_os(C, self, dr.rule.write_keep, dr.rule.write_set);
+    try lower_bitrules.emit_write_base_os_opt(
+        C,
+        self,
+        false,
+        dr.rule.write_keep,
+        dr.rule.write_set,
+    );
     const updates = prog.rule_updates[dr.update_start..][0..dr.update_len];
     for (updates, dr.update_start..) |u, i| {
         try emit_rule_update(C, self, u, @intCast(i), &bails);
     }
-    try emit_call_cand_rule(C, self, dr.rule.action_id, dr.rule.check_inv_mask);
+    try lower_bitrules.emit_call_cand_rule(C, self, dr.rule.action_id, dr.rule.check_inv_mask);
     const j_ret = try M.jump_fwd(&self.a, null);
     const skip_pos = self.a.pos();
     for (skips.items) |p| M.patch_fwd(&self.a, p, skip_pos);

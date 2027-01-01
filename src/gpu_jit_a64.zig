@@ -11,13 +11,13 @@ const a64 = @import("a64_asm.zig");
 const arch = @import("gpu_jit_arch.zig");
 const common = @import("gpu_jit_common.zig");
 const gpu_ir = @import("gpu_ir.zig");
-const ir = @import("bitpack_ir.zig");
 const jrt = @import("gpu_jit_rt.zig");
 const lower_read = @import("gpu_jit_lower_read.zig");
 const lower_rules = @import("gpu_jit_lower_rules.zig");
 const lower_sym = @import("gpu_jit_lower_sym.zig");
 const jit_common = @import("jit_common.zig");
 const lower_tape = @import("gpu_jit_lower_tape.zig");
+const static_oa = @import("gpu_jit_static_oa.zig");
 const M = @import("gpu_jit_mac_a64.zig");
 
 const Allocator = std.mem.Allocator;
@@ -37,7 +37,6 @@ pub const Error = common.Error;
 
 const max_stack = common.max_stack;
 const page_size: usize = jrt.page_size;
-const far_tape_threshold: usize = 1024;
 const r_ctx: Reg = M.R.ctx;
 const r_cur: Reg = M.R.cur;
 const r_nx: Reg = M.R.nx;
@@ -89,7 +88,7 @@ pub fn deinit_prog(jp: *jrt.JitProg, gpa: Allocator) void {
 pub fn program_decline_reason(prog: *const GpuProgram) ?[]const u8 {
     if (common.base_program_decline_reason("aarch64 JIT: ", prog)) |why| return why;
     if (rules_decline_reason(prog)) |why| return why;
-    if (tapes_decline_reason(prog)) |why| return why;
+    if (lower_tape.tapes_decline_reason("aarch64 JIT: ", true, prog)) |why| return why;
     return null;
 }
 
@@ -109,54 +108,6 @@ fn rules_decline_reason(prog: *const GpuProgram) ?[]const u8 {
     }
     for (prog.actions) |act| {
         if (act.action_id >= (1 << 24)) return "aarch64 JIT: action_id out of range";
-    }
-    return null;
-}
-
-fn range_has_unsupported_op(prog: *const GpuProgram, r: ir.Range) bool {
-    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    if (r.len == 0) return false;
-    if (r.start > prog.ops.len or r.len > prog.ops.len - r.start) return true;
-    assert(r.start + r.len <= prog.ops.len);
-    for (prog.ops[r.start..][0..r.len]) |op| {
-        switch (op) {
-            .pop_rule, .bool_pop_grid => return true,
-            else => {},
-        }
-    }
-    return false;
-}
-
-fn tapes_decline_reason(prog: *const GpuProgram) ?[]const u8 {
-    assert(prog.total_bits < gpu_ir.kind_bits(prog.word_kind));
-    assert(prog.vars.len > 0);
-    for (prog.invariants) |inv| {
-        if (inv.fast == null and (inv.ops.len == 0 or range_has_unsupported_op(prog, inv.ops))) {
-            return "aarch64 JIT: unsupported invariant tape op";
-        }
-    }
-    if (prog.constraints_fast == null) {
-        if (prog.constraints) |r| {
-            if (range_has_unsupported_op(prog, r)) {
-                return "aarch64 JIT: unsupported constraint tape op";
-            }
-        }
-    }
-    if (!prog.trusted_domains) {
-        if (prog.state_domain) |r| {
-            if (range_has_unsupported_op(prog, r)) return "aarch64 JIT: unsupported domain op";
-        }
-    }
-    for (prog.implied_actions) |r| {
-        if (range_has_unsupported_op(prog, r)) return "aarch64 JIT: unsupported implied op";
-    }
-    for (prog.implied_inits) |r| {
-        if (range_has_unsupported_op(prog, r)) return "aarch64 JIT: unsupported implied init op";
-    }
-    for (prog.actions) |act| {
-        if (act.ops.len == 0 or range_has_unsupported_op(prog, act.ops)) {
-            return "aarch64 JIT: unsupported action tape op";
-        }
     }
     return null;
 }
@@ -205,6 +156,9 @@ pub const TapeCtx = struct {
     skip_cons: bool = false,
     /// 2-register TOS cache (`x14`, `x15`): logical stack slot index per register, or `-1`.
     cache_slot: [2]i32 = .{ -1, -1 },
+    pred_cnt: []const u32 = &.{},
+    static_oa: static_oa.StaticOa = .{},
+    os_in_regs: bool = false,
     bail_patches: std.ArrayList(Patch) = .empty,
     done_patches: std.ArrayList(Patch) = .empty,
     jmp_patches: std.ArrayList(JumpPatch) = .empty,
@@ -380,39 +334,74 @@ pub const Compiler = struct {
     pub const emit_read_field = lower_read.emit_read_field;
 
     pub fn emit_ctx_prologue(self: *Compiler, save_extra: bool) Error!void {
-        assert(self.lanes >= 1);
-        assert(self.lanes <= 8);
-        const at = self.a.pos();
-        const bytes: i32 = if (save_extra) 48 else 32;
-        try self.a.stp_pre(.fp, .lr, a64.sp, -bytes);
-        try self.a.mov_rr64(.fp, a64.sp);
-        try self.a.stp_off(.x19, .x20, a64.sp, 16);
-        if (save_extra) try self.a.stp_off(.x21, .x22, a64.sp, 32);
-        try self.a.mov_rr64(r_ctx, .x0);
-        try self.a.ldr_u64(r_cur, r_ctx, arch.off_cur);
-        assert(self.a.pos() > at);
+        return self.emit_ctx_prologue_cur(save_extra, false);
     }
 
     pub fn emit_ctx_epilogue(self: *Compiler, save_extra: bool) Error!void {
+        return self.emit_ctx_epilogue_cur(save_extra, false);
+    }
+
+    fn ctx_save_bytes(self: *const Compiler, save_extra: bool, pin_cur: bool) i32 {
         assert(self.lanes >= 1);
         assert(self.lanes <= 8);
+        assert(!pin_cur or self.lanes <= 4);
+        if (pin_cur) return if (self.lanes <= 2) 64 else 80;
+        return if (save_extra) 48 else 32;
+    }
+
+    pub fn emit_ctx_prologue_cur(self: *Compiler, save_extra: bool, pin_cur: bool) Error!void {
         const at = self.a.pos();
-        const bytes: i32 = if (save_extra) 48 else 32;
-        if (save_extra) try self.a.ldp_off(.x21, .x22, a64.sp, 32);
+        const bytes = self.ctx_save_bytes(save_extra, pin_cur);
+        try self.a.stp_pre(.fp, .lr, a64.sp, -bytes);
+        try self.a.mov_rr64(.fp, a64.sp);
+        try self.a.stp_off(.x19, .x20, a64.sp, 16);
+        if (bytes >= 48) try self.a.stp_off(.x21, .x22, a64.sp, 32);
+        if (bytes >= 64) try self.a.stp_off(.x23, .x24, a64.sp, 48);
+        if (bytes >= 80) try self.a.stp_off(.x25, .x26, a64.sp, 64);
+        try self.a.mov_rr64(r_ctx, .x0);
+        try self.a.ldr_u64(r_cur, r_ctx, arch.off_cur);
+        if (pin_cur) {
+            if (self.lanes == 1) {
+                try self.a.ldr_u64(M.R.cur_regs[0], r_cur, 0);
+            } else {
+                try self.a.ldp_off(M.R.cur_regs[0], M.R.cur_regs[1], r_cur, 0);
+                if (self.lanes == 4) {
+                    try self.a.ldp_off(M.R.cur_regs[2], M.R.cur_regs[3], r_cur, 16);
+                }
+            }
+        }
+        assert(self.a.pos() > at);
+    }
+
+    pub fn emit_ctx_epilogue_cur(self: *Compiler, save_extra: bool, pin_cur: bool) Error!void {
+        const at = self.a.pos();
+        const bytes = self.ctx_save_bytes(save_extra, pin_cur);
+        if (bytes >= 80) try self.a.ldp_off(.x25, .x26, a64.sp, 64);
+        if (bytes >= 64) try self.a.ldp_off(.x23, .x24, a64.sp, 48);
+        if (bytes >= 48) try self.a.ldp_off(.x21, .x22, a64.sp, 32);
         try self.a.ldp_off(.x19, .x20, a64.sp, 16);
         try self.a.ldp_post(.fp, .lr, a64.sp, bytes);
         try self.a.ret();
         assert(self.a.pos() > at);
     }
 
+    fn tape_save_bytes(self: *const Compiler, t: *const TapeCtx) i32 {
+        assert(self.lanes >= 1);
+        assert(self.lanes <= 8);
+        if (!t.is_action) return 48;
+        if (!t.os_in_regs) return 32;
+        return if (self.lanes <= 2) 48 else 64;
+    }
+
     pub fn emit_prologue(self: *Compiler, t: *const TapeCtx, fsz: u32) Error!void {
         assert((fsz & 15) == 0);
         const at = self.a.pos();
-        const save_bytes: i32 = if (t.is_action) 32 else 48;
+        const save_bytes = self.tape_save_bytes(t);
         try self.a.stp_pre(.fp, .lr, a64.sp, -save_bytes);
         try self.a.mov_rr64(.fp, a64.sp);
         try self.a.stp_off(.x19, .x20, a64.sp, 16);
-        if (!t.is_action) try self.a.stp_off(.x21, .x22, a64.sp, 32);
+        if (save_bytes >= 48) try self.a.stp_off(.x21, .x22, a64.sp, 32);
+        if (save_bytes >= 64) try self.a.stp_off(.x23, .x24, a64.sp, 48);
         try self.a.mov_rr64(r_ctx, .x0);
         if (t.is_action) {
             try self.a.ldr_u64(r_cur, r_ctx, arch.off_cur);
@@ -427,21 +416,45 @@ pub const Compiler = struct {
         assert(self.a.pos() > at);
     }
 
-    pub fn emit_epilogue(self: *Compiler, t: *TapeCtx, fsz: u32, bail_code: u32) Error!void {
+    pub fn emit_epilogue(self: *Compiler, t: *TapeCtx, fsz: u32, bail_code: u32) Error!bool {
         assert((fsz & 15) == 0);
         const bail_pos = self.a.pos();
-        for (t.bail_patches.items) |p| M.patch_handle(&self.a, p, bail_pos);
         try self.a.mov_ri32(.x0, bail_code);
         const done_pos = self.a.pos();
+        if (!patches_in_range(t, bail_pos, done_pos)) return false;
+        for (t.bail_patches.items) |p| M.patch_handle(&self.a, p, bail_pos);
         for (t.done_patches.items) |p| M.patch_handle(&self.a, p, done_pos);
         for (t.jmp_patches.items) |jp| M.patch_handle(&self.a, jp.patch, t.pc_pos[jp.target_pc]);
         if (fsz > 0) try self.emit_adj_sp(.add, fsz);
-        const save_bytes: i32 = if (t.is_action) 32 else 48;
-        if (!t.is_action) try self.a.ldp_off(.x21, .x22, a64.sp, 32);
+        const save_bytes = self.tape_save_bytes(t);
+        if (save_bytes >= 64) try self.a.ldp_off(.x23, .x24, a64.sp, 48);
+        if (save_bytes >= 48) try self.a.ldp_off(.x21, .x22, a64.sp, 32);
         try self.a.ldp_off(.x19, .x20, a64.sp, 16);
         try self.a.ldp_post(.fp, .lr, a64.sp, save_bytes);
         try self.a.ret();
         assert(self.a.pos() > bail_pos);
+        return true;
+    }
+
+    fn patches_in_range(t: *const TapeCtx, bail_pos: u32, done_pos: u32) bool {
+        assert((bail_pos & 3) == 0);
+        assert((done_pos & 3) == 0);
+        for (t.bail_patches.items) |p| {
+            if (!patch_fits(p, bail_pos)) return false;
+        }
+        for (t.done_patches.items) |p| {
+            if (!patch_fits(p, done_pos)) return false;
+        }
+        for (t.jmp_patches.items) |jp| {
+            if (!patch_fits(jp.patch, t.pc_pos[jp.target_pc])) return false;
+        }
+        return true;
+    }
+
+    fn patch_fits(p: Patch, target: u32) bool {
+        assert((p.pos & 3) == 0);
+        assert((target & 3) == 0);
+        return if (p.is_cond) M.cond_in_range(p.pos, target) else M.b_in_range(p.pos, target);
     }
 
     fn emit_adj_sp(self: *Compiler, comptime dir: SpDir, bytes: u32) Error!void {
@@ -517,7 +530,7 @@ pub const Compiler = struct {
             .bail_at = bail_at,
             .pc_pos = base.pc_pos,
             .is_target = base.is_target,
-            .use_far = ops.len > far_tape_threshold,
+            .use_far = false,
             .is_action = is_action,
             .entry = entry,
             .first_write_pc = base.first_write_pc,
@@ -534,6 +547,7 @@ pub const Compiler = struct {
         self.gpa.free(t.ctx);
         self.gpa.free(t.bail_at);
         t.loops.deinit(self.gpa);
+        t.static_oa.deinit(self.gpa);
         common.deinit_tape_base(self.gpa, t);
     }
 
@@ -886,4 +900,70 @@ fn saved_local_off(l: LoopInfo, slot: u4, lanes: u8) i32 {
     assert(off <= 32760);
     assert((off & 7) == 0);
     return @intCast(off);
+}
+
+fn test_build_add_chain(
+    gpa: Allocator,
+    init_v: u64,
+    reps: usize,
+    tail: []const GpuOp,
+) ![]GpuOp {
+    assert(reps > 0);
+    assert(tail.len > 0);
+    const ops = try gpa.alloc(GpuOp, 1 + reps * 2 + tail.len);
+    ops[0] = .{ .push = init_v };
+    for (0..reps) |k| {
+        ops[1 + k * 2] = .{ .push = 0 };
+        ops[2 + k * 2] = .int_add;
+    }
+    @memcpy(ops[1 + reps * 2 ..], tail);
+    return ops;
+}
+
+test "gpu_jit_a64: near-branch >1024 ops stays compact and >1 MiB tape retries with far fallback" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const dummy_vars = [_]gpu_ir.VarInfo{.{ .name = "x", .offset = 0, .width = 8 }};
+    const sm: WordVal = .{ 0xff, 0, 0, 0, 0, 0, 0, 0 };
+
+    // 1. Medium tape (>1024 ops, well under 1 MiB) compiles in near mode.
+    const med_ops = try test_build_add_chain(gpa, 1, 600, &.{ .{ .push = 1 }, .eq });
+    defer gpa.free(med_ops);
+    const med_prog = common.test_prog("NearMed", .w64, 8, sm, &dummy_vars, med_ops);
+    var cm = Compiler.init(gpa, &med_prog, 1);
+    defer cm.deinit();
+    const med_off = try cm.compile_pred(.{ .start = 0, .len = @intCast(med_ops.len) });
+    const med_bytes = cm.a.buf.items[med_off..];
+    try testing.expect(med_bytes.len < (1 << 20));
+    // Verify no far pair (b.cc +8 followed by unconditional b) was emitted for bail checks.
+    const words: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, med_bytes));
+    var far_pairs: usize = 0;
+    for (0..words.len - 1) |wi| {
+        const w0 = words[wi];
+        const w1 = words[wi + 1];
+        const is_skip_cond = ((w0 & 0xFF000010) == 0x54000000) and (((w0 >> 5) & 0x7FFFF) == 2);
+        const is_b = (w1 & 0xFC000000) == 0x14000000;
+        if (is_skip_cond and is_b) far_pairs += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), far_pairs);
+
+    // 2. Synthetic >1 MiB tape forces automatic far-branch relaxation and runs cleanly on ARM64.
+    const big_ops = try test_build_add_chain(gpa, 0, 45000, &.{.bool_not});
+    defer gpa.free(big_ops);
+    const big_prog = common.test_prog("FarBig", .w64, 8, sm, &dummy_vars, big_ops);
+    var cb = Compiler.init(gpa, &big_prog, 1);
+    defer cb.deinit();
+    const big_off = try cb.compile_pred(.{ .start = 0, .len = @intCast(big_ops.len) });
+    try testing.expect(cb.a.buf.items.len - big_off > (1 << 20));
+    if (comptime supported) {
+        const mem = jit_common.alloc_exec_mem(cb.a.buf.items) orelse return error.SkipZigTest;
+        defer jit_common.free_a64_exec_mem(mem.ptr, mem.len);
+        const f: jrt.PredFn = @ptrFromInt(@intFromPtr(mem.ptr) + big_off);
+        var ctx: jrt.ExecCtx = undefined;
+        var st = gpu_ir.word_zero;
+        var ok: u32 = 99;
+        const rc = f(&ctx, &st, null, &ok);
+        try testing.expectEqual(@as(c_int, 0), rc);
+        try testing.expectEqual(@as(u32, 1), ok);
+    }
 }

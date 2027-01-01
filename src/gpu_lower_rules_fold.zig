@@ -27,10 +27,13 @@ pub fn vars_trusted(vars: []const VarLayoutInfo) bool {
 
 const rule_fold_max: usize = 16;
 
+const BitmaskVal = struct { field: ir.Field, keep: u64, set: u64 };
+
 /// Symbolic stack value tracked while walking a straight-line action tape.
 const RuleFoldVal = union(enum) {
     constant: u64,
     field: ir.Field,
+    bitmask: BitmaskVal,
     delta: struct { field: ir.Field, step: i8 },
     head: u32,
 };
@@ -168,7 +171,17 @@ const RuleFold = struct {
         assert(!self.emitted);
         assert(self.stack_len <= rule_fold_max);
         return switch (op) {
-            .push, .read_field, .read_bit, .int_add, .int_sub, .seq_head => self.step_value(op),
+            .push,
+            .read_field,
+            .read_bit,
+            .read_next_bit,
+            .int_add,
+            .int_sub,
+            .set_union,
+            .set_diff,
+            .set_inter,
+            .seq_head,
+            => self.step_value(op),
             .unchanged, .copy_unchanged, .write_zero_mask => self.step_mask(op),
             .or_bit, .clear_bit, .patch_bit_set, .patch_bit_clear => self.step_bit(op),
             .assign_field, .patch_field => self.step_field(op),
@@ -196,20 +209,115 @@ const RuleFold = struct {
             .push => |c| return self.push(.{ .constant = c }),
             .read_bit => |b| {
                 if (b >= self.comp.total_bits) return false;
-                return self.push(.{ .field = .{ .offset = b, .width = 1 } });
+                return self.push(.{ .field = .{ .offset = b, .width = 1, .max_code = 1 } });
+            },
+            .read_next_bit => |b| {
+                if (b >= self.comp.total_bits) return false;
+                return self.push_next_field(.{ .offset = b, .width = 1, .max_code = 1 });
             },
             .read_field => |rd| {
-                if (rd.source != .current or rd.field.width == 0) return false;
-                if (!self.field_ok(rd.field)) return false;
-                return self.push(.{ .field = rd.field });
+                if (rd.field.width == 0 or !self.field_ok(rd.field)) return false;
+                return if (rd.source == .current)
+                    self.push(.{ .field = rd.field })
+                else
+                    self.push_next_field(rd.field);
             },
             .seq_head => |rd| {
                 if (rd.source != .current) return false;
                 return self.push(.{ .head = rd.layout });
             },
             .int_add, .int_sub => return self.step_int(op == .int_add),
+            .set_union, .set_diff, .set_inter => return self.step_set(op),
             else => return false,
         }
+    }
+
+    fn push_next_field(self: *RuleFold, f: ir.Field) bool {
+        const wk = self.comp.word_kind;
+        assert(f.width > 0);
+        assert(self.field_ok(f));
+        const fm = self.comp.field_word_mask(f);
+        if (!self.can_patch(fm)) return false;
+        const kept = self.overlap(self.write_keep, fm);
+        const set_w = self.overlap(self.write_set, fm);
+        if (gpu_ir.word_eql(wk, kept, fm) and gpu_ir.word_eql(wk, set_w, gpu_ir.word_zero)) {
+            return self.push(.{ .field = f });
+        }
+        if (gpu_ir.word_eql(wk, kept, gpu_ir.word_zero)) {
+            const raw = gpu_ir.word_get_field(wk, self.write_set, f.offset, f.width);
+            if (raw > f.max_code) return false;
+            const val: u64 = if (f.int_base) |base| blk: {
+                if (raw > std.math.maxInt(u32)) return false;
+                const s: i64 = @as(i64, base) + @as(i64, @intCast(raw));
+                const iv = std.math.cast(i32, s) orelse return false;
+                break :blk ir.int_value(iv);
+            } else raw;
+            return self.push(.{ .constant = val });
+        }
+        if (f.int_base == null and f.max_code == ir.mask64(f.width)) {
+            const keep_m = gpu_ir.word_get_field(wk, self.write_keep, f.offset, f.width);
+            const set_m = gpu_ir.word_get_field(wk, self.write_set, f.offset, f.width);
+            if ((keep_m & set_m) == 0) {
+                return self.push(.{ .bitmask = .{ .field = f, .keep = keep_m, .set = set_m } });
+            }
+        }
+        return false;
+    }
+
+    fn as_bitmask(v: RuleFoldVal) ?BitmaskVal {
+        return switch (v) {
+            .bitmask => |bm| bm,
+            .field => |f| if (f.int_base == null and f.width > 0 and
+                f.max_code == ir.mask64(f.width))
+                .{ .field = f, .keep = ir.mask64(f.width), .set = 0 }
+            else
+                null,
+            else => null,
+        };
+    }
+
+    fn step_set(self: *RuleFold, op: GpuOp) bool {
+        assert(!self.emitted);
+        assert(op == .set_union or op == .set_diff or op == .set_inter);
+        const rhs = self.pop() orelse return false;
+        const lhs = self.pop() orelse return false;
+        if (lhs == .constant and rhs == .constant) {
+            const res: u64 = switch (op) {
+                .set_union => lhs.constant | rhs.constant,
+                .set_diff => lhs.constant & ~rhs.constant,
+                .set_inter => lhs.constant & rhs.constant,
+                else => unreachable,
+            };
+            return self.push(.{ .constant = res });
+        }
+        var bm: BitmaskVal, const c: u64 = if (as_bitmask(lhs)) |lbm| switch (rhs) {
+            .constant => |cv| .{ lbm, cv },
+            else => return false,
+        } else if (op != .set_diff and lhs == .constant) blk: {
+            const rbm = as_bitmask(rhs) orelse return false;
+            break :blk .{ rbm, lhs.constant };
+        } else return false;
+        const wmask = ir.mask64(bm.field.width);
+        switch (op) {
+            .set_union => {
+                if ((c & ~wmask) != 0) return false;
+                bm.keep &= ~c;
+                bm.set |= c;
+            },
+            .set_diff => {
+                bm.keep &= ~c;
+                bm.set &= ~c;
+            },
+            .set_inter => {
+                bm.keep &= c;
+                bm.set &= c;
+            },
+            else => unreachable,
+        }
+        assert((bm.keep & bm.set) == 0);
+        assert(((bm.keep | bm.set) & ~wmask) == 0);
+        if (bm.keep == 0) return self.push(.{ .constant = bm.set });
+        return self.push(.{ .bitmask = bm });
     }
 
     /// `field +/- constant` becomes a symbolic delta; anything else cannot fold.
@@ -311,6 +419,27 @@ const RuleFold = struct {
                 self.record(fm, false, bits);
                 return true;
             },
+            .bitmask => |bm| {
+                if (!std.meta.eql(bm.field, f)) return false;
+                const wk = self.comp.word_kind;
+                assert((bm.keep & bm.set) == 0);
+                self.assigned = gpu_ir.word_or(wk, self.assigned, fm);
+                self.write_keep = gpu_ir.word_set_field(
+                    wk,
+                    self.write_keep,
+                    f.offset,
+                    f.width,
+                    bm.keep,
+                );
+                self.write_set = gpu_ir.word_set_field(
+                    wk,
+                    self.write_set,
+                    f.offset,
+                    f.width,
+                    bm.set,
+                );
+                return true;
+            },
             .delta => |d| {
                 if (!dyn_ok or !std.meta.eql(d.field, f)) return false;
                 const yes: ir.UpdateValue = .{ .delta = .{ .source = d.field, .step = d.step } };
@@ -319,6 +448,12 @@ const RuleFold = struct {
             .field => |src| {
                 if (!dyn_ok or src.width != f.width) return false;
                 if (!std.meta.eql(src.int_base, f.int_base)) return false;
+                if (std.meta.eql(src, f) and
+                    (f.max_code == ir.mask64(f.width) or vars_trusted(self.comp.vars)))
+                {
+                    self.record(fm, true, gpu_ir.word_zero);
+                    return true;
+                }
                 return self.add_update(fm, .{ .field = .{ .field = f, .yes = .{ .copy = src } } });
             },
             .head => return false,
@@ -368,6 +503,120 @@ pub fn fold_bit_and_delta_rules(self: *ExtCompiler, invs: []const gpu_ir.GpuInva
     self.actions.shrinkRetainingCapacity(kept);
 }
 
+const ExtraGuards = struct {
+    entry: u32,
+    gm: WordVal,
+    gv: WordVal,
+    has_gm: bool,
+    cgs: [8]ir.CompactGuard = undefined,
+    cg_len: u16 = 0,
+};
+
+fn field_code_of(f: ir.Field, c: u64) ?u64 {
+    assert(f.width > 0);
+    assert(f.width <= 64);
+    if (f.int_base) |base| {
+        const lim = @min(f.max_code, ir.mask64(f.width));
+        if (@as(i64, base) + @as(i64, @intCast(@min(lim, std.math.maxInt(u32)))) >
+            std.math.maxInt(i32)) return null;
+        const dist = @as(i64, @bitCast(c)) - @as(i64, base);
+        if (dist < 0 or dist > f.max_code) return null;
+        return @intCast(dist);
+    }
+    return if (c <= f.max_code) c else null;
+}
+
+fn merge_guard_bits(wk: WordKind, gm: *WordVal, gv: *WordVal, m: WordVal, v: WordVal) bool {
+    assert(gpu_ir.word_eql(wk, gpu_ir.word_and(wk, m, v), v));
+    const ov = gpu_ir.word_and(wk, gm.*, m);
+    if (!gpu_ir.word_eql(wk, gpu_ir.word_and(wk, gv.*, ov), gpu_ir.word_and(wk, v, ov))) {
+        return false;
+    }
+    gm.* = gpu_ir.word_or(wk, gm.*, m);
+    gv.* = gpu_ir.word_or(wk, gv.*, v);
+    return true;
+}
+
+fn try_hoist_neq_guard(
+    self: *const ExtCompiler,
+    ops: []const GpuOp,
+    pos: u32,
+    out: *ExtraGuards,
+) ?u32 {
+    assert(pos <= ops.len);
+    assert(self.total_bits < gpu_ir.kind_bits(self.word_kind));
+    if (pos + 5 > ops.len) return null;
+    if (ops[pos + 2] != .eq or ops[pos + 3] != .bool_not or
+        ops[pos + 4] != .guard_bail_if_false) return null;
+    const rd: ir.FieldRead, const c: u64 = if (ops[pos] == .read_field and ops[pos + 1] == .push)
+        .{ ops[pos].read_field, ops[pos + 1].push }
+    else if (ops[pos] == .push and ops[pos + 1] == .read_field)
+        .{ ops[pos + 1].read_field, ops[pos].push }
+    else
+        return null;
+    const f = rd.field;
+    if (rd.source != .current or f.width == 0 or f.width > 64) return null;
+    if (@as(u32, f.offset) + f.width > self.total_bits) return null;
+    if (f.max_code < ir.mask64(f.width) and !vars_trusted(self.vars)) return null;
+    if (f.int_base != null and f.max_code > std.math.maxInt(u32)) return null;
+    const raw = field_code_of(f, c) orelse return pos + 5;
+    if (f.width == 1) {
+        const wk = self.word_kind;
+        const m = gpu_ir.word_set_bit(wk, gpu_ir.word_zero, f.offset);
+        const v = if (raw == 0) m else gpu_ir.word_zero;
+        if (!merge_guard_bits(wk, &out.gm, &out.gv, m, v)) return null;
+        out.has_gm = true;
+        return pos + 5;
+    }
+    if (out.cg_len >= out.cgs.len) return null;
+    if (raw == 0) {
+        out.cgs[out.cg_len] = .{
+            .kind = .limit_ge,
+            .off_a = f.offset,
+            .width_a = f.width,
+            .imm = 1,
+        };
+    } else if (raw == f.max_code) {
+        out.cgs[out.cg_len] = .{
+            .kind = .limit_lt,
+            .off_a = f.offset,
+            .width_a = f.width,
+            .imm = f.max_code,
+        };
+    } else if (f.width <= 6 and f.max_code < 64) {
+        const full = ir.mask64(@intCast(f.max_code + 1));
+        out.cgs[out.cg_len] = .{
+            .kind = .membership,
+            .off_a = f.offset,
+            .width_a = f.width,
+            .imm = full & ~(@as(u64, 1) << @intCast(raw)),
+        };
+    } else return null;
+    out.cg_len += 1;
+    return pos + 5;
+}
+
+fn hoist_fold_guards(self: *const ExtCompiler, act: gpu_ir.GpuAction) ExtraGuards {
+    const ops = self.ops.items[act.ops.start..][0..act.ops.len];
+    assert(act.entry <= ops.len);
+    var out: ExtraGuards = .{
+        .entry = act.entry,
+        .gm = if (act.has_guard_mask) act.guard_mask else gpu_ir.word_zero,
+        .gv = if (act.has_guard_mask) act.guard_val else gpu_ir.word_zero,
+        .has_gm = act.has_guard_mask,
+    };
+    var pos = act.entry;
+    while (pos < ops.len) {
+        if (try_hoist_neq_guard(self, ops, pos, &out)) |nxt| {
+            pos = nxt;
+            continue;
+        }
+        break;
+    }
+    out.entry = pos;
+    return out;
+}
+
 fn fold_action(
     self: *ExtCompiler,
     act: gpu_ir.GpuAction,
@@ -378,20 +627,23 @@ fn fold_action(
     if (act.pop_grid != null or act.slow_guard != null) return false;
     if (act.except_layout != null or act.except_inv_mask != 0) return false;
     if (act.entry >= act.ops.len) return false;
-    const ops = self.ops.items[act.ops.start..][act.entry..act.ops.len];
+    const eg = hoist_fold_guards(self, act);
+    if (eg.entry >= act.ops.len) return false;
+    const ops = self.ops.items[act.ops.start..][eg.entry..act.ops.len];
     var fold: RuleFold = .{ .comp = self, .write_keep = self.state_mask };
     for (ops, 0..) |op, i| {
         if (op == .emit_state and i + 1 != ops.len) return false;
         if (!fold.step(op)) return false;
     }
     if (!fold.emitted) return false;
-    try emit_folded(self, act, &fold, invs);
+    try emit_folded(self, act, &eg, &fold, invs);
     return true;
 }
 
 fn emit_folded(
     self: *ExtCompiler,
     act: gpu_ir.GpuAction,
+    eg: *const ExtraGuards,
     fold: *const RuleFold,
     invs: []const gpu_ir.GpuInvariant,
 ) Err!void {
@@ -399,8 +651,8 @@ fn emit_folded(
     assert(fold.update_len <= rule_fold_max);
     const gpa = self.ctx.gpa;
     var rule: gpu_ir.GpuBitRule = .{
-        .guard_mask = if (act.has_guard_mask) act.guard_mask else gpu_ir.word_zero,
-        .guard_val = if (act.has_guard_mask) act.guard_val else gpu_ir.word_zero,
+        .guard_mask = if (eg.has_gm) eg.gm else gpu_ir.word_zero,
+        .guard_val = if (eg.has_gm) eg.gv else gpu_ir.word_zero,
         .write_keep = fold.write_keep,
         .write_set = fold.write_set,
         .check_inv_mask = act.inv_mask,
@@ -409,7 +661,23 @@ fn emit_folded(
     if (vars_trusted(self.vars)) {
         rule.check_inv_mask = prune_proven_invs(self, rule, fold.dynamic, invs);
     }
-    if (fold.update_len == 0 and act.compact_len == 0) {
+    var c_start = act.compact_start;
+    var c_len = act.compact_len;
+    if (eg.cg_len > 0) {
+        if (c_len == 0) {
+            c_start = @intCast(self.compact_guards.items.len);
+        } else if (c_start + c_len != self.compact_guards.items.len) {
+            const old_start = c_start;
+            c_start = @intCast(self.compact_guards.items.len);
+            try self.compact_guards.ensureUnusedCapacity(gpa, c_len + eg.cg_len);
+            self.compact_guards.appendSliceAssumeCapacity(
+                self.compact_guards.items[old_start..][0..c_len],
+            );
+        }
+        try self.compact_guards.appendSlice(gpa, eg.cgs[0..eg.cg_len]);
+        c_len += eg.cg_len;
+    }
+    if (fold.update_len == 0 and c_len == 0) {
         try self.bit_rules.append(gpa, rule);
         return;
     }
@@ -417,8 +685,8 @@ fn emit_folded(
     try self.rule_updates.appendSlice(gpa, fold.updates[0..fold.update_len]);
     try self.delta_rules.append(gpa, .{
         .rule = rule,
-        .compact_start = act.compact_start,
-        .compact_len = act.compact_len,
+        .compact_start = c_start,
+        .compact_len = c_len,
         .update_start = start,
         .update_len = fold.update_len,
     });
@@ -464,4 +732,59 @@ fn prune_proven_invs(
         mask &= ~(@as(u64, 1) << @intCast(i));
     }
     return mask;
+}
+
+test "gpu_lower_rules_fold: bitwise set_union/set_diff, next-read, and neq-guard fold to rules" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tla =
+        \\---- MODULE FoldBitwiseNext ----
+        \\EXTENDS Naturals
+        \\VARIABLES tx, snap, written
+        \\T == {1, 2}
+        \\K == {1, 2}
+        \\V == 0..2
+        \\Init ==
+        \\  /\ tx = {}
+        \\  /\ snap = [t \in T |-> 0]
+        \\  /\ written = [t \in T |-> {}]
+        \\Open(t) ==
+        \\  /\ t \notin tx
+        \\  /\ tx' = tx \cup {t}
+        \\  /\ UNCHANGED <<snap, written>>
+        \\Add(t, v) ==
+        \\  /\ t \in tx
+        \\  /\ snap[t] = 0
+        \\  /\ snap' = [snap EXCEPT ![t] = v]
+        \\  /\ written' = [written EXCEPT ![t] = @ \cup {1}]
+        \\  /\ UNCHANGED tx
+        \\Rem(t) ==
+        \\  /\ t \in tx
+        \\  /\ snap[t] /= 0
+        \\  /\ snap' = [snap EXCEPT ![t] = 0]
+        \\  /\ written' = [written EXCEPT ![t] = @ \cup {2}]
+        \\  /\ UNCHANGED tx
+        \\Close(t) ==
+        \\  /\ t \in tx
+        \\  /\ tx' = tx \ {t}
+        \\  /\ snap' = [snap EXCEPT ![t] = 0]
+        \\  /\ written' = [written EXCEPT ![t] = {}]
+        \\Next == \E t \in T : Open(t) \/ Add(t, 1) \/ Add(t, 2) \/ Rem(t) \/ Close(t)
+        \\TypeOK ==
+        \\  /\ tx \in SUBSET T
+        \\  /\ snap \in [T -> V]
+        \\  /\ written \in [T -> SUBSET K]
+        \\====
+    ;
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
+    defer loaded.deinit(gpa);
+    var diag: gpu_ir.LowerDiag = .{};
+    var prog = try lower.try_lower_extended(gpa, &loaded.env, .{}, &diag);
+    defer prog.deinit(gpa);
+    // All 10 actions (2 Open + 4 Add + 2 Rem + 2 Close) fold into bit_rules / delta_rules!
+    try testing.expectEqual(@as(usize, 0), prog.actions.len);
+    try testing.expect(prog.bit_rules.len >= 8);
+    try testing.expect(prog.delta_rules.len >= 2);
 }
