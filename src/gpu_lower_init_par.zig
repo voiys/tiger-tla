@@ -127,6 +127,7 @@ const BtParams = struct {
     sc: Sched,
     max_nodes: u64,
     max_out: usize,
+    out_stride: u8 = 8,
 };
 
 const ParJob = struct {
@@ -134,7 +135,7 @@ const ParJob = struct {
     workers: u32,
     split_depth: usize,
     prefixes: []const WordVal,
-    task_outs: []std.ArrayList(WordVal),
+    task_outs: []std.ArrayList(u64),
     next_task: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     total_nodes: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     total_out: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
@@ -182,12 +183,16 @@ fn bt_subtree(
     start_depth: usize,
     end_depth: usize,
     start_word: WordVal,
-    out: *std.ArrayList(WordVal),
+    out: *std.ArrayList(u64),
     job: ?*ParJob,
     nodes_used: *u64,
 ) error{OutOfMemory}!bool {
     assert(start_depth <= end_depth);
     assert(end_depth <= p.fields.len);
+    const stride: usize = p.out_stride;
+    assert(stride >= 1);
+    assert(stride <= 8);
+    const max_words: usize = p.max_out * stride;
     var idxs: [max_init_fields]u32 = @splat(0);
     var depth: usize = start_depth;
     var word = start_word;
@@ -199,8 +204,8 @@ fn bt_subtree(
     };
     while (true) {
         if (depth == end_depth) {
-            if (out.items.len >= p.max_out) return false;
-            try out.append(p.gpa, word);
+            if (out.items.len >= max_words) return false;
+            try out.appendSlice(p.gpa, word[0..stride]);
             local_out += 1;
             if (job) |j| if (local_out >= out_flush_batch) {
                 if (!flush_job_counters(j, &local_nodes, &local_out, p.max_nodes, p.max_out)) {
@@ -239,6 +244,65 @@ fn bt_subtree(
     return true;
 }
 
+fn finish_slice(
+    OutT: type,
+    scratch: Allocator,
+    src: []const u64,
+    stride: usize,
+) Allocator.Error!?[]const OutT {
+    assert(stride >= 1);
+    assert(stride <= 8);
+    assert(src.len % stride == 0);
+    if (src.len == 0) return null;
+    if (comptime OutT == u64) return try scratch.dupe(u64, src);
+    comptime assert(OutT == WordVal);
+    assert(stride == 8);
+    const dst = try scratch.alloc(WordVal, src.len / 8);
+    @memcpy(std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(src));
+    return dst;
+}
+
+fn finish_task_outs(
+    OutT: type,
+    scratch: Allocator,
+    outs: []const std.ArrayList(u64),
+    max_out: usize,
+    stride: usize,
+) Allocator.Error!?[]const OutT {
+    assert(stride >= 1);
+    assert(stride <= 8);
+    var total_rows: usize = 0;
+    for (outs) |o| {
+        assert(o.items.len % stride == 0);
+        const rows = o.items.len / stride;
+        if (total_rows > max_out -| rows) return null;
+        total_rows += rows;
+    }
+    if (total_rows == 0 or total_rows > max_out) return null;
+    if (comptime OutT == u64) {
+        const dst = try scratch.alloc(u64, total_rows * stride);
+        var pos: usize = 0;
+        for (outs) |o| {
+            @memcpy(dst[pos..][0..o.items.len], o.items);
+            pos += o.items.len;
+        }
+        assert(pos == dst.len);
+        return dst;
+    }
+    comptime assert(OutT == WordVal);
+    assert(stride == 8);
+    const dst = try scratch.alloc(WordVal, total_rows);
+    const dst_bytes = std.mem.sliceAsBytes(dst);
+    var bpos: usize = 0;
+    for (outs) |o| {
+        const src_b = std.mem.sliceAsBytes(o.items);
+        @memcpy(dst_bytes[bpos..][0..src_b.len], src_b);
+        bpos += src_b.len;
+    }
+    assert(bpos == dst_bytes.len);
+    return dst;
+}
+
 pub fn bt_enum_serial(
     gpa: Allocator,
     scratch: Allocator,
@@ -264,15 +328,22 @@ pub fn bt_enum_serial(
     );
 }
 
-fn run_serial_bt(p: BtParams, scratch: Allocator, fixed_word: WordVal) Err!?[]const WordVal {
+fn run_serial_bt(
+    OutT: type,
+    p: BtParams,
+    scratch: Allocator,
+    fixed_word: WordVal,
+) Err!?[]const OutT {
+    assert(p.out_stride >= 1);
+    assert(p.out_stride <= 8);
     var local = p;
     local.cache = alloc_cache(p, 1);
     defer p.gpa.free(local.cache);
-    var buf: std.ArrayList(WordVal) = .empty;
+    var buf: std.ArrayList(u64) = .empty;
     defer buf.deinit(p.gpa);
     var nodes: u64 = 0;
     if (!try bt_subtree(local, 0, p.fields.len, fixed_word, &buf, null, &nodes)) return null;
-    return if (buf.items.len == 0) null else try scratch.dupe(WordVal, buf.items);
+    return finish_slice(OutT, scratch, buf.items, p.out_stride);
 }
 
 fn bt_enum_serial_lim(
@@ -289,7 +360,7 @@ fn bt_enum_serial_lim(
 ) Err!?[]const WordVal {
     assert(fields.len == ord.len);
     assert(fields.len == sc.ranges.len);
-    return run_serial_bt(.{
+    return run_serial_bt(WordVal, .{
         .gpa = gpa,
         .wk = wk,
         .fields = fields,
@@ -298,6 +369,7 @@ fn bt_enum_serial_lim(
         .sc = sc,
         .max_nodes = max_nodes,
         .max_out = max_out,
+        .out_stride = 8,
     }, scratch, fixed_word);
 }
 
@@ -367,6 +439,7 @@ pub fn bt_enum_parallel(
     max_nodes: u64,
 ) Err!?[]const WordVal {
     return bt_enum_parallel_lim(
+        WordVal,
         gpa,
         scratch,
         wk,
@@ -378,19 +451,54 @@ pub fn bt_enum_parallel(
         workers,
         max_nodes,
         gpu_ir.max_init_states,
+        8,
+    );
+}
+
+pub fn bt_enum_parallel_packed(
+    gpa: Allocator,
+    scratch: Allocator,
+    wk: WordKind,
+    fixed_word: WordVal,
+    fields: []const ChoiceField,
+    prog: *const gpu_ir.GpuProgram,
+    ord: []const usize,
+    sc: Sched,
+    workers: u32,
+    max_nodes: u64,
+    stride: u8,
+) Err!?[]const u64 {
+    assert(stride >= 1);
+    assert(stride <= 8);
+    return bt_enum_parallel_lim(
+        u64,
+        gpa,
+        scratch,
+        wk,
+        fixed_word,
+        fields,
+        prog,
+        ord,
+        sc,
+        workers,
+        max_nodes,
+        gpu_ir.max_init_states,
+        stride,
     );
 }
 
 fn dispatch_prefixes(
+    OutT: type,
     p: BtParams,
     scratch: Allocator,
     sd: usize,
     prefixes: []const WordVal,
     prefix_nodes: u64,
     workers: u32,
-) Err!?[]const WordVal {
+) Err!?[]const OutT {
     assert(prefixes.len > 1);
-    const outs = try p.gpa.alloc(std.ArrayList(WordVal), prefixes.len);
+    assert(p.out_stride >= 1);
+    const outs = try p.gpa.alloc(std.ArrayList(u64), prefixes.len);
     @memset(outs, .empty);
     defer {
         for (outs) |*o| o.deinit(p.gpa);
@@ -411,23 +519,11 @@ fn dispatch_prefixes(
     pool.dispatch(@ptrCast(&job), par_worker_cb);
     if (job.oom.load(.acquire)) return error.OutOfMemory;
     if (job.aborted.load(.acquire)) return null;
-    var total: usize = 0;
-    for (outs) |o| {
-        if (total > p.max_out -| o.items.len) return null;
-        total += o.items.len;
-    }
-    if (total == 0 or total > p.max_out) return null;
-    const dst = try scratch.alloc(WordVal, total);
-    var pos: usize = 0;
-    for (outs) |o| {
-        @memcpy(dst[pos..][0..o.items.len], o.items);
-        pos += o.items.len;
-    }
-    assert(pos == total);
-    return dst;
+    return finish_task_outs(OutT, scratch, outs, p.max_out, p.out_stride);
 }
 
 fn bt_enum_parallel_lim(
+    OutT: type,
     gpa: Allocator,
     scratch: Allocator,
     wk: WordKind,
@@ -439,7 +535,8 @@ fn bt_enum_parallel_lim(
     workers: u32,
     max_nodes: u64,
     max_out: usize,
-) Err!?[]const WordVal {
+    stride: u8,
+) Err!?[]const OutT {
     assert(fields.len == ord.len);
     assert(fields.len == sc.ranges.len);
     const p: BtParams = .{
@@ -451,25 +548,34 @@ fn bt_enum_parallel_lim(
         .sc = sc,
         .max_nodes = max_nodes,
         .max_out = max_out,
+        .out_stride = stride,
     };
-    if (comptime worker_pool.is_single_thread_target) return run_serial_bt(p, scratch, fixed_word);
-    if (workers <= 1 or fields.len < 2) return run_serial_bt(p, scratch, fixed_word);
+    if (comptime worker_pool.is_single_thread_target) {
+        return run_serial_bt(OutT, p, scratch, fixed_word);
+    }
+    if (workers <= 1 or fields.len < 2) return run_serial_bt(OutT, p, scratch, fixed_word);
     const sd = choose_split_depth(fields, ord, workers);
-    if (sd == 0) return run_serial_bt(p, scratch, fixed_word);
-    var prefixes: std.ArrayList(WordVal) = .empty;
-    defer prefixes.deinit(gpa);
+    if (sd == 0) return run_serial_bt(OutT, p, scratch, fixed_word);
+    var pfx_p = p;
+    pfx_p.out_stride = 8;
+    var pfx_words: std.ArrayList(u64) = .empty;
+    defer pfx_words.deinit(gpa);
     var prefix_nodes: u64 = 0;
-    if (!try bt_subtree(p, 0, sd, fixed_word, &prefixes, null, &prefix_nodes)) return null;
-    if (prefixes.items.len == 0) return null;
-    if (prefixes.items.len == 1) {
-        var one: std.ArrayList(WordVal) = .empty;
+    if (!try bt_subtree(pfx_p, 0, sd, fixed_word, &pfx_words, null, &prefix_nodes)) return null;
+    assert(pfx_words.items.len % 8 == 0);
+    const n_pfx = pfx_words.items.len / 8;
+    if (n_pfx == 0) return null;
+    const pfx_ptr: [*]const WordVal = @ptrCast(pfx_words.items.ptr);
+    const prefixes = pfx_ptr[0..n_pfx];
+    if (prefixes.len == 1) {
+        var one: std.ArrayList(u64) = .empty;
         defer one.deinit(gpa);
-        if (!try bt_subtree(p, sd, fields.len, prefixes.items[0], &one, null, &prefix_nodes)) {
+        if (!try bt_subtree(p, sd, fields.len, prefixes[0], &one, null, &prefix_nodes)) {
             return null;
         }
-        return if (one.items.len == 0) null else try scratch.dupe(WordVal, one.items);
+        return finish_slice(OutT, scratch, one.items, p.out_stride);
     }
-    return dispatch_prefixes(p, scratch, sd, prefixes.items, prefix_nodes, workers);
+    return dispatch_prefixes(OutT, p, scratch, sd, prefixes, prefix_nodes, workers);
 }
 
 fn make_test_prog(ops: []const gpu_ir.GpuOp) gpu_ir.GpuProgram {
@@ -496,26 +602,31 @@ fn test_sched(flat: []const Filter, rgs: []ir.Range) Sched {
     return .{ .pre = &.{}, .flat = flat, .ranges = rgs };
 }
 
-test "gpu_lower_init_par: 1w serial vs 4w parallel exact order parity" {
-    const gpa = std.testing.allocator;
-    const ops = [_]gpu_ir.GpuOp{
-        .{ .read_field = .{ .field = .{ .offset = 0, .width = 3 }, .source = .current } },
-        .{ .read_field = .{ .field = .{ .offset = 9, .width = 3 }, .source = .current } },
-        .{ .int_cmp = .lt },
-    };
-    const prog = make_test_prog(&ops);
-    const flat = [_]Filter{.{
-        .ops = .{ .start = 0, .len = 3 },
-        .rm = gpu_ir.word_set_field(.w64, gpu_ir.word_zero, 0, 12, 0xE07),
-        .me = false,
-    }};
-    var rgs = [_]ir.Range{
+const test_lt_ops = [_]gpu_ir.GpuOp{
+    .{ .read_field = .{ .field = .{ .offset = 0, .width = 3 }, .source = .current } },
+    .{ .read_field = .{ .field = .{ .offset = 9, .width = 3 }, .source = .current } },
+    .{ .int_cmp = .lt },
+};
+const test_lt_flat = [_]Filter{.{
+    .ops = .{ .start = 0, .len = 3 },
+    .rm = gpu_ir.word_set_field(.w64, gpu_ir.word_zero, 0, 12, 0xE07),
+    .me = false,
+}};
+
+fn test_lt_ranges() [4]ir.Range {
+    return .{
         .{ .start = 0, .len = 0 },
         .{ .start = 0, .len = 0 },
         .{ .start = 0, .len = 0 },
         .{ .start = 0, .len = 1 },
     };
-    const sc = test_sched(&flat, &rgs);
+}
+
+test "gpu_lower_init_par: 1w serial vs 4w parallel exact order parity" {
+    const gpa = std.testing.allocator;
+    const prog = make_test_prog(&test_lt_ops);
+    var rgs = test_lt_ranges();
+    const sc = test_sched(&test_lt_flat, &rgs);
     const w0 = gpu_ir.word_zero;
     const ser = (try bt_enum_serial(
         gpa,
@@ -592,6 +703,7 @@ test "gpu_lower_init_par: bail, max_nodes, and max_out overflow return null" {
     );
     try std.testing.expect(nres == null);
     const ores = try bt_enum_parallel_lim(
+        WordVal,
         gpa,
         gpa,
         .w64,
@@ -603,8 +715,50 @@ test "gpu_lower_init_par: bail, max_nodes, and max_out overflow return null" {
         4,
         max_bt_nodes,
         50,
+        8,
     );
     try std.testing.expect(ores == null);
+}
+
+test "gpu_lower_init_par: compact packed stride 1/2/4/8 matches serial WordVal parity" {
+    const gpa = std.testing.allocator;
+    const prog = make_test_prog(&test_lt_ops);
+    var rgs = test_lt_ranges();
+    const sc = test_sched(&test_lt_flat, &rgs);
+    const ref = (try bt_enum_serial(
+        gpa,
+        gpa,
+        .w64,
+        gpu_ir.word_zero,
+        &test_fields,
+        &prog,
+        &test_ord,
+        sc,
+        max_bt_nodes,
+    )).?;
+    defer gpa.free(ref);
+    for ([_]u8{ 1, 2, 4, 8 }) |stride| {
+        for ([_]u32{ 1, 4 }) |workers| {
+            const pk = (try bt_enum_parallel_packed(
+                gpa,
+                gpa,
+                .w64,
+                gpu_ir.word_zero,
+                &test_fields,
+                &prog,
+                &test_ord,
+                sc,
+                workers,
+                max_bt_nodes,
+                stride,
+            )).?;
+            defer gpa.free(pk);
+            try std.testing.expectEqual(ref.len * stride, pk.len);
+            for (ref, 0..) |w, ri| {
+                try std.testing.expectEqualSlices(u64, w[0..stride], pk[ri * stride ..][0..stride]);
+            }
+        }
+    }
 }
 
 test "Init cache preserves every ordered seed across multiple filters" {
@@ -636,9 +790,9 @@ test "Init cache preserves every ordered seed across multiple filters" {
         .max_nodes = max_bt_nodes,
         .max_out = gpu_ir.max_init_states,
     };
-    var reference: std.ArrayList(WordVal) = .empty;
+    var reference: std.ArrayList(u64) = .empty;
     defer reference.deinit(gpa);
-    var actual: std.ArrayList(WordVal) = .empty;
+    var actual: std.ArrayList(u64) = .empty;
     defer actual.deinit(gpa);
     var nodes: u64 = 0;
     try std.testing.expect(try bt_subtree(p, 0, 4, gpu_ir.word_zero, &reference, null, &nodes));
@@ -651,8 +805,8 @@ test "Init cache preserves every ordered seed across multiple filters" {
     try std.testing.expectEqual(slot_count, p.cache.len);
     nodes = 0;
     try std.testing.expect(try bt_subtree(p, 0, 4, gpu_ir.word_zero, &actual, null, &nodes));
-    try std.testing.expectEqual(16384, reference.items.len);
-    try std.testing.expectEqualSlices(WordVal, reference.items, actual.items);
+    try std.testing.expectEqual(16384 * 8, reference.items.len);
+    try std.testing.expectEqualSlices(u64, reference.items, actual.items);
 }
 
 test "Init cache collisions compare both filter identity and projected bits" {

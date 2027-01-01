@@ -48,15 +48,18 @@ fn lower_checked_jit(
     defer env.ctx.echo = prev_echo;
     const use_jit_sym = env.symmetry != null and env.view == null;
     const no_lower = "the spec does not lower to the bit-packed transition IR";
-    const low_res = if (use_jit_sym)
-        gpu_lower.try_lower_extended_with_sym(gpa, env, opts, &diag, &ext_sym)
-    else
-        gpu_ir.lower_env(gpa, env, opts, &diag);
-    var prog = low_res catch |err| switch (err) {
+    const low_res = gpu_lower.try_lower_extended_mode(gpa, env, opts, &diag, .{
+        .out_sym = if (use_jit_sym) &ext_sym else null,
+        .compact_inits = true,
+    });
+    var prog = switch (low_res catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.GpuUnsupported => {
             return .{ .declined = if (diag.reason.len > 0) diag.reason else no_lower };
         },
+    }) {
+        .ok => |p| p,
+        .needs_obs => return .{ .declined = if (diag.reason.len > 0) diag.reason else no_lower },
     };
     var keep = false;
     defer if (!keep) prog.deinit(gpa);
@@ -353,11 +356,12 @@ pub fn run_jit_program(
     opts: types.CheckOptions,
     jp: *const gpu_jit_rt.JitProg,
 ) Error!Outcome {
-    assert(prog.init_states.len <= gpu_ir.max_init_states);
+    const inits = prog.init_seed_view();
+    assert(inits.count <= gpu_ir.max_init_states);
     assert(lib.lanes == gpu_ir.kind_lanes(prog.word_kind));
     const workers = worker_count(opts.workers);
     // A cap inside the initial enumeration needs ordered general-engine diagnostics.
-    if (opts.max_states != 0 and prog.init_states.len > opts.max_states) {
+    if (opts.max_states != 0 and inits.count > opts.max_states) {
         return .{ .declined = "state limit may interrupt initial enumeration" };
     }
     const deadlock = opts.check_deadlock and prog.check_deadlock;
@@ -367,7 +371,7 @@ pub fn run_jit_program(
         null;
     defer if (hrt) |*h| h.deinit();
     var eng: Engine = undefined;
-    try eng.init(gpa, lib, workers, deadlock, prog.init_states.len);
+    try eng.init(gpa, lib, workers, deadlock, inits.count);
     defer eng.deinit();
     eng.shared.jit_ctx = @constCast(jp);
     eng.shared.max_states = opts.max_states;
@@ -377,7 +381,7 @@ pub fn run_jit_program(
         eng.shared.host_eval = host_rt.HostRuntime.eval_c;
     }
     var stats: Stats = .{};
-    const end = try eng.run(prog.init_states, &stats);
+    const end = try eng.run_seed(inits, &stats);
     switch (end) {
         .ok => {},
         .state_limit => {
@@ -433,8 +437,9 @@ pub const Engine = struct {
     pool: WorkerPool,
     job: Job = .work,
     has_sym: bool = false,
-    seed_inits: []const gpu_ir.WordVal = &.{},
+    seed_slice: gpu_ir.InitSeedSlice = .{ .words = &.{}, .count = 0, .stride = 8 },
     old_tab: []u64 = &.{},
+    rehash_reclaim: ?*table.ChunkReclaim = null,
     mem: plan.MemAccountant = .init(plan.default_mem_cap_bytes),
     rehash_cursor: std.atomic.Value(u32) = .init(0),
     rehash_failed: std.atomic.Value(u32) = .init(0),
@@ -511,10 +516,10 @@ pub const Engine = struct {
         return self.tab.len / self.lanes;
     }
 
-    fn run(self: *Engine, inits: []const gpu_ir.WordVal, stats: *Stats) Error!RunEnd {
+    fn run_seed(self: *Engine, inits: gpu_ir.InitSeedSlice, stats: *Stats) Error!RunEnd {
         assert(self.ws.len >= 1);
         assert(stats.distinct == 0);
-        switch (try self.seed(inits)) {
+        switch (try self.seed_packed(inits)) {
             .state_limit => unreachable,
             .ok => {},
             .declined => |why| return .{ .declined = why },
@@ -546,12 +551,23 @@ pub const Engine = struct {
     pub fn seed(self: *Engine, inits: []const gpu_ir.WordVal) Error!RunEnd {
         assert(inits.len <= gpu_ir.max_init_states);
         assert(self.ws.len >= 1);
+        const words: []const u64 = if (inits.len > 0)
+            @as([*]const u64, @ptrCast(inits.ptr))[0 .. inits.len * 8]
+        else
+            &.{};
+        return self.seed_packed(.{ .words = words, .count = inits.len, .stride = 8 });
+    }
+
+    pub fn seed_packed(self: *Engine, inits: gpu_ir.InitSeedSlice) Error!RunEnd {
+        assert(inits.count <= gpu_ir.max_init_states);
+        assert(inits.stride >= self.lanes);
+        assert(self.ws.len >= 1);
         const max_u64 = std.math.maxInt(u64);
         defer for (self.ws) |*w| {
             w.budget = 0;
         };
-        const ptr: [*]const u64 = if (inits.len > 0) @ptrCast(inits.ptr) else self.tab.ptr;
-        const n: u64 = inits.len;
+        const ptr: [*]const u64 = if (inits.count > 0) inits.words.ptr else self.tab.ptr;
+        const n: u64 = inits.count;
         const active: usize = if (self.ws.len == 1 or n < par_seed_min_inits or self.has_sym)
             1
         else
@@ -569,7 +585,7 @@ pub const Engine = struct {
             self.shared.single_worker = 1;
             self.shared.chunk = @max(n, 1);
             self.cursor = 0;
-            const r = self.lib.seed(&self.shared, &self.ws[0], ptr, n, 8);
+            const r = self.lib.seed(&self.shared, &self.ws[0], ptr, n, inits.stride);
             if (self.bags.roll_oom.load(.acquire) != 0) return error.OutOfMemory;
             return status_end(r, &self.ws[0]);
         }
@@ -580,7 +596,7 @@ pub const Engine = struct {
         self.shared.single_worker = 0;
         self.shared.chunk = morsel;
         self.cursor = @as(u64, active) * morsel;
-        self.seed_inits = inits;
+        self.seed_slice = inits;
         try self.dispatch_job(.seed);
         if (self.bags.roll_oom.load(.acquire) != 0) return error.OutOfMemory;
         var best: usize = 0;
@@ -760,7 +776,7 @@ pub const Engine = struct {
         return self.bags.finish_leftovers(self.cursor);
     }
 
-    /// Grows the table (4x <16 MiB, 2x >=16 MiB) and stream-rehashes (madvise DONTNEED on Linux).
+    /// Grows the table (4x <16 MiB, 2x >=16 MiB) and stream-rehashes (reclaiming old chunks).
     pub fn grow(self: *Engine) Error!void {
         const old = self.tab;
         const old_bytes: u64 = @as(u64, old.len) * @sizeOf(u64);
@@ -770,23 +786,34 @@ pub const Engine = struct {
         const parallel = self.ws.len > 1 and old.len / self.lanes >= 32768;
         if (parallel) try self.pool.ensure_threads();
         const fresh = try table.alloc(self.gpa, new_slots * self.lanes);
+        var reclaim: table.ChunkReclaim = undefined;
+        reclaim.init_in_place(self.gpa, old) catch |err| {
+            table.free(self.gpa, fresh);
+            return err;
+        };
         self.tab = fresh;
         self.shared.tab = fresh.ptr;
         self.shared.tab_mask = new_slots - 1;
         self.shared.grow_at = grow_limit(new_slots, self.lanes);
         self.old_tab = old;
+        self.rehash_reclaim = &reclaim;
         self.rehash_cursor.store(0, .monotonic);
         self.rehash_failed.store(0, .monotonic);
-        if (parallel) {
-            self.shared.single_worker = 0;
-            try self.dispatch_job(.rehash);
-        } else {
-            self.shared.single_worker = 1;
-            self.job = .rehash;
-            self.run_job(0);
+        {
+            defer {
+                self.rehash_reclaim = null;
+                self.old_tab = &.{};
+                reclaim.finish(self.gpa, old);
+            }
+            if (parallel) {
+                self.shared.single_worker = 0;
+                try self.dispatch_job(.rehash);
+            } else {
+                self.shared.single_worker = 1;
+                self.job = .rehash;
+                self.run_job(0);
+            }
         }
-        self.old_tab = &.{};
-        table.free(self.gpa, old);
         self.mem.set_usage(.seen, @as(u64, self.tab.len) * @sizeOf(u64));
         self.grows += 1;
         assert(self.rehash_failed.load(.monotonic) == 0);
@@ -798,8 +825,8 @@ pub const Engine = struct {
         switch (self.job) {
             .work => _ = self.lib.work(&self.shared, &self.ws[id]),
             .seed => {
-                const p: [*]const u64 = @ptrCast(self.seed_inits.ptr);
-                _ = self.lib.seed(&self.shared, &self.ws[id], p, self.seed_inits.len, 8);
+                const s = self.seed_slice;
+                _ = self.lib.seed(&self.shared, &self.ws[id], s.words.ptr, s.count, s.stride);
             },
             .rehash => self.run_rehash(id),
         }
@@ -837,7 +864,11 @@ pub const Engine = struct {
                 self.rehash_failed.store(1, .monotonic);
                 return;
             }
-            table.release_old_chunk(self.old_tab, c);
+            if (self.rehash_reclaim) |rc| {
+                rc.mark_done(self.old_tab, c);
+            } else {
+                table.release_old_chunk(self.old_tab, c);
+            }
         }
     }
 

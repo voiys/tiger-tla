@@ -23,13 +23,18 @@ pub const ProgramExtras = struct {
     symmetry: ?gpu_ir.GpuSymmetrySpec = null,
 };
 
+pub const ProgramInits = struct {
+    words: []const WordVal = &.{},
+    packed_slice: gpu_ir.InitSeedSlice = .{ .words = &.{}, .count = 0, .stride = 8 },
+};
+
 pub fn build_gpu_program(
     scratch: Allocator,
     env: *eval.ModelEnv,
     comp: *const lower.ExtCompiler,
     tables: *const layout_mod.LayoutTables,
     var_infos: []const gpu_ir.VarInfo,
-    init_states: []const WordVal,
+    inits: ProgramInits,
     invs: []const gpu_ir.GpuInvariant,
     imp_inits: []const ir.Range,
     imp_acts: []const ir.Range,
@@ -39,7 +44,7 @@ pub fn build_gpu_program(
     hdoms: host_lower.BuiltHostDoms,
 ) lower_types.Err!GpuProgram {
     assert(var_infos.len > 0);
-    assert(init_states.len > 0);
+    assert(inits.words.len > 0 or inits.packed_slice.count > 0);
     const spec_name = env.strings.get(env.store.modules.items[env.root_module].name);
     return .{
         .spec_name = try scratch.dupe(u8, spec_name),
@@ -51,7 +56,10 @@ pub fn build_gpu_program(
         .trusted_domains = rules.vars_trusted(comp.vars),
         .hash_layout = gpu_ir.HashLayout.for_word_kind(comp.word_kind),
         .vars = var_infos,
-        .init_states = init_states,
+        .init_states = inits.words,
+        .init_packed = inits.packed_slice.words,
+        .init_packed_count = inits.packed_slice.count,
+        .init_packed_stride = inits.packed_slice.stride,
         .bit_rules = comp.bit_rules.items,
         .delta_rules = comp.delta_rules.items,
         .actions = comp.actions.items,

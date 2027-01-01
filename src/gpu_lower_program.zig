@@ -88,6 +88,7 @@ pub const LowerOutcome = union(enum) {
 pub const ExtendedLowerOpts = struct {
     allow_prerun: bool = dom_infer.is_wasm_or_freestanding,
     allow_host_regions: bool = true,
+    compact_inits: bool = false,
     obs_in: ?dom_infer.ObsInput = null,
     out_sym: ?*?jrt.JitSym = null,
     want_plan: bool = false,
@@ -290,6 +291,7 @@ fn build_static_plan(
 fn layout_var_bits(
     pool: *DomPool,
     vars: []lower_types.VarLayoutInfo,
+    has_sym: bool,
     diag: *LowerDiag,
 ) lower_types.Err!u32 {
     assert(vars.len > 0);
@@ -314,6 +316,7 @@ fn layout_var_bits(
         v.width = w;
         total_bits += w;
     }
+    if (has_sym and total_bits > 64) layout_mod.assign_sym_aware_offsets(pool, vars, total_bits);
     assert(total_bits <= max_bits);
     return total_bits;
 }
@@ -394,7 +397,7 @@ fn compile_extended_body(
     if (inf == .needs_obs) {
         return needs_obs_outcome(arena, ctx, env, pool, vars, ext_opts, diag);
     }
-    const total_bits = try layout_var_bits(pool, vars, diag);
+    const total_bits = try layout_var_bits(pool, vars, sym_perms.len > 0, diag);
     const word_kind = ir.WordKind.from_bits(total_bits) catch return error.Bail;
     const state_mask = gpu_ir.word_low_mask(word_kind, total_bits);
     if (ext_opts.pack_rows) |rows| {
@@ -428,8 +431,7 @@ fn compile_extended_body(
         total_bits,
         &extras,
         opts,
-        ext_opts.allow_host_regions,
-        ext_opts.out_sym,
+        ext_opts,
         diag,
     ) };
 }
@@ -452,25 +454,18 @@ const SymStage = struct {
         total_bits: u32,
         extras: *ProgramExtras,
         opts: types.CheckOptions,
-        allow_host_regions: bool,
-        out_sym: ?*?jrt.JitSym,
+        ext_opts: ExtendedLowerOpts,
         diag: *LowerDiag,
     ) lower_types.Err!GpuProgram {
-        try self.run(out_sym, extras, diag);
+        try self.run(ext_opts.out_sym, extras, diag);
         return finish_extended_program(
-            self.gpa,
+            self,
             scratch,
-            self.ctx,
             env,
-            @constCast(self.pool),
-            self.vars,
-            @constCast(self.tables),
-            self.wk,
             total_bits,
-            self.state_mask,
             extras.*,
             opts,
-            allow_host_regions,
+            ext_opts,
             diag,
         );
     }
@@ -519,14 +514,15 @@ const SymStage = struct {
 fn pack_all_inits(
     ic: init_mod.InitCtx,
     env: *eval.ModelEnv,
+    compact_inits: bool,
     diag: *LowerDiag,
-) lower_types.Err![]const WordVal {
+) lower_types.Err!prog_asm.ProgramInits {
     assert(ic.vars.len == env.var_count());
-    const out = pack_all_inits_inner(ic, env) catch |err| {
+    const out = pack_all_inits_inner(ic, env, compact_inits) catch |err| {
         if (err == error.Bail) diag.reason = "initial states did not pack into inferred domain";
         return err;
     };
-    assert(out.len > 0);
+    assert(out.words.len > 0 or out.packed_slice.count > 0);
     return out;
 }
 
@@ -545,12 +541,21 @@ fn validate_dom_fps(pool: *value.ValuePool, doms: *const dompool_mod.DomPool) lo
     }
 }
 
-fn pack_all_inits_inner(ic: init_mod.InitCtx, env: *eval.ModelEnv) lower_types.Err![]const WordVal {
+fn pack_all_inits_inner(
+    ic: init_mod.InitCtx,
+    env: *eval.ModelEnv,
+    compact_inits: bool,
+) lower_types.Err!prog_asm.ProgramInits {
     assert(ic.vars.len == env.var_count());
     try validate_dom_fps(ic.ctx.pool, ic.pool);
-    if (try init_mod.try_synthesize_inits(ic)) |synth| {
+    if (compact_inits) {
+        if (try init_mod.try_synthesize_inits_packed(ic)) |synth| {
+            assert(synth.count > 0);
+            return .{ .packed_slice = synth };
+        }
+    } else if (try init_mod.try_synthesize_inits(ic)) |synth| {
         assert(synth.len > 0);
-        return synth;
+        return .{ .words = synth };
     }
     var rows: std.ArrayList(Id) = .empty;
     defer rows.deinit(env.gpa);
@@ -569,6 +574,19 @@ fn pack_all_inits_inner(ic: init_mod.InitCtx, env: *eval.ModelEnv) lower_types.E
     if (rows.items.len == 0 or rows.items.len % nvars != 0) return error.Bail;
     const n_init = rows.items.len / nvars;
     if (n_init > gpu_ir.max_init_states) return error.Bail;
+    if (compact_inits) {
+        const pk = try init_mod.pack_rows_into_packed(
+            ic.scratch,
+            ic.ctx,
+            &env.pool,
+            ic.pool,
+            ic.vars,
+            ic.word_kind,
+            rows.items,
+        );
+        assert(pk.count == n_init);
+        return .{ .packed_slice = pk };
+    }
     const out = try pack_rows_into_words(
         ic.scratch,
         ic.ctx,
@@ -579,7 +597,7 @@ fn pack_all_inits_inner(ic: init_mod.InitCtx, env: *eval.ModelEnv) lower_types.E
         rows.items,
     );
     assert(out.len == n_init);
-    return out;
+    return .{ .words = out };
 }
 
 fn set_bail_diag(comp: *const ExtCompiler, diag: *LowerDiag, fallback: []const u8) void {
@@ -617,32 +635,26 @@ fn compile_program_preds(
 }
 
 fn finish_extended_program(
-    gpa: Allocator,
+    ss: SymStage,
     scratch: Allocator,
-    ctx: ExtCtx,
     env: *eval.ModelEnv,
-    pool: *DomPool,
-    vars: []const lower_types.VarLayoutInfo,
-    tables: *LayoutTables,
-    word_kind: WordKind,
     total_bits: u32,
-    state_mask: WordVal,
     extras: ProgramExtras,
     opts: types.CheckOptions,
-    allow_host_regions: bool,
+    ext_opts: ExtendedLowerOpts,
     diag: *LowerDiag,
 ) lower_types.Err!GpuProgram {
-    assert(total_bits < gpu_ir.kind_bits(word_kind));
-    assert(vars.len > 0);
+    assert(total_bits < gpu_ir.kind_bits(ss.wk));
+    assert(ss.vars.len > 0);
     var comp: ExtCompiler = .{
-        .ctx = ctx,
-        .pool = pool,
-        .vars = vars,
-        .tables = tables,
-        .word_kind = word_kind,
+        .ctx = ss.ctx,
+        .pool = @constCast(ss.pool),
+        .vars = ss.vars,
+        .tables = @constCast(ss.tables),
+        .word_kind = ss.wk,
         .total_bits = total_bits,
-        .state_mask = state_mask,
-        .allow_host_regions = allow_host_regions,
+        .state_mask = ss.state_mask,
+        .allow_host_regions = ext_opts.allow_host_regions,
     };
     comp.compile_all_actions() catch |err| {
         if (err == error.Bail) set_bail_diag(&comp, diag, "an action expression did not lower");
@@ -658,26 +670,26 @@ fn finish_extended_program(
     }
     try comp.compute_action_inv_masks(invs.items);
     try rules.fold_bit_and_delta_rules(&comp, invs.items);
-    const init_states = try pack_all_inits(.{
-        .gpa = gpa,
+    const inits = try pack_all_inits(.{
+        .gpa = ss.gpa,
         .scratch = scratch,
-        .ctx = ctx,
-        .pool = pool,
-        .vars = vars,
-        .tables = tables,
-        .word_kind = word_kind,
+        .ctx = ss.ctx,
+        .pool = @constCast(ss.pool),
+        .vars = ss.vars,
+        .tables = @constCast(ss.tables),
+        .word_kind = ss.wk,
         .total_bits = total_bits,
-        .state_mask = state_mask,
+        .state_mask = ss.state_mask,
         .workers = opts.workers,
-    }, env, diag);
+    }, env, ext_opts.compact_inits, diag);
     return assemble_extended_program(
         scratch,
-        ctx,
+        ss.ctx,
         env,
         &comp,
-        tables,
-        try prog_asm.build_var_infos(scratch, env, vars),
-        init_states,
+        ss.tables,
+        try prog_asm.build_var_infos(scratch, env, ss.vars),
+        inits,
         invs.items,
         imp_inits.items,
         imp_acts.items,
@@ -694,7 +706,7 @@ fn assemble_extended_program(
     comp: *const ExtCompiler,
     tables: *const LayoutTables,
     var_infos: []const gpu_ir.VarInfo,
-    init_states: []const WordVal,
+    inits: prog_asm.ProgramInits,
     invs: []const gpu_ir.GpuInvariant,
     imp_inits: []const ir.Range,
     imp_acts: []const ir.Range,
@@ -731,7 +743,7 @@ fn assemble_extended_program(
         comp,
         tables,
         var_infos,
-        init_states,
+        inits,
         invs,
         imp_inits,
         imp_acts,

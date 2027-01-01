@@ -69,15 +69,18 @@ const SymPermBuilder = struct {
         assert(bits > 0);
         assert(bits < 512);
         var pos: u16 = 0;
-        while (pos < bits) : (pos += 64) {
-            const w: u8 = @intCast(@min(@as(u16, 64), bits - pos));
+        while (pos < bits) {
+            const cur_dst: u16 = dst_off + pos;
+            const lane_rem: u16 = 64 - (cur_dst & 63);
+            const w: u8 = @intCast(@min(lane_rem, bits - pos));
             try out.append(self.gpa, .{ .copy_field = .{
                 .src_off = src_off + pos,
-                .dst_off = dst_off + pos,
+                .dst_off = cur_dst,
                 .width = w,
             } });
+            pos += w;
         }
-        assert(pos >= bits);
+        assert(pos == bits);
     }
 
     /// Walks the domain tree of one state variable on an explicit stack (`max_work` steps).
@@ -291,6 +294,7 @@ const SymPermBuilder = struct {
             self.maps.shrinkRetainingCapacity(msave);
             return false;
         }
+        coalesce_sym_copies(self.seq_body, bstart, false);
         const blen: u16 = @intCast(self.seq_body.items.len - bstart);
         assert(blen > 0 or s.elem_bits == 0);
         if (bits_track) |bt| bt.mark(it.dst_off, node.bits);
@@ -307,16 +311,38 @@ const SymPermBuilder = struct {
     }
 };
 
-fn coalesce_sym_copies(instrs: *std.ArrayList(jrt.SymInstr), start: usize) void {
+fn sym_instr_sort_key(instr: jrt.SymInstr) u32 {
+    return switch (instr) {
+        .copy_field => |cf| (@as(u32, 0) << 16) | cf.dst_off,
+        .map_enum => |me| (@as(u32, 1) << 16) | me.dst_off,
+        .map_subset => |ms| (@as(u32, 2) << 16) | ms.src_off,
+        .map_wide_subset => |mw| (@as(u32, 3) << 16) | mw.src_off,
+        .map_seq => |sq| (@as(u32, 4) << 16) | sq.dst_len_off,
+    };
+}
+
+fn sym_instr_less(_: void, a: jrt.SymInstr, b: jrt.SymInstr) bool {
+    return sym_instr_sort_key(a) < sym_instr_sort_key(b);
+}
+
+fn coalesce_sym_copies(
+    instrs: *std.ArrayList(jrt.SymInstr),
+    start: usize,
+    keep_lane_aligned: bool,
+) void {
     assert(start <= instrs.items.len);
     if (instrs.items.len <= start + 1) return;
+    std.mem.sort(jrt.SymInstr, instrs.items[start..], {}, sym_instr_less);
     var w: usize = start;
     for (instrs.items[start..]) |cur| {
         if (w > start and cur == .copy_field and instrs.items[w - 1] == .copy_field) {
             const prev = &instrs.items[w - 1].copy_field;
             const cf = cur.copy_field;
+            const same_lane = !keep_lane_aligned or
+                (prev.dst_off >> 6) == ((cf.dst_off + cf.width - 1) >> 6);
             if (cf.src_off == prev.src_off + prev.width and
                 cf.dst_off == prev.dst_off + prev.width and
+                same_lane and
                 @as(u16, prev.width) + cf.width <= 64)
             {
                 prev.width += cf.width;
@@ -359,7 +385,7 @@ fn compile_jit_sym_one(
     for (vars) |v| {
         _ = try b.lower_domain_tree(v.dom, v.offset, v.offset, instrs, &bits_track);
     }
-    coalesce_sym_copies(instrs, start);
+    coalesce_sym_copies(instrs, start, true);
     assert(gpu_ir.word_eql(
         word_kind,
         gpu_ir.word_and(word_kind, bits_track.written, bits_track.inv),

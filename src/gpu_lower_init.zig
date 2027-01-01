@@ -108,6 +108,20 @@ fn mask_sub(wk: WordKind, sub: WordVal, sup: WordVal) bool {
 
 /// Attempts sound bit-space synthesis of all initial states; returns `null` on any bail.
 pub fn try_synthesize_inits(ic: InitCtx) Allocator.Error!?[]const WordVal {
+    return try_synthesize_inits_mode(WordVal, ic);
+}
+
+/// Same as `try_synthesize_inits`, emitting flat `u64` rows at `kind_lanes(ic.word_kind)` stride.
+pub fn try_synthesize_inits_packed(ic: InitCtx) Allocator.Error!?gpu_ir.InitSeedSlice {
+    assert(ic.vars.len == ic.ctx.var_count());
+    assert(ic.total_bits < gpu_ir.kind_bits(ic.word_kind));
+    const words = (try try_synthesize_inits_mode(u64, ic)) orelse return null;
+    const stride = gpu_ir.kind_lanes(ic.word_kind);
+    assert(words.len % stride == 0);
+    return .{ .words = words, .count = words.len / stride, .stride = stride };
+}
+
+fn try_synthesize_inits_mode(OutT: type, ic: InitCtx) Allocator.Error!?[]const OutT {
     assert(ic.vars.len == ic.ctx.var_count());
     assert(ic.total_bits < gpu_ir.kind_bits(ic.word_kind));
     if (ic.vars.len > 64) return null;
@@ -117,13 +131,13 @@ pub fn try_synthesize_inits(ic: InitCtx) Allocator.Error!?[]const WordVal {
         break;
     };
     if (!has_init) return null;
-    return synthesize_inner(ic) catch |err| switch (err) {
+    return synthesize_inner(OutT, ic) catch |err| switch (err) {
         error.Bail => null,
         error.OutOfMemory => error.OutOfMemory,
     };
 }
 
-fn synthesize_inner(ic: InitCtx) Err!?[]const WordVal {
+fn synthesize_inner(OutT: type, ic: InitCtx) Err!?[]const OutT {
     assert(ic.vars.len > 0);
     assert(ic.vars.len <= 64);
     var conjs: std.ArrayList(Term) = .empty;
@@ -142,8 +156,8 @@ fn synthesize_inner(ic: InitCtx) Err!?[]const WordVal {
         try fterms.append(ic.scratch, ft);
     }
     if (b.covered_vars != ir.mask64(@intCast(ic.vars.len))) return null;
-    if (fterms.items.len == 0) return enum_cartesian(ic, b.fixed_word, b.fields.items);
-    return run_filtered_synth(&b, fterms.items);
+    if (fterms.items.len == 0) return enum_cartesian(OutT, ic, b.fixed_word, b.fields.items);
+    return run_filtered_synth(OutT, &b, fterms.items);
 }
 
 fn collect_init_conjuncts(ctx: ctx_mod.ExtCtx, out: *std.ArrayList(Term)) Err!void {
@@ -395,7 +409,11 @@ fn decompose_subset(b: *InitBuilder, xs: []const Id, off: u16, width: u16, set_v
     return b.add_field(off, width, 0, @intCast(codes.len), codes);
 }
 
-fn run_filtered_synth(b: *InitBuilder, fterms: []const FTerm) Err!?[]const WordVal {
+fn run_filtered_synth(
+    OutT: type,
+    b: *InitBuilder,
+    fterms: []const FTerm,
+) Err!?[]const OutT {
     const ic = b.ic;
     assert(fterms.len > 0);
     assert(ic.vars.len > 0);
@@ -410,13 +428,13 @@ fn run_filtered_synth(b: *InitBuilder, fterms: []const FTerm) Err!?[]const WordV
     };
     var fs: std.ArrayList(Filter) = .empty;
     if (!try compile_init_filters(&tmp, fterms, &fs)) return null;
-    if (fs.items.len == 0) return enum_cartesian(ic, b.fixed_word, b.fields.items);
+    if (fs.items.len == 0) return enum_cartesian(OutT, ic, b.fixed_word, b.fields.items);
     const prog = make_eval_prog(&tmp);
     const ord = try order_fields(ic, b.fixed_mask, b.fields.items, fs.items);
     const sc = try schedule_filters(ic, b.fixed_mask, b.fields.items, ord, fs.items);
     const pre_ok = if (sc.pre.len > 0) eval_filters(&prog, sc.pre, b.fixed_word) else true;
     if (!(pre_ok orelse return null)) return null;
-    return bt_enum(b, &prog, ord, sc);
+    return bt_enum(OutT, b, &prog, ord, sc);
 }
 
 fn compile_init_filters(
@@ -630,7 +648,12 @@ fn schedule_filters(
     return .{ .pre = pre, .flat = flat, .ranges = rgs };
 }
 
-fn enum_cartesian(ic: InitCtx, fixed: WordVal, fields: []const ChoiceField) Err!?[]const WordVal {
+fn enum_cartesian(
+    OutT: type,
+    ic: InitCtx,
+    fixed: WordVal,
+    fields: []const ChoiceField,
+) Err!?[]const OutT {
     const wk = ic.word_kind;
     assert(fields.len <= max_init_fields);
     var prod: u64 = 1;
@@ -642,12 +665,18 @@ fn enum_cartesian(ic: InitCtx, fixed: WordVal, fields: []const ChoiceField) Err!
         prod = res;
     }
     assert(prod <= gpu_ir.max_init_states);
-    const out = try ic.scratch.alloc(WordVal, @intCast(prod));
+    const n_rows: usize = @intCast(prod);
+    const stride: usize = if (comptime OutT == u64) gpu_ir.kind_lanes(wk) else 8;
+    const out = try ic.scratch.alloc(OutT, if (comptime OutT == u64) n_rows * stride else n_rows);
     var idxs: [max_init_fields]u32 = @splat(0);
     var word = fixed;
     for (fields) |f| word = gpu_ir.word_set_field(wk, word, f.off, f.width, f.code_at(0));
-    for (out) |*dst| {
-        dst.* = word;
+    for (0..n_rows) |ri| {
+        if (comptime OutT == u64) {
+            @memcpy(out[ri * stride ..][0..stride], word[0..stride]);
+        } else {
+            out[ri] = word;
+        }
         var k = fields.len;
         while (k > 0) : (k -= 1) {
             const f = fields[k - 1];
@@ -664,11 +693,29 @@ fn enum_cartesian(ic: InitCtx, fixed: WordVal, fields: []const ChoiceField) Err!
 }
 
 fn bt_enum(
+    OutT: type,
     b: *const InitBuilder,
     prog: *const gpu_ir.GpuProgram,
     ord: []const usize,
     sc: Sched,
-) Err!?[]const WordVal {
+) Err!?[]const OutT {
+    assert(b.fields.items.len == ord.len);
+    assert(b.ic.workers >= 1);
+    if (comptime OutT == u64) {
+        return init_par.bt_enum_parallel_packed(
+            b.ic.gpa,
+            b.ic.scratch,
+            b.ic.word_kind,
+            b.fixed_word,
+            b.fields.items,
+            prog,
+            ord,
+            sc,
+            b.ic.workers,
+            max_bt_nodes,
+            gpu_ir.kind_lanes(b.ic.word_kind),
+        );
+    }
     return init_par.bt_enum_parallel(
         b.ic.gpa,
         b.ic.scratch,
@@ -692,11 +739,41 @@ pub fn pack_rows_into_words(
     word_kind: WordKind,
     rows: []const Id,
 ) Err![]WordVal {
+    return pack_rows_mode(WordVal, scratch, ctx, env_pool, pool, vars, word_kind, rows);
+}
+
+pub fn pack_rows_into_packed(
+    scratch: Allocator,
+    ctx: ctx_mod.ExtCtx,
+    env_pool: *const value.ValuePool,
+    pool: *const dompool_mod.DomPool,
+    vars: []const lower_types.VarLayoutInfo,
+    word_kind: WordKind,
+    rows: []const Id,
+) Err!gpu_ir.InitSeedSlice {
+    assert(vars.len > 0);
+    const words = try pack_rows_mode(u64, scratch, ctx, env_pool, pool, vars, word_kind, rows);
+    const stride = gpu_ir.kind_lanes(word_kind);
+    assert(words.len % stride == 0);
+    return .{ .words = words, .count = words.len / stride, .stride = stride };
+}
+
+fn pack_rows_mode(
+    OutT: type,
+    scratch: Allocator,
+    ctx: ctx_mod.ExtCtx,
+    env_pool: *const value.ValuePool,
+    pool: *const dompool_mod.DomPool,
+    vars: []const lower_types.VarLayoutInfo,
+    word_kind: WordKind,
+    rows: []const Id,
+) Err![]OutT {
     const nvars = vars.len;
     assert(nvars > 0);
     if (rows.len == 0 or rows.len % nvars != 0) return error.Bail;
     const n_rows = rows.len / nvars;
-    const out = try scratch.alloc(WordVal, n_rows);
+    const stride: usize = if (comptime OutT == u64) gpu_ir.kind_lanes(word_kind) else 8;
+    const out = try scratch.alloc(OutT, if (comptime OutT == u64) n_rows * stride else n_rows);
     var work: std.ArrayList(layout_mod.PackTask) = .empty;
     defer work.deinit(scratch);
     for (0..n_rows) |ri| {
@@ -715,7 +792,11 @@ pub fn pack_rows_into_words(
                 &work,
             );
         }
-        out[ri] = w;
+        if (comptime OutT == u64) {
+            @memcpy(out[ri * stride ..][0..stride], w[0..stride]);
+        } else {
+            out[ri] = w;
+        }
     }
     return out;
 }

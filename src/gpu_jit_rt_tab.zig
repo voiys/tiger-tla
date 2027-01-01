@@ -22,11 +22,65 @@ const ring_cap = rt_types.ring_cap;
 const ring_mask = rt_types.ring_mask;
 const topk = rt_types.topk;
 
-pub inline fn hash_lanes(comptime L: usize, k: *const [L]u64) u64 {
-    var h: u64 = ir.mix64(k[0] ^ 0x9e3779b97f4a7c15);
-    inline for (1..L) |i| h = ir.mix64(h ^ k[i]);
-    return h;
+const wy_s0: u64 = 0xa076_1d64_78bd_642f;
+const wy_s1: u64 = 0xe703_7ed1_a0b4_28db;
+
+inline fn wymix(a: u64, b: u64) u64 {
+    comptime assert((wy_s0 & 1) == 1);
+    comptime assert((wy_s1 & 1) == 1);
+    const p: u128 = @as(u128, a) * @as(u128, b);
+    return @as(u64, @truncate(p)) ^ @as(u64, @truncate(p >> 64));
 }
+
+pub inline fn hash_lanes(comptime L: usize, k: *const [L]u64) u64 {
+    comptime assert(L == 1 or L == 2 or L == 4 or L == 8);
+    comptime assert((wy_s0 & 1) == 1);
+    if (comptime is_wasm_or_freestanding) {
+        var h: u64 = ir.mix64(k[0] ^ 0x9e3779b97f4a7c15);
+        inline for (1..L) |i| h = ir.mix64(h ^ k[i]);
+        return h;
+    }
+    return switch (L) {
+        1 => wymix(k[0] ^ wy_s0, wy_s1),
+        2 => wymix(k[0] ^ wy_s0, wy_s1) ^ wymix(k[1] ^ wy_s1, wy_s0),
+        4 => blk: {
+            const a = wymix(k[0] ^ wy_s0, k[1] ^ wy_s1);
+            const b = wymix(k[2] ^ ~wy_s0, k[3] ^ ~wy_s1);
+            break :blk wymix(a ^ b, wy_s0);
+        },
+        8 => blk: {
+            const a = wymix(k[0] ^ wy_s0, k[1] ^ wy_s1);
+            const b = wymix(k[2] ^ ~wy_s0, k[3] ^ ~wy_s1);
+            const c = wymix(k[4] ^ (wy_s0 +% 2), k[5] ^ (wy_s1 +% 2));
+            const d = wymix(k[6] ^ ~(wy_s0 +% 2), k[7] ^ ~(wy_s1 +% 2));
+            break :blk wymix((a ^ b) ^ (c ^ d), wy_s0);
+        },
+        else => comptime unreachable,
+    };
+}
+
+/// Loop-invariant snapshot of the visited table hoisted once per drain batch / insert.
+const TabView = struct {
+    tab: [*]u64,
+    mask: usize,
+    last_mask: u64,
+    tag_mask: u64,
+
+    inline fn init(comptime L: usize, sh: *const aot.Shared) TabView {
+        comptime assert(L == 1 or L == 2 or L == 4 or L == 8);
+        assert(sh.tab_mask > 0);
+        assert(std.math.isPowerOfTwo(sh.tab_mask + 1));
+        assert(sh.tab_mask < std.math.maxInt(usize) / L);
+        const last_mask = if (L == 1) ~topk else sh.tab_last_mask;
+        assert((last_mask & topk) == 0);
+        return .{
+            .tab = sh.tab,
+            .mask = @intCast(sh.tab_mask),
+            .last_mask = last_mask,
+            .tag_mask = ~topk & ~last_mask,
+        };
+    }
+};
 
 pub fn tab_insert_lanes(
     comptime L: usize,
@@ -35,14 +89,14 @@ pub fn tab_insert_lanes(
     h: u64,
     single_worker: bool,
 ) c_int {
-    assert(std.math.isPowerOfTwo(sh.tab_mask + 1));
-    assert((k[L - 1] & topk) == 0);
+    const tv = TabView.init(L, sh);
+    assert((k[L - 1] & ~tv.last_mask) == 0);
     if (comptime is_wasm_or_freestanding) {
         assert(single_worker);
-        return tab_insert(L, false, false, sh, {}, k, {}, h);
+        return tab_insert_view(L, false, false, tv, {}, k, {}, h);
     }
-    if (single_worker) return tab_insert(L, false, false, sh, {}, k, {}, h);
-    return tab_insert(L, true, false, sh, {}, k, {}, h);
+    if (single_worker) return tab_insert_view(L, false, false, tv, {}, k, {}, h);
+    return tab_insert_view(L, true, false, tv, {}, k, {}, h);
 }
 
 pub inline fn call_pred_safe(
@@ -106,55 +160,48 @@ inline fn tab_claim(
     return null;
 }
 
-/// Whether slot `e`, whose settled control word `ctl` already matched, holds key `k`.
-inline fn tab_key_eq(
+/// Whether slot `e`, whose settled control word already matched `tag`, holds key `k`.
+inline fn tab_key_eq_fast(
     comptime L: usize,
     comptime atomic: bool,
-    e: [*]u64,
+    e: [*]const u64,
     k: *const [L]u64,
-    ctl: u64,
-    last_mask: u64,
 ) bool {
-    assert((k[L - 1] & topk) == 0);
-    assert((ctl & (last_mask | topk)) == (k[L - 1] | topk));
-    var eq = true;
+    comptime assert(L >= 1);
+    comptime assert(L <= 8);
+    if (comptime L == 1) return true;
+    var diff: u64 = 0;
     inline for (0..L - 1) |i| {
         const word = if (atomic) @atomicLoad(u64, &e[i], .monotonic) else e[i];
-        if (word != k[i]) eq = false;
+        diff |= word ^ k[i];
     }
-    return eq;
+    return diff == 0;
 }
 
-/// Inserts `k` into `sh.tab`: 1 = fresh, 0 = already present, -1 = table full.
+/// Inserts `k` into `tv`: 1 = fresh, 0 = already present, -1 = table full.
 /// `atomic` selects the concurrent claim protocol; `checked` runs `dom_fn` on actual state
-/// `st` ONLY on a miss (sound whenever every entry already in `sh.tab` passed `dom_fn` and
+/// `st` ONLY on a miss (sound whenever every entry already in `tv.tab` passed `dom_fn` and
 /// symmetry preserves domains; non-1 results of the domain check are returned as-is).
-/// Both flags are `comptime`, so the probe loop of each variant carries no extra branches.
-fn tab_insert(
+/// `TabView.init` proves `mask < maxInt(usize) / L`, so wrapping probe arithmetic is bounded.
+inline fn tab_insert_view(
     comptime L: usize,
     comptime atomic: bool,
     comptime checked: bool,
-    sh: *aot.Shared,
+    tv: TabView,
     ctx: if (checked) *ExecCtx else void,
     k: *const [L]u64,
     st: if (checked) *const [L]u64 else void,
     h: u64,
 ) c_int {
-    const mask = sh.tab_mask;
-    const last_mask = if (L == 1) ~topk else sh.tab_last_mask;
-    assert((k[L - 1] & ~last_mask) == 0);
-    const tag_mask = ~topk & ~last_mask;
-    const tag = k[L - 1] | (h & tag_mask) | topk;
-    assert(tag != emptyk);
-    assert(tag != busyk);
-    var slot = h & mask;
+    const mask = tv.mask;
+    const tab = tv.tab;
+    const last_mask = tv.last_mask;
+    const tag = k[L - 1] | (h & tv.tag_mask) | topk;
+    var slot: usize = @as(usize, @truncate(h)) & mask;
     var dom_ok = false;
-    assert(mask > 0);
-    assert((k[L - 1] & topk) == 0);
-    assert(std.math.isPowerOfTwo(mask + 1));
-    var p: u64 = 0;
-    while (p <= mask) : (p += 1) {
-        const e = sh.tab + @as(usize, @intCast(slot)) * L;
+    var p: usize = 0;
+    while (true) {
+        const e = tab + (slot *% L);
         var ctl = if (atomic) @atomicLoad(u64, &e[L - 1], .acquire) else e[L - 1];
         if (ctl == emptyk) {
             if (checked and !dom_ok) {
@@ -175,11 +222,11 @@ fn tab_insert(
                 ctl = @atomicLoad(u64, &e[L - 1], .acquire);
             }
         }
-        if (ctl == tag and tab_key_eq(L, atomic, e, k, ctl, last_mask)) return 0;
-        slot = (slot + 1) & mask;
+        if (ctl == tag and tab_key_eq_fast(L, atomic, e, k)) return 0;
+        if (p == mask) return -1;
+        p +%= 1;
+        slot = (slot +% 1) & mask;
     }
-    assert(p > mask);
-    return -1;
 }
 
 pub fn record_viol(comptime L: usize, ctx: *ExecCtx, kind: u32, inv: i32, st: [*]const u64) c_int {
@@ -272,8 +319,10 @@ inline fn ensure_out_slot(ctx: *ExecCtx, sid: usize) c_int {
     return aot.status_out_full;
 }
 
-inline fn drain_fresh_hit(comptime L: usize, ctx: *ExecCtx, sid: usize, idx: usize) c_int {
+noinline fn drain_fresh_hit(comptime L: usize, ctx: *ExecCtx, sid: usize, idx: usize) c_int {
     const w = ctx.w;
+    assert(sid < ring_cap);
+    assert(idx < ring_cap);
     const st: *const [L]u64 = ctx.pend_st[idx * L ..][0..L];
     w.distinct += 1;
     ctx.st_fresh[sid] += 1;
@@ -304,43 +353,45 @@ inline fn drain_fresh_hit(comptime L: usize, ctx: *ExecCtx, sid: usize, idx: usi
     return 0;
 }
 
-fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
-    const sh = ctx.sh;
+fn drain_loop(
+    comptime L: usize,
+    comptime atomic: bool,
+    comptime checked: bool,
+    ctx: *ExecCtx,
+    tv: TabView,
+    count: u32,
+) c_int {
     const jp = ctx.jp;
-    const single = ctx.single_worker != 0;
-    const defer_dom = jp.dom_fn != null and jp.cons_fn == null and jp.impl_fns.len == 0;
     const has_impl = jp.impl_fns.len > 0;
-    const has_sym = jp.sym != null;
+    const key_base: [*]const u64 = if (jp.sym != null) &ctx.pend_key else &ctx.pend_st;
     const pend_n = ctx.pend_tail -% ctx.pend_head;
     assert(count <= pend_n);
     assert(pend_n <= ring_cap);
+    var head = ctx.pend_head;
     var done: u32 = 0;
-    while (done < count) : (done += 1) {
-        const idx = ctx.pend_head & ring_mask;
-        ctx.pend_head +%= 1;
-        const sid: usize = ctx.pend_sid[idx];
-        assert(ctx.st_rem[sid] > 0);
-        ctx.st_rem[sid] -= 1;
-        const st: *const [L]u64 = ctx.pend_st[idx * L ..][0..L];
-        const k: *const [L]u64 = if (has_sym) ctx.pend_key[idx * L ..][0..L] else st;
+    while (done < count) : (done +%= 1) {
+        const idx: usize = head & ring_mask;
+        head +%= 1;
+        const sid: usize = ctx.pend_sid[idx] & ring_mask;
+        ctx.st_rem[sid] -%= 1;
+        const k: *const [L]u64 = @ptrCast(key_base + idx * L);
         const h = ctx.pend_h[idx];
-        const r = if (defer_dom)
-            (if (is_wasm_or_freestanding or single)
-                tab_insert(L, false, true, sh, ctx, k, st, h)
-            else
-                tab_insert(L, true, true, sh, ctx, k, st, h))
+        const r = if (checked)
+            tab_insert_view(L, atomic, true, tv, ctx, k, ctx.pend_st[idx * L ..][0..L], h)
         else
-            tab_insert_lanes(L, sh, k, h, single);
+            tab_insert_view(L, atomic, false, tv, {}, k, {}, h);
+        if (r == 0 and !has_impl) continue;
+        ctx.pend_head = head;
         if (r < 0) {
             ctx.bail_slot = @intCast(sid);
             return aot.status_bail;
         }
-        if (r == 0 and !has_impl) continue;
         if (r != 0) {
             const fr = drain_fresh_hit(L, ctx, sid, idx);
             if (fr != 0) return fr;
         }
         if (has_impl) {
+            const st: *const [L]u64 = ctx.pend_st[idx * L ..][0..L];
             var bad: i32 = -1;
             if (check_preds(ctx, jp.impl_fns, ctx.st_cur[sid], st, &bad) != 0) {
                 ctx.bail_slot = @intCast(sid);
@@ -349,8 +400,33 @@ fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
             if (bad >= 0) return record_viol(L, ctx, aot.viol_implied, -1, st);
         }
     }
+    ctx.pend_head = head;
     retire_states(ctx);
     return 0;
+}
+
+noinline fn drain_lanes(comptime L: usize, ctx: *ExecCtx, count: u32) c_int {
+    const jp = ctx.jp;
+    const tv = TabView.init(L, ctx.sh);
+    const single = ctx.single_worker != 0;
+    const defer_dom = jp.dom_fn != null and jp.cons_fn == null and jp.impl_fns.len == 0;
+    assert(count <= ring_cap);
+    if (comptime is_wasm_or_freestanding) {
+        return if (defer_dom)
+            drain_loop(L, false, true, ctx, tv, count)
+        else
+            drain_loop(L, false, false, ctx, tv, count);
+    }
+    if (single) {
+        return if (defer_dom)
+            drain_loop(L, false, true, ctx, tv, count)
+        else
+            drain_loop(L, false, false, ctx, tv, count);
+    }
+    return if (defer_dom)
+        drain_loop(L, true, true, ctx, tv, count)
+    else
+        drain_loop(L, true, false, ctx, tv, count);
 }
 
 pub fn drain_all_lanes(comptime L: usize, ctx: *ExecCtx) c_int {
@@ -405,12 +481,10 @@ fn check_filtered_cand(comptime L: usize, ctx: *ExecCtx, nx: [*]const u64, im: u
 inline fn lanes_eql(comptime L: usize, a: [*]const u64, b: [*]const u64) bool {
     comptime assert(L >= 1);
     comptime assert(L <= 8);
-    assert(@intFromPtr(a) % @alignOf(u64) == 0);
-    assert(@intFromPtr(b) % @alignOf(u64) == 0);
-    inline for (0..L) |i| {
-        if (a[i] != b[i]) return false;
-    }
-    return true;
+    if (comptime L == 1) return a[0] == b[0];
+    var diff: u64 = 0;
+    inline for (0..L) |i| diff |= a[i] ^ b[i];
+    return diff == 0;
 }
 
 pub inline fn canon_key_lanes(
@@ -426,7 +500,72 @@ pub inline fn canon_key_lanes(
     return canonicalize_lanes(L, sym, st, dst);
 }
 
-pub fn cand_lanes(
+/// Evaluates eager `dom_fn` and `cons_fn` on the `!fast` candidate path.
+/// Returns `null` when the candidate is allowed into the prefetch ring, or a `c_int` status
+/// (`0` if constraint-filtered cleanly, non-zero on bail/violation).
+inline fn cand_check_slow(
+    comptime L: usize,
+    ctx: *ExecCtx,
+    nx: [*]const u64,
+    im: u64,
+) ?c_int {
+    const jp = ctx.jp;
+    assert(jp.lanes == L);
+    if (jp.dom_fn) |df| {
+        var ok: u32 = 0;
+        if (call_pred_safe(ctx, df, nx, null, &ok) != 0 or ok == 0) {
+            ctx.bail_slot = ctx.cur_st_slot;
+            return aot.status_bail;
+        }
+    }
+    var allowed: u32 = 1;
+    if (jp.cons_fn) |cf| {
+        if (call_pred_safe(ctx, cf, nx, null, &allowed) != 0) {
+            ctx.bail_slot = ctx.cur_st_slot;
+            return aot.status_bail;
+        }
+    }
+    if (allowed == 0) return check_filtered_cand(L, ctx, nx, im);
+    return null;
+}
+
+inline fn ring_enqueue_hash(comptime L: usize, ctx: *ExecCtx, idx: usize, h: u64, im: u64) c_int {
+    comptime assert(L == 1 or L == 2 or L == 4 or L == 8);
+    assert(idx < ring_cap);
+    const next_tail = ctx.pend_tail +% 1;
+    ctx.pend_tail = next_tail;
+    ctx.pend_h[idx] = h;
+    ctx.pend_im[idx] = im;
+    const sid: usize = ctx.cur_st_slot & ring_mask;
+    ctx.pend_sid[idx] = @truncate(sid);
+    ctx.st_rem[sid] +%= 1;
+    const sh = ctx.sh;
+    const mask: usize = @truncate(sh.tab_mask);
+    const slot_ptr = sh.tab + ((@as(usize, @truncate(h)) & mask) *% L);
+    @prefetch(&slot_ptr[L - 1], .{ .rw = .read, .locality = 3, .cache = .data });
+    const pend_n = next_tail -% ctx.pend_head;
+    if (pend_n == ring_cap) return drain_lanes(L, ctx, drain_step);
+    return 0;
+}
+
+/// Out-of-line symmetry canonicalization tail so the common non-sym `cand_lanes` fast path
+/// stays a zero-frame, zero-stack-canary leaf function with tail-call `drain_lanes`.
+noinline fn cand_sym_finish(comptime L: usize, ctx: *ExecCtx, im: u64) c_int {
+    const jp = ctx.jp;
+    assert(jp.sym != null);
+    assert(jp.lanes == L);
+    const idx: usize = ctx.pend_tail & ring_mask;
+    const st = ctx.pend_st[idx * L ..][0..L];
+    const dst_key = ctx.pend_key[idx * L ..][0..L];
+    if (!canon_key_lanes(L, jp, st, dst_key)) {
+        ctx.bail_slot = ctx.cur_st_slot;
+        return aot.status_bail;
+    }
+    const h = hash_lanes(L, dst_key);
+    return ring_enqueue_hash(L, ctx, idx, h, im);
+}
+
+pub inline fn cand_lanes(
     comptime L: usize,
     comptime fast: bool,
     ctx: *ExecCtx,
@@ -438,59 +577,23 @@ pub fn cand_lanes(
     const jp = ctx.jp;
     assert(aid < 1 << 24);
     if (mult == 0) return 0;
-    w.generated += mult;
+    w.generated +%= mult;
     ctx.emitted +|= @intCast(@min(mult, std.math.maxInt(u32)));
     const nx: [*]const u64 = &ctx.os;
-    if ((nx[L - 1] & topk) != 0) {
+    var raw: [L]u64 = undefined;
+    inline for (0..L) |i| raw[i] = nx[i];
+    if ((raw[L - 1] & topk) != 0) {
         ctx.bail_slot = ctx.cur_st_slot;
         return aot.status_bail;
     }
-    if (jp.impl_fns.len == 0 and lanes_eql(L, nx, ctx.cur)) return 0;
+    if (jp.impl_fns.len == 0 and lanes_eql(L, &raw, ctx.cur)) return 0;
     if (comptime !fast) {
-        if (jp.dom_fn) |df| {
-            var ok: u32 = 0;
-            if (call_pred_safe(ctx, df, nx, null, &ok) != 0 or ok == 0) {
-                ctx.bail_slot = ctx.cur_st_slot;
-                return aot.status_bail;
-            }
-        }
-        var allowed: u32 = 1;
-        if (jp.cons_fn) |cf| {
-            if (call_pred_safe(ctx, cf, nx, null, &allowed) != 0) {
-                ctx.bail_slot = ctx.cur_st_slot;
-                return aot.status_bail;
-            }
-        }
-        if (allowed == 0) return check_filtered_cand(L, ctx, nx, im);
+        if (cand_check_slow(L, ctx, nx, im)) |rc| return rc;
     }
-    const idx = ctx.pend_tail & ring_mask;
+    const idx: usize = ctx.pend_tail & ring_mask;
     const st = ctx.pend_st[idx * L ..][0..L];
-    inline for (0..L) |i| st[i] = nx[i];
-    const key: *const [L]u64 = if (jp.sym != null) blk: {
-        const dst_key = ctx.pend_key[idx * L ..][0..L];
-        if (!canon_key_lanes(L, jp, st, dst_key)) {
-            ctx.bail_slot = ctx.cur_st_slot;
-            return aot.status_bail;
-        }
-        break :blk dst_key;
-    } else st;
-    ctx.pend_tail +%= 1;
-    const h = hash_lanes(L, key);
-    ctx.pend_h[idx] = h;
-    ctx.pend_im[idx] = im;
-    const sid = ctx.cur_st_slot;
-    ctx.pend_sid[idx] = @intCast(sid);
-    ctx.st_rem[sid] += 1;
-    const slot_ptr = ctx.sh.tab + @as(usize, @intCast(h & ctx.sh.tab_mask)) * L;
-    // Scale by slot width. The mask is one less than the number of slots.
-    const streaming_slots = comptime (32 * 1024 * 1024) / (L * @sizeOf(u64));
-    if (ctx.sh.tab_mask >= streaming_slots - 1) {
-        @prefetch(slot_ptr, .{ .rw = .read, .locality = 0, .cache = .data });
-    } else {
-        @prefetch(slot_ptr, .{ .rw = .read, .locality = 1, .cache = .data });
-    }
-    const pend_n = ctx.pend_tail -% ctx.pend_head;
-    assert(pend_n <= ring_cap);
-    if (pend_n == ring_cap) return drain_lanes(L, ctx, drain_step);
-    return 0;
+    inline for (0..L) |i| st[i] = raw[i];
+    if (jp.sym != null) return cand_sym_finish(L, ctx, im);
+    const h = hash_lanes(L, &raw);
+    return ring_enqueue_hash(L, ctx, idx, h, im);
 }

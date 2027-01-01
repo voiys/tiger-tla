@@ -543,6 +543,12 @@ pub const GpuSymmetrySpec = struct {
     maps: []const u16,
 };
 
+pub const InitSeedSlice = struct {
+    words: []const u64,
+    count: usize,
+    stride: u8,
+};
+
 pub const GpuProgram = struct {
     spec_name: []const u8,
     word_kind: WordKind,
@@ -554,6 +560,9 @@ pub const GpuProgram = struct {
     hash_layout: HashLayout,
     vars: []const VarInfo,
     init_states: []const WordVal,
+    init_packed: []const u64 = &.{},
+    init_packed_count: usize = 0,
+    init_packed_stride: u8 = 8,
     bit_rules: []const GpuBitRule,
     delta_rules: []const GpuDeltaRule,
     actions: []const GpuAction,
@@ -601,6 +610,25 @@ pub const GpuProgram = struct {
         assert(self.total_bits < kind_bits(self.word_kind));
         assert(self.hash_layout.word_kind == self.word_kind);
         return self.bit_rules.len + self.delta_rules.len + self.actions.len;
+    }
+
+    pub fn init_seed_view(self: *const GpuProgram) InitSeedSlice {
+        assert(self.init_packed_stride >= 1);
+        assert(self.init_packed_stride <= 8);
+        if (self.init_packed_count > 0) {
+            assert(self.init_states.len == 0);
+            assert(self.init_packed_stride == kind_lanes(self.word_kind));
+            assert(self.init_packed.len == self.init_packed_count * self.init_packed_stride);
+            return .{
+                .words = self.init_packed,
+                .count = self.init_packed_count,
+                .stride = self.init_packed_stride,
+            };
+        }
+        if (self.init_states.len == 0) return .{ .words = &.{}, .count = 0, .stride = 8 };
+        const ptr: [*]const u64 = @ptrCast(self.init_states.ptr);
+        const len = self.init_states.len;
+        return .{ .words = ptr[0 .. len * 8], .count = len, .stride = 8 };
     }
 };
 

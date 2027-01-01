@@ -110,6 +110,7 @@ fn lower_env_mode(
     const lowered = gpu_lower.try_lower_extended_mode(gpa, env, opts, &diag, .{
         .allow_prerun = false,
         .allow_host_regions = allow_host_regions,
+        .compact_inits = true,
         .obs_in = obs_in,
         .out_sym = if (use_jit_sym) ext_sym else null,
         .want_plan = want_plan,

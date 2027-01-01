@@ -694,3 +694,123 @@ pub fn append_u16(gpa: Allocator, src: []const u16, extra: u16) Allocator.Error!
     assert(out.len == src.len + 1);
     return out;
 }
+
+/// Priority bucket for symmetry-aware bit layout (lower bucket = LSB lane 0, higher = MSB lane):
+/// quarantines expensive sequences and invariant scalars into low lanes so cheap fixed symmetric
+/// fields fill the MSB lane for immediate early-reject in `compile_sym_canon`.
+fn sym_var_priority(pool: *const DomPool, dom_id: DomId, width: u16) u32 {
+    assert(dom_id < pool.nodes.items.len);
+    assert(width <= 512);
+    var stack: [64]DomId = undefined;
+    var sp: usize = 1;
+    stack[0] = dom_id;
+    var has_seq = false;
+    var has_wide = false;
+    var has_sym_atom = false;
+    var steps: u32 = 0;
+    while (sp > 0 and steps < 256) : (steps += 1) {
+        sp -= 1;
+        const nd = pool.nodes.items[stack[sp]];
+        switch (nd.kind) {
+            .sequence => has_seq = true,
+            .subset => {
+                if (nd.bits > 32) has_wide = true else has_sym_atom = true;
+            },
+            .enumeration => has_sym_atom = true,
+            .function => |f| {
+                has_sym_atom = true;
+                if (sp < stack.len) {
+                    stack[sp] = f.elem;
+                    sp += 1;
+                }
+            },
+            .record => |fields| {
+                for (fields) |rf| if (sp < stack.len) {
+                    stack[sp] = rf.dom;
+                    sp += 1;
+                };
+            },
+            .boolean, .integer => {},
+        }
+    }
+    const root_kind = pool.nodes.items[dom_id].kind;
+    const bucket: u32 = if (has_seq)
+        0
+    else if (has_wide)
+        1
+    else if (!has_sym_atom)
+        2
+    else if ((root_kind == .enumeration or root_kind == .subset) and width <= 32)
+        4
+    else
+        3;
+    // Within bucket 3/4, place narrower fields higher so compact high-entropy fields top MSB.
+    const sub: u32 = 512 - @as(u32, @min(width, 512));
+    return (bucket << 16) | sub;
+}
+
+/// Reassigns `vars[vi].offset` for multi-lane `SYMMETRY` models without changing `vars` order.
+pub fn assign_sym_aware_offsets(
+    pool: *const DomPool,
+    vars: []VarLayoutInfo,
+    total_bits: u32,
+) void {
+    assert(vars.len > 0);
+    assert(vars.len <= 64);
+    assert(total_bits > 64);
+    var order: [64]usize = undefined;
+    var prio: [64]u32 = undefined;
+    for (vars, 0..) |v, vi| {
+        order[vi] = vi;
+        prio[vi] = sym_var_priority(pool, v.dom, v.width);
+    }
+    for (1..vars.len) |i| {
+        const key_vi = order[i];
+        const key_p = prio[key_vi];
+        var j: usize = i;
+        while (j > 0 and prio[order[j - 1]] > key_p) : (j -= 1) {
+            order[j] = order[j - 1];
+        }
+        order[j] = key_vi;
+    }
+    var off: u32 = 0;
+    for (order[0..vars.len]) |vi| {
+        vars[vi].offset = @intCast(off);
+        off += vars[vi].width;
+    }
+    assert(off == total_bits);
+}
+
+test "assign_sym_aware_offsets places sequences in LSB and cheap enums in MSB" {
+    const testing = std.testing;
+    var pool: DomPool = .{ .gpa = testing.allocator };
+    defer pool.nodes.deinit(testing.allocator);
+    const d_bool = try pool.add(.boolean);
+    const d_int = try pool.add(.{ .integer = .{ .lo = 0, .hi = 3 } });
+    const d_enum = try pool.add(.{ .enumeration = &.{ 1, 2, 3, 4 } });
+    const d_seq = try pool.add(.{ .sequence = .{
+        .elem = d_enum,
+        .elem_bits = 2,
+        .len_bits = 2,
+        .capacity = 3,
+    } });
+    const d_fcn = try pool.add(.{ .function = .{
+        .keys = &.{ 1, 2, 3 },
+        .elem = d_bool,
+        .elem_bits = 1,
+    } });
+    try pool.compute_bits();
+    // Place variables in deliberately unfavorable order: enum first, seq last.
+    var vars = [_]VarLayoutInfo{
+        .{ .dom = d_enum, .offset = 0, .width = 2 },
+        .{ .dom = d_int, .offset = 2, .width = 2 },
+        .{ .dom = d_fcn, .offset = 4, .width = 3 },
+        .{ .dom = d_seq, .offset = 7, .width = 64 },
+    };
+    assign_sym_aware_offsets(&pool, &vars, 71);
+    // Sequence must land at offset 0 (LSB); invariant int next; fcn above; scalar enum at MSB.
+    try testing.expectEqual(@as(u16, 0), vars[3].offset);
+    try testing.expectEqual(@as(u16, 64), vars[1].offset);
+    try testing.expectEqual(@as(u16, 66), vars[2].offset);
+    try testing.expectEqual(@as(u16, 69), vars[0].offset);
+}
