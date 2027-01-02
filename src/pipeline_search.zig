@@ -158,8 +158,7 @@ fn forced_jit_with_obs(
         return res;
     }
     res.deinit(run.gpa);
-    const why = obs.promoted_declined orelse
-        "model finished before live-obs promotion or handoff declined";
+    const why = aot_handoff.resolve_obs_decline(&obs);
     return try bitpack_err(run.gpa, why);
 }
 
@@ -239,6 +238,9 @@ fn auto_run_with_obs(
         var r2 = try general(retry);
         r2.jit_decline_reason = why;
         return r2;
+    }
+    if (!res.used_jit and res.jit_decline_reason == null) {
+        res.jit_decline_reason = aot_handoff.resolve_obs_decline(&obs);
     }
     return res;
 }
@@ -794,7 +796,10 @@ fn compare(run: Run) OomError!Outcome {
     packed_run.assumptions_verified = run.env.assumptions_checked;
     const jit_res = if (cmp_obs) |*o|
         if (o.disabled)
-            pipe_base.JitStep{ .declined = "live observation disabled during general search" }
+            pipe_base.JitStep{
+                .declined = o.decline_reason() orelse
+                    "live observation disabled during general search",
+            }
         else
             try compare_jit_step(&packed_run, packed_opts, o)
     else
