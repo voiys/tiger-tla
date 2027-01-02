@@ -536,12 +536,13 @@ test "flying start: tiny static uses JIT; tiny inferred stays general; medium pr
     const med_tla =
         \\---- MODULE MedInf ----
         \\EXTENDS Naturals
-        \\VARIABLES a, b, c
-        \\Init == a = 0 /\ b = 0 /\ c = 0
+        \\VARIABLES a, b, c, d
+        \\Init == a = 0 /\ b = 0 /\ c = 0 /\ d = 0
         \\Next ==
-        \\  \/ (a < 15 /\ a' = a + 1 /\ UNCHANGED <<b, c>>)
-        \\  \/ (b < 15 /\ b' = b + 1 /\ UNCHANGED <<a, c>>)
-        \\  \/ (c < 15 /\ c' = c + 1 /\ UNCHANGED <<a, b>>)
+        \\  \/ (a < 9 /\ a' = a + 1 /\ UNCHANGED <<b, c, d>>)
+        \\  \/ (b < 9 /\ b' = b + 1 /\ UNCHANGED <<a, c, d>>)
+        \\  \/ (c < 9 /\ c' = c + 1 /\ UNCHANGED <<a, b, d>>)
+        \\  \/ (d < 9 /\ d' = d + 1 /\ UNCHANGED <<a, b, c>>)
         \\====
     ;
     const med_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";

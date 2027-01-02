@@ -156,7 +156,7 @@ pub const LiveObs = struct {
         if (!self.ready_to_promote(total_states)) return false;
         if (!self.plan.auto_mode) return true;
         const growing = front_len >= auto_min_front_len and
-            @as(u64, front_len) * 4 >= @as(u64, prev) * 5;
+            (front_len > prev or front_len >= 256);
         if (!growing) {
             self.disable();
             return false;

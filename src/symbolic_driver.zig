@@ -479,7 +479,12 @@ pub const Driver = struct {
         while (iter < max_iters) : (iter += 1) {
             switch (try self.ind.solver.solve(&.{bad_next})) {
                 .unsat => return try self.proved_result(k),
-                .unknown => return try self.unknown_result("k-induction step", k),
+                .unknown => {
+                    if (self.ind.solver.last_unknown == .deadline) {
+                        return try self.unknown_result("k-induction step", k);
+                    }
+                    break;
+                },
                 .sat => {
                     if (k == 0 or !try self.block_ind_loop_pairs(k)) {
                         try self.ind.solver.assert_lit(np.lit);
