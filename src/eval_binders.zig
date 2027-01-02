@@ -200,8 +200,13 @@ pub fn ev_choose(self: *ModelEnv, f: Frame, bound: ast.Bound, body: NodeId) Erro
             true,
             "Attempted to CHOOSE from the non-set value ",
         )) return;
+        if (self.can_rewind_eval()) {
+            try self.push_eval_mark(@intCast(self.frames.items.len - 1));
+            self.top().c = 1;
+        }
     } else {
         if (try self.want_bool(self.take(), "CHOOSE predicate")) {
+            if (f.c == 1) self.pop_eval_mark();
             if (f.x == 1) {
                 const chosen = f.b;
                 self.pop_cursor(f.a);
@@ -209,15 +214,20 @@ pub fn ev_choose(self: *ModelEnv, f: Frame, bound: ast.Bound, body: NodeId) Erro
             }
             return self.finish(self.pool.elem_at(f.a, f.b - 1));
         }
+        if (f.c == 1) self.maybe_rewind_quant_mark();
     }
     const t = self.top();
     const x: ValueId = if (t.x == 1)
         (try self.cursors.items[t.a].next(&self.pool)) orelse {
+            if (t.c == 1) self.pop_eval_mark();
             self.pop_cursor(t.a);
             return self.choose_empty_fail(f.node);
         }
     else blk: {
-        if (t.b >= self.pool.elem_count(t.a)) return self.choose_empty_fail(f.node);
+        if (t.b >= self.pool.elem_count(t.a)) {
+            if (t.c == 1) self.pop_eval_mark();
+            return self.choose_empty_fail(f.node);
+        }
         const v = self.pool.elem_at(t.a, t.b);
         t.b += 1;
         break :blk v;

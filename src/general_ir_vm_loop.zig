@@ -214,6 +214,32 @@ pub noinline fn exec_quant_init_bitset(
     return self.finish_loop_start(res, rc.pool, inst, st, true, is_forall);
 }
 
+inline fn release_choose_miss_mark(
+    self: *VmExec,
+    pool: *ValuePool,
+    idx: usize,
+    lf: *general_ir.LoopFrame,
+    st: *VmState,
+) void {
+    assert(idx < max_vm_loops);
+    assert(lf.slot < self.locals.len);
+    if (lf.sort_phase == 1) {
+        const hslot: usize = @as(usize, lf.slot) + 1;
+        if (hslot < self.locals.len and self.locals[hslot] != none) {
+            lf.sort_phase = 0;
+            const hv = self.locals[hslot];
+            if (self.loop_mark_active[idx] and !self.loop_mark_tainted[idx] and
+                ValuePool.is_scratch(hv) and
+                pool.local_slot(hv) >= self.loop_marks[idx].entries)
+            {
+                pool.advance_scratch_mark(&self.loop_marks[idx]);
+                return;
+            }
+        }
+    }
+    release_loop_mark(self, pool, idx, true, false, st);
+}
+
 pub inline fn step_loop_next(
     self: *VmExec,
     comptime is_choose: bool,
@@ -232,13 +258,17 @@ pub inline fn step_loop_next(
     const hit = if (is_choose) bv == value.true_id else (bv == value.true_id) != lf.is_forall;
     if (hit) {
         st.lp -= 1;
-        if (!is_choose) release_loop_mark(self, pool, st.lp, true, true, st);
+        release_loop_mark(self, pool, st.lp, !is_choose, true, st);
         self.stack[st.sp] = if (is_choose) self.locals[st.local_base + inst.c] else bv;
         st.sp += 1;
         st.pc = st.base + inst.a;
         return .ok;
     }
-    if (!is_choose) release_loop_mark(self, pool, st.lp - 1, true, false, st);
+    if (is_choose) {
+        release_choose_miss_mark(self, pool, st.lp - 1, lf, st);
+    } else {
+        release_loop_mark(self, pool, st.lp - 1, true, false, st);
+    }
     return switch (try self.advance_loop(pool, pctx, lf)) {
         .more => blk: {
             st.pc = st.base + inst.b;
@@ -246,19 +276,15 @@ pub inline fn step_loop_next(
         },
         .done => blk: {
             st.lp -= 1;
-            if (!is_choose) release_loop_mark(self, pool, st.lp, false, true, st);
+            release_loop_mark(self, pool, st.lp, false, true, st);
             if (is_choose) break :blk .eval_failed;
             self.stack[st.sp] = pool.mk_bool(lf.is_forall);
             st.sp += 1;
             break :blk .ok;
         },
         .eval_failed => blk: {
-            if (!is_choose) {
-                release_loop_mark(self, pool, st.lp - 1, false, true, st);
-                st.lp -= 1;
-            } else {
-                st.lp -= 1;
-            }
+            st.lp -= 1;
+            release_loop_mark(self, pool, st.lp, false, true, st);
             break :blk .eval_failed;
         },
     };
@@ -280,8 +306,22 @@ pub noinline fn exec_choose_init(
     pool: *ValuePool,
     st: *VmState,
 ) error{OutOfMemory}!StepStatus {
+    assert(st.sp > 0);
+    assert(st.lp <= max_vm_loops);
     if ((inst.flags & 0x40) != 0) return self.exec_choose_extrema(inst, pool, &st.sp);
+    const lp_before = st.lp;
     const res = try self.start_loop_inst(inst, pool, st, inst.flags & ~domain_loop_flag, false);
+    if (res == .started and self.quant_rewind_ok and st.cp == 0) {
+        assert(lp_before < max_vm_loops);
+        assert(!self.loop_mark_active[lp_before]);
+        self.loop_marks[lp_before] = pool.push_scratch_mark();
+        self.loop_mark_active[lp_before] = true;
+        self.loop_mark_tainted[lp_before] = false;
+        self.loop_mark_count += 1;
+        const hslot: usize = @as(usize, self.loops[lp_before].slot) + 1;
+        self.loops[lp_before].sort_phase =
+            @intFromBool(hslot < self.locals.len and self.locals[hslot] == none);
+    }
     return switch (res) {
         .started => .ok,
         .empty, .eval_failed => .eval_failed,
@@ -366,6 +406,9 @@ pub noinline fn exec_choose_extrema(
 ) error{OutOfMemory}!StepStatus {
     assert(sp.* >= 1);
     assert(pool.empty_set != none);
+    if ((inst.flags & 0x20) != 0) {
+        return @import("general_ir_vm_perm.zig").exec_seq_perm_in(self, inst, pool, sp);
+    }
     const obj = self.stack[sp.* - 1];
     const want_max = (inst.flags & 1) != 0;
     const is_dom = (inst.flags & domain_loop_flag) != 0;

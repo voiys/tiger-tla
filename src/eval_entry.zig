@@ -187,6 +187,7 @@ pub fn drv_resume_cp(self: *ModelEnv, di: u32, ci: usize, cp: Cp) Error!bool {
             );
         },
         .exists_cursor => return resume_exists_cursor(self, di, cp),
+        .elems_cursor => return @import("eval_init_stream.zig").resume_elems_cursor(self, di, cp),
         .alt_goal => {
             self.pop_cp();
             value.truncate_list(&self.aux, cp.aux_base);

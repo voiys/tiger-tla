@@ -86,6 +86,13 @@ pub fn try_compile_expr_in_set(
     if (try self.try_compile_in_union(ti, op == .not_in_set, args[0], args[1])) return true;
     if (try self.try_compile_in_filter(ti, op == .not_in_set, args[0], rhs)) return true;
     if (try self.try_compile_in_small_set_lit(ti, op == .not_in_set, args[0], rhs)) return true;
+    if (try @import("general_ir_comp_perm.zig").try_compile_in_perm(
+        self,
+        ti,
+        op == .not_in_set,
+        args[0],
+        args[1],
+    )) return true;
     return false;
 }
 

@@ -559,3 +559,150 @@ test "intern growth preserves structural keys across scratch resets" {
         try testing.expect(p.buckets.items.len >= 4 * initial);
     }
 }
+
+const CountingAlloc = struct {
+    child: std.mem.Allocator,
+    allocs: usize = 0,
+
+    fn allocator(self: *CountingAlloc) std.mem.Allocator {
+        assert(self.allocs < std.math.maxInt(usize));
+        assert(@sizeOf(CountingAlloc) >= @sizeOf(usize));
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc_fn,
+                .resize = resize_fn,
+                .remap = remap_fn,
+                .free = free_fn,
+            },
+        };
+    }
+
+    fn alloc_fn(
+        ctx: *anyopaque,
+        len: usize,
+        align_val: std.mem.Alignment,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *CountingAlloc = @ptrCast(@alignCast(ctx));
+        assert(len <= std.math.maxInt(usize));
+        assert(self.allocs < std.math.maxInt(usize));
+        self.allocs += 1;
+        return self.child.rawAlloc(len, align_val, ret_addr);
+    }
+
+    fn resize_fn(
+        ctx: *anyopaque,
+        buf: []u8,
+        align_val: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) bool {
+        const self: *CountingAlloc = @ptrCast(@alignCast(ctx));
+        assert(buf.len <= std.math.maxInt(usize));
+        assert(new_len <= std.math.maxInt(usize));
+        return self.child.rawResize(buf, align_val, new_len, ret_addr);
+    }
+
+    fn remap_fn(
+        ctx: *anyopaque,
+        buf: []u8,
+        align_val: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *CountingAlloc = @ptrCast(@alignCast(ctx));
+        assert(buf.len <= std.math.maxInt(usize));
+        assert(new_len <= std.math.maxInt(usize));
+        return self.child.rawRemap(buf, align_val, new_len, ret_addr);
+    }
+
+    fn free_fn(
+        ctx: *anyopaque,
+        buf: []u8,
+        align_val: std.mem.Alignment,
+        ret_addr: usize,
+    ) void {
+        const self: *CountingAlloc = @ptrCast(@alignCast(ctx));
+        assert(buf.len <= std.math.maxInt(usize));
+        assert(self.allocs <= std.math.maxInt(usize));
+        self.child.rawFree(buf, align_val, ret_addr);
+    }
+};
+
+test "T1628: SUBSET/k-subset/interval materialization avoids per-subset temp allocs" {
+    var ca: CountingAlloc = .{ .child = testing.allocator };
+    var strings: intern.StringPool = undefined;
+    try strings.init_in_place(testing.allocator);
+    defer strings.deinit(testing.allocator);
+    var p: ValuePool = undefined;
+    try p.init_in_place(ca.allocator(), &strings);
+    defer p.deinit();
+
+    // Warm up capacity with a 10-element SUBSET (1024 subsets > 32) and verify canonical order.
+    const iv10 = try p.mk_interval(1, 10);
+    const sub10 = try p.mk_subset(iv10);
+    const en10 = try p.elems(sub10);
+    try testing.expectEqual(@as(u32, 1024), p.elem_count(en10));
+    try testing.expectEqual(p.empty_set, p.elem_at(en10, 0));
+    try testing.expectEqual(@as(u32, 10), p.get(p.elem_at(en10, 1023)).n);
+    try testing.expectEqual(@as(usize, 0), p.mat_out.items.len);
+    try testing.expectEqual(@as(usize, 0), p.gen_kids.items.len);
+    try testing.expect(p.mat_out.capacity >= 1024);
+    try testing.expect(p.gen_kids.capacity >= 10);
+
+    // Promote a smaller SUBSET to perm, verify lazy cache + rewind + survival across reset.
+    const sub4 = try p.mk_subset(try p.mk_interval(1, 4));
+    const perm_sub4 = try p.promote(try p.elems(sub4));
+    const mark = p.push_scratch_mark();
+    const en10_cached = try p.elems(sub10);
+    try testing.expectEqual(en10, en10_cached);
+    // Re-materializing after scratch reset with warmed buffers performs zero temp list allocs.
+    p.pop_scratch_mark(mark);
+    p.reset_scratch();
+    const allocs_before = ca.allocs;
+    const sub10_b = try p.mk_subset(try p.mk_interval(1, 10));
+    const en10_b = try p.elems(sub10_b);
+    try testing.expectEqual(@as(u32, 1024), p.elem_count(en10_b));
+    // Arenas and producer buffers already have enough capacity for 1024 subsets -> 0 heap allocs.
+    try testing.expectEqual(allocs_before, ca.allocs);
+    try testing.expectEqual(@as(u32, 16), p.elem_count(perm_sub4));
+
+    // Large interval (> 32 elements) and k-subset materialization clean producer tails.
+    const en_iv = try p.elems(try p.mk_interval(1, 200));
+    try testing.expectEqual(@as(u32, 200), p.elem_count(en_iv));
+    try testing.expectEqual(@as(i64, 1), p.int_of(p.elem_at(en_iv, 0)));
+    try testing.expectEqual(@as(i64, 200), p.int_of(p.elem_at(en_iv, 199)));
+    const ks = try p.mk_k_subset_enum(try p.mk_interval(1, 8), 3);
+    try testing.expectEqual(@as(u32, 56), p.elem_count(ks));
+    try testing.expectEqual(@as(usize, 0), p.mat_out.items.len);
+    try testing.expectEqual(@as(usize, 0), p.gen_kids.items.len);
+
+    // Empty SUBSET produces {{}} cleanly.
+    const empty_sub = try p.elems(try p.mk_subset(p.empty_set));
+    try testing.expectEqual(@as(u32, 1), p.elem_count(empty_sub));
+    try testing.expectEqual(p.empty_set, p.elem_at(empty_sub, 0));
+}
+
+test "T1628: injected OOM during SUBSET materialization cleans mat_out and leaks nothing" {
+    var fail_idx: usize = 0;
+    while (fail_idx < 24) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{
+            .fail_index = fail_idx,
+        });
+        var strings: intern.StringPool = undefined;
+        strings.init_in_place(fa.allocator()) catch continue;
+        defer strings.deinit(fa.allocator());
+        var p: ValuePool = undefined;
+        p.init_in_place(fa.allocator(), &strings) catch continue;
+        defer p.deinit();
+        const s = p.mk_subset(p.mk_interval(1, 7) catch continue) catch continue;
+        _ = p.elems(s) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(usize, 0), p.mat_out.items.len);
+            try testing.expectEqual(@as(usize, 0), p.gen_kids.items.len);
+            continue;
+        };
+        break;
+    }
+}

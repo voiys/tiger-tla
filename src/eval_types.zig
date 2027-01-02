@@ -10,7 +10,7 @@ const StrId = intern.StrId;
 pub const Bound = ast.Bound;
 pub const OpKind = ast.OpKind;
 pub const NodeId = ast.NodeId;
-const DefId = ast.DefId;
+pub const DefId = ast.DefId;
 const InstId = ast.InstId;
 const ModuleId = ast.ModuleId;
 const invalid = intern.invalid_id;
@@ -176,8 +176,13 @@ pub const OpMemoVal = struct {
 };
 
 pub const MemoStat = struct {
+    def: DefId = invalid,
+    denv: u32 = invalid,
     probes: u32 = 0,
     hits: u32 = 0,
+    win_probes: u16 = 0,
+    win_hits: u16 = 0,
+    cooldown: u16 = 0,
     costly: bool = false,
     admitted: bool = false,
     disabled: bool = false,
@@ -274,7 +279,15 @@ pub const Goal = struct {
     next: u32,
 };
 
-pub const CpKind = enum(u8) { disj, elems, exists, alt_goal, cdot_rhs, exists_cursor };
+pub const CpKind = enum(u8) {
+    disj,
+    elems,
+    exists,
+    alt_goal,
+    cdot_rhs,
+    exists_cursor,
+    elems_cursor,
+};
 
 pub const Cp = struct {
     kind: CpKind,

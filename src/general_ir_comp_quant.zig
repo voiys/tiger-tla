@@ -837,6 +837,10 @@ fn try_quant_opts(
 ) error{OutOfMemory}!bool {
     assert(ti < self.tasks.items.len);
     assert(set_expr < self.ir().tags.len);
+    const mod_proof = @import("general_ir_comp_mod_proof.zig");
+    if (try mod_proof.try_prove_const_quant(self, ti, is_forall, q_sym, set_expr, body)) {
+        return true;
+    }
     const unroll = @import("general_ir_comp_unroll.zig");
     if (try self.try_compile_quant_hoisted_guard(ti, is_forall, q_sym, body)) return true;
     if (try self.try_compile_quant_one_point(ti)) return true;

@@ -10,6 +10,7 @@ const ev_core = @import("eval.zig");
 const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
 const m_init = @import("eval_init.zig");
+const memo_stats = @import("eval_memo_stats.zig");
 const m_setup_spec = @import("eval_setup_spec.zig");
 const stdlib = @import("stdlib.zig");
 const value = @import("value.zig");
@@ -370,6 +371,7 @@ pub fn reset_scratch(self: *ModelEnv) void {
     self.memo.clear();
     self.scratch_pure_calls.clearRetainingCapacity();
     self.scratch_op_memo.clear();
+    memo_stats.on_reset_scratch(self);
     value.truncate_list(&self.eval_marks, 0);
     value.truncate_list(&self.goals, 0);
     self.cdot_extra_generated = 0;
@@ -530,6 +532,7 @@ pub fn restore_scratch_env(self: *ModelEnv, mark: ScratchMark) void {
     assert(mark.lazy <= self.lazy_fns.items.len);
     const scopes_shrank = mark.scopes < self.scopes.items.len;
     const lazy_shrank = mark.lazy < self.lazy_fns.items.len;
+    memo_stats.prune_scratch(self, mark.cells);
     value.truncate_list(&self.cells, mark.cells);
     value.truncate_list(&self.scopes, mark.scopes);
     value.truncate_list(&self.lazy_fns, mark.lazy);
@@ -593,6 +596,7 @@ pub fn rewind_to_state(
     const scopes_shrank = scopes_len < self.scopes.items.len;
     const lazy_shrank = lazy_len < self.lazy_fns.items.len;
     self.pool.rewind_scratch(pm);
+    memo_stats.prune_scratch(self, cells_len);
     value.truncate_list(&self.cells, cells_len);
     value.truncate_list(&self.scopes, scopes_len);
     value.truncate_list(&self.lazy_fns, lazy_len);
@@ -629,19 +633,26 @@ pub fn pin_marks_for_cache(self: *ModelEnv, cell_id: u32) void {
     }
 }
 
-/// Keeps everything allocated since the innermost mark (the pinned cache value included)
-/// and moves the mark up to here: later rewinds reclaim from this point on.
-pub fn advance_pinned_mark(self: *ModelEnv) void {
+/// Advances the innermost scratch mark forward to keep newly built values (such as a pinned
+/// cache entry or a retained batched Init row) alive while reclaiming later rejections.
+pub fn advance_top_mark(self: *ModelEnv) void {
     assert(self.eval_marks.items.len > 0);
     assert(self.pool.scratch_rewind_depth > 0);
     const m = &self.eval_marks.items[self.eval_marks.items.len - 1];
-    assert(m.pinned);
     self.pool.advance_scratch_mark(&m.pool);
     m.cells = @intCast(self.cells.items.len);
     m.scopes = @intCast(self.scopes.items.len);
     m.lazy = @intCast(self.lazy_fns.items.len);
     m.has_keep = false;
     m.pinned = false;
+}
+
+/// Keeps everything allocated since the innermost mark (the pinned cache value included)
+/// and moves the mark up to here: later rewinds reclaim from this point on.
+pub fn advance_pinned_mark(self: *ModelEnv) void {
+    assert(self.eval_marks.items.len > 0);
+    assert(self.eval_marks.items[self.eval_marks.items.len - 1].pinned);
+    advance_top_mark(self);
 }
 
 pub fn rewind_mark_if_large(self: *ModelEnv, m: EvalMark) void {

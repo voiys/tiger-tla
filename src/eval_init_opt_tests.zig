@@ -261,3 +261,8 @@ test "init opt selection can precede another variable without reordering" {
     ;
     try expect_rows(src, &.{ 1, 1, 1, 2, 65, 1, 65, 2, 129, 1, 129, 2 });
 }
+
+test {
+    _ = @import("eval_w2c_tests.zig");
+    _ = @import("eval_init_stream_tests.zig");
+}

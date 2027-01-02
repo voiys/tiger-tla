@@ -341,6 +341,9 @@ pub fn drv_choose_elem(self: *ModelEnv, di: u32, var_idx: u32, s: ValueId) Error
         s,
         "",
     );
+    if (self.drv(di).mode == .init and self.pool.should_stream(s)) {
+        return @import("eval_init_stream.zig").choose_elem_cursor(self, di, var_idx, s);
+    }
     const c = try self.pool.elems(s);
     const n = self.pool.elem_count(c);
     if (n == 0) return self.drv_fail(di);

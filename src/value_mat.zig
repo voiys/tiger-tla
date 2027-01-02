@@ -82,6 +82,7 @@ fn mat_interval(self: *ValuePool, x: ValueId) Error!ValueId {
     }
     const where = self.where_of(x);
     truncate_list(&self.mat_out, 0);
+    errdefer truncate_list(&self.mat_out, 0);
     var v = lo;
     while (v <= hi) : (v += 1) try self.mat_out.append(
         self.gpa,
@@ -93,18 +94,9 @@ fn mat_interval(self: *ValuePool, x: ValueId) Error!ValueId {
 fn set_from_mat_out(self: *ValuePool, where: Where) Error!ValueId {
     assert(self.empty_set != none);
     assert(self.mat_out.items.len <= std.math.maxInt(u32));
-    const n = self.mat_out.items.len;
-    if (n <= 32) {
-        var buf: [32]ValueId = undefined;
-        @memcpy(buf[0..n], self.mat_out.items[0..n]);
-        truncate_list(&self.mat_out, 0);
-        return self.mk_set_sorted(where, buf[0..n]);
-    }
-    var copy: std.ArrayList(u32) = .empty;
-    defer copy.deinit(self.gpa);
-    try copy.appendSlice(self.gpa, self.mat_out.items);
-    truncate_list(&self.mat_out, 0);
-    return self.mk_set_sorted(where, copy.items);
+    assert(!self.aliases_pool(self.mat_out.items));
+    defer truncate_list(&self.mat_out, 0);
+    return self.mk_set_sorted(where, self.mat_out.items);
 }
 
 /// The enumeration of a SUBSET or k-subset set `s`. `finish_task` leaves large ones (and
@@ -173,6 +165,7 @@ fn mat_subset(self: *ValuePool, x: ValueId, b: ValueId) Error!ValueId {
     }
     const where = self.where_of(x);
     truncate_list(&self.mat_out, 0);
+    errdefer truncate_list(&self.mat_out, 0);
     var k: u32 = 0;
     while (k <= n) : (k += 1) try mat_combinations(self, where, b, n, k);
     assert(self.mat_out.items.len == @as(usize, 1) << @intCast(n));
@@ -191,6 +184,7 @@ fn mat_k_subset(self: *ValuePool, x: ValueId, b: ValueId) Error!ValueId {
     const n = self.get(b).n;
     if (e.b > n) return self.empty_set;
     truncate_list(&self.mat_out, 0);
+    errdefer truncate_list(&self.mat_out, 0);
     try mat_combinations(self, where, b, n, e.b);
     return set_from_mat_out(self, where);
 }
@@ -202,20 +196,23 @@ pub fn mk_k_subset_enum(self: *ValuePool, s: ValueId, k: u32) Error!ValueId {
     const n = self.get(c).n;
     assert(k <= n);
     truncate_list(&self.mat_out, 0);
+    errdefer truncate_list(&self.mat_out, 0);
     try mat_combinations(self, .scratch, c, n, k);
     return set_from_mat_out(self, .scratch);
 }
 
 fn mat_combinations(self: *ValuePool, where: Where, b: ValueId, n: u32, k: u32) Error!void {
     assert(k <= n);
+    assert(b != none);
     try self.gen_idx.resize(self.gpa, k);
+    try self.gen_kids.ensureTotalCapacity(self.gpa, k);
     var j: u32 = 0;
     while (j < k) : (j += 1) self.gen_idx.items[j] = j;
     var guard: u64 = 0;
     while (true) : (guard += 1) {
         assert(guard <= 4_000_000);
         truncate_list(&self.gen_kids, 0);
-        for (self.gen_idx.items) |ix| try self.gen_kids.append(self.gpa, self.kid(b, ix));
+        for (self.gen_idx.items) |ix| self.gen_kids.appendAssumeCapacity(self.kid(b, ix));
         try self.mat_out.append(self.gpa, try set_from_gen_kids(self, where));
         var i: u32 = k;
         while (i > 0) {
@@ -232,11 +229,10 @@ fn mat_combinations(self: *ValuePool, where: Where, b: ValueId, n: u32, k: u32) 
 fn set_from_gen_kids(self: *ValuePool, where: Where) Error!ValueId {
     assert(self.empty_set != none);
     assert(self.gen_kids.items.len <= std.math.maxInt(u32));
+    assert(!self.aliases_pool(self.gen_kids.items));
+    defer truncate_list(&self.gen_kids, 0);
     if (self.gen_kids.items.len == 0) return self.empty_set;
-    var copy: std.ArrayList(u32) = .empty;
-    defer copy.deinit(self.gpa);
-    try copy.appendSlice(self.gpa, self.gen_kids.items);
-    return self.mk_set_sorted(where, copy.items);
+    return self.mk_set_sorted(where, self.gen_kids.items);
 }
 
 /// [D -> R] by an odometer over the range (last domain point fastest): normalized order.
@@ -268,6 +264,7 @@ fn mat_fcn_set(self: *ValuePool, x: ValueId) Error!ValueId {
     var k: u32 = 0;
     while (k < n) : (k += 1) try dom.append(self.gpa, self.kid(d, k));
     truncate_list(&self.mat_out, 0);
+    errdefer truncate_list(&self.mat_out, 0);
     try self.gen_idx.resize(self.gpa, n);
     @memset(self.gen_idx.items, 0);
     var vals: std.ArrayList(u32) = .empty;
@@ -336,6 +333,7 @@ fn mat_product(self: *ValuePool, x: ValueId) Error!ValueId {
         );
     }
     truncate_list(&self.mat_out, 0);
+    errdefer truncate_list(&self.mat_out, 0);
     try self.gen_idx.resize(self.gpa, comps);
     @memset(self.gen_idx.items, 0);
     var names: std.ArrayList(u32) = .empty;

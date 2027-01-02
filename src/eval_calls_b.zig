@@ -27,6 +27,7 @@ const Frame = et.Frame;
 const ModelEnv = ev_core.ModelEnv;
 const is_enabled_state = m_resolve_bind.is_enabled_state;
 const or_oom = @import("eval_cold.zig").or_oom;
+const memo_stats = @import("eval_memo_stats.zig");
 
 pub fn store_op_memo(self: *ModelEnv, f: Frame, v: ValueId) Error!void {
     assert(f.a < self.op_memo_pending.items.len);
@@ -214,7 +215,7 @@ pub fn can_memo_const_call(
     if (args.len == 0 or args.len > 4 or self.def_impure.items[d]) return false;
     if (self.init_mode and
         (denv >= self.cells_frozen or self.perm_op_memo.count() == 0)) return false;
-    if (d < self.op_memo_stats.items.len and self.op_memo_stats.items[d].disabled) return false;
+    if (!memo_stats.allow_call(self, d, denv)) return false;
     const key = (@as(u64, d) << 32) | denv;
     const cache = if (denv < self.cells_frozen) &self.pure_calls else &self.scratch_pure_calls;
     if (cache.get(key)) |ok| return ok;
@@ -322,25 +323,10 @@ pub fn memo_val_small(self: *const ModelEnv, root: ValueId, budget: u32) bool {
     }
 }
 
-pub fn note_memo_probe(self: *ModelEnv, d: DefId, is_hit: bool) Error!void {
+pub fn note_memo_probe(self: *ModelEnv, d: DefId, denv: u32, is_hit: bool) Error!void {
     assert(d < self.store.defs.items.len);
-    if (d >= self.op_memo_stats.items.len) {
-        const old = self.op_memo_stats.items.len;
-        try self.op_memo_stats.resize(self.gpa, self.store.defs.items.len);
-        @memset(self.op_memo_stats.items[old..], .{});
-    }
-    const st = &self.op_memo_stats.items[d];
-    assert(!st.disabled);
-    st.probes +|= 1;
-    if (is_hit) st.hits +|= 1;
-    // Give a first full sweep room before judging reuse.
-    const window: u32 = if (st.costly and st.admitted)
-        16384
-    else if (st.hits > 0)
-        1024
-    else
-        256;
-    if (st.probes >= window and st.hits < st.probes / 8) st.disabled = true;
+    assert(denv < self.cells.items.len);
+    return memo_stats.note_probe(self, d, denv, is_hit);
 }
 
 pub fn memo_args_hash(
@@ -413,14 +399,14 @@ pub fn memo_store(self: *ModelEnv, key: OpMemoKey, xs: []const ValueId, res: Val
             error.EvalFailed => return,
         };
         try self.perm_op_memo.put(self.gpa, key, .{ .args = pargs, .result = pres });
-        self.op_memo_stats.items[key.def].admitted = true;
+        memo_stats.note_admitted(self, key.def, key.denv);
         return;
     }
     if (self.scratch_op_memo.len >= 16384) return;
     var sargs: [4]ValueId = .{ none, none, none, none };
     for (xs, 0..) |x, i| sargs[i] = x;
     try self.scratch_op_memo.put(self.gpa, key, .{ .args = sargs, .result = res });
-    self.op_memo_stats.items[key.def].admitted = true;
+    memo_stats.note_admitted(self, key.def, key.denv);
 }
 
 pub fn step_memo_call(self: *ModelEnv, f: Frame) Error!void {
@@ -431,7 +417,7 @@ pub fn step_memo_call(self: *ModelEnv, f: Frame) Error!void {
     if (f.step == 1) {
         const res = self.take();
         const xs = self.vstack.items[f.vbase .. f.vbase + f.d];
-        if (self.nonpure_calls == f.x) {
+        if (self.nonpure_calls == f.x and memo_stats.should_admit(self, f.a, f.b)) {
             const key: OpMemoKey = .{
                 .def = f.a,
                 .denv = f.b,
@@ -440,8 +426,9 @@ pub fn step_memo_call(self: *ModelEnv, f: Frame) Error!void {
                 .hash = f.y,
             };
             const work = self.pool.scratch_count() -| f.filter_epoch;
-            if (self.cells.items.len -| f.c >= 64 or work >= 32)
-                self.op_memo_stats.items[f.a].costly = true;
+            if (self.cells.items.len -| f.c >= 64 or work >= 32) {
+                memo_stats.note_costly(self, f.a, f.b);
+            }
             try self.memo_store(key, xs, res);
         }
         return self.finish(res);
@@ -459,10 +446,10 @@ pub fn step_memo_call(self: *ModelEnv, f: Frame) Error!void {
             .hash = h,
         };
         if (try self.memo_lookup(key, xs)) |cached| {
-            try self.note_memo_probe(f.a, true);
+            try self.note_memo_probe(f.a, f.b, true);
             return self.finish(cached);
         }
-        try self.note_memo_probe(f.a, false);
+        try self.note_memo_probe(f.a, f.b, false);
     }
     var env = f.b;
     const params = self.def_params(f.a);

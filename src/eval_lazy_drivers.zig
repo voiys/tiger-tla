@@ -426,7 +426,7 @@ pub fn pop_cp(self: *ModelEnv) void {
     const cp = self.cps.pop().?;
     assert(!cp.has_eval_mark or self.eval_marks.items.len > 0);
     if (cp.has_eval_mark) self.pop_eval_mark();
-    if (cp.kind == .exists_cursor) self.pop_cursor(cp.cursor);
+    if (cp.kind == .exists_cursor or cp.kind == .elems_cursor) self.pop_cursor(cp.cursor);
 }
 
 pub fn maybe_rewind_cp_mark(self: *ModelEnv, cp: Cp) void {
@@ -434,7 +434,10 @@ pub fn maybe_rewind_cp_mark(self: *ModelEnv, cp: Cp) void {
     assert(self.eval_marks.items.len > 0);
     const m = self.eval_marks.items[self.eval_marks.items.len - 1];
     assert(self.pool.scratch_rewind_depth > 0);
-    if (m.pool.entries < self.init_row_scr_floor) return;
+    if (m.pool.entries < self.init_row_scr_floor) {
+        @import("eval_setup_props.zig").advance_top_mark(self);
+        return;
+    }
     self.rewind_mark_if_large(m);
 }
 
