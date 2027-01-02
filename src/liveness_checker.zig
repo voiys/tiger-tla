@@ -376,16 +376,11 @@ pub const Checker = struct {
         try self.publish_enabled_rows(rows.items, out);
     }
 
-    fn precomputed_single_root(self: *const Checker, root: TempId) bool {
-        var cur = root;
-        if (self.pool.node(cur).kind == .not_op) cur = self.pool.node(cur).a;
-        const nd = self.pool.node(cur);
-        if (nd.kind != .atom) return false;
-        const info = self.pool.atoms.items[nd.a];
-        return self.precomputed_bits(info).all_valid(info.ext_id);
-    }
+    const RootAtomCheck = enum { all_precomputed, fairness_only };
 
-    fn is_fairness_only_root(self: *const Checker, root: TempId) bool {
+    fn root_atoms_satisfy(self: *const Checker, root: TempId, comptime mode: RootAtomCheck) bool {
+        assert(root < self.pool.nodes.items.len);
+        assert(self.live.state_count == self.csr.state_count);
         var stk: [64]TempId = undefined;
         var sp: usize = 1;
         stk[0] = root;
@@ -398,7 +393,12 @@ pub const Checker = struct {
                 .bool_const => {},
                 .atom => {
                     saw_atom = true;
-                    if (!self.pool.atoms.items[nd.a].from_fairness) return false;
+                    const info = self.pool.atoms.items[nd.a];
+                    const ok = switch (mode) {
+                        .all_precomputed => self.precomputed_bits(info).all_valid(info.ext_id),
+                        .fairness_only => info.from_fairness,
+                    };
+                    if (!ok) return false;
                 },
                 .not_op, .always, .eventually => {
                     if (sp >= stk.len) return false;
@@ -414,7 +414,19 @@ pub const Checker = struct {
                 },
             }
         }
-        return saw_atom;
+        return if (mode == .fairness_only) saw_atom else true;
+    }
+
+    fn all_atoms_precomputed(self: *const Checker, root: TempId) bool {
+        assert(root < self.pool.nodes.items.len);
+        assert(self.live.state_count == self.csr.state_count);
+        return self.root_atoms_satisfy(root, .all_precomputed);
+    }
+
+    fn is_fairness_only_root(self: *const Checker, root: TempId) bool {
+        assert(root < self.pool.nodes.items.len);
+        assert(self.live.state_count == self.csr.state_count);
+        return self.root_atoms_satisfy(root, .fairness_only);
     }
 
     fn precheck_temp_root(self: *Checker, root: TempId) Error!void {
@@ -422,7 +434,7 @@ pub const Checker = struct {
         const lvl = self.pool.level(root);
         if (lvl > level_action) return;
         if (lvl == level_action and self.is_fairness_only_root(root)) return;
-        if (self.precomputed_single_root(root)) return;
+        if (self.all_atoms_precomputed(root)) return;
         if (lvl < level_action) {
             var s: u32 = 0;
             while (s < self.live.state_count) : (s += 1) {
@@ -443,7 +455,7 @@ pub const Checker = struct {
         assert(tab.particles.items.len > 0);
         assert(self.live.state_count == self.csr.state_count);
         for (tab.pred_ids.items) |pid| {
-            if (!self.precomputed_single_root(pid)) return false;
+            if (!self.all_atoms_precomputed(pid)) return false;
         }
         return true;
     }
@@ -460,7 +472,14 @@ pub const Checker = struct {
         while (p < pc) : (p += 1) {
             const preds = tab.preds_of(p);
             if (preds.len == 0) continue;
-            if (preds.len == 1 and self.precomputed_single_root(preds[0])) continue;
+            var all_pre = true;
+            for (preds) |pid| {
+                if (!self.all_atoms_precomputed(pid)) {
+                    all_pre = false;
+                    break;
+                }
+            }
+            if (all_pre) continue;
             var s: u32 = 0;
             while (s < self.live.state_count) : (s += 1) {
                 _ = try liveness.state_sat_particle(self, tab, s, p);

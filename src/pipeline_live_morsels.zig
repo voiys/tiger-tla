@@ -95,7 +95,7 @@ pub const LiveBits = struct {
         assert(self.slices.len == 0);
     }
 
-    fn init(gpa: Allocator, n: usize, eligible: []const u32, words: u32) OomError!LiveBits {
+    pub fn init(gpa: Allocator, n: usize, eligible: []const u32, words: u32) OomError!LiveBits {
         assert(words > 0);
         assert(eligible.len <= n);
         var bits: LiveBits = .{ .slices = try gpa.alloc([]u64, n) };
@@ -115,7 +115,7 @@ pub const LiveBits = struct {
         return bits;
     }
 
-    fn finish(self: *LiveBits, gpa: Allocator, eligible: []const u32) OomError!void {
+    pub fn finish(self: *LiveBits, gpa: Allocator, eligible: []const u32) OomError!void {
         assert(self.word_valid.len == self.slices.len);
         var kept = false;
         for (eligible) |id| {
@@ -147,7 +147,7 @@ pub const LiveBits = struct {
     }
 };
 
-fn mark_incomplete(valid: []u64, word: u32, parallel: bool) void {
+pub fn mark_incomplete(valid: []u64, word: u32, parallel: bool) void {
     assert(valid.len > 0);
     assert(word >> 6 < valid.len);
     const ptr = &valid[word >> 6];
@@ -161,9 +161,9 @@ fn mark_incomplete(valid: []u64, word: u32, parallel: bool) void {
 
 const atom_bail_fails: u32 = 4;
 const atom_has_pass: u32 = 0x8000_0000;
-const atom_abandoned: u32 = 0x4000_0000;
+pub const atom_abandoned: u32 = 0x4000_0000;
 
-fn note_atom_word_pass(state: *std.atomic.Value(u32)) void {
+pub fn note_atom_word_pass(state: *std.atomic.Value(u32)) void {
     assert(atom_has_pass != atom_abandoned);
     assert(atom_bail_fails < atom_abandoned);
     if ((state.load(.monotonic) & atom_has_pass) == 0) {
@@ -171,7 +171,7 @@ fn note_atom_word_pass(state: *std.atomic.Value(u32)) void {
     }
 }
 
-fn note_atom_word_fail(state: *std.atomic.Value(u32)) void {
+pub fn note_atom_word_fail(state: *std.atomic.Value(u32)) void {
     assert(atom_bail_fails >= 1);
     assert(atom_has_pass != 0);
     var cur = state.load(.monotonic);
@@ -496,7 +496,7 @@ pub fn safety_atoms_parallel_safe(run: Run, low: *const Lowered, ids: []const u3
 
 pub const FillSafetyOutcome = enum { ok, eval_failed, pool_failed };
 
-fn live_memo_shift(nt: u32, state_count: u32, bounded_mem: bool) u3 {
+pub fn live_memo_shift(nt: u32, state_count: u32, bounded_mem: bool) u3 {
     assert(nt >= 1);
     const base = general_ir.VmExec.memo_shift_for_workers(nt, bounded_mem);
     // On small graphs, 4K-slot worker memos already exceed the full state space while
@@ -616,7 +616,15 @@ pub fn build_live_atom_bits(
     assert(packed_graph != null or rows.len == @as(usize, run.env.var_count()) * graph.state_count);
     assert(run.env.frozen);
     if (comptime is_wasm_target) return .{};
-    if (packed_graph != null and packed_graph.?.has_disk()) return .{};
+    if (packed_graph != null and packed_graph.?.has_disk()) {
+        return @import("pipeline_live_disk.zig").build_disk_atom_bits(
+            run,
+            low,
+            graph,
+            packed_graph.?,
+            pool_opt,
+        );
+    }
     const min_states: u32 = if (run.opts.workers > 1) 512 else 4096;
     if ((graph.state_count < min_states and run.evidence == null) or
         run.env.is_worker or run.env.view != null or
@@ -770,6 +778,8 @@ fn live_group_worker_cb(ctx_ptr: *anyopaque, tid: u32) void {
     defer err_text.deinit(job.gpa);
     var unch_cache: UnchFpCache = .{};
     defer unch_cache.deinit(job.gpa);
+    var disk_ring: @import("disk_store_rows.zig").DiskPageRing = .{};
+    defer disk_ring.deinit(job.gpa);
     const ctx: LiveCtx = .{
         .gpa = job.gpa,
         .env = &w_env,
@@ -785,6 +795,7 @@ fn live_group_worker_cb(ctx_ptr: *anyopaque, tid: u32) void {
         .enabled_bits = job.enabled_bits,
         .action_bits = job.action_bits,
         .packed_graph = job.packed_graph,
+        .disk_ring = &disk_ring,
         .unch_cache = &unch_cache,
     };
     var runner = liveness.GroupRunner.init(

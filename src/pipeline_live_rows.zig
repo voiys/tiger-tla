@@ -13,6 +13,7 @@ const liveness = @import("liveness.zig");
 const liveness_ufscc = @import("liveness_ufscc.zig");
 const pipe_base = @import("pipeline_base.zig");
 const pipe_live_ctx = @import("pipeline_live_ctx.zig");
+const pipe_live_disk = @import("pipeline_live_disk.zig");
 const pipe_live_morsels = @import("pipeline_live_morsels.zig");
 const pipe_live_report = @import("pipeline_live_report.zig");
 const pipe_lowered = @import("pipeline_lowered.zig");
@@ -259,6 +260,7 @@ const UfsccWorkerState = struct {
     vm: general_ir.VmExec,
     err_text: std.ArrayList(u8),
     unch_cache: UnchFpCache,
+    disk_ring: @import("disk_store_rows.zig").DiskPageRing,
     ctx: LiveCtx,
 };
 
@@ -272,6 +274,7 @@ fn ufscc_open_cb(raw: *anyopaque, tid: u32) liveness.Error!liveness_ufscc.Worker
     st.vm = .{ .memo_scale_shift = fc.memo_shift };
     st.err_text = .empty;
     st.unch_cache = .{};
+    st.disk_ring = .{};
     st.ctx = .{
         .gpa = fc.gpa,
         .env = &st.w_env,
@@ -287,6 +290,7 @@ fn ufscc_open_cb(raw: *anyopaque, tid: u32) liveness.Error!liveness_ufscc.Worker
         .enabled_bits = fc.enabled_bits,
         .action_bits = fc.action_bits,
         .packed_graph = fc.packed_graph,
+        .disk_ring = &st.disk_ring,
         .unch_cache = &st.unch_cache,
     };
     return .{ .state = @ptrCast(st), .evaluator = st.ctx.evaluator(), .err_text = &st.err_text };
@@ -296,6 +300,7 @@ fn ufscc_close_cb(raw: *anyopaque, handle: liveness_ufscc.WorkerEnvHandle) void 
     const fc: *const UfsccFactoryCtx = @ptrCast(@alignCast(raw));
     const st: *UfsccWorkerState = @ptrCast(@alignCast(handle.state));
     assert(fc.n_vars == st.ctx.n);
+    st.disk_ring.deinit(fc.gpa);
     st.unch_cache.deinit(fc.gpa);
     st.err_text.deinit(fc.gpa);
     st.vm.deinit(fc.gpa);
@@ -457,16 +462,26 @@ fn build_live_and_action_bits(
         return false;
     };
     if (!d.want_act) return true;
-    d.action_bits.* = try pipe_live_morsels.build_live_action_bits_min(
-        run,
-        low,
-        graph,
-        &(d.live_opt.*.?),
-        rows,
-        packed_graph,
-        d.pool_opt,
-        min_action_edges,
-    );
+    d.action_bits.* = if (packed_graph != null and packed_graph.?.has_disk())
+        try pipe_live_disk.build_disk_action_bits(
+            run,
+            low,
+            graph,
+            &(d.live_opt.*.?),
+            packed_graph.?,
+            d.pool_opt,
+        )
+    else
+        try pipe_live_morsels.build_live_action_bits_min(
+            run,
+            low,
+            graph,
+            &(d.live_opt.*.?),
+            rows,
+            packed_graph,
+            d.pool_opt,
+            min_action_edges,
+        );
     return true;
 }
 
@@ -513,9 +528,12 @@ fn check_rows_with_bits(
         .unch_cache = &unch_cache,
     };
     const is_disk = packed_graph != null and packed_graph.?.has_disk();
-    const want_par = !is_disk and can_check_rows_parallel(run, low, has_view);
-    const want_ufscc = !is_disk and can_check_single_group_ufscc(run, low, graph, has_view);
-    const want_act = !is_disk and can_build_action_bits(run, low, graph, has_view);
+    const want_par = can_check_rows_parallel(run, low, has_view);
+    const want_ufscc = can_check_single_group_ufscc(run, low, graph, has_view);
+    const want_act = if (is_disk)
+        pipe_live_disk.can_build_disk_action_bits(run, low, graph, has_view)
+    else
+        can_build_action_bits(run, low, graph, has_view);
     var live_opt: ?liveness.LiveGraph = null;
     defer if (live_opt) |*lv| if (!run.opts.skip_teardown) lv.deinit(gpa);
     var action_bits: pipe_live_morsels.LiveBits = .{};
@@ -562,6 +580,9 @@ fn dispatch_rows(
     const act_v = d.action_bits.view();
     d.ctx.action_bits = act_v;
     const lv_p: ?*const liveness.LiveGraph = if (d.live_opt.*) |*lv| lv else null;
+    const is_disk = packed_graph != null and packed_graph.?.has_disk();
+    const ufscc_ok = d.want_ufscc and
+        (!is_disk or pipe_live_disk.all_action_atoms_cached(low, act_v));
     if (d.want_par) {
         return pipe_live_morsels.check_rows_parallel(
             run,
@@ -579,7 +600,7 @@ fn dispatch_rows(
             r,
         );
     }
-    if (d.want_ufscc and try check_single_group_ufscc(
+    if (ufscc_ok and try check_single_group_ufscc(
         run,
         low,
         graph,
@@ -611,4 +632,8 @@ fn dispatch_rows(
         defer cx.deinit(run.gpa);
         try report_violation(run, d.ctx, &cx, r);
     }
+}
+
+test {
+    _ = @import("pipeline_live_disk_tests.zig");
 }

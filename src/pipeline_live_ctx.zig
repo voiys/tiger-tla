@@ -6,6 +6,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const opt = @import("pipeline_live_enabled_opt.zig");
+const disk_store_rows = @import("disk_store_rows.zig");
 const eval = @import("eval.zig");
 const general_bfs = @import("general_bfs.zig");
 const general_bfs_dispatch = @import("general_bfs_dispatch.zig");
@@ -272,18 +273,20 @@ pub fn eval_live_plan_one(
     var s_buf: [packed_row.max_vars]ValueId = undefined;
     var t_buf: [packed_row.max_vars]ValueId = undefined;
     if (pg_opt) |pg| {
-        var probe: opt.Probe = if (plan.is_enabled and cache != null)
+        var probe: opt.Probe = if (pg.has_packed() and plan.is_enabled and cache != null)
             try cache.?.probe(gpa, pg, id, plan.read_cur_mask, src)
         else
             .{};
         if (probe.hit) |hit| return hit;
-        const p_ok = if (plan.is_enabled)
-            try eval_live_enabled_packed(gpa, lc, vm, pg, w_env, wbuf, plan, n_vars, src)
-        else
-            try eval_live_plan_bool_packed(w_env, lc, vm, pg, plan.entry, src, dst, false);
-        if (p_ok) |ok| {
-            probe.store(ok);
-            return ok;
+        if (pg.has_packed()) {
+            const p_ok = if (plan.is_enabled)
+                try eval_live_enabled_packed(gpa, lc, vm, pg, w_env, wbuf, plan, n_vars, src)
+            else
+                try eval_live_plan_bool_packed(w_env, lc, vm, pg, plan.entry, src, dst, false);
+            if (p_ok) |ok| {
+                probe.store(ok);
+                return ok;
+            }
         }
         const sr = pg.materialize_state(&w_env.pool, src, &s_buf) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -323,8 +326,33 @@ pub const LiveCtx = struct {
     enabled_bits: ?liveness.BitTable = null,
     action_bits: liveness.BitTable = .{},
     packed_graph: ?*const general_bfs.PackedGraph = null,
+    disk_ring: ?*disk_store_rows.DiskPageRing = null,
     unch_cache: ?*UnchFpCache = null,
     force_stutter_subscript: bool = false,
+
+    fn materialize_pg(
+        self: *const LiveCtx,
+        pg: *const general_bfs.PackedGraph,
+        s: u32,
+        buf: *[packed_row.max_vars]ValueId,
+    ) liveness.EvalError![]const ValueId {
+        assert(pg.active());
+        assert(self.n == self.env.var_count());
+        if (pg.disk_rows) |dr| {
+            if (self.disk_ring) |ring| {
+                ring.read_row(self.gpa, dr, &self.env.pool, s, buf[0..dr.n_vars]) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    const pe = self.env.pool.fail(
+                        "External state store read failed ({s}).",
+                        .{@errorName(err)},
+                    );
+                    return self.failed(pe);
+                };
+                return buf[0..dr.n_vars];
+            }
+        }
+        return pg.materialize_state(&self.env.pool, s, buf) catch |err| self.failed(err);
+    }
 
     pub fn evaluator(self: *const LiveCtx) liveness.GraphEvaluator {
         assert(self.packed_graph != null or self.rows.len % @max(self.n, 1) == 0);
@@ -425,8 +453,7 @@ pub const LiveCtx = struct {
                 };
             }
             var s_buf: [packed_row.max_vars]ValueId = undefined;
-            const sr = pg.materialize_state(&self.env.pool, s, &s_buf) catch |err|
-                return self.failed(err);
+            const sr = try self.materialize_pg(pg, s, &s_buf);
             const answer = try self.holds(atom_id, sr, null);
             probe.store(answer);
             return answer;
@@ -474,8 +501,7 @@ pub const LiveCtx = struct {
             }
             var s_buf: [packed_row.max_vars]ValueId = undefined;
             var t_buf: [packed_row.max_vars]ValueId = undefined;
-            const sr = pg.materialize_state(&self.env.pool, src, &s_buf) catch |err|
-                return self.failed(err);
+            const sr = try self.materialize_pg(pg, src, &s_buf);
             const tr = if (raw_slots) |rs|
                 general_bfs_dispatch.materialize_row_buf(
                     &pg.schema,
@@ -491,8 +517,7 @@ pub const LiveCtx = struct {
             else if (src == dst)
                 sr
             else
-                pg.materialize_state(&self.env.pool, dst, &t_buf) catch |err|
-                    return self.failed(err);
+                try self.materialize_pg(pg, dst, &t_buf);
             if (a.what == .unchanged) {
                 const ok = try self.unchanged(a, sr, tr);
                 self.env.reset_scratch();
@@ -524,8 +549,7 @@ pub const LiveCtx = struct {
             const p: eval.Pred = .{ .name = a.name, .node = a.node, .env = a.env };
             if (self.packed_graph) |pg| {
                 var s_buf: [packed_row.max_vars]ValueId = undefined;
-                const sr = pg.materialize_state(&self.env.pool, s, &s_buf) catch |err|
-                    return self.failed(err);
+                const sr = try self.materialize_pg(pg, s, &s_buf);
                 v = self.env.eval_value(p, sr, null) catch |err| return self.failed(err);
             } else {
                 v = self.env.eval_value(p, self.row(s), null) catch |err| return self.failed(err);
@@ -567,8 +591,7 @@ pub const LiveCtx = struct {
                     return error.OutOfMemory;
             }
             var s_buf: [packed_row.max_vars]ValueId = undefined;
-            const sr = pg.materialize_state(&self.env.pool, s, &s_buf) catch |err|
-                return self.failed(err);
+            const sr = try self.materialize_pg(pg, s, &s_buf);
             break :blk vm.eval_val(&lc.model, entry, self.env, sr, null) catch
                 return error.OutOfMemory;
         } else vm.eval_val(&lc.model, entry, self.env, self.row(s), null) catch

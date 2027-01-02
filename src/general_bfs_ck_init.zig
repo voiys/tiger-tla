@@ -84,12 +84,13 @@ pub fn init_fp_cfg(
     if (!want_id_store) return .{};
     const dr = try gpa.create(disk_store.DiskRowStore);
     errdefer gpa.destroy(dr);
-    dr.* = disk_store.DiskRowStore.init(
+    dr.* = disk_store.DiskRowStore.init_budget(
         gpa,
         env.ctx.io,
         opts.store_dir.?,
         "rows.tgrd",
         env.var_count(),
+        opts.fp_mem_mib,
     ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else blk: {
         gpa.destroy(dr);
         break :blk .{};

@@ -110,7 +110,7 @@ pub const PackedGraph = struct {
         assert(self.active());
         if (self.disk_rows) |dr| {
             assert(dr.n_vars <= packed_row.max_vars);
-            dr.read_row(self.disk_gpa.?, pool, s, out[0..dr.n_vars]) catch |err| {
+            dr.read_row_locked(self.disk_gpa.?, pool, s, out[0..dr.n_vars], null) catch |err| {
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => pool.fail(
