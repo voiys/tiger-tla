@@ -1490,4 +1490,260 @@ log("\n=== 10. E3 tests (constraint inline-emit, inline seq ops, WASM-local sync
   }
 }
 
+log("\n=== 11. T1653 tests (browser >4 KiB async JIT, inline div/mod/fcn/except, impl-act, SYMMETRY) ===");
+{
+  // 1) Simulated Chrome/V8 browser main-thread 4 KiB sync compile limit:
+  //    sync model.check() falls back safely; ensureJitAsync()/checkAsync() recovers full JIT.
+  const OrigModule = WebAssembly.Module;
+  const philWs = readExample("fast-suite/Philosophers", "Philosophers.tla", "Philosophers.cfg");
+  const lamportWs = readExample(
+    "tlaplus-examples/lamport_mutex",
+    "MCLamportMutex.tla",
+    "MCLamportMutex.cfg",
+  );
+  const browserTiger = await loadTigerTla(baseMod);
+  let blockedCalls = 0;
+  function BrowserMainThreadModule(bytes) {
+    const view = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes;
+    if (view.byteLength > 4096) {
+      blockedCalls++;
+      throw new RangeError(
+        `WebAssembly.Module(): Wasm code generation disallowed on main thread (>4096 B: ${view.byteLength})`,
+      );
+    }
+    return new OrigModule(bytes);
+  }
+  BrowserMainThreadModule.imports = OrigModule.imports;
+  BrowserMainThreadModule.exports = OrigModule.exports;
+  BrowserMainThreadModule.customSections = OrigModule.customSections;
+  WebAssembly.Module = BrowserMainThreadModule;
+  try {
+    const mPhil = browserTiger.prepare(philWs);
+    try {
+      const syncRes = mPhil.check({ checkDeadlock: false });
+      assert.equal(syncRes.status, "ok");
+      assert.equal(syncRes.distinct, 128889);
+      assert.equal(syncRes.used_bitpack, false, "sync >4 KiB must fall back under browser cap");
+      assert.ok(blockedCalls >= 1, "expected browser 4 KiB sync compile trap to trigger");
+
+      const attached = await mPhil.ensureJitAsync({ checkDeadlock: false });
+      assert.equal(attached, true, "ensureJitAsync must recover after sync block");
+      const asyncRes = await mPhil.checkAsync({ checkDeadlock: false });
+      assert.equal(asyncRes.status, "ok");
+      assert.equal(asyncRes.distinct, 128889);
+      assert.equal(asyncRes.generated, 524551);
+      assert.equal(asyncRes.used_bitpack, true, "checkAsync must run compiled JIT");
+    } finally {
+      mPhil.close();
+    }
+
+    // One-shot TigerTla.checkAsync on >4 KiB MCLamportMutex (~70 KiB module).
+    const lampAsync = await browserTiger.checkAsync(lamportWs, {});
+    assert.equal(lampAsync.status, "ok");
+    assert.equal(lampAsync.distinct, 724274);
+    assert.equal(lampAsync.generated, 2729079);
+    assert.equal(lampAsync.used_bitpack, true, "TigerTla.checkAsync must use JIT for >4 KiB spec");
+    log(
+      `  PASS browser >4 KiB async JIT: blockedSync=${blockedCalls}, ` +
+        `Philosophers(5) async jit=true, MCLamportMutex async jit=true`,
+    );
+  } finally {
+    WebAssembly.Module = OrigModule;
+  }
+
+  // 2) Inline Euclidean div/mod, dense/keyed fcn_index & except_update, implied actions, SYMMETRY.
+  const t1653Cases = [
+    {
+      label: "inline div/mod negative + MIN_I32 boundary parity",
+      ws: inlineSpec(
+        "T1653DivModEdge",
+        [
+          "EXTENDS Integers",
+          "VARIABLES x, q, r",
+          "TypeOK == x \\in -9..9 /\\ q \\in -9..9 /\\ r \\in 0..4",
+          "Init == x = -9 /\\ q = -3 /\\ r = 0",
+          "Next == x < 9 /\\ x' = x + 1 /\\ q' = (x + 1) \\div 3 /\\ r' = (x + 1) % 3",
+          "Inv == TypeOK /\\ 3 * q + r = x /\\ r >= 0 /\\ r < 3",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline dense + keyed fcn_index & except_update",
+      ws: inlineSpec(
+        "T1653FcnExcept",
+        [
+          "EXTENDS Naturals",
+          "CONSTANT Nodes",
+          "VARIABLES arr, keyed, idx",
+          "TypeOK == arr \\in [1..4 -> 0..5] /\\ keyed \\in [Nodes -> 0..3] /\\ idx \\in 1..4",
+          "Init == arr = [i \\in 1..4 |-> 0] /\\ keyed = [n \\in Nodes |-> 0] /\\ idx = 1",
+          "Step == \\E n \\in Nodes : \\E i \\in 1..4 :",
+          "  /\\ idx' = i",
+          "  /\\ arr' = [arr EXCEPT ![i] = (arr[i] + keyed[n] + 1) % 6]",
+          "  /\\ keyed' = [keyed EXCEPT ![n] = (keyed[n] + 1) % 4]",
+          "Next == Step",
+          "Inv == TypeOK /\\ arr[idx] <= 5",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Nodes = {n1, n2, n3}\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline implied action pass (batch + inline-emit)",
+      ws: inlineSpec(
+        "T1653ImplPass",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES x, y",
+          "TypeOK == x \\in 0..15 /\\ y \\in 0..15",
+          "Init == x = 0 /\\ y = 0",
+          "Next == (x' = (x + 1) % 16 /\\ y' = y) \\/ (y' = (y + 1) % 16 /\\ x' = x) \\/ (x' = x /\\ y' = y)",
+          "StepOk == [][x' \\in 0..15 /\\ y' \\in 0..15]_<<x, y>>",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY StepOk\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "inline implied action violation on miss",
+      ws: inlineSpec(
+        "T1653ImplMissFail",
+        [
+          "EXTENDS Naturals",
+          "VARIABLE x",
+          "TypeOK == x \\in 0..10",
+          "Init == x = 0",
+          "Next == x < 10 /\\ x' = x + 1",
+          "SmallStep == [][x' <= 5]_x",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY SmallStep\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "action_property" },
+    },
+    {
+      label: "inline implied action violation on revisit (hit) transition",
+      ws: inlineSpec(
+        "T1653ImplHitFail",
+        [
+          "EXTENDS Naturals",
+          "VARIABLE x",
+          "TypeOK == x \\in 0..4",
+          "Init == x = 0",
+          "Next == x' = (x + 1) % 5",
+          "Mono == [][x' >= x]_x",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY Mono\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "action_property" },
+    },
+    {
+      label: "inline implied action + CONSTRAINT pass and violation",
+      ws: inlineSpec(
+        "T1653ImplCons",
+        [
+          "EXTENDS Naturals",
+          "VARIABLES x, y",
+          "TypeOK == x \\in 0..8 /\\ y \\in 0..8",
+          "Init == x = 0 /\\ y = 0",
+          "Next == (x < 8 /\\ x' = x + 1 /\\ y' = y) \\/ (y < 8 /\\ y' = y + 1 /\\ x' = x)",
+          "Cons == x + y <= 6",
+          "Prop == [][x' + y' <= 7]_<<x, y>>",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCONSTRAINT Cons\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "WASM SYMMETRY S4 L=1 (enum + subset)",
+      ws: inlineSpec(
+        "T1653SymL1",
+        [
+          "EXTENDS Naturals, TLC",
+          "CONSTANT P",
+          "VARIABLES f, s, owner",
+          "Perms == Permutations(P)",
+          "TypeOK == f \\in [P -> 0..3] /\\ s \\subseteq P /\\ owner \\in P",
+          "Init == f = [p \\in P |-> 0] /\\ s = {} /\\ owner = CHOOSE p \\in P : TRUE",
+          "Next == \\E p \\in P :",
+          "  /\\ f' = [f EXCEPT ![p] = (f[p] + 1) % 4]",
+          "  /\\ s' = IF p \\in s THEN s \\ {p} ELSE s \\cup {p}",
+          "  /\\ owner' = p",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCONSTANT P = {p1, p2, p3, p4}\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "WASM SYMMETRY S3 L=2 (w128 with seq + enum)",
+      ws: inlineSpec(
+        "T1653SymL2",
+        [
+          "EXTENDS Naturals, Sequences, TLC",
+          "CONSTANT P",
+          "VARIABLES pad, q, f",
+          "Perms == Permutations(P)",
+          "TypeOK == pad \\subseteq 1..50 /\\ q \\in Seq(P) /\\ Len(q) <= 3 /\\ f \\in [P -> 0..3]",
+          "Init == pad = {} /\\ q = <<>> /\\ f = [p \\in P |-> 0]",
+          "Push == \\E p \\in P : Len(q) < 3 /\\ q' = Append(q, p) /\\ f' = [f EXCEPT ![p] = (f[p] + 1) % 4] /\\ UNCHANGED pad",
+          "Pop == q # <<>> /\\ q' = Tail(q) /\\ UNCHANGED <<pad, f>>",
+          "Next == Push \\/ Pop",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCONSTANT P = {p1, p2, p3}\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "ok", usedBitpack: true },
+    },
+    {
+      label: "WASM SYMMETRY S3 L=4 (w256) + INVARIANT violation",
+      ws: inlineSpec(
+        "T1653SymL4Viol",
+        [
+          "EXTENDS Naturals, TLC",
+          "CONSTANT P",
+          "VARIABLES s1, s2, s3, f",
+          "Perms == Permutations(P)",
+          "TypeOK == s1 \\subseteq 1..50 /\\ s2 \\subseteq 1..50 /\\ s3 \\subseteq 1..50 /\\ f \\in [P -> 0..4]",
+          "Init == s1 = {} /\\ s2 = {} /\\ s3 = {} /\\ f = [p \\in P |-> 0]",
+          "Next == \\E p \\in P : f[p] < 4 /\\ f' = [f EXCEPT ![p] = f[p] + 1] /\\ UNCHANGED <<s1, s2, s3>>",
+          "Inv == TypeOK /\\ \\A p \\in P : f[p] < 3",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT P = {p1, p2, p3}\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "invariant" },
+    },
+    {
+      label: "WASM SYMMETRY S3 + implied action violation",
+      ws: inlineSpec(
+        "T1653SymImplViol",
+        [
+          "EXTENDS Naturals, TLC",
+          "CONSTANT P",
+          "VARIABLE f",
+          "Perms == Permutations(P)",
+          "TypeOK == f \\in [P -> 0..3]",
+          "Init == f = [p \\in P |-> 0]",
+          "Next == \\E p \\in P : f' = [f EXCEPT ![p] = (f[p] + 1) % 4]",
+          "NoWrap == [][\\A p \\in P : f'[p] >= f[p]]_f",
+        ].join("\n"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY NoWrap\nCONSTANT P = {p1, p2, p3}\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
+      ),
+      opts: { checkDeadlock: false },
+      expect: { status: "action_property" },
+    },
+  ];
+  for (const tc of t1653Cases) {
+    assertParity(tc.label, tc.ws, tc.opts ?? {}, tc.expect ?? {});
+  }
+}
+
 log("\nALL wasm_jit_test.mjs CHECKS PASSED!");

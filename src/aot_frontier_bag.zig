@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const plan = @import("plan.zig");
+const wasm_pool = @import("aot_wasm_pool.zig");
 
 const Allocator = std.mem.Allocator;
 const is_wasm_or_freestanding = builtin.target.cpu.arch == .wasm32 or
@@ -191,7 +192,10 @@ pub const BagPool = struct {
         defer self.alloc_lock.store(0, .release);
         const seg = try self.gpa.create(Seg);
         errdefer self.gpa.destroy(seg);
-        const data = try self.gpa.alloc(u64, self.seg_word_cap());
+        const data = if (comptime is_wasm_or_freestanding)
+            try wasm_pool.alloc_uninit(self.gpa, self.seg_word_cap())
+        else
+            try self.gpa.alloc(u64, self.seg_word_cap());
         seg.* = .{ .data = data, .len = 0, .next = null };
         return seg;
     }
@@ -199,7 +203,11 @@ pub const BagPool = struct {
     fn destroy_seg(self: *BagPool, seg: *Seg) void {
         assert(seg.data.len == self.seg_word_cap());
         assert(self.lanes >= 1);
-        self.gpa.free(seg.data);
+        if (comptime is_wasm_or_freestanding) {
+            wasm_pool.free(self.gpa, seg.data);
+        } else {
+            self.gpa.free(seg.data);
+        }
         self.gpa.destroy(seg);
     }
 

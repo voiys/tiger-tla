@@ -30,7 +30,8 @@ import {
   validateXStateNdjson,
 } from "./index.mjs";
 
-const wasmBytes = fs.readFileSync(new URL("../js/tiger-tla-core.wasm", import.meta.url));
+const wasmPath = process.env.TTLA_WASM || new URL("../js/tiger-tla-core.wasm", import.meta.url);
+const wasmBytes = fs.readFileSync(wasmPath);
 const ttla = await loadTigerTla(wasmBytes);
 
 const LEASE_TLA = [

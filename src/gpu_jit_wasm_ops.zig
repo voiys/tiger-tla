@@ -319,6 +319,33 @@ fn push_loop_region(
     return child;
 }
 
+fn try_emit_fused_seq_index(
+    wc: *WasmCtx,
+    fb: *FuncBuilder,
+    t: *const TapeState,
+    fr: *const RegFrame,
+    pc: u32,
+    op: GpuOp,
+) CompileErr!bool {
+    assert(pc < fr.end_pc);
+    assert(t.in_h[pc] >= 0);
+    if (op != .push or pc + 1 >= fr.end_pc) return false;
+    if (t.ops[pc + 1] != .seq_index or t.in_h[pc + 1] < 0 or t.bail_at[pc + 1]) return false;
+    if (t.ctx[pc + 1] != fr.rk) return false;
+    if (t.is_action and pc + 1 == t.first_write_pc) return false;
+    if (t.closed_targets < fr.tgts.items.len and fr.tgts.items[t.closed_targets] == pc + 1) {
+        return false;
+    }
+    return wjit.wseqops.try_emit_const_seq_index(
+        wc,
+        fb,
+        t,
+        t.ops[pc + 1].seq_index,
+        op.push,
+        @intCast(t.in_h[pc]),
+    );
+}
+
 fn emit_region(
     wc: *WasmCtx,
     fb: *FuncBuilder,
@@ -367,6 +394,10 @@ fn emit_region(
                 stack[sp] = child;
                 sp += 1;
             }
+            continue;
+        }
+        if (try try_emit_fused_seq_index(wc, fb, t, fr, pc, op)) {
+            fr.pc += 2;
             continue;
         }
         try emit_op(wc, fb, t, pc, op, @intCast(t.in_h[pc]));

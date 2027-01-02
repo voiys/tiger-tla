@@ -20,6 +20,8 @@ const TapeState = wjit.TapeState;
 const WasmCtx = wjit.WasmCtx;
 const WordVal = gpu_ir.WordVal;
 const PredScratch = struct { val: u32, rhs: u32, pacc: u32, out: u32 };
+const op_i64_div_s: u8 = 0x7F;
+const op_i64_rem_s: u8 = 0x81;
 
 fn check_field(wc: *const WasmCtx, off: u16, wd: u8) CompileErr!void {
     const kb = gpu_ir.kind_bits(wc.prog.word_kind);
@@ -632,8 +634,45 @@ fn emit_int_in_slice(
     try wwrites.call_out_slot(fb, imp, t.slot_locals[h - 1], bc);
 }
 
-pub fn emit_arith_op(fb: *FuncBuilder, t: *const TapeState, op: GpuOp, h: u32) !void {
+fn emit_div_mod_inline(fb: *FuncBuilder, t: *const TapeState, is_div: bool, h: u32) !void {
+    assert(h >= 2);
+    assert(t.ops.len > 0);
     const bc: i32 = if (t.is_action) aot.status_bail else 1;
+    const a = t.slot_locals[h - 2];
+    const b = t.slot_locals[h - 1];
+    const q = t.tmp[0];
+    const r = t.tmp[1];
+    try wops.emit_as_int_bail(fb, t, a);
+    try wops.emit_as_int_bail(fb, t, b);
+    try fb.get_const_op(b, 0, wasm.op_i64_le_s);
+    try fb.if_ret(bc);
+    if (is_div) {
+        // Branchless Euclidean floor division for b > 0:
+        // q = trunc(a / b), r = a - q * b, res = q + (r >> 63).
+        try fb.bin_ll(a, b, op_i64_div_s);
+        try fb.local_set(q);
+        try fb.local_get(a);
+        try fb.bin_ll(q, b, wasm.op_i64_mul);
+        try fb.emit_op(wasm.op_i64_sub);
+        try fb.local_set(r);
+        try fb.local_get(q);
+        try fb.get_const_op(r, 63, wasm.op_i64_shr_s);
+        try fb.emit_op(wasm.op_i64_add);
+        try fb.local_set(a);
+    } else {
+        // Branchless Euclidean modulo for b > 0: r = rem_s(a, b), res = r + ((r >> 63) & b).
+        try fb.bin_ll(a, b, op_i64_rem_s);
+        try fb.local_set(r);
+        try fb.local_get(r);
+        try fb.get_const_op(r, 63, wasm.op_i64_shr_s);
+        try fb.local_get(b);
+        try fb.emit_op(wasm.op_i64_and);
+        try fb.emit_op(wasm.op_i64_add);
+        try fb.local_set(a);
+    }
+}
+
+pub fn emit_arith_op(fb: *FuncBuilder, t: *const TapeState, op: GpuOp, h: u32) !void {
     switch (op) {
         .int_add, .int_sub, .int_mul => {
             try wops.emit_as_int_bail(fb, t, t.slot_locals[h - 2]);
@@ -656,13 +695,7 @@ pub fn emit_arith_op(fb: *FuncBuilder, t: *const TapeState, op: GpuOp, h: u32) !
             try wops.emit_as_int_bail(fb, t, t.tmp[0]);
             try fb.copy_local(t.slot_locals[h - 1], t.tmp[0]);
         },
-        .int_div_floor, .int_mod => {
-            try fb.local_get(t.slot_locals[h - 2]);
-            try fb.local_get(t.slot_locals[h - 1]);
-            try fb.ptr_add(wjit.param_ctx, wjit.off_scratch_out);
-            const imp = if (op == .int_div_floor) wjit.Imp.int_div_floor else wjit.Imp.int_mod;
-            try wwrites.call_out_slot(fb, @backingInt(imp), t.slot_locals[h - 2], bc);
-        },
+        .int_div_floor, .int_mod => try emit_div_mod_inline(fb, t, op == .int_div_floor, h),
         else => unreachable,
     }
 }

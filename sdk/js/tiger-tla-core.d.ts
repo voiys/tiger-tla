@@ -258,7 +258,9 @@ export declare class TraceSession {
 
 export declare class Model {
   readonly closed: boolean;
+  ensureJitAsync(options?: Pick<CheckOptions, "checkDeadlock">): Promise<boolean>;
   check(options?: CheckOptions): CheckResult;
+  checkAsync(options?: CheckOptions): Promise<CheckResult>;
   metadata(): ModelMetadata;
   validateTrace(ndjson: string, options?: TraceOptions): TraceResult;
   observe(options: ObserveOptions): ObserveResult;
@@ -274,6 +276,7 @@ export type PrepareOutcome =
 export declare class TigerTla {
   readonly abiVersion: number;
   check(workspace: Workspace, options?: CheckOptions): CheckResult;
+  checkAsync(workspace: Workspace, options?: CheckOptions): Promise<CheckResult>;
   metadata(workspace: Workspace): ModelMetadata | PrepareDiagnostic;
   validateTrace(workspace: Workspace, ndjson: string, options?: TraceOptions): TraceResult;
   observe(workspace: Workspace, options: ObserveOptions): ObserveResult;

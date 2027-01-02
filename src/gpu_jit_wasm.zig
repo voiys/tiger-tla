@@ -27,6 +27,7 @@ const ModuleBuilder = wasm.ModuleBuilder;
 const wops = @import("gpu_jit_wasm_ops.zig");
 pub const wemit = @import("gpu_jit_wasm_emit.zig");
 const wrules = @import("gpu_jit_wasm_rules.zig");
+const wsym = @import("gpu_jit_wasm_sym.zig");
 const wwrites = @import("gpu_jit_wasm_writes.zig");
 pub const wseqops = @import("gpu_jit_wasm_seq_ops.zig");
 
@@ -289,12 +290,22 @@ fn compile_inner(
     const inv_fns = try wemit.compile_inv_fns(&wc);
     defer gpa.free(inv_fns);
     const cons_fn = try wemit.compile_cons_fn(&wc);
-    const use_inline = wemit.can_inline_emit(prog, sym);
+    const impl_fns = try wemit.compile_impl_fns(&wc);
+    defer gpa.free(impl_fns);
+    const sym_fn: ?u32 = if (sym) |s| try wsym.compile_sym_canon(&wc, s) else null;
+    const use_inline = wemit.can_inline_emit(prog, sym, sym_fn != null);
     if (use_inline) {
-        const fast_fn = try wemit.compile_inline_emit(&wc, inv_fns);
+        const fast_fn = try wemit.compile_inline_emit(&wc, inv_fns, impl_fns, sym_fn);
         wc.inline_emit_fn = fast_fn;
         if (cons_fn) |cf| {
-            wc.inline_emit_cons_fn = try wemit.compile_inline_emit_cons(&wc, cf, fast_fn);
+            wc.inline_emit_cons_fn = try wemit.compile_inline_emit_cons(
+                &wc,
+                cf,
+                fast_fn,
+                impl_fns.len > 0,
+            );
+        } else {
+            wc.inline_emit_cons_fn = fast_fn;
         }
     }
     const bit_fn = try wrules.compile_bit_rules(&wc);
@@ -313,7 +324,7 @@ fn compile_inner(
     defer exports.deinit(gpa);
     const expand_fn = try compile_expand_fn(&wc, bit_fn, delta_fns, act_fns, act_gs);
     try exports.append(gpa, expand_fn);
-    const c = try compile_pred_exports(&wc, inv_fns, cons_fn, &exports);
+    const c = try compile_pred_exports(&wc, inv_fns, cons_fn, impl_fns, &exports);
     if (use_inline) try exports.append(gpa, try wemit.compile_expand_batch(&wc, expand_fn));
     for (exports.items, 0..) |fidx, i| {
         var name_buf: [16]u8 = undefined;
@@ -344,6 +355,7 @@ fn compile_pred_exports(
     wc: *WasmCtx,
     inv_fns: []const u32,
     cons_fn: ?u32,
+    impl_fns: []const u32,
     exports: *std.ArrayList(u32),
 ) CompileErr!ExportCounts {
     const p = wc.prog;
@@ -355,7 +367,7 @@ fn compile_pred_exports(
         try exports.append(wc.gpa, try wops.compile_pred(wc, r));
         has_dom = true;
     };
-    for (p.implied_actions) |r| try exports.append(wc.gpa, try wops.compile_pred(wc, r));
+    for (impl_fns) |fi| try exports.append(wc.gpa, fi);
     for (p.implied_inits) |r| try exports.append(wc.gpa, try wops.compile_pred(wc, r));
     return .{
         .n_inv = @intCast(p.invariants.len),

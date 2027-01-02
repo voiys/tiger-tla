@@ -3,6 +3,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const trace_engine = @import("trace_engine.zig");
+const trace_match = @import("trace_match.zig");
 const trace_step_fast = @import("trace_step_fast.zig");
 const trace_types = @import("trace_types.zig");
 const value = @import("value.zig");
@@ -256,6 +257,26 @@ pub fn try_stutter_match(self: *Engine, fid: u32, oi: u32) Error!?TraceResult {
     return self.record_matched_successor(fid, self.cur.items, act_stutter, oi, 0, true);
 }
 
+fn eval_filtered_succs(
+    self: *Engine,
+    nid: u32,
+    allowed: []const u32,
+    line: u32,
+) Error!?TraceResult {
+    assert(nid < self.nodes.items.len);
+    assert(line >= 1);
+    self.cur.clearRetainingCapacity();
+    try self.cur.appendSlice(self.gpa, self.row(nid));
+    self.succ_rows.clearRetainingCapacity();
+    self.succ_acts.clearRetainingCapacity();
+    for (allowed) |ai| {
+        self.env.eval_next_one(ai, self.cur.items, &self.succ_rows, &self.succ_acts) catch |err| {
+            return try self.eval_error(err, line, "Evaluating Next failed: ");
+        };
+    }
+    return null;
+}
+
 pub fn expand_match_from(
     self: *Engine,
     fid: u32,
@@ -265,13 +286,29 @@ pub fn expand_match_from(
     assert(fid < self.nodes.items.len);
     assert(oi < self.obs.items.len);
     const o = self.obs.items[oi];
-    if (try self.eval_succs_from(fid, o.line, "Evaluating Next failed: ")) |res| return res;
+    var allowed_buf: std.ArrayList(u32) = .empty;
+    defer allowed_buf.deinit(self.gpa);
+    var dyn_args = false;
+    const has_filter = trace_match.prepare_action_filter(
+        self,
+        o,
+        &allowed_buf,
+        &dyn_args,
+    ) catch |err| return try self.eval_error(err, o.line, "Action hint evaluation failed: ");
+    if (has_filter) {
+        if (allowed_buf.items.len == 0) return null;
+        if (try eval_filtered_succs(self, fid, allowed_buf.items, o.line)) |res| return res;
+    } else {
+        if (try self.eval_succs_from(fid, o.line, "Evaluating Next failed: ")) |res| return res;
+    }
     const s = self.cur.items;
     for (self.succ_acts.items, 0..) |ai, k| {
-        const act_ok = self.action_matches_hint(ai, o) catch |err| {
-            return try self.eval_error(err, o.line, "Action hint evaluation failed: ");
-        };
-        if (!act_ok) continue;
+        if (dyn_args and o.args != none_u32) {
+            const act_ok = self.action_args_match(self.env.actions.items[ai], o.args) catch |err| {
+                return try self.eval_error(err, o.line, "Action hint evaluation failed: ");
+            };
+            if (!act_ok) continue;
+        }
         const t = self.succ_rows.items[k * self.n ..][0..self.n];
         const ok = self.obs_match(oi, t) catch |err| {
             return try self.eval_error(err, o.line, "Observation match failed: ");

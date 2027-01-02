@@ -27,6 +27,7 @@ const trace_eval = @import("trace_eval.zig");
 const trace_format = @import("trace_format.zig");
 const trace_model = @import("trace_model.zig");
 const trace_parse = @import("trace_parse.zig");
+const trace_session_compact = @import("trace_session_compact.zig");
 const trace_step = @import("trace_step.zig");
 const trace_types = @import("trace_types.zig");
 const value = @import("value.zig");
@@ -47,7 +48,7 @@ const failure_message = trace_parse.failure_message;
 const none_u32 = trace_types.none_u32;
 
 const session_init_cache_max: usize = 1024;
-const session_compact_min_nodes: u32 = 4096;
+const session_compact_min_nodes: u32 = 1024;
 
 pub const Error = trace_types.Error;
 pub const exit_ok = trace_types.exit_ok;
@@ -178,6 +179,7 @@ pub const Session = struct {
     init_scratch_rows: std.ArrayList(ValueId) = .empty,
     remap_buf: std.ArrayList(u32) = .empty,
     next_compact_nodes: u32 = session_compact_min_nodes,
+    win: trace_session_compact.WindowState = .{},
 
     pub fn create(gpa: Allocator, env: *ModelEnv, opts: TraceOptions) Error!*Session {
         assert(env.frozen);
@@ -187,6 +189,8 @@ pub const Session = struct {
         vm.* = .{};
         const s = try gpa.create(Session);
         errdefer gpa.destroy(s);
+        var win = try trace_session_compact.WindowState.init(gpa, env);
+        errdefer win.deinit(gpa);
         s.* = .{
             .gpa = gpa,
             .doc = .{},
@@ -194,6 +198,7 @@ pub const Session = struct {
             .vm = vm,
             .eng = undefined,
             .state = .ready,
+            .win = win,
         };
         errdefer s.jp.deinit();
         s.eng = Engine.init(gpa, env, &s.doc, opts);
@@ -210,6 +215,7 @@ pub const Session = struct {
         assert(self.eng.rows.items.len == self.eng.nodes.items.len * self.eng.n);
         const gpa = self.gpa;
         const pool_gpa = self.eng.env.pool.gpa;
+        self.win.deinit(gpa);
         self.init_nodes.deinit(gpa);
         self.init_rows.deinit(gpa);
         self.init_frontier.deinit(gpa);
@@ -230,6 +236,7 @@ pub const Session = struct {
         assert(self.eng.field_seen.items.len == self.eng.n);
         self.doc.clear_retaining_capacity();
         self.eng.reset_retaining_capacity();
+        self.win.reset(self.eng.env);
         trace_eval.reset_vm_memos(self.vm);
         self.next_compact_nodes = session_compact_min_nodes;
         self.state = .ready;
@@ -246,24 +253,28 @@ pub const Session = struct {
             return .{ .failed = err_res };
         }
         errdefer self.state = .failed;
-        const step_no: u32 = @intCast(self.eng.obs.items.len + 1);
+        const step_no: u32 = self.win.pruned_steps + @as(u32, @intCast(self.eng.obs.items.len)) + 1;
         if (try self.ingest_single_obs(obs_json, step_no)) |err_res| {
             self.state = .failed;
             return .{ .failed = err_res };
         }
-        const oi: u32 = step_no - 1;
-        assert(self.eng.obs.items.len == step_no);
-        if (oi == 0) {
+        const oi: u32 = @intCast(self.eng.obs.items.len - 1);
+        assert(self.win.pruned_steps + self.eng.obs.items.len == step_no);
+        if (self.win.pruned_steps == 0 and oi == 0) {
             if (try self.prepare_initial_step()) |err_res| {
                 self.state = .failed;
                 return .{ .failed = err_res };
             }
         }
-        if (try trace_step.step_obs_vm(&self.eng, self.vm, &self.scratch, oi)) |err_res| {
+        if (try trace_step.step_obs_vm(&self.eng, self.vm, &self.scratch, oi)) |err_in| {
+            var err_res = err_in;
+            errdefer err_res.deinit(self.gpa);
+            self.win.apply_step_counts(&err_res);
+            try self.win.merge_pruned_actions(self.gpa, &self.eng, &err_res);
             self.state = .failed;
             return .{ .failed = err_res };
         }
-        self.maybe_compact_dead_nodes();
+        try self.maybe_compact_dead_nodes();
         self.state = .active;
         const best = self.eng.pick_best_node(self.eng.frontier.items);
         const nd = self.eng.nodes.items[best];
@@ -387,13 +398,17 @@ pub const Session = struct {
         assert(!self.init_cached);
     }
 
-    /// Reclaims unreachable dead branches and non-winning hidden nodes from `eng.nodes`/`eng.rows`
-    /// while preserving exact ancestor chains and `frontier` order for long online sessions.
-    fn maybe_compact_dead_nodes(self: *Session) void {
+    /// Reclaims unreachable dead branches, bounds unambiguous history to `history_window`,
+    /// compacts leading observations, and rewinds `env.pool.perm` for O(1) long DST sessions.
+    fn maybe_compact_dead_nodes(self: *Session) Error!void {
         assert(self.eng.rows.items.len == self.eng.nodes.items.len * self.eng.n);
         const total: u32 = @intCast(self.eng.nodes.items.len);
-        if (total < self.next_compact_nodes) return;
+        const need_perm = self.win.reuse_snap != null and
+            self.eng.env.pool.perm_count() >= self.win.next_perm_compact;
+        const need_obs = self.eng.obs.items.len >= trace_session_compact.obs_compact_min;
+        if (total < self.next_compact_nodes and !need_perm and !need_obs) return;
         assert(self.eng.frontier.items.len > 0);
+        self.win.trim_history_window(self.gpa, &self.eng);
         self.remap_buf.resize(self.gpa, total) catch return;
         const remap = self.remap_buf.items;
         @memset(remap, none_u32);
@@ -426,6 +441,8 @@ pub const Session = struct {
         self.eng.rows.shrinkRetainingCapacity(@as(usize, live) * n);
         for (self.eng.frontier.items) |*fid| fid.* = remap[fid.*];
         self.next_compact_nodes = @max(live *| 2, session_compact_min_nodes);
+        self.win.compact_obs(&self.eng);
+        try self.win.compact_perm_pool(self.gpa, &self.eng, self.vm, &self.init_perm_len);
     }
 
     fn check_push_preconditions(self: *Session, obs_json: []const u8) Error!?TraceResult {
@@ -450,12 +467,13 @@ pub const Session = struct {
                 .{},
             );
         }
+        const processed: u32 = self.win.pruned_steps + @as(u32, @intCast(self.eng.obs.items.len));
         if (self.eng.is_cancelled()) {
             self.state = .failed;
-            return try self.eng.make_cancelled(@intCast(self.eng.obs.items.len));
+            return try self.eng.make_cancelled(processed);
         }
         const trimmed = std.mem.trim(u8, obs_json, " \t\r\n");
-        const step_no: u32 = @intCast(self.eng.obs.items.len + 1);
+        const step_no: u32 = processed + 1;
         assert(step_no >= 1);
         if (trimmed.len == 0) {
             self.state = .failed;
@@ -467,14 +485,15 @@ pub const Session = struct {
                 "Empty observation passed to session push at step {d}.",
                 .{step_no},
             );
-            r.lines_processed = @intCast(self.eng.obs.items.len);
+            r.lines_processed = processed;
             return r;
         }
         return null;
     }
 
     fn ingest_single_obs(self: *Session, obs_json: []const u8, step_no: u32) Error!?TraceResult {
-        assert(step_no == self.eng.obs.items.len + 1);
+        const processed: u32 = self.win.pruned_steps + @as(u32, @intCast(self.eng.obs.items.len));
+        assert(step_no == processed + 1);
         assert(obs_json.len > 0);
         var f: json_parse.Failure = .{};
         const opts = parse_opts(step_no);
@@ -490,10 +509,15 @@ pub const Session = struct {
                 "NDJSON parse error at step {d}: {s}",
                 .{ step_no, failure_message(f) },
             );
-            r.lines_processed = @intCast(self.eng.obs.items.len);
+            r.lines_processed = processed;
             return r;
         };
-        return self.eng.ingest_obs(root, step_no);
+        if (try self.eng.ingest_obs(root, step_no)) |err_in| {
+            var r = err_in;
+            self.win.apply_step_counts(&r);
+            return r;
+        }
+        return null;
     }
 
     /// Finalizes the session, evaluating coverage gates (`require_all_actions`,
@@ -532,7 +556,18 @@ pub const Session = struct {
         }
         errdefer self.state = .failed;
         assert(self.eng.frontier.items.len > 0);
-        const res = try self.eng.finish_ok();
+        const has_pruned_acts = self.win.pruned_acts.items.len > 0;
+        const saved_req_acts = self.eng.opts.require_all_actions;
+        if (has_pruned_acts) self.eng.opts.require_all_actions = false;
+        defer self.eng.opts.require_all_actions = saved_req_acts;
+        var res = try self.eng.finish_ok();
+        errdefer res.deinit(self.gpa);
+        self.eng.opts.require_all_actions = saved_req_acts;
+        self.win.apply_step_counts(&res);
+        if (has_pruned_acts) {
+            try self.win.merge_pruned_actions(self.gpa, &self.eng, &res);
+            if (res.status == .ok) try self.eng.apply_coverage_gates(&res);
+        }
         self.state = .finished;
         return res;
     }
@@ -647,4 +682,66 @@ test "trace: VM/AST parity, Session Init cache restore, and dead-node compaction
     defer fin2.deinit(gpa);
     try testing.expectEqual(TraceStatus.ok, fin2.status);
     try testing.expectEqual(@as(u32, 6), fin2.states_matched);
+}
+
+test "trace: bounded window compaction bounds perm pool and preserves pruned action coverage" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const tla =
+        \\---- MODULE LongWindowSpec ----
+        \\EXTENDS Naturals
+        \\VARIABLES step, rec
+        \\Init == step = 0 /\ rec = [a |-> 0, b |-> 0]
+        \\Start == step = 0 /\ step' = 1 /\ rec' = [a |-> 1, b |-> 1]
+        \\Tick == step >= 1 /\ step' = step + 1 /\ rec' = [a |-> step + 1, b |-> (step + 1) % 7]
+        \\Next == Start \/ Tick
+        \\Safe == step >= 0 /\ rec.a = step
+        \\====
+    ;
+    const cfg = "INIT Init\nNEXT Next\nINVARIANT Safe\n";
+    const model = try TraceModel.create(gpa);
+    defer model.destroy(gpa);
+    try testing.expect((try load_spec_buffers(gpa, .failing, model, tla, cfg)) == null);
+
+    const sess = try Session.create(gpa, &model.env, .{ .require_all_actions = true });
+    defer sess.destroy();
+    const base_perm = model.env.pool.perm_count();
+    const n_steps: u32 = 2400;
+    var peak_perm: u32 = base_perm;
+    var buf: [96]u8 = undefined;
+    for (0..n_steps) |i| {
+        const line = if (i == 0)
+            "{\"step\":0,\"rec\":{\"a\":0,\"b\":0}}"
+        else if (i == 1)
+            "{\"action\":\"Start\",\"state\":{\"step\":1,\"rec\":{\"a\":1,\"b\":1}}}"
+        else blk: {
+            const fmt =
+                "{{\"action\":\"Tick\",\"state\":" ++
+                "{{\"step\":{d},\"rec\":{{\"a\":{d},\"b\":{d}}}}}}}";
+            break :blk std.fmt.bufPrint(&buf, fmt, .{ i, i, i % 7 }) catch unreachable;
+        };
+        const out = try sess.push(line);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(@as(u32, @intCast(i + 1)), out.ok.step);
+        const cur_perm = model.env.pool.perm_count();
+        if (cur_perm > peak_perm) peak_perm = cur_perm;
+    }
+    try testing.expect(sess.win.pruned_steps >= 1024);
+    try testing.expect(peak_perm < base_perm + 4096);
+    var fin = try sess.finish();
+    defer fin.deinit(gpa);
+    try testing.expectEqual(TraceStatus.ok, fin.status);
+    try testing.expectEqual(n_steps, fin.states_matched);
+    try testing.expectEqual(n_steps, fin.lines_processed);
+    try testing.expectEqual(@as(usize, 0), fin.missing_actions.len);
+
+    // Reset after perm compaction must cleanly re-run from Init with exact counts.
+    sess.reset();
+    try testing.expect((try sess.push("{\"step\":0,\"rec\":{\"a\":0,\"b\":0}}")) == .ok);
+    try testing.expect((try sess.push("{\"step\":1,\"rec\":{\"a\":1,\"b\":1}}")) == .ok);
+    try testing.expect((try sess.push("{\"step\":2,\"rec\":{\"a\":2,\"b\":2}}")) == .ok);
+    var fin2 = try sess.finish();
+    defer fin2.deinit(gpa);
+    try testing.expectEqual(TraceStatus.ok, fin2.status);
+    try testing.expectEqual(@as(u32, 3), fin2.states_matched);
 }

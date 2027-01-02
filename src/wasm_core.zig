@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const api = @import("tiger_tla");
+const internal = @import("tiger_tla_internal");
 
 comptime {
     _ = @import("wasm_jit_exports.zig");
@@ -16,7 +17,7 @@ comptime {
 pub const std_options_debug_io: std.Io = .failing;
 
 const allocator = if (builtin.target.cpu.arch == .wasm32)
-    std.heap.wasm_allocator
+    internal.aot_wasm_pool.wasm_allocator
 else if (builtin.is_test)
     std.testing.allocator
 else
@@ -537,6 +538,45 @@ export fn wasm_session_push_v1(
     return publish_desc(bytes, out_desc);
 }
 
+fn session_push_fast_into(sess: *api.TraceSession, obs_json: []const u8, out_buf: [*]u32) i32 {
+    assert(out_buf[0] == 0);
+    assert(obs_json.len <= buffer_max);
+    var res = sess.push(obs_json) catch |err| return map_err(err);
+    defer res.deinit();
+    if (res.status == .ok) {
+        out_buf[0] = 0;
+        out_buf[1] = res.step;
+        out_buf[2] = res.candidates;
+        out_buf[3] = res.hidden_steps_used;
+        out_buf[4] = res.stutter_count;
+        return rc_ok;
+    }
+    const bytes = api.formatStepJson(allocator, &res) catch return rc_oom;
+    assert(bytes.len > 0);
+    out_buf[0] = 1;
+    return publish_desc(bytes, out_buf + 1);
+}
+
+/// Binary ok-path fast push for online trace sessions (`out_buf[0..5]`).
+/// When `out_buf[0] == 0`, ok step fields live in `out_buf[1..5]`
+/// (`{step, candidates, hidden_steps_used, stutter_count}`) with zero JSON allocation.
+/// When `out_buf[0] == 1`, a full JSON error/divergence descriptor lives in `out_buf[1..3]`
+/// (`{json_ptr, json_len}`, caller frees via `wasm_free`).
+export fn wasm_session_push_fast_v1(
+    session_handle: u32,
+    obs_ptr: ?[*]const u8,
+    obs_len: usize,
+    out_buf_ptr: ?[*]u32,
+) i32 {
+    const out_buf = out_buf_ptr orelse return rc_invalid;
+    @memset(out_buf[0..5], 0);
+    if (session_handle == 0 or obs_len > buffer_max) return rc_invalid;
+    if (obs_len > 0 and obs_ptr == null) return rc_invalid;
+    const obs_slice: []const u8 = if (obs_len == 0) "" else obs_ptr.?[0..obs_len];
+    const sess: *api.TraceSession = @ptrFromInt(@as(usize, session_handle));
+    return session_push_fast_into(sess, obs_slice, out_buf);
+}
+
 /// Finalizes an online trace session, evaluating coverage gates.
 /// Writes `{json_ptr, json_len}` (`kind: "trace"`) into `out_desc[0..2]`.
 export fn wasm_session_finish_v1(session_handle: u32, out_desc_ptr: ?[*]u32) i32 {
@@ -708,6 +748,27 @@ test "wasm_core: online session helpers parse options, step, diverge, finish, an
     defer allocator.free(bad);
     try testing.expect(std.mem.indexOf(u8, bad, "\"status\":\"diverged\"") != null);
     try testing.expect(std.mem.indexOf(u8, bad, "\"diffs\":[{") != null);
+
+    // Binary ok-path fast ABI: ok writes 5 u32s with zero JSON; divergence emits full JSON.
+    try sess.reset();
+    var fast_buf: [5]u32 = @splat(0);
+    try testing.expectEqual(rc_ok, session_push_fast_into(sess, "{\"x\":0}", &fast_buf));
+    try testing.expectEqual(@as(u32, 0), fast_buf[0]);
+    try testing.expectEqual(@as(u32, 1), fast_buf[1]);
+    try testing.expect(fast_buf[2] >= 1);
+    fast_buf = @splat(0);
+    try testing.expectEqual(rc_ok, session_push_fast_into(sess, "{\"x\":2}", &fast_buf));
+    try testing.expectEqual(@as(u32, 0), fast_buf[0]);
+    try testing.expectEqual(@as(u32, 2), fast_buf[1]);
+    try testing.expectEqual(@as(u32, 1), fast_buf[3]);
+    if (builtin.target.cpu.arch == .wasm32) {
+        fast_buf = @splat(0);
+        try testing.expectEqual(rc_ok, session_push_fast_into(sess, "{\"x\":99}", &fast_buf));
+        try testing.expectEqual(@as(u32, 1), fast_buf[0]);
+        const jptr: [*]u8 = @ptrFromInt(fast_buf[1]);
+        defer allocator.free(jptr[0..fast_buf[2]]);
+        try testing.expect(std.mem.indexOf(u8, jptr[0..fast_buf[2]], "\"diverged\"") != null);
+    }
 }
 
 test "wasm_core: observe op detects ambiguity and synthesizes minimal loggable field" {

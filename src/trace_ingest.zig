@@ -163,6 +163,40 @@ pub fn ingest_obs(self: *Engine, root: u32, line: u32) Error!?TraceResult {
     return self.extract_state_fields(root, base, line, false);
 }
 
+const EnvField = enum { action, args, state };
+
+fn accept_envelope_val(
+    self: *Engine,
+    field: EnvField,
+    val_id: u32,
+    line: u32,
+    action: *u32,
+    args: *u32,
+    state_obj: *?u32,
+) Error!?TraceResult {
+    assert(line >= 1);
+    const k = self.doc.node(val_id).kind;
+    assert(@backingInt(field) <= 2);
+    if (k == .null) return null;
+    switch (field) {
+        .action => {
+            if (k != .str) return try self.parse_err_at(line, "\"action\" must be a JSON string.");
+            action.* = val_id;
+        },
+        .args => {
+            if (k != .arr and k != .obj) {
+                return try self.parse_err_at(line, "\"args\" must be a JSON array or object.");
+            }
+            args.* = val_id;
+        },
+        .state => {
+            if (k != .obj) return try self.parse_err_at(line, "\"state\" must be a JSON object.");
+            state_obj.* = val_id;
+        },
+    }
+    return null;
+}
+
 pub fn extract_envelope(
     self: *Engine,
     root: u32,
@@ -173,35 +207,32 @@ pub fn extract_envelope(
 ) Error!?TraceResult {
     assert(self.doc.node(root).kind == .obj);
     assert(line >= 1);
-    if (self.var_named("action") == null) {
-        if (self.doc.get(root, "action")) |a| {
-            const k = self.doc.node(a).kind;
-            if (k == .str) {
-                action.* = a;
-            } else if (k != .null) {
-                return try self.parse_err_at(line, "\"action\" must be a JSON string.");
-            }
-        }
-    }
-    if (self.var_named("args") == null) {
-        if (self.doc.get(root, "args")) |a| {
-            const k = self.doc.node(a).kind;
-            if (k == .arr or k == .obj) {
-                args.* = a;
-            } else if (k != .null) {
-                return try self.parse_err_at(line, "\"args\" must be a JSON array or object.");
-            }
-        }
-    }
-    if (self.var_named("state") == null) {
-        if (self.doc.get(root, "state")) |s| {
-            const k = self.doc.node(s).kind;
-            if (k == .obj) {
-                state_obj.* = s;
-            } else if (k != .null) {
-                return try self.parse_err_at(line, "\"state\" must be a JSON object.");
-            }
-        }
+    const count = self.doc.entry_count(root);
+    var seen: [3]bool = .{ false, false, false };
+    var idx: u32 = 0;
+    while (idx < count) : (idx += 1) {
+        const key = self.doc.entry_key(root, idx);
+        const field: EnvField = if (key.len == 6 and std.mem.eql(u8, key, "action"))
+            .action
+        else if (key.len == 4 and std.mem.eql(u8, key, "args"))
+            .args
+        else if (key.len == 5 and std.mem.eql(u8, key, "state"))
+            .state
+        else
+            continue;
+        const fi = @backingInt(field);
+        if (seen[fi]) continue;
+        seen[fi] = true;
+        if (self.var_named(key) != null) continue;
+        if (try accept_envelope_val(
+            self,
+            field,
+            self.doc.entry_val(root, idx),
+            line,
+            action,
+            args,
+            state_obj,
+        )) |err_res| return err_res;
     }
     return null;
 }

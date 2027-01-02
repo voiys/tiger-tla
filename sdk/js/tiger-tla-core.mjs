@@ -162,13 +162,20 @@ function normalizeWorkspace(ws) {
 export class TraceSession {
   #exports;
   #handle;
-
   #release;
+  #hasFastPush;
+  #outPtr = 0;
+  #inPtr = 0;
+  #inCap = 0;
+  #cachedBuf = null;
+  #inView = null;
+  #outView = null;
 
   constructor(exports, handle, release = null) {
     this.#release = release;
     this.#exports = exports;
     this.#handle = handle;
+    this.#hasFastPush = typeof exports.wasm_session_push_fast_v1 === "function";
   }
 
   get closed() {
@@ -182,9 +189,94 @@ export class TraceSession {
     return this.#handle;
   }
 
+  #refreshViews() {
+    const buf = this.#exports.memory.buffer;
+    if (buf !== this.#cachedBuf) {
+      this.#cachedBuf = buf;
+      this.#inView = this.#inPtr !== 0 ? new Uint8Array(buf, this.#inPtr, this.#inCap) : null;
+      this.#outView = this.#outPtr !== 0 ? new Uint32Array(buf, this.#outPtr, 5) : null;
+    }
+  }
+
+  #ensureFastBuffers(minInCap) {
+    if (this.#outPtr === 0) {
+      const p = this.#exports.wasm_alloc(20) >>> 0;
+      if (p === 0) throw errorForCode(RC_OOM, "TraceSession.push");
+      this.#outPtr = p;
+      this.#cachedBuf = null;
+    }
+    if (this.#inCap < minInCap) {
+      let nextCap = Math.max(4096, this.#inCap || 4096);
+      while (nextCap < minInCap) nextCap *= 2;
+      const nextPtr = this.#exports.wasm_alloc(nextCap) >>> 0;
+      if (nextPtr === 0) throw errorForCode(RC_OOM, "TraceSession.push");
+      if (this.#inPtr !== 0) this.#exports.wasm_free(this.#inPtr, this.#inCap);
+      this.#inPtr = nextPtr;
+      this.#inCap = nextCap;
+      this.#cachedBuf = null;
+    }
+    this.#refreshViews();
+  }
+
+  #writeObsToInBuf(text) {
+    const n = text.length;
+    if (this.#outPtr === 0 || this.#inCap < n) {
+      this.#ensureFastBuffers(Math.max(4096, n));
+    } else {
+      this.#refreshViews();
+    }
+    const dst = this.#inView;
+    for (let i = 0; i < n; i++) {
+      const c = text.charCodeAt(i);
+      if (c >= 0x80) {
+        const maxBytes = n * 3;
+        if (this.#inCap < maxBytes) this.#ensureFastBuffers(maxBytes);
+        return encoder.encodeInto(text, this.#inView).written;
+      }
+      dst[i] = c;
+    }
+    return n;
+  }
+
+  #pushFast(handle, text) {
+    const written = this.#writeObsToInBuf(text);
+    const rc = this.#exports.wasm_session_push_fast_v1(handle, this.#inPtr, written, this.#outPtr);
+    if (rc !== RC_OK) throw errorForCode(rc, "TraceSession.push");
+    this.#refreshViews();
+    const out = this.#outView;
+    if (out[0] === 0) {
+      return {
+        schema_version: 1,
+        kind: "step",
+        status: "ok",
+        exit_code: 0,
+        step: out[1],
+        candidates: out[2],
+        hidden_steps_used: out[3],
+        stutter_count: out[4],
+        diverged_line: 0,
+        message: null,
+        violated_invariant: null,
+        matched_prefix: null,
+        diffs: [],
+        candidate_actions: [],
+      };
+    }
+    const jsonPtr = out[1];
+    const jsonLen = out[2];
+    if (jsonPtr === 0 || jsonLen === 0) return null;
+    try {
+      const slice = new Uint8Array(this.#exports.memory.buffer, jsonPtr, jsonLen);
+      return JSON.parse(decoder.decode(slice));
+    } finally {
+      this.#exports.wasm_free(jsonPtr, jsonLen);
+    }
+  }
+
   push(obs) {
     const handle = this.#requireOpen("TraceSession.push");
     const text = typeof obs === "string" ? obs : JSON.stringify(obs);
+    if (this.#hasFastPush) return this.#pushFast(handle, text);
     const bytes = encoder.encode(text);
     const req = allocBytes(this.#exports, bytes);
     const descPtr = this.#exports.wasm_alloc(8) >>> 0;
@@ -225,6 +317,18 @@ export class TraceSession {
     if (this.#handle !== 0) {
       this.#exports.wasm_session_free_v1(this.#handle);
       this.#handle = 0;
+      if (this.#inPtr !== 0) {
+        this.#exports.wasm_free(this.#inPtr, this.#inCap);
+        this.#inPtr = 0;
+        this.#inCap = 0;
+      }
+      if (this.#outPtr !== 0) {
+        this.#exports.wasm_free(this.#outPtr, 20);
+        this.#outPtr = 0;
+      }
+      this.#cachedBuf = null;
+      this.#inView = null;
+      this.#outView = null;
       this.#release?.();
       this.#release = null;
     }
@@ -243,6 +347,7 @@ export class Model {
   #jitSlots = null;
   #jitInst = null;
   #jitDoneFor = undefined;
+  #jitSyncBlocked = false;
 
   constructor(exports, handle, tla = null) {
     this.#exports = exports;
@@ -288,59 +393,112 @@ export class Model {
     this.#jitInst = null;
   }
 
-  #ensureJit(checkDeadlock) {
-    const want = Boolean(checkDeadlock);
-    if (!this.#tla?._jitEnv || this.#jitDoneFor === want) return;
+  #compileJitBytes(want) {
     const exports = this.#exports;
     const outPtr = exports.wasm_alloc(8) >>> 0;
-    if (outPtr === 0) return;
-    let bytes;
-    let nFns;
+    if (outPtr === 0) return { status: "declined" };
     try {
       const ptr =
         exports.wasm_model_jit_compile_v1(this.#handle, want ? 1 : 0, outPtr, outPtr + 4) >>> 0;
       const view = new Uint32Array(exports.memory.buffer, outPtr, 2);
       const len = view[0] >>> 0;
-      nFns = view[1] >>> 0;
-      if (ptr === 0 && nFns === 0xffffffff) return;
+      const nFns = view[1] >>> 0;
+      if (ptr === 0 && nFns === 0xffffffff) return { status: "busy" };
       if (this.#jitSlots !== null) this.#releaseJitSlots();
-      if (ptr === 0 || len === 0 || nFns === 0) {
-        this.#jitDoneFor = want;
-        return;
-      }
-      bytes = new Uint8Array(exports.memory.buffer, ptr, len).slice();
+      if (ptr === 0 || len === 0 || nFns === 0) return { status: "declined" };
+      return {
+        status: "ok",
+        bytes: new Uint8Array(exports.memory.buffer, ptr, len).slice(),
+        nFns,
+      };
     } finally {
       exports.wasm_free(outPtr, 8);
     }
+  }
+
+  #attachJitInstance(inst, nFns) {
+    if (this.#handle === 0) return false;
+    const exports = this.#exports;
+    const slots = this.#tla._allocSlots(nFns);
+    let attached = false;
     try {
-      const mod = new WebAssembly.Module(bytes);
-      const inst = new WebAssembly.Instance(mod, { env: this.#tla._jitEnv });
-      const slots = this.#tla._allocSlots(nFns);
-      let attached = false;
+      const table = exports.__indirect_function_table;
+      for (let i = 0; i < nFns; i++) {
+        table.set(slots[i], inst.exports[`f${i}`]);
+      }
+      const buf = exports.wasm_alloc(nFns * 4) >>> 0;
+      if (buf === 0) return false;
       try {
-        const table = exports.__indirect_function_table;
-        for (let i = 0; i < nFns; i++) {
-          table.set(slots[i], inst.exports[`f${i}`]);
-        }
-        const buf = exports.wasm_alloc(nFns * 4) >>> 0;
-        if (buf === 0) return;
-        try {
-          new Uint32Array(exports.memory.buffer, buf, nFns).set(slots);
-          attached = exports.wasm_model_attach_jit_v1(this.#handle, buf, nFns) === 1;
-        } finally {
-          exports.wasm_free(buf, nFns * 4);
-        }
+        new Uint32Array(exports.memory.buffer, buf, nFns).set(slots);
+        attached = exports.wasm_model_attach_jit_v1(this.#handle, buf, nFns) === 1;
       } finally {
-        if (!attached) this.#tla._releaseSlots(slots);
+        exports.wasm_free(buf, nFns * 4);
       }
-      if (attached) {
-        this.#jitSlots = slots;
-        this.#jitInst = inst;
-      }
+    } finally {
+      if (!attached) this.#tla._releaseSlots(slots);
+    }
+    if (attached) {
+      if (this.#jitSlots !== null) this.#releaseJitSlots();
+      this.#jitSlots = slots;
+      this.#jitInst = inst;
+      this.#jitSyncBlocked = false;
+    }
+    return attached;
+  }
+
+  #ensureJit(checkDeadlock) {
+    const want = Boolean(checkDeadlock);
+    if (!this.#tla?._jitEnv || this.#jitDoneFor === want) return;
+    const compiled = this.#compileJitBytes(want);
+    if (compiled.status === "busy") return;
+    if (compiled.status !== "ok") {
+      this.#jitDoneFor = want;
+      this.#jitSyncBlocked = false;
+      return;
+    }
+    try {
+      const mod = new WebAssembly.Module(compiled.bytes);
+      const inst = new WebAssembly.Instance(mod, { env: this.#tla._jitEnv });
+      this.#attachJitInstance(inst, compiled.nFns);
     } catch {
-      // Dynamic WASM compilation blocked (e.g. strict CSP): fall back cleanly to interpreter.
+      // Dynamic sync WASM compile blocked (e.g. browser >4 KiB main-thread cap or CSP):
+      // mark sync-blocked so `ensureJitAsync()` / `checkAsync()` can still compile asynchronously.
+      this.#jitSyncBlocked = true;
     }
     this.#jitDoneFor = want;
+  }
+
+  /**
+   * Asynchronously compiles and attaches the model's dynamic WASM-JIT module via
+   * `WebAssembly.compile` + `WebAssembly.instantiate`, avoiding browser main-thread
+   * >4 KiB synchronous `WebAssembly.Module` caps.
+   */
+  async ensureJitAsync(options = {}) {
+    const norm = normalizeCheckOpts(options);
+    const want = Boolean(norm.check_deadlock);
+    this.#requireOpen("Model.ensureJitAsync");
+    if (!this.#tla?._jitEnv) return false;
+    if (this.#jitDoneFor === want && !this.#jitSyncBlocked) return this.#jitInst !== null;
+    const compiled = this.#compileJitBytes(want);
+    if (compiled.status === "busy") return false;
+    if (compiled.status !== "ok") {
+      this.#jitDoneFor = want;
+      this.#jitSyncBlocked = false;
+      return false;
+    }
+    try {
+      const mod = await WebAssembly.compile(compiled.bytes);
+      if (this.#handle === 0) return false;
+      const inst = await WebAssembly.instantiate(mod, { env: this.#tla._jitEnv });
+      if (this.#handle === 0) return false;
+      const ok = this.#attachJitInstance(inst, compiled.nFns);
+      if (ok) this.#jitDoneFor = want;
+      return ok;
+    } catch {
+      this.#jitDoneFor = want;
+      this.#jitSyncBlocked = false;
+      return false;
+    }
   }
 
   check(options = {}) {
@@ -350,6 +508,15 @@ export class Model {
       this.#ensureJit(norm.check_deadlock);
     }
     return this.#run({ version: 1, op: "check", ...norm }, "Model.check");
+  }
+
+  async checkAsync(options = {}) {
+    const norm = normalizeCheckOpts(options);
+    if (canUseJit(options)) {
+      this.#requireOpen("Model.checkAsync");
+      await this.ensureJitAsync({ checkDeadlock: norm.check_deadlock });
+    }
+    return this.#run({ version: 1, op: "check", ...norm }, "Model.checkAsync");
   }
 
   metadata() {
@@ -487,6 +654,23 @@ export class TigerTla {
     return this.#runOneShot(
       { version: 1, op: "check", ...normalizeWorkspace(workspace), ...normalizeCheckOpts(options) },
       "TigerTla.check",
+    );
+  }
+
+  async checkAsync(workspace, options = {}) {
+    if (this._jitEnv && canUseJit(options)) {
+      const prep = this.tryPrepare(workspace);
+      if (prep.ok) {
+        try {
+          return await prep.model.checkAsync(options);
+        } finally {
+          prep.model.close();
+        }
+      }
+    }
+    return this.#runOneShot(
+      { version: 1, op: "check", ...normalizeWorkspace(workspace), ...normalizeCheckOpts(options) },
+      "TigerTla.checkAsync",
     );
   }
 

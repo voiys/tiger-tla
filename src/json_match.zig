@@ -209,6 +209,33 @@ pub const Core = struct {
         return if (self.missing) null else true;
     }
 
+    fn try_scalar_set_match(self: *const Core, xs: []const u32, es: ValueId, n: usize) ?bool {
+        assert(n >= 1);
+        assert(xs.len == n);
+        if (n > 64) return null;
+        for (xs) |x| {
+            const k = self.doc.node(x).kind;
+            if (k != .int and k != .bool and k != .str) return null;
+        }
+        var used: u64 = 0;
+        for (xs) |x| {
+            var hit = false;
+            var col: usize = 0;
+            while (col < n) : (col += 1) {
+                const bit = @as(u64, 1) << @intCast(col);
+                if ((used & bit) != 0) continue;
+                const elem = self.pool.elem_at(es, @intCast(col));
+                if (matches_scalar(self.doc, self.pool, x, elem) == true) {
+                    used |= bit;
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) return false;
+        }
+        return true;
+    }
+
     /// Matches a slice of JSON node ids against a finite enumerable set value (bijection).
     pub fn set_items_step(self: *Core, xs: []const u32, v: ValueId) value.Error!?bool {
         assert(self.pool.is_set(v));
@@ -217,6 +244,8 @@ pub const Core = struct {
         const n = self.pool.elem_count(es);
         if (xs.len != n) return false;
         if (n == 0) return true;
+        if (n == 1) return self.child(xs[0], self.pool.elem_at(es, 0));
+        if (self.try_scalar_set_match(xs, es, n)) |b| return b;
         const area = std.math.mul(usize, n, n) catch return error.OutOfMemory;
         self.adj.clearRetainingCapacity();
         try self.adj.appendNTimes(self.gpa, false, area);

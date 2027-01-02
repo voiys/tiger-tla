@@ -66,12 +66,56 @@ assert.equal(sess.push({ x: 0 }).status, "ok");
 assert.equal(sess.push({ x: 1 }).status, "ok");
 const bad = sess.push({ x: 99 });
 assert.equal(bad.status, "diverged");
+assert.equal(bad.kind, "step");
+assert.equal(bad.step, 3);
+assert.equal(bad.diverged_line, 3);
+assert.ok(Array.isArray(bad.diffs) && bad.diffs.length > 0);
 sess.reset();
-assert.equal(sess.push({ x: 0 }).status, "ok");
-assert.equal(sess.push({ x: 1 }).status, "ok");
+const ok0 = sess.push({ x: 0 });
+assert.deepEqual(ok0, {
+  schema_version: 1,
+  kind: "step",
+  status: "ok",
+  exit_code: 0,
+  step: 1,
+  candidates: 1,
+  hidden_steps_used: 0,
+  stutter_count: 0,
+  diverged_line: 0,
+  message: null,
+  violated_invariant: null,
+  matched_prefix: null,
+  diffs: [],
+  candidate_actions: [],
+});
+// Large (>4 KiB) padded JSON observation exercises scratch-buffer growth + UTF-8 fallback.
+const ok1 = sess.push(`${" ".repeat(4500)}{"x":1}`);
+assert.equal(ok1.status, "ok");
+assert.equal(ok1.step, 2);
 const fin = sess.finish();
 assert.equal(fin.status, "ok");
 assert.equal(fin.states_matched, 2);
+
+// Non-ASCII UTF-8 string value through fast push path.
+const utfModel = ttla.prepare({
+  root: {
+    name: "UtfSmoke",
+    source: [
+      "---- MODULE UtfSmoke ----",
+      "VARIABLE s",
+      'Init == s = "héllo-λ"',
+      'Next == s\' = "world-✓"',
+      "====",
+    ].join("\n"),
+  },
+  config: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+});
+const utfSess = utfModel.startTraceSession();
+assert.equal(utfSess.push({ s: "héllo-λ" }).status, "ok");
+assert.equal(utfSess.push({ s: "world-✓" }).status, "ok");
+assert.equal(utfSess.finish().states_matched, 2);
+utfSess.close();
+utfModel.close();
 
 assert.throws(() => model.close(), { code: -4 });
 sess.close();

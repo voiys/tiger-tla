@@ -16,9 +16,13 @@ function defaultProject(ctx) {
   const snap = ctx.snapshot;
   if (!snap || typeof snap !== "object") return {};
   const out = {};
-  if (snap.context && typeof snap.context === "object" && !Array.isArray(snap.context)) {
-    for (const [k, v] of Object.entries(snap.context)) {
-      if (v !== undefined) out[k] = v;
+  const sctx = snap.context;
+  if (sctx && typeof sctx === "object" && !Array.isArray(sctx)) {
+    for (const k in sctx) {
+      if (Object.prototype.hasOwnProperty.call(sctx, k)) {
+        const v = sctx[k];
+        if (v !== undefined) out[k] = v;
+      }
     }
   }
   if (!Object.prototype.hasOwnProperty.call(out, "value") && snap.value !== undefined) {
@@ -56,6 +60,9 @@ function resolveAction(event, ctx, mapAction, actionMap) {
   const evType = ctx.eventType ?? (event && typeof event.type === "string" ? event.type : null);
   if (!evType) return null;
   if (actionMap) {
+    if (evType !== "xstate.timer") {
+      return Object.prototype.hasOwnProperty.call(actionMap, evType) ? actionMap[evType] : evType;
+    }
     for (const key of timerActionKeys(event, evType)) {
       if (Object.prototype.hasOwnProperty.call(actionMap, key)) {
         return actionMap[key];
@@ -144,6 +151,7 @@ export function createXStateOracle(model, options = {}) {
     includeStopEvents = false,
     throwOnDiverge = false,
     onDivergence = null,
+    retainSteps = true,
   } = options;
 
   const ignoredSet = new Set(ignoreEvents);
@@ -151,6 +159,7 @@ export function createXStateOracle(model, options = {}) {
 
   const actors = new Map();
   const steps = [];
+  let stepCount = 0;
   let rootSessionId = null;
   let rootActorId = null;
   let pendingInit = null;
@@ -169,7 +178,8 @@ export function createXStateOracle(model, options = {}) {
 
   function pushObservation(obs, inspectionEvent) {
     const res = session.push(obs);
-    steps.push(res);
+    stepCount += 1;
+    if (retainSteps) steps.push(res);
     if (res.status !== "ok") {
       const err = new XStateDivergenceError(res, inspectionEvent, obs);
       if (divergence === null) {
@@ -339,7 +349,7 @@ export function createXStateOracle(model, options = {}) {
     }
     if (res.status !== "ok") {
       throw new XStateDivergenceError(
-        { ...res, step: res.diverged_line || steps.length },
+        { ...res, step: res.diverged_line || stepCount },
         null,
         null,
       );
@@ -350,6 +360,7 @@ export function createXStateOracle(model, options = {}) {
   function reset() {
     actors.clear();
     steps.length = 0;
+    stepCount = 0;
     rootSessionId = null;
     rootActorId = null;
     pendingInit = null;
