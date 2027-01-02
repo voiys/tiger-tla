@@ -526,8 +526,16 @@ pub fn match_forall_set_grow_clause(
     if (vi >= max_mask_vars) return false;
     const vbit = @as(u64, 1) << @intCast(vi);
     const other_mask = cl.read_cur_mask & ~vbit;
-    if (other_mask == 0) return false;
-    if (!self.body_is_mono_wrt_vars(body, other_mask)) return false;
+    if (other_mask == 0) {
+        const bm = self.analyze_mask_bounds(body, false, &.{sym});
+        if (!bm.closed or !bm.pure_total or !bm.parallel_safe or
+            bm.read_cur != 0 or bm.read_nxt != 0 or bm.write != 0)
+        {
+            return false;
+        }
+    } else if (!self.body_is_mono_wrt_vars(body, other_mask)) {
+        return false;
+    }
     const se = try self.compile_unit_expr_with_locals(body, &.{sym});
     if (se == invalid_pc) return false;
     cl.kind = .forall_set_grow;

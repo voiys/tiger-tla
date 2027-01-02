@@ -92,6 +92,18 @@ pub noinline fn EpochMap(K: type, V: type) type {
             return self.len;
         }
 
+        pub fn allocated_bytes(self: *const Self) usize {
+            assert(self.slots.len == 0 or self.mask + 1 == self.slots.len);
+            assert(self.len <= self.slots.len);
+            return self.slots.len * @sizeOf(Slot);
+        }
+
+        pub fn trim_if_over(self: *Self, gpa: std.mem.Allocator, max_bytes: usize) void {
+            assert(self.slots.len == 0 or self.mask + 1 == self.slots.len);
+            assert(self.len == 0);
+            if (self.allocated_bytes() > max_bytes) self.deinit(gpa);
+        }
+
         pub fn iterator(self: *const Self) Iterator {
             assert(self.epoch != 0);
             assert(self.len <= self.slots.len);

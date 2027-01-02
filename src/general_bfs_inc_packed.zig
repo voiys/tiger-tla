@@ -482,6 +482,7 @@ fn eval_clause_set_grow_packed(
     env: *ModelEnv,
     pctx: *general_ir.PackedExecCtx,
     s_slots: []const packed_row.LeafId,
+    pred_cache: ?*const LeafPredCache,
     changed_mask: u64,
     clause_id: u32,
     cl: general_ir.CompiledInvClause,
@@ -510,7 +511,11 @@ fn eval_clause_set_grow_packed(
     if (s_slots[tst] == pctx.cur_slots[tst]) return .hold;
     const sv = inc_base.resolve_packed_leaf_val(pctx, s_slots[tst]) orelse return .fallback;
     const tv = inc_base.resolve_packed_leaf_val(pctx, pctx.cur_slots[tst]) orelse return .fallback;
-    return inc_base.eval_set_grow_diff(vm, env, &.{}, pctx, sv, tv, clause_id, cl);
+    const elem_memo = if (cl.other_read_mask == 0)
+        (if (pred_cache) |pc| &pc.set_grow_memo else null)
+    else
+        null;
+    return inc_base.eval_set_grow_diff(vm, env, &.{}, pctx, sv, tv, clause_id, cl, elem_memo);
 }
 
 fn eval_clause_special_packed(
@@ -534,6 +539,7 @@ fn eval_clause_special_packed(
             env,
             pctx,
             s_slots,
+            pred_cache,
             changed_mask,
             clause_id,
             cl,

@@ -230,6 +230,8 @@ pub const PermFrame = struct {
 };
 
 pub const max_flat_curr_stage: u32 = plan.GeneralThresholds.max_flat_curr_stage;
+pub const ovf_winner_slot: u32 = no_parent - 1;
+pub const special_winner_slot: u32 = no_parent - 2;
 
 pub const WorkerThread = if (builtin.target.os.tag == .freestanding) void else std.Thread;
 
@@ -241,6 +243,7 @@ pub const PoolTask = enum(u8) {
     commit_count_packed_record,
     commit_scatter_record_states,
     commit_scatter_record_edges,
+    rehash_fast_fps,
 };
 
 pub fn encode_store_err(err: disk_store.StoreError) u8 {

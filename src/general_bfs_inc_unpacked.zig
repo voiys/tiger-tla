@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const eval = @import("eval.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
+const rej_cache_mod = @import("general_bfs_rej_cache.zig");
 const value = @import("value.zig");
 
 const ValueId = value.ValueId;
@@ -159,10 +160,14 @@ fn eval_set_grow_elem(
     clause_id: u32,
     cl: general_ir.CompiledInvClause,
     elem: ValueId,
+    elem_memo: ?*const rej_cache_mod.SetGrowElemMemo,
 ) error{OutOfMemory}!IncCheckOutcome {
     assert(elem != none);
     assert(cl.kind == .forall_set_grow);
     assert(cl.single_entry != general_ir.invalid_pc);
+    if (elem_memo) |memo| {
+        if (memo.contains(clause_id, elem)) return .hold;
+    }
     if (cl.dom1 != none) {
         const excl = (try set_mem_or_null(&env.pool, elem, cl.dom1)) orelse return .fallback;
         if (excl) return .hold;
@@ -178,7 +183,11 @@ fn eval_set_grow_elem(
         null,
         &.{elem},
     );
-    return outcome_from_bool(res);
+    const out = outcome_from_bool(res);
+    if (out == .hold) {
+        if (elem_memo) |memo| memo.put_hold(clause_id, elem);
+    }
+    return out;
 }
 
 pub fn eval_set_grow_diff(
@@ -190,6 +199,7 @@ pub fn eval_set_grow_diff(
     tv: ValueId,
     clause_id: u32,
     cl: general_ir.CompiledInvClause,
+    elem_memo: ?*const rej_cache_mod.SetGrowElemMemo,
 ) error{OutOfMemory}!IncCheckOutcome {
     assert(sv != none);
     assert(tv != none);
@@ -222,7 +232,7 @@ pub fn eval_set_grow_diff(
             }
             if (c == .lt) return .fallback;
         }
-        const r = try eval_set_grow_elem(vm, env, t_row, pctx, clause_id, cl, te_v);
+        const r = try eval_set_grow_elem(vm, env, t_row, pctx, clause_id, cl, te_v, elem_memo);
         ti += 1;
         if (r != .hold) return r;
     }
@@ -447,6 +457,7 @@ fn eval_clause_set_grow_unpacked(
         t_row[cl.target_var],
         0,
         cl,
+        null,
     );
 }
 

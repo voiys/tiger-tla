@@ -494,6 +494,27 @@ pub fn attach_pred_slot_masks(
         res.con_entries,
         con_lens,
     );
+    mark_narrow_pred_masks(sw.schema, sw.model.invariants, res.inv_slot_masks, res);
+    mark_narrow_pred_masks(sw.schema, sw.model.constraints, res.con_slot_masks, res);
+}
+
+fn mark_narrow_pred_masks(
+    schema: *const packed_row.PackedSchema,
+    preds: []const CompiledPred,
+    masks: []const packed_row.SlotMask,
+    res: *PackedCode,
+) void {
+    assert(schema.active);
+    assert(preds.len == masks.len);
+    if (res.has_narrow_clause_slots) return;
+    for (preds, masks) |cp, smask| {
+        if (cp.masks_closed and cp.is_pure_total and
+            is_subvar_narrow(schema, cp.read_cur_mask, smask))
+        {
+            res.has_narrow_clause_slots = true;
+            return;
+        }
+    }
 }
 
 pub fn build_pred_slot_masks(

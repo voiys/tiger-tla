@@ -435,6 +435,117 @@ fn ensure_candidate_orbits(
     return true;
 }
 
+const ConstrainedSymCtx = struct {
+    afps: ?*FpSet128,
+    afps_fast: ?*const FastFpSet128,
+    sid: u32,
+    cur: []const packed_row.LeafId,
+    cur_raw_acc: value.Fp128,
+    rcache: ?*@import("general_bfs_rej_cache.zig").RejectedInvCache,
+};
+
+fn admit_constrained_sym_one(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    ctx: *const ConstrainedSymCtx,
+    slots: []const packed_row.LeafId,
+    raw_fp: value.Fp128,
+    ready: *OrbitMask,
+    ai: i32,
+    k: usize,
+) value.Error!bool {
+    assert(defer_orbits(ck));
+    assert(slots.len == ctx.cur.len);
+    const ord: u32 = @intCast(k);
+    if (!try ensure_candidate_orbits(self, ck, slots, ready)) return false;
+    const item = try self.compute_packed_succ_key(ck, ctx.sid, ctx.cur, slots, .zero);
+    if (ctx.rcache) |rc| {
+        if (ctx.afps_fast) |ff| {
+            if (self.env.implied_actions.items.len == 0 and ff.contains(item.key.fp)) {
+                try rc.put(self.gpa, raw_fp);
+                rc.note_last_rej(ctx.sid, ord, k * ctx.cur.len);
+                return true;
+            }
+        }
+    }
+    return @import("general_bfs_worker_packed_succ.zig").finish_admitted(
+        self,
+        ck,
+        ctx.afps,
+        ctx.afps_fast,
+        ctx.sid,
+        ctx.cur,
+        slots,
+        item.key,
+        item.cm,
+        item.dmask,
+        ai,
+        ord,
+    );
+}
+
+fn step_constrained_sym_one(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    ctx: *const ConstrainedSymCtx,
+    ready: *OrbitMask,
+    ai: i32,
+    k: usize,
+) value.Error!bool {
+    assert(defer_orbits(ck));
+    assert(ctx.cur.len == ck.packed_schema.total_slots);
+    const succ_mod = @import("general_bfs_worker_packed_succ.zig");
+    const ord: u32 = @intCast(k);
+    const off = k * ctx.cur.len;
+    const slots = self.packed_rows.items[off..][0..ctx.cur.len];
+    if (ctx.rcache) |rc| {
+        if (rc.matches_last_rej(ctx.sid, ord, self.packed_rows.items, ctx.cur.len, slots)) {
+            return true;
+        }
+    }
+    const sf = packed_row.slot_fp_delta(
+        &ck.packed_schema,
+        &ck.packed_leaves,
+        &self.leaf_buf,
+        ctx.cur,
+        slots,
+        ctx.cur_raw_acc,
+    );
+    if (sf.changed_mask == 0 and ck.pure_state_constraints_only and ck.evidence == null) {
+        return true;
+    }
+    const raw_fp = fast_fpset_mod.mix128(sf.acc);
+    if (ctx.rcache) |rc| {
+        if (rc.contains(raw_fp)) {
+            rc.note_last_rej(ctx.sid, ord, off);
+            return true;
+        }
+    }
+    const ok_con = (try succ_mod.eval_worker_in_model(
+        self,
+        ck,
+        ctx.cur,
+        slots,
+        sf.changed_mask,
+        sf.dirty_mask,
+    )) orelse return false;
+    if (!ok_con) {
+        return succ_mod.handle_worker_rejected_packed(
+            self,
+            ck,
+            ctx.sid,
+            ctx.cur,
+            slots,
+            .{ .fp = raw_fp, .acc = sf.acc },
+            sf.changed_mask,
+            sf.dirty_mask,
+            ai,
+            ord,
+        );
+    }
+    return admit_constrained_sym_one(self, ck, ctx, slots, raw_fp, ready, ai, k);
+}
+
 fn process_constrained_sym(
     self: *GeneralWorker,
     ck: *const Checker,
@@ -445,42 +556,24 @@ fn process_constrained_sym(
 ) value.Error!bool {
     assert(defer_orbits(ck));
     assert(cur.len == ck.packed_schema.total_slots);
+    const rej_pool = if (ck.pure_state_constraints_only and ck.evidence == null)
+        ck.worker_pool
+    else
+        null;
+    const ctx: ConstrainedSymCtx = .{
+        .afps = afps,
+        .afps_fast = afps_fast,
+        .sid = sid,
+        .cur = cur,
+        .cur_raw_acc = packed_row.slot_fp_full(&ck.packed_schema, &ck.packed_leaves, cur),
+        .rcache = if (rej_pool) |p|
+            (if (p.can_cache_rej_invs) p.worker_rej_cache(self) else null)
+        else
+            null,
+    };
     var ready: OrbitMask = .empty;
     for (self.acts.items, 0..) |ai, k| {
-        const slots = self.packed_rows.items[k * cur.len ..][0..cur.len];
-        const changes = ck.changed_masks_fast(cur, slots);
-        const cm = changes.cm;
-        const dirty = changes.dmask;
-        const accepted = try self.check_constraints_packed(ck, cur, slots, cm, dirty) orelse
-            return false;
-        if (!accepted) {
-            if (!try self.check_succ_preds_packed(
-                ck,
-                cur,
-                slots,
-                cm,
-                dirty,
-                true,
-                @intCast(ai),
-            )) return false;
-            continue;
-        }
-        if (!try ensure_candidate_orbits(self, ck, slots, &ready)) return false;
-        const item = try self.compute_packed_succ_key(ck, sid, cur, slots, .zero);
-        if (!try @import("general_bfs_worker_packed_succ.zig").finish_admitted(
-            self,
-            ck,
-            afps,
-            afps_fast,
-            sid,
-            cur,
-            slots,
-            item.key,
-            item.cm,
-            item.dmask,
-            @intCast(ai),
-            @intCast(k),
-        )) return false;
+        if (!try step_constrained_sym_one(self, ck, &ctx, &ready, @intCast(ai), k)) return false;
     }
     return true;
 }
@@ -744,6 +837,9 @@ pub inline fn finish_atomic_succ_packed(
         self.worker_count,
         &self.local_atomic_ins,
     );
+    if (res == .inserted) {
+        if (ck.worker_pool) |pool| pool.log_claimed_slot(self, res.inserted);
+    }
     const unseen = res == .inserted or res == .table_full or
         (res == .cur_level and res.cur_level.need_stage);
     if (res == .table_full) self.had_table_full = true;

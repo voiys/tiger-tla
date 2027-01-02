@@ -18,6 +18,7 @@ const max_general_workers = fpset_mod.max_general_workers;
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
 const gb_pool = @import("general_bfs_pool.zig");
+const gb_stage_pages = @import("general_bfs_stage_pages.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");
 const general_bfs = @import("general_bfs.zig");
@@ -25,7 +26,6 @@ const Checker = gb_checker.Checker;
 const PackedPendingSucc = gb_common.PackedPendingSucc;
 const PendingSucc = gb_common.PendingSucc;
 const decode_store_err = gb_common.decode_store_err;
-const max_flat_curr_stage = gb_common.max_flat_curr_stage;
 const BfsError = general_bfs.BfsError;
 const GeneralWorkerPool = gb_pool.GeneralWorkerPool;
 const Failure = gb_sym_util.Failure;
@@ -184,10 +184,11 @@ pub fn run_parallel_level(
         (if (front.level > 1) &self.env.pool.arenas[1] else null)
     else
         null;
+    const pressure = self.mem.pressure();
     for (pool.workers) |*w| {
         w.reset_level();
         try w.env.sync_worker(self.env, curr_arena);
-        w.curr_stage_flat = w.env.pool.curr_entries <= max_flat_curr_stage;
+        gb_stage_pages.prepare_worker_curr_stage(w, pressure);
     }
     const batch_len = batch_end - self.head;
     const use_atomic_fp = !disk_store.is_wasm and self.env.view == null and
@@ -201,6 +202,7 @@ pub fn run_parallel_level(
     try pool.level_set.prepare(self.gpa, batch_len, use_lset);
     pool.fast_fps = null;
     pool.atomic_fps = if (use_atomic_fp) &self.fps else null;
+    pool.reset_claim_logs(false);
     try self.setup_unpacked_pool(pool, wcount, batch_len, batch_end, level_end, deadlock);
     try pool.ensure_threads();
     pool.dispatch(.expand);
@@ -356,7 +358,7 @@ pub fn replay_batch(
 fn discard_batch(self: *Checker, pool: *GeneralWorkerPool) BfsError!void {
     assert(self.head == pool.level_start);
     assert(pool.workers.len > 0);
-    if (pool.atomic_fps != null) try self.fps.strip_uncommitted(self.gpa);
+    if (pool.atomic_fps != null) pool.undo_atomic_fps_provisional();
     pool.level_set.active = false;
     for (pool.workers) |*w| {
         w.reset_level();
@@ -523,6 +525,7 @@ pub fn commit_chunks(
             try self.record_outdegree(fresh);
         }
     }
+    if (atomic_fp) self.fps.close_provisional_epoch();
 }
 
 pub inline fn prefetch_commit_succ(
@@ -659,14 +662,17 @@ pub fn commit_parallel_packed_chunks(
     assert(pool.level_start == self.head);
     if (self.record) {
         if (pool.workers.len > 1 and self.can_parallel_commit_packed_record(pool)) {
+            self.fps.close_provisional_epoch();
             try self.commit_chunks_packed_record_parallel(pool, lvl);
         } else {
-            if (pool.atomic_fps != null) try self.fps.strip_uncommitted(self.gpa);
+            if (pool.atomic_fps != null) pool.undo_atomic_fps_provisional();
             try self.commit_chunks_packed_record(pool, lvl);
         }
     } else if (pool.workers.len > 1 and self.can_parallel_commit_packed(pool)) {
+        if (pool.atomic_fps != null) self.fps.close_provisional_epoch();
         try self.commit_chunks_packed_parallel(pool, lvl);
     } else {
         try self.commit_chunks_packed(pool, lvl);
+        if (pool.atomic_fps != null) self.fps.close_provisional_epoch();
     }
 }

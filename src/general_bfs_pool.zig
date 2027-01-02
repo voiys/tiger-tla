@@ -19,6 +19,7 @@ const WorkerPool = worker_pool_mod.WorkerPool;
 
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
+const gb_rej_cache = @import("general_bfs_rej_cache.zig");
 const gb_worker = @import("general_bfs_worker.zig");
 const general_bfs = @import("general_bfs.zig");
 const Checker = gb_checker.Checker;
@@ -29,6 +30,44 @@ const worker_spin_limit = gb_common.worker_spin_limit;
 const BfsError = general_bfs.BfsError;
 const FpSet128 = general_bfs.FpSet128;
 const GeneralWorker = gb_worker.GeneralWorker;
+
+pub const ClaimLog = struct {
+    pub const max_cap: usize = 16_384;
+
+    slots: std.ArrayList(u32) align(64) = .empty,
+    overflow: bool = false,
+
+    pub fn deinit(self: *ClaimLog, gpa: std.mem.Allocator) void {
+        assert(self.slots.items.len <= self.slots.capacity);
+        assert(self.slots.items.len <= max_cap);
+        self.slots.deinit(gpa);
+        self.* = .{};
+    }
+
+    pub fn reset(self: *ClaimLog, gpa: std.mem.Allocator) void {
+        assert(self.slots.items.len <= self.slots.capacity);
+        assert(self.slots.items.len <= max_cap);
+        if (self.slots.capacity > max_cap) {
+            self.slots.clearAndFree(gpa);
+        } else {
+            self.slots.clearRetainingCapacity();
+        }
+        self.overflow = false;
+    }
+
+    pub fn append(self: *ClaimLog, gpa: std.mem.Allocator, slot: u32) void {
+        assert(slot != no_parent);
+        assert(self.slots.items.len <= max_cap);
+        if (self.overflow) return;
+        if (self.slots.items.len >= max_cap) {
+            self.overflow = true;
+            return;
+        }
+        self.slots.append(gpa, slot) catch {
+            self.overflow = true;
+        };
+    }
+};
 
 pub const GeneralWorkerPool = struct {
     gpa: std.mem.Allocator,
@@ -52,9 +91,19 @@ pub const GeneralWorkerPool = struct {
         end: u32 = 0,
         parents: u32 = 0,
         fresh: u32 = 0,
+        had_overflow: bool = false,
+        overflow_unique: u32 = 0,
     } = .{},
     chunks: std.ArrayList(ChunkMeta) = .empty,
     level_set: AtomicLevelSet = .{},
+    ovf_fps: FastFpSet128 = .{},
+    active_workers: u32 = 1,
+    rehash_src: []const fast_fpset_mod.FastFpBucket = &.{},
+    rehash_dst: ?*FastFpSet128 = null,
+    rehash_chunk_buckets: usize = 0,
+    rehash_dontneed: bool = false,
+    rehash_cursor: std.atomic.Value(usize) align(64) = .init(0),
+    rehash_moved: std.atomic.Value(u32) align(64) = .init(0),
     next_chunk: std.atomic.Value(u32) align(64) = .init(0),
     min_fail_parent: std.atomic.Value(u32) align(64) = .init(no_parent),
     need_serial_flag: std.atomic.Value(bool) align(64) = .init(false),
@@ -78,6 +127,10 @@ pub const GeneralWorkerPool = struct {
     commit_edge_to: []u32 = &.{},
     commit_edge_act: []i32 = &.{},
     commit_edge_deg: []u32 = &.{},
+    worker_rej_caches: []gb_rej_cache.RejectedInvCache = &.{},
+    can_cache_rej_invs: bool = false,
+    claim_logs: []align(64) ClaimLog = &.{},
+    claim_logs_active: bool = false,
 
     pub fn create(
         gpa: std.mem.Allocator,
@@ -93,6 +146,12 @@ pub const GeneralWorkerPool = struct {
         const workers = try gpa.alignedAlloc(GeneralWorker, .@"64", count);
         errdefer if (!owned_by_pool) gpa.free(workers);
         for (workers) |*w| w.initialized = false;
+        const rej_caches = try gpa.alloc(gb_rej_cache.RejectedInvCache, count);
+        errdefer if (!owned_by_pool) gpa.free(rej_caches);
+        for (rej_caches) |*rc| rc.* = gb_rej_cache.RejectedInvCache.for_workers(count);
+        const claim_logs = try gpa.alignedAlloc(ClaimLog, .@"64", count);
+        errdefer if (!owned_by_pool) gpa.free(claim_logs);
+        for (claim_logs) |*cl| cl.* = .{};
         var team = try WorkerPool.init(
             gpa,
             count,
@@ -103,6 +162,8 @@ pub const GeneralWorkerPool = struct {
         pool.* = .{
             .gpa = gpa,
             .workers = workers,
+            .worker_rej_caches = rej_caches,
+            .claim_logs = claim_logs,
             .team = team,
         };
         owned_by_pool = true;
@@ -126,6 +187,11 @@ pub const GeneralWorkerPool = struct {
         self.team.deinit();
         for (self.workers) |*w| w.deinit();
         const gpa = self.gpa;
+        for (self.worker_rej_caches) |*rc| rc.deinit(gpa);
+        if (self.worker_rej_caches.len > 0) gpa.free(self.worker_rej_caches);
+        for (self.claim_logs) |*cl| cl.deinit(gpa);
+        if (self.claim_logs.len > 0) gpa.free(self.claim_logs);
+        self.ovf_fps.deinit(gpa);
         self.level_set.deinit(gpa);
         self.chunks.deinit(gpa);
         gpa.free(self.workers);
@@ -136,15 +202,93 @@ pub const GeneralWorkerPool = struct {
         self.team.stop_threads();
     }
 
+    pub inline fn worker_index(self: *const GeneralWorkerPool, w: *const GeneralWorker) usize {
+        assert(self.workers.len > 0);
+        const base = @intFromPtr(self.workers.ptr);
+        const addr = @intFromPtr(w);
+        assert(addr >= base);
+        const wi = (addr - base) / @sizeOf(GeneralWorker);
+        assert(wi < self.workers.len);
+        return wi;
+    }
+
+    pub inline fn worker_rej_cache(
+        self: *GeneralWorkerPool,
+        w: *const GeneralWorker,
+    ) *gb_rej_cache.RejectedInvCache {
+        assert(self.worker_rej_caches.len == self.workers.len);
+        const wi = self.worker_index(w);
+        return &self.worker_rej_caches[wi];
+    }
+
+    pub fn reset_claim_logs(self: *GeneralWorkerPool, active: bool) void {
+        assert(self.claim_logs.len == self.workers.len);
+        assert(self.workers.len >= 1);
+        for (self.claim_logs) |*cl| cl.reset(self.gpa);
+        self.claim_logs_active = active;
+    }
+
+    pub inline fn log_claimed_slot(
+        self: *GeneralWorkerPool,
+        w: *const GeneralWorker,
+        slot: u32,
+    ) void {
+        assert(self.claim_logs.len == self.workers.len);
+        assert(slot != no_parent);
+        if (!self.claim_logs_active) return;
+        const wi = self.worker_index(w);
+        self.claim_logs[wi].append(w.gpa, slot);
+    }
+
+    pub fn undo_atomic_fps_provisional(self: *GeneralWorkerPool) void {
+        assert(self.workers.len >= 1);
+        const afps = self.atomic_fps orelse return;
+        assert(afps.provisional_epoch_open);
+        const cur_sz = afps.atomic_size.load(.acquire);
+        assert(cur_sz >= afps.size);
+        const claimed = cur_sz - afps.size;
+        if (claimed == 0) {
+            afps.close_provisional_epoch();
+            return;
+        }
+        if (self.claim_logs_active) {
+            var any_ovf = false;
+            var total_logged: usize = 0;
+            for (self.claim_logs) |*cl| {
+                if (cl.overflow) {
+                    any_ovf = true;
+                    break;
+                }
+                total_logged += cl.slots.items.len;
+            }
+            if (!any_ovf) {
+                assert(total_logged == claimed);
+                for (self.claim_logs) |*cl| {
+                    if (cl.slots.items.len > 0) afps.undo_claimed_slots(cl.slots.items);
+                }
+                afps.finish_undo_provisional();
+                return;
+            }
+        }
+        afps.strip_uncommitted_in_place();
+    }
+
     fn run_task_cb(ctx: *anyopaque, id: u32) void {
         const self: *GeneralWorkerPool = @ptrCast(@alignCast(ctx));
         self.run_task(id);
     }
 
     pub fn dispatch(self: *GeneralWorkerPool, task: PoolTask) void {
+        self.dispatch_subset(task, @intCast(self.workers.len));
+    }
+
+    pub fn dispatch_subset(self: *GeneralWorkerPool, task: PoolTask, active: u32) void {
         assert(self.workers.len >= 1);
+        assert(self.workers.len <= max_general_workers);
+        const eff: u32 = @min(@as(u32, @intCast(self.workers.len)), @max(active, 1));
         self.task = task;
-        self.team.dispatch(@ptrCast(self), run_task_cb);
+        self.active_workers = eff;
+        self.team.dispatch_subset(@ptrCast(self), run_task_cb, eff);
     }
 
     pub fn run_task(self: *GeneralWorkerPool, id: u32) void {
@@ -158,7 +302,36 @@ pub const GeneralWorkerPool = struct {
             .commit_count_packed_record => self.run_commit_count_packed_record(id),
             .commit_scatter_record_states => self.run_commit_scatter_record_states(id),
             .commit_scatter_record_edges => self.run_commit_scatter_record_edges(id),
+            .rehash_fast_fps => self.run_rehash_fast_fps(id),
         }
+    }
+
+    pub fn run_rehash_fast_fps(self: *GeneralWorkerPool, id: u32) void {
+        assert(id < self.workers.len);
+        assert(self.rehash_dst != null);
+        const src = self.rehash_src;
+        const dst = self.rehash_dst.?;
+        const step = self.rehash_chunk_buckets;
+        assert(step > 0);
+        var local_moved: u32 = 0;
+        while (true) {
+            const start = self.rehash_cursor.fetchAdd(step, .monotonic);
+            if (start >= src.len) break;
+            const end = @min(src.len, start + step);
+            for (src[start..end]) |*bkt| {
+                for (bkt.fps) |e| {
+                    assert(e.lo != fast_fpset_mod.slot_claiming);
+                    if (e.lo >= 2) {
+                        dst.place_winner(e);
+                        local_moved += 1;
+                    }
+                }
+            }
+            if (self.rehash_dontneed) {
+                FastFpSet128.madvise_source_chunk(src, start, end - start);
+            }
+        }
+        if (local_moved > 0) _ = self.rehash_moved.fetchAdd(local_moved, .acq_rel);
     }
 
     pub fn run_dedup_worker(self: *GeneralWorkerPool, id: u32) void {
@@ -199,7 +372,7 @@ pub const GeneralWorkerPool = struct {
         self: *const GeneralWorkerPool,
         id: u32,
     ) struct { s: usize, e: usize } {
-        const wcount: usize = self.workers.len;
+        const wcount: usize = self.active_workers;
         const nc: usize = self.chunks.items.len;
         assert(wcount > 0);
         assert(id < wcount);
@@ -287,6 +460,13 @@ pub const GeneralWorkerPool = struct {
                 gen += pp.gen_count;
                 var fresh: u32 = 0;
                 for (w.packed_succs.items[pp.succ_start..][0..pp.succ_len]) |*ps| {
+                    if (ps.fp_slot == no_parent) continue;
+                    if (ps.fp_slot == gb_common.ovf_winner_slot or
+                        ps.fp_slot == gb_common.special_winner_slot)
+                    {
+                        fresh += 1;
+                        continue;
+                    }
                     const owner = self.level_set.slots[ps.fp_slot].min_sid.raw;
                     assert(owner <= pp.sid);
                     if (owner == pp.sid) {
@@ -354,11 +534,13 @@ pub const GeneralWorkerPool = struct {
             for (ss, 0..) |ps, si| {
                 if (ps.fp_slot == no_parent) continue;
                 if (self.fast_fps) |fps| {
-                    const ahead = pp.succ_start + si + 16;
-                    if (ahead < w.packed_succs.items.len) {
-                        fps.prefetch(w.packed_succs.items[ahead].fp);
+                    if (ps.fp_slot != gb_common.special_winner_slot) {
+                        const ahead = pp.succ_start + si + 16;
+                        if (ahead < w.packed_succs.items.len) {
+                            fps.prefetch(w.packed_succs.items[ahead].fp);
+                        }
+                        fps.place_winner(ps.fp);
                     }
-                    fps.place_winner(ps.fp);
                 }
                 const src = w.staged_packed.items[ps.row_start..][0..stride];
                 const dst = self.commit_next_packed[out_idx * stride ..][0..stride];

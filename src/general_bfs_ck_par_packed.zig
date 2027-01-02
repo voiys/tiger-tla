@@ -15,7 +15,9 @@ const max_general_workers = fpset_mod.max_general_workers;
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_ck_par_commit = @import("general_bfs_ck_par_commit.zig");
 const gb_common = @import("general_bfs_common.zig");
+const gb_par_ovf = @import("general_bfs_par_overflow.zig");
 const gb_pool = @import("general_bfs_pool.zig");
+const gb_pure_con = @import("general_bfs_packed_pure_con.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");
 const worker_stage = @import("general_bfs_worker_stage.zig");
@@ -37,32 +39,41 @@ pub fn prepare_parallel_packed_pool(
     }
     const pool = self.worker_pool.?;
     const batch_len = batch_end - self.head;
-    const per_w: usize = (batch_len + wcount - 1) / wcount;
+    const narrow = self.narrow_streak >= gb_common.relaxed_narrow_streak_min;
+    const eff_w: u32 = @min(wcount, batch_len);
+    const min_chunk: u32 = if (batch_len >= eff_w * 64) 32 else if (narrow) 1 else 8;
+    try self.setup_pool_batch(
+        pool,
+        eff_w,
+        batch_len,
+        batch_end,
+        level_end,
+        deadlock,
+        min_chunk,
+        256,
+        true,
+    );
+    const active_w: u32 = @min(wcount, @max(pool.num_chunks, 1));
+    const per_w: usize = (batch_len + active_w - 1) / active_w;
     const use_sharded = !self.packed_sym.active and pr_leaf_shard.can_atomic64 and wcount > 1;
     if (use_sharded) {
         const exp_new: u64 = @min(@as(u64, batch_len) * 2, 16_384);
         try self.packed_leaves.ensure_sharded(self.gpa, wcount, exp_new);
     }
-    for (pool.workers, 0..) |*w, wi| {
+    for (pool.workers[0..active_w], 0..) |*w, wi| {
         w.reset_level();
         w.shard_id = @intCast(wi);
+        pool.worker_rej_caches[wi].reset_parent();
         try w.reserve_packed_level(per_w, self.packed_schema.total_slots);
         try w.env.sync_worker(self.env, null);
     }
+    pool.can_cache_rej_invs = gb_pure_con.can_cache_rejected_invs(self);
     pool.leaf_grow_flag.store(false, .monotonic);
     if (self.fast_fps_active) {
         assert(!self.record);
         pool.fast_fps = &self.fast_fps;
         pool.atomic_fps = null;
-        // When branching accelerates, allow two slots per predicted child
-        // instead of just four per parent. Overflow falls back to FIFO puts.
-        const last = pool.packed_growth;
-        const predicted = if (last.parents != 0 and last.end == self.head and
-            last.fresh == batch_len)
-            @as(u64, batch_len) * last.fresh / last.parents
-        else
-            0;
-        const hint: u32 = @intCast(@min(1 << 18, @max(batch_len, predicted / 2)));
+        const hint = gb_par_ovf.compute_level_set_hint(self, pool, batch_len);
         try pool.level_set.prepare(self.gpa, hint, true);
     } else if (!self.record or self.can_use_atomic_record()) {
         try self.fps.prepare_atomic(self.gpa, batch_len, wcount);
@@ -74,19 +85,7 @@ pub fn prepare_parallel_packed_pool(
         pool.fast_fps = null;
         try pool.level_set.prepare(self.gpa, batch_len, true);
     }
-    const narrow = self.narrow_streak >= gb_common.relaxed_narrow_streak_min;
-    const min_chunk: u32 = if (batch_len >= wcount * 64) 32 else if (narrow) 1 else 8;
-    try self.setup_pool_batch(
-        pool,
-        wcount,
-        batch_len,
-        batch_end,
-        level_end,
-        deadlock,
-        min_chunk,
-        256,
-        true,
-    );
+    pool.reset_claim_logs(pool.atomic_fps != null);
     return pool;
 }
 
@@ -114,7 +113,8 @@ pub fn run_parallel_level_packed(
     while (true) {
         const pool = try self.prepare_parallel_packed_pool(batch_end, level_end, deadlock);
         try pool.ensure_threads();
-        pool.dispatch(.expand);
+        const active_w: u32 = @min(wcount, @max(pool.num_chunks, 1));
+        pool.dispatch_subset(.expand, active_w);
         pool.packed_mode = false;
         if (self.packed_leaves.sharded_active()) self.packed_leaves.finish_sharded_parallel();
         self.fold_worker_interp_steps(pool);
@@ -269,14 +269,26 @@ pub fn commit_parallel_packed_level(
     if (failed) {
         return gb_ck_par_commit.replay_batch(self, pool, batch_end, level_end, lvl, deadlock);
     }
+    const before_count = self.count();
+    var any_ovf = false;
+    for (pool.workers) |*w| {
+        if (w.had_table_full) {
+            any_ovf = true;
+            break;
+        }
+    }
+    pool.packed_growth.overflow_unique = 0;
     try gb_ck_par_commit.commit_parallel_packed_chunks(self, pool, lvl);
+    const ovf_uniq = pool.packed_growth.overflow_unique;
     for (pool.workers) |*w| w.reset_level();
     assert(self.head == batch_end);
-    if (self.fast_fps_active and batch_end == level_end and !self.disk_frontier_active()) {
+    if (self.fast_fps_active and !self.disk_frontier_active()) {
         pool.packed_growth = .{
-            .end = level_end,
-            .parents = level_end - pool.level_start,
-            .fresh = self.count() - level_end,
+            .end = batch_end,
+            .parents = batch_end - pool.level_start,
+            .fresh = self.count() - before_count,
+            .had_overflow = any_ovf,
+            .overflow_unique = ovf_uniq,
         };
     }
     if (self.head == level_end) self.advance_packed_level_if_done(level_end);
@@ -350,7 +362,9 @@ pub fn can_parallel_commit_packed(
     if (self.trace_log != null or pool.num_chunks < 2) return false;
     var staged_total: usize = 0;
     for (pool.workers) |*w| {
-        if (w.had_table_full) return false;
+        if (w.had_table_full and (!self.fast_fps_active or self.mem.pressure() != .ok)) {
+            return false;
+        }
         staged_total += w.packed_succs.items.len;
     }
     const default_min = gb_common.parallel_frontier_min_default;
@@ -451,7 +465,10 @@ pub fn scatter_packed_record_states(
     pool.commit_level = dst.level;
     pool.commit_act = dst.act;
     self.fps.size += total_won;
-    pool.dispatch(.commit_scatter_record_states);
+    pool.dispatch_subset(
+        .commit_scatter_record_states,
+        @min(@as(u32, @intCast(pool.workers.len)), @max(pool.num_chunks, 1)),
+    );
 }
 
 pub fn dispatch_and_sum_commit_chunks(
@@ -462,7 +479,10 @@ pub fn dispatch_and_sum_commit_chunks(
     assert(pool.min_fail_parent.load(.acquire) == no_parent);
     assert(pool.level_start == self.head);
     pool.oom_flag.store(false, .monotonic);
-    pool.dispatch(task);
+    pool.dispatch_subset(
+        task,
+        @min(@as(u32, @intCast(pool.workers.len)), @max(pool.num_chunks, 1)),
+    );
     if (pool.oom_flag.load(.acquire)) return error.OutOfMemory;
     var won: u32 = 0;
     var edges: usize = 0;
@@ -506,7 +526,10 @@ pub fn commit_chunks_packed_record_parallel(
         pool.commit_edge_to = self.edge_to.items[old_edges..];
         pool.commit_edge_act = self.edge_act.items[old_edges..];
         pool.commit_edge_deg = self.edge_deg.items;
-        pool.dispatch(.commit_scatter_record_edges);
+        pool.dispatch_subset(
+            .commit_scatter_record_edges,
+            @min(@as(u32, @intCast(pool.workers.len)), @max(pool.num_chunks, 1)),
+        );
     }
     if (self.head > 0) {
         self.last_edge_from = self.head - 1;
@@ -548,11 +571,20 @@ pub fn commit_chunks_packed_parallel(
     assert(self.packed_active);
     assert(!self.record);
     assert(pool.num_chunks == pool.chunks.items.len);
+    var special_won: u32 = 0;
+    if (pool.fast_fps != null) {
+        const ovf = try gb_par_ovf.resolve_fast_fp_overflows(self, pool);
+        if (!ovf.ok) return self.commit_chunks_packed(pool, lvl);
+        special_won = ovf.special_won;
+        pool.packed_growth.overflow_unique = ovf.overflow_unique;
+    }
     const total_won = (try self.dispatch_and_sum_commit_chunks(pool, .commit_count_packed)).won;
     if (total_won == 0) return;
+    assert(special_won <= total_won);
+    const ordinary_won = total_won - special_won;
     if (pool.fast_fps) |fps| {
-        const target = @as(u64, fps.size) + total_won;
-        try fps.ensureTotalCapacity(self.gpa, target);
+        const target = @as(u64, fps.size) + ordinary_won;
+        try gb_par_ovf.ensure_fast_fps_capacity_parallel(self, pool, fps, target);
         self.mem.set_usage(.seen, fps.byte_len());
     }
     const front = &(self.frontier.?);
@@ -573,13 +605,16 @@ pub fn commit_chunks_packed_parallel(
     pool.commit_parent = self.parent.items[old_parent..];
     pool.commit_step = self.step.items[old_step..];
     if (pool.fast_fps) |fps| {
-        fps.size += total_won;
+        fps.size += ordinary_won;
     } else {
         self.fps.size += total_won;
     }
     self.total_distinct += total_won;
     self.depth = @max(self.depth, lvl + 1);
-    pool.dispatch(.commit_scatter_packed);
+    pool.dispatch_subset(
+        .commit_scatter_packed,
+        @min(@as(u32, @intCast(pool.workers.len)), @max(pool.num_chunks, 1)),
+    );
 }
 
 pub fn commit_chunks_packed(

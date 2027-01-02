@@ -13,7 +13,7 @@ const value = @import("value.zig");
 
 const BfsError = fpset.BfsError;
 const can_mmap = builtin.target.os.tag == .linux or builtin.target.os.tag == .macos;
-const can_atomic64 =
+pub const can_atomic64 =
     builtin.target.cpu.arch != .wasm32 and builtin.target.os.tag != .freestanding;
 
 pub const slot_empty: u64 = 0;
@@ -21,8 +21,8 @@ pub const slot_claiming: u64 = 1;
 pub const special_init_cap: usize = 16;
 pub const atomic_batch_sz: u32 = 128;
 const rehash_pol = plan.RehashPolicy.for_preset(.fast_fp);
-const rehash_chunk_bytes: usize = @intCast(rehash_pol.chunk_bytes);
-const rehash_dontneed_min_bytes: usize = @intCast(rehash_pol.dontneed_min_bytes);
+pub const rehash_chunk_bytes: usize = @intCast(rehash_pol.chunk_bytes);
+pub const rehash_dontneed_min_bytes: usize = @intCast(rehash_pol.dontneed_min_bytes);
 const hugepage_min_bytes: usize = plan.AotThresholds.hugepage_min_bytes;
 
 pub const AtomicLookupResult = enum(u8) { hit, miss };
@@ -633,6 +633,69 @@ pub const FastFpSet128 = struct {
         if (cur_cap > std.math.maxInt(u32) / 2) return error.OutOfMemory;
         try self.rehash_to(gpa, cur_cap * 2);
         self.table_grows += 1;
+    }
+
+    pub fn begin_parallel_rehash(
+        self: *const FastFpSet128,
+        gpa: std.mem.Allocator,
+        min_keys: u64,
+    ) BfsError!?FastFpSet128 {
+        assert(self.buckets.len == 0 or self.buckets.len == self.mask + 1);
+        assert(self.size <= self.buckets.len * 4);
+        if (self.buckets.len == 0) return null;
+        const target_entries = @max(min_keys, @as(u64, self.size) + 1);
+        if (self.max_load() >= target_entries) return null;
+        var cap: u64 = 16;
+        while ((cap / 4) * 3 < target_entries) {
+            if (cap > std.math.maxInt(u32) / 2) return error.OutOfMemory;
+            cap *= 2;
+        }
+        return try alloc_buckets(gpa, cap);
+    }
+
+    pub fn discard_parallel_rehash(next: *FastFpSet128, gpa: std.mem.Allocator) void {
+        assert(next.buckets.len == 0 or next.buckets.len == next.mask + 1);
+        assert(next.special.len == 0);
+        next.free_buckets(gpa);
+        next.* = .{};
+    }
+
+    pub fn finish_parallel_rehash(
+        self: *FastFpSet128,
+        gpa: std.mem.Allocator,
+        next: *FastFpSet128,
+        moved: u32,
+    ) void {
+        assert(moved == self.size);
+        assert(next.buckets.len > self.buckets.len);
+        next.size = moved;
+        next.special = self.special;
+        next.special_size = self.special_size;
+        next.table_grows = self.table_grows;
+        self.free_buckets(gpa);
+        self.* = next.*;
+    }
+
+    pub fn madvise_source_chunk(
+        src: []const FastFpBucket,
+        start: usize,
+        count_b: usize,
+    ) void {
+        assert(start <= src.len);
+        assert(start + count_b <= src.len);
+        if (comptime builtin.target.os.tag == .linux) {
+            const bytes = count_b * @sizeOf(FastFpBucket);
+            const off_bytes = start * @sizeOf(FastFpBucket);
+            if (bytes >= std.heap.page_size_min and (off_bytes % std.heap.page_size_min) == 0 and
+                (bytes % std.heap.page_size_min) == 0)
+            {
+                const base: [*]const u8 = @ptrCast(src.ptr);
+                const ptr: [*]align(std.heap.page_size_min) u8 = @alignCast(
+                    @constCast(base + off_bytes),
+                );
+                _ = std.os.linux.madvise(ptr, bytes, std.os.linux.MADV.DONTNEED);
+            }
+        }
     }
 
     pub fn allocated_bytes(self: *const FastFpSet128) u64 {

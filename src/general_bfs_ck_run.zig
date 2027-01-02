@@ -72,6 +72,7 @@ fn try_parallel_step(
             (batch_end - self.head) >= gt.par_jit_frontier_min and
             self.vm.interp_steps >= gt.jit_step_thresh / 2)
         {
+            self.leaf_pred_cache.note_jit_compile(self.vm.interp_steps, self.head);
             try self.packed_code.ensure_jit(
                 self.gpa,
                 &self.env.compiled,
@@ -109,6 +110,7 @@ pub fn run_once(self: *Checker) BfsError!Failure {
     if (self.env.possible.items.len > 0) try self.publish_possible();
     if (try prepare_symmetry(self)) |f| return f;
     if (try self.run_initial_phase()) |r| return r;
+    self.leaf_pred_cache.init_vm_steps = self.vm.interp_steps;
     if (!self.record and self.hooks == null and self.opts.iterate_depths()) {
         return run_depth_iterations(self);
     }
@@ -197,8 +199,9 @@ fn run_depth_iterations(self: *Checker) BfsError!Failure {
     return self.finish_ok();
 }
 
-// Keep the narrow-frontier JIT and worker thresholds, but use the same FIFO
-// commit as wide levels. The relaxed scheduler ranks failures by depth and worker.
+// Separate narrow JIT eligibility from dispatch width (T1629): trigger early JIT on long
+// corridors without overwriting `parallel_min_frontier`, and decay `narrow_streak` with
+// hysteresis when levels re-widen. Production always uses ordered FIFO commit.
 fn prepare_narrow_search(self: *Checker, level_end: u32) BfsError!void {
     assert(self.head < level_end);
     assert(self.opts.workers > 1);
@@ -206,8 +209,9 @@ fn prepare_narrow_search(self: *Checker, level_end: u32) BfsError!void {
     const front = if (self.frontier) |*f| f else return;
     if (front.first != self.head) return;
     const width = level_end - self.head;
-    if (width >= gb_common.relaxed_narrow_per_worker * self.opts.workers) {
-        self.narrow_streak = 0;
+    const wide_cut = gb_common.relaxed_narrow_per_worker * self.opts.workers;
+    if (width >= wide_cut) {
+        self.narrow_streak = if (width >= wide_cut * 2) 0 else self.narrow_streak / 2;
         return;
     }
     self.narrow_streak +|= 1;
@@ -215,6 +219,7 @@ fn prepare_narrow_search(self: *Checker, level_end: u32) BfsError!void {
     assert(self.packed_active);
     if (comptime build_options.enable_jit) {
         if (!self.active_jit_tried()) {
+            self.leaf_pred_cache.note_jit_compile(self.vm.interp_steps, self.head);
             try self.packed_code.ensure_jit(
                 self.gpa,
                 &self.env.compiled,
@@ -223,8 +228,6 @@ fn prepare_narrow_search(self: *Checker, level_end: u32) BfsError!void {
             );
         }
     }
-    // A long corridor has already amortized pool startup and compilation.
-    self.parallel_min_frontier = 8;
 }
 
 fn run_serial_step(
@@ -291,6 +294,7 @@ pub fn maybe_compile_jit(self: *Checker, frontier_len: u32) BfsError!void {
         return;
     }
     assert(self.env.frozen);
+    self.leaf_pred_cache.note_jit_compile(self.vm.interp_steps, self.head);
     if (self.packed_active) {
         try self.packed_code.ensure_jit(
             self.gpa,

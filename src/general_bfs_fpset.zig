@@ -117,6 +117,7 @@ pub const FpSet128 = struct {
     group_mask: usize,
     size: u32,
     table_grows: u32 = 0,
+    provisional_epoch_open: bool = false,
     _pad_atomic: [std.atomic.cache_line]u8 = undefined,
     atomic_size: std.atomic.Value(u32) = .init(0),
     _pad_atomic_tail: [std.atomic.cache_line]u8 = undefined,
@@ -195,6 +196,7 @@ pub const FpSet128 = struct {
         self.owner_sids = &.{};
         self.size = 0;
         self.group_mask = 0;
+        self.provisional_epoch_open = false;
         self.compact_bytes = 0;
     }
 
@@ -374,6 +376,7 @@ pub const FpSet128 = struct {
         self.deinit(gpa);
         self.* = bigger;
         self.table_grows = next_grows;
+        self.provisional_epoch_open = false;
         assert(self.capacity() == cap);
     }
 
@@ -382,6 +385,7 @@ pub const FpSet128 = struct {
         assert(self.groups.len >= 1);
         for (self.groups) |*grp| grp.ctrl = @splat(0);
         self.size = 0;
+        self.provisional_epoch_open = false;
     }
 
     pub fn collect_all(
@@ -447,6 +451,7 @@ pub const FpSet128 = struct {
         }
         self.atomic_size.store(self.size, .monotonic);
         dst_yield.record_u32(&self.atomic_size.raw, self.size);
+        self.provisional_epoch_open = true;
     }
 
     inline fn atomic_match_in_group(
@@ -631,6 +636,7 @@ pub const FpSet128 = struct {
         } else {
             self.groups[g].ctrl[lane] = c & ctrl_committed_mask;
             self.size += 1;
+            self.provisional_epoch_open = false;
         }
         return true;
     }
@@ -665,6 +671,7 @@ pub const FpSet128 = struct {
     ) BfsError!bool {
         assert(self.groups.len == self.group_mask + 1);
         assert(self.owner_sids.len == self.capacity());
+        self.provisional_epoch_open = false;
         const tag = tag_byte(fp);
         switch (self.probe_slot(fp, tag, true)) {
             .hit => |loc| {
@@ -727,10 +734,65 @@ pub const FpSet128 = struct {
         assert(bigger.size == self.size);
         self.deinit(gpa);
         self.* = bigger;
+        self.provisional_epoch_open = false;
+    }
+
+    pub fn close_provisional_epoch(self: *FpSet128) void {
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.size <= self.capacity());
+        self.provisional_epoch_open = false;
+    }
+
+    /// Clears only the exact provisional slots claimed in a pre-commit, no-grow epoch.
+    pub fn undo_claimed_slots(self: *FpSet128, slots: []const u32) void {
+        assert(self.provisional_epoch_open);
+        assert(self.groups.len == self.group_mask + 1);
+        assert(self.owner_sids.len == self.capacity());
+        for (slots) |slot| {
+            assert(slot < self.capacity());
+            const g: usize = slot / group_width;
+            const lane: usize = slot % group_width;
+            assert((self.groups[g].ctrl[lane] & ctrl_level_bit) != 0);
+            self.groups[g].ctrl[lane] = ctrl_empty;
+            self.owner_sids[slot].raw = no_parent;
+        }
+    }
+
+    pub fn finish_undo_provisional(self: *FpSet128) void {
+        assert(self.provisional_epoch_open);
+        assert(self.size <= self.capacity());
+        self.atomic_size.store(self.size, .monotonic);
+        dst_yield.record_u32(&self.atomic_size.raw, self.size);
+        self.provisional_epoch_open = false;
+    }
+
+    /// Infallible SIMD in-place strip of provisional lanes during a pre-commit, no-grow epoch.
+    /// Keeps `groups`, `ids`, and `owner_sids` intact; committed probe chains remain unbroken.
+    pub fn strip_uncommitted_in_place(self: *FpSet128) void {
+        assert(self.provisional_epoch_open);
+        assert(self.groups.len == self.group_mask + 1);
+        const has_owners = self.owner_sids.len == self.capacity();
+        const level_mask: @Vector(group_width, u8) = @splat(ctrl_level_bit);
+        const zeros: @Vector(group_width, u8) = @splat(0);
+        for (self.groups, 0..) |*grp, g| {
+            const v: @Vector(group_width, u8) = grp.ctrl;
+            var prov: u16 = @bitCast((v & level_mask) != zeros);
+            while (prov != 0) {
+                const lane: usize = @intCast(@ctz(prov));
+                prov &= prov - 1;
+                grp.ctrl[lane] = ctrl_empty;
+                if (has_owners) self.owner_sids[g * group_width + lane].raw = no_parent;
+            }
+        }
+        self.finish_undo_provisional();
     }
 
     pub fn strip_uncommitted(self: *FpSet128, gpa: std.mem.Allocator) BfsError!void {
         assert(self.groups.len == self.group_mask + 1);
+        if (self.provisional_epoch_open) {
+            self.strip_uncommitted_in_place();
+            return;
+        }
         const save_ids = self.ids.len != 0;
         assert(!save_ids or self.ids.len == self.capacity());
         const cap: u64 = @intCast(self.capacity());

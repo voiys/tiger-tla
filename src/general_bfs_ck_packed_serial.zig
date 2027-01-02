@@ -11,6 +11,7 @@ const fpset_mod = @import("general_bfs_fpset.zig");
 const gb_checker = @import("general_bfs_checker.zig");
 const gb_imp_eval = @import("general_bfs_imp_eval.zig");
 const gb_pool = @import("general_bfs_pool.zig");
+const gb_pure_con = @import("general_bfs_packed_pure_con.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const general_bfs = @import("general_bfs.zig");
@@ -58,6 +59,25 @@ pub fn commit_serial_packed_succs(
         env.implied_actions.items.len == 0)
     {
         if (try self.commit_serial_packed_fast(sid, lvl, cur_slots, cur_acc, range, &fresh)) |f| {
+            return .{ .failure = f };
+        }
+        if (self.need_restart_unpacked) return .fallback_unpacked;
+        if (!self.skip_step_hooks) try self.record_outdegree(fresh);
+        return .ok;
+    }
+    if (!self.record and self.pure_state_constraints_only and
+        env.constraints.items.len > 0 and self.evidence == null and
+        env.view == null and self.hooks == null)
+    {
+        if (try gb_pure_con.commit_serial_packed_pure_con(
+            self,
+            sid,
+            lvl,
+            cur_slots,
+            cur_acc,
+            range,
+            &fresh,
+        )) |f| {
             return .{ .failure = f };
         }
         if (self.need_restart_unpacked) return .fallback_unpacked;
@@ -206,14 +226,14 @@ fn put_serial_packed_fp(self: *Checker, fp: value.Fp128) BfsError!?u32 {
     return try self.fps.put(self.gpa, fp, self.total_distinct);
 }
 
-fn pending_buffer(self: *const Checker) ?*const packed_row.WorkerLeafBuf {
+pub fn pending_buffer(self: *const Checker) ?*const packed_row.WorkerLeafBuf {
     if (self.pending_leaves.ephem_fps.items.len == 0) return null;
     assert(self.packed_sym.active);
     assert(!self.dense_active);
     return &self.pending_leaves;
 }
 
-fn promote_pending(self: *Checker, slots: []packed_row.LeafId) BfsError!bool {
+pub fn promote_pending(self: *Checker, slots: []packed_row.LeafId) BfsError!bool {
     assert(self.packed_sym.active);
     assert(slots.len == self.packed_schema.total_slots);
     const buf = &self.pending_leaves;
@@ -295,7 +315,16 @@ fn check_serial_constraints_and_promote(
     )) |f| return .{ .done = f };
     if (imp_batch) |b| if (ran_vm) b.note_other_vm_call();
     if (!in_model) {
-        return .{ .done = try check_serial_packed_preds_with(
+        const can_rej = pending_buffer(self) == null and
+            gb_pure_con.can_cache_rejected_invs(self);
+        const raw_fp: value.Fp128 = if (can_rej)
+            @import("general_bfs_fast_fpset.zig").mix128(
+                packed_row.slot_fp_full(&self.packed_schema, &self.packed_leaves, candidate),
+            )
+        else
+            .zero;
+        const hit = can_rej and self.leaf_pred_cache.rej_inv_cache.contains(raw_fp);
+        const res = try check_serial_packed_preds_with(
             self,
             sid,
             lvl,
@@ -303,10 +332,14 @@ fn check_serial_constraints_and_promote(
             candidate,
             &changes,
             ai,
-            true,
+            !hit,
             false,
             imp_batch,
-        ) };
+        );
+        if (res == null and can_rej and !hit) {
+            try self.leaf_pred_cache.rej_inv_cache.put(self.gpa, raw_fp);
+        }
+        return .{ .done = res };
     }
     if (pending_buffer(self) != null and self.packed_sym.general == null) {
         const slots = promoted[0..candidate.len];

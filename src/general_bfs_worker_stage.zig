@@ -16,6 +16,7 @@ const gb_checker = @import("general_bfs_checker.zig");
 const gb_common = @import("general_bfs_common.zig");
 const gb_dsym = @import("general_bfs_dsym.zig");
 const gb_shared_eval = @import("general_bfs_shared_eval.zig");
+const gb_stage_pages = @import("general_bfs_stage_pages.zig");
 const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");
 const general_bfs = @import("general_bfs.zig");
@@ -175,7 +176,7 @@ pub fn reset_level(self: *GeneralWorker) void {
         @memset(self.curr_stage.items, .{});
         self.curr_epoch = 1;
     }
-    self.curr_stage_remap.clear();
+    gb_stage_pages.trim_worker_remaps(self, .ok);
     self.perm_memo.clear();
     self.env.reset_scratch();
 }
@@ -200,7 +201,14 @@ pub inline fn stage_resolved(self: *const GeneralWorker, id: ValueId) ValueId {
             }
             return none;
         }
-        return self.curr_stage_remap.get(slot) orelse none;
+        return gb_stage_pages.resolve_paged(
+            self.curr_stage.items,
+            &self.curr_stage_remap,
+            self.curr_epoch,
+            curr_entries,
+            self.worker_count,
+            slot,
+        );
     }
     const local = slot - curr_entries;
     if (local < self.temp_stage.items.len and
@@ -230,7 +238,16 @@ pub fn stage_put(self: *GeneralWorker, id: ValueId, copy: ValueId) BfsError!void
             self.curr_stage.items[slot] = .{ .val = copy, .epoch = self.curr_epoch };
             return;
         }
-        try self.curr_stage_remap.put(self.gpa, slot, copy);
+        try gb_stage_pages.put_paged(
+            self.gpa,
+            &self.curr_stage,
+            &self.curr_stage_remap,
+            self.curr_epoch,
+            curr_entries,
+            self.worker_count,
+            slot,
+            copy,
+        );
         return;
     }
     const local = slot - curr_entries;

@@ -478,9 +478,11 @@ pub inline fn can_fast_stutter(self: *const Checker) bool {
     assert(self.n <= general_ir.max_mask_vars);
     return !self.record and self.trace_log == null and self.opts.capture_graph_max == 0 and
         (self.hooks == null or self.hooks.?.on_step_fn == null) and
-        self.env.constraints.items.len == 0 and
-        self.env.action_constraints.items.len == 0 and
-        self.env.implied_actions.items.len == 0;
+        self.evidence == null and
+        ((self.env.constraints.items.len == 0 and
+            self.env.action_constraints.items.len == 0 and
+            self.env.implied_actions.items.len == 0) or
+            self.pure_state_constraints_only);
 }
 
 pub fn finish_packed_eval_err(

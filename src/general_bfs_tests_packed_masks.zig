@@ -250,3 +250,7 @@ test "packed masks evaluate the final clause on both sides of the dispatch limit
         }
     }
 }
+
+test {
+    _ = @import("general_bfs_tests_w2c_lane1.zig");
+}

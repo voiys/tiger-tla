@@ -212,12 +212,12 @@ fn finish_fast_succ_packed(
     }
     if (ck.pure_state_constraints_only) self.seen_cache_put(key.fp);
     if (!claim.need_stage) return true;
-    const slot = claim.slot;
-    if (slot == no_parent or key.fp.lo <= 1) self.had_table_full = true;
+    const slot = if (key.fp.lo <= 1) no_parent else claim.slot;
+    if (slot == no_parent) self.had_table_full = true;
     return self.stage_packed_succ(ck, t_slots, dmask, ai, ordinal, slot, key);
 }
 
-inline fn eval_worker_in_model(
+pub inline fn eval_worker_in_model(
     self: *GeneralWorker,
     ck: *const Checker,
     s_slots: []const packed_row.LeafId,
@@ -237,6 +237,130 @@ inline fn eval_worker_in_model(
         if ((cm & cmask) == 0) return true;
     }
     return self.check_constraints_packed(ck, s_slots, t_slots, cm, dmask);
+}
+
+pub fn handle_worker_rejected_packed(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    sid: u32,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    key: PackedFpKey,
+    cm: u64,
+    dmask: packed_row.SlotMask,
+    ai: i32,
+    ordinal: u32,
+) value.Error!bool {
+    assert(s_slots.len == t_slots.len);
+    assert(ck.packed_active);
+    const pool = ck.worker_pool orelse
+        return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true, ai);
+    if (!pool.can_cache_rej_invs) {
+        return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true, ai);
+    }
+    const rcache = pool.worker_rej_cache(self);
+    const stride = s_slots.len;
+    const off = @as(usize, ordinal) * stride;
+    if (rcache.matches_last_rej(sid, ordinal, self.packed_rows.items, stride, t_slots) or
+        rcache.contains(key.fp))
+    {
+        rcache.note_last_rej(sid, ordinal, off);
+        if (self.env.implied_actions.items.len == 0) return true;
+        return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, false, ai);
+    }
+    const ok = try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true, ai);
+    if (ok) {
+        try rcache.put(self.gpa, key.fp);
+        rcache.note_last_rej(sid, ordinal, off);
+    }
+    return ok;
+}
+
+pub fn worker_rej_pre_hit(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    sid: u32,
+    t_slots: []const packed_row.LeafId,
+    fp: value.Fp128,
+    ordinal: u32,
+) bool {
+    assert(ck.packed_active);
+    assert(t_slots.len == ck.packed_schema.total_slots);
+    if (!ck.pure_state_constraints_only or ck.evidence != null) return false;
+    const pool = ck.worker_pool orelse return false;
+    if (!pool.can_cache_rej_invs) return false;
+    const rcache = pool.worker_rej_cache(self);
+    const stride = t_slots.len;
+    if (rcache.matches_last_rej(sid, ordinal, self.packed_rows.items, stride, t_slots)) {
+        return true;
+    }
+    if (rcache.contains(fp)) {
+        rcache.note_last_rej(sid, ordinal, @as(usize, ordinal) * stride);
+        return true;
+    }
+    return false;
+}
+
+inline fn skip_constrained_packed_fast(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    afps_fast: ?*const FastFpSet128,
+    sid: u32,
+    t_slots: []const packed_row.LeafId,
+    fp: value.Fp128,
+    ordinal: u32,
+) bool {
+    assert(ck.packed_active);
+    assert(t_slots.len == ck.packed_schema.total_slots);
+    if (!ck.pure_state_constraints_only or ck.env.constraints.items.len == 0) return false;
+    if (ck.evidence == null) {
+        if (ck.worker_pool) |p| {
+            if (p.can_cache_rej_invs and
+                worker_rej_pre_hit(self, ck, sid, t_slots, fp, ordinal)) return true;
+        }
+    }
+    if (!ck.fast_constraints_only) {
+        if (afps_fast) |ff| {
+            if (ff.contains(fp)) {
+                self.seen_cache_put(fp);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline fn finish_rejected_packed(
+    self: *GeneralWorker,
+    ck: *const Checker,
+    sid: u32,
+    s_slots: []const packed_row.LeafId,
+    t_slots: []const packed_row.LeafId,
+    key: PackedFpKey,
+    cm: u64,
+    dmask: packed_row.SlotMask,
+    ai: i32,
+    ordinal: u32,
+) value.Error!bool {
+    assert(ck.packed_active);
+    assert(s_slots.len == t_slots.len);
+    if (ck.worker_pool) |p| {
+        if (p.can_cache_rej_invs) {
+            return handle_worker_rejected_packed(
+                self,
+                ck,
+                sid,
+                s_slots,
+                t_slots,
+                key,
+                cm,
+                dmask,
+                ai,
+                ordinal,
+            );
+        }
+    }
+    return self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true, ai);
 }
 
 pub fn process_succ_packed(
@@ -270,20 +394,13 @@ pub fn process_succ_packed(
         t_slots,
         &raw_hash,
     )) return true;
-    if (ck.env.constraints.items.len > 0 and ck.pure_state_constraints_only and
-        !ck.fast_constraints_only)
-    {
-        if (afps_fast) |ff| {
-            if (ff.contains(key.fp)) {
-                self.seen_cache_put(key.fp);
-                return true;
-            }
-        }
+    if (skip_constrained_packed_fast(self, ck, afps_fast, sid, t_slots, key.fp, ordinal)) {
+        return true;
     }
     const in_model = (try eval_worker_in_model(self, ck, s_slots, t_slots, cm, dmask)) orelse
         return false;
     const ok = if (!in_model)
-        try self.check_succ_preds_packed(ck, s_slots, t_slots, cm, dmask, true, ai)
+        try finish_rejected_packed(self, ck, sid, s_slots, t_slots, key, cm, dmask, ai, ordinal)
     else
         try finish_admitted(
             self,

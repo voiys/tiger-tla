@@ -49,7 +49,17 @@ pub const GeneralThresholds = struct {
     pub const relaxed_min_states: u32 = 1024;
     pub const relaxed_max_entry_states: u32 = 32_768;
     pub const relaxed_min_vm_steps: u64 = 50_000;
-    pub const max_flat_curr_stage: u32 = 4_000_000;
+    pub const max_flat_curr_stage: u32 = 65_536;
+    pub const curr_stage_total_budget_bytes: usize = 32 * 1024 * 1024;
+    pub const curr_stage_worker_min_bytes: usize = 256 * 1024;
+    pub const curr_stage_worker_max_bytes: usize = 4 * 1024 * 1024;
+    pub const curr_stage_retain_bytes: usize = 256 * 1024;
+    pub const curr_stage_pressure_retain_bytes: usize = 64 * 1024;
+    pub const parallel_fast_fp_rehash_min_buckets: usize = 65_536;
+    pub const narrow_min_frontier: u32 = 8;
+    pub const narrow_min_steps_per_parent: u64 = 200;
+    pub const narrow_min_level_steps: u64 = 2_000;
+    pub const narrow_min_level_gen: u64 = 128;
     pub const scratch_reset_min: usize = 4096;
     pub const implied_actions_parallel_min: u32 = 64;
     pub const default_fp_mem_mib: u32 = 64;
@@ -391,9 +401,11 @@ pub const ParallelReadyCtx = struct {
     n_actions: usize,
     eval_fallbacks: u64,
     workers: u32,
+    narrow_eligible: bool = false,
+    steps_per_parent: u64 = 0,
 };
 /// Exact extraction of `general_bfs_ck_ckpt_load.zig`'s parallel readiness heuristic.
-/// Preserves T437 Stage 2's `implied_actions` >= 64 rule.
+/// Preserves T437 Stage 2's `implied_actions` >= 64 rule and T1629 cost-gated narrow corridors.
 pub fn parallel_work_ready(c: ParallelReadyCtx) bool {
     assert(c.workers >= 1);
     assert(c.parallel_min_frontier >= 1);
@@ -403,6 +415,23 @@ pub fn parallel_work_ready(c: ParallelReadyCtx) bool {
     }
     if (c.has_implied_actions and c.frontier_len >= gt.implied_actions_parallel_min) return true;
     if (!c.packed_active or c.has_sym) return c.frontier_len >= gt.parallel_frontier_min_default;
+    if (!c.record and !c.has_implied_actions and
+        c.steps_per_parent >= gt.narrow_min_steps_per_parent and
+        c.frontier_len >= (if (c.spawned or c.narrow_eligible)
+            gt.narrow_min_frontier
+        else
+            gt.narrow_min_frontier * 2) and
+        @as(u64, c.frontier_len) * c.steps_per_parent >= gt.narrow_min_level_steps)
+    {
+        return true;
+    }
+    if (c.narrow_eligible and c.frontier_len >= gt.narrow_min_frontier) {
+        const avg_gen_n: u64 = if (c.head >= 16) @max(c.generated / c.head, 1) else 1;
+        const est_steps: u64 = @as(u64, c.frontier_len) * c.steps_per_parent;
+        return c.eval_fallbacks >= 16 or
+            est_steps >= gt.narrow_min_level_steps or
+            @as(u64, c.frontier_len) * avg_gen_n >= gt.narrow_min_level_gen;
+    }
     if (c.record or !c.packed_jit or c.eval_fallbacks >= 64) {
         const min_lvl = if (c.spawned)
             gt.parallel_packed_level_min
@@ -433,6 +462,29 @@ pub fn parallel_work_ready(c: ParallelReadyCtx) bool {
         return @as(u64, c.frontier_len) >= bias + min_narrow;
     }
     return @as(u64, c.frontier_len) * avg_gen >= bias + 8_192 * w_eff;
+}
+
+/// Shared byte budget for unpacked worker `curr_stage` remaps divided across workers (T1619).
+pub fn stage_remap_budget_bytes(workers: u32, pressure: Pressure) usize {
+    assert(workers >= 1);
+    assert(workers <= GeneralThresholds.max_general_workers);
+    const gt = GeneralThresholds;
+    const raw = gt.curr_stage_total_budget_bytes / @as(usize, workers);
+    const clamped = @max(gt.curr_stage_worker_min_bytes, @min(gt.curr_stage_worker_max_bytes, raw));
+    return switch (pressure) {
+        .ok => clamped,
+        .soft => @max(gt.curr_stage_pressure_retain_bytes, clamped / 2),
+        .hard => @max(gt.curr_stage_pressure_retain_bytes, clamped / 4),
+    };
+}
+
+/// Direct flat indexing cutoff (entries) for unpacked worker `curr_stage` remaps (T1619).
+pub fn stage_flat_cutoff_entries(workers: u32, pressure: Pressure) u32 {
+    assert(workers >= 1);
+    assert(workers <= GeneralThresholds.max_general_workers);
+    const budget = stage_remap_budget_bytes(workers, pressure);
+    const by_budget: usize = budget / 16; // <= budget/2 bytes at 8 bytes per StageSlot
+    return @intCast(@min(@as(usize, GeneralThresholds.max_flat_curr_stage), by_budget));
 }
 
 // ========================================================================= D. MemAccountant
@@ -682,6 +734,10 @@ test "plan: choose_plan, layout, live obs, 511-bit, and parallel_work_ready" {
     try t.expect(parallel_work_ready(pr));
     var pr2 = pr;
     pr2.frontier_len = 63;
+    try t.expect(!parallel_work_ready(pr2));
+    // Implied-action specs keep their >=64 warm-up even with high steps_per_parent so
+    // base leaves intern before sharded leaf activation.
+    pr2.steps_per_parent = 500;
     try t.expect(!parallel_work_ready(pr2));
     // Narrow fanout (avg_gen == 1) and unobserved Level 1 must not pay w=2 parallel overhead,
     // even when parallel Init already spawned the worker pool; w>=4 still amortizes >=8192 states.

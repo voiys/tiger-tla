@@ -566,6 +566,11 @@ pub fn setup_unpacked_pool(
 pub fn parallel_work_ready(self: *const Checker, frontier_len: u32) bool {
     assert(self.metadata_valid());
     assert(self.opts.workers >= 1);
+    const narrow_eligible = self.packed_active and !self.record and !self.dense_active and
+        !self.has_symmetry() and !self.packed_sym.active and self.frontier != null and
+        self.narrow_streak >= gb_common.relaxed_narrow_streak_min and
+        (self.count() >= gb_common.relaxed_min_states or
+            self.vm.interp_steps >= gb_common.relaxed_min_vm_steps);
     return plan.parallel_work_ready(.{
         .spawned = self.worker_pool != null,
         .packed_active = self.packed_active,
@@ -581,6 +586,11 @@ pub fn parallel_work_ready(self: *const Checker, frontier_len: u32) bool {
         .n_actions = self.env.actions.items.len,
         .eval_fallbacks = self.eval_fallbacks,
         .workers = self.opts.workers,
+        .narrow_eligible = narrow_eligible,
+        .steps_per_parent = self.leaf_pred_cache.steps_per_parent(
+            self.vm.interp_steps,
+            self.head,
+        ),
     });
 }
 

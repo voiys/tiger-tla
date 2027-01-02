@@ -5,6 +5,7 @@ const eval = @import("eval.zig");
 const fpset = @import("general_bfs_fpset.zig");
 const general_ir = @import("general_ir.zig");
 const packed_row = @import("packed_row.zig");
+const rej_cache_mod = @import("general_bfs_rej_cache.zig");
 const value = @import("value.zig");
 
 const ValueId = value.ValueId;
@@ -320,11 +321,33 @@ pub const LeafPredCache = struct {
     inv_guards: []InvSlotGuard = &.{},
     unguarded_inv_read_mask: u64 = std.math.maxInt(u64),
     has_inv_guards: bool = false,
+    rej_inv_cache: rej_cache_mod.RejectedInvCache = .{},
+    set_grow_memo: rej_cache_mod.SetGrowElemMemo = .{},
+    init_vm_steps: u64 = 0,
+    jit_steps_snap: u64 = 0,
+    jit_head_snap: u64 = 0,
 
     pub const unknown: u8 = 0;
     pub const violated: u8 = 1;
     pub const hold: u8 = 2;
     pub const fallback: u8 = 3;
+
+    pub inline fn note_jit_compile(self: *LeafPredCache, steps: u64, head: u32) void {
+        assert(self.entries.len <= std.math.maxInt(u16));
+        assert(head <= std.math.maxInt(u32));
+        if (self.jit_head_snap == 0 and head > 0 and steps > self.init_vm_steps) {
+            self.jit_steps_snap = steps - self.init_vm_steps;
+            self.jit_head_snap = head;
+        }
+    }
+
+    pub inline fn steps_per_parent(self: *const LeafPredCache, steps: u64, head: u32) u64 {
+        assert(self.entries.len <= std.math.maxInt(u16));
+        assert(head <= std.math.maxInt(u32));
+        if (self.jit_head_snap > 0) return self.jit_steps_snap / self.jit_head_snap;
+        if (head == 0 or steps <= self.init_vm_steps) return 0;
+        return (steps - self.init_vm_steps) / @as(u64, head);
+    }
 
     pub fn deinit(self: *LeafPredCache, gpa: std.mem.Allocator) void {
         assert(self.entries.len <= std.math.maxInt(u16));
@@ -333,6 +356,8 @@ pub const LeafPredCache = struct {
         if (self.clause_to_row.len > 0) gpa.free(self.clause_to_row);
         for (self.inv_guards) |*g| g.skip_leaf.deinit(gpa);
         if (self.inv_guards.len > 0) gpa.free(self.inv_guards);
+        self.rej_inv_cache.deinit(gpa);
+        self.set_grow_memo.deinit(gpa);
         self.* = .{};
         assert(self.entries.len == 0);
     }
@@ -392,7 +417,11 @@ pub const LeafPredCache = struct {
         @memset(map, general_ir.invalid_u16);
         var list: std.ArrayList(LeafPredEntry) = .empty;
         errdefer list.deinit(gpa);
+        var need_set_grow_memo = false;
         for (clauses, 0..) |cl, ci| {
+            if (cl.kind == .forall_set_grow and cl.other_read_mask == 0) {
+                need_set_grow_memo = true;
+            }
             if (try try_add_single_slot_clause(gpa, schema, pcode, cl, ci, map, &list)) continue;
             if (!cl.value_only or cl.single_entry == general_ir.invalid_pc) continue;
             if (cl.target_var >= schema.n_vars) continue;
@@ -428,6 +457,9 @@ pub const LeafPredCache = struct {
                     .k2 = k2,
                 });
             }
+        }
+        if (need_set_grow_memo) {
+            self.set_grow_memo = try rej_cache_mod.SetGrowElemMemo.init(gpa);
         }
         if (list.items.len == 0) {
             gpa.free(map);
