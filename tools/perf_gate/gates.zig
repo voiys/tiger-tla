@@ -43,6 +43,7 @@ const Env = struct {
     base_bin: ?[]const u8,
     meta: Meta,
     extra_args: []const []const u8,
+    case_env: ?*const std.process.Environ.Map = null,
     rounds: u32,
     holdout: []const u8,
     baseline: ?Json,
@@ -199,7 +200,16 @@ fn caseArgs(ev: *const Env, bin: []const u8, c: models.Case) proc.CaseArgs {
         .workers = ev.o.workers,
         .timeout_s = ev.o.timeout,
         .extra_args = ev.extra_args,
+        .env = ev.case_env,
     };
+}
+
+/// The GPU gate pins tiny holdout models to direct GPU execution (skipping CPU flying-start).
+fn gpuCaseEnv(ctx: *const Ctx) !*const std.process.Environ.Map {
+    const map = try ctx.a.create(std.process.Environ.Map);
+    map.* = try ctx.environ.clone(ctx.a);
+    try map.put("TTLA_GPU_NO_FLYING_START", "1");
+    return map;
 }
 
 /// The median-of-trials view of `runs`: the last run's verdict with median timings.
@@ -660,6 +670,7 @@ pub fn run(ctx: *const Ctx, o: Opts) !u8 {
         return proc.fatal(ctx, "no cases assembled for selected tier.", .{});
     }
     ev.extra_args = assembled.extra_args;
+    if (o.tier == .gpu) ev.case_env = try gpuCaseEnv(ctx);
     return runRing(&ev, baseline_path, assembled.cases);
 }
 

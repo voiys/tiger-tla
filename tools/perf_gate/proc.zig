@@ -340,6 +340,7 @@ fn spawnAndDrain(
     argv: []const []const u8,
     cwd: ?[]const u8,
     timeout_s: f64,
+    env: ?*const std.process.Environ.Map,
 ) !Drained {
     const ms = timeoutMs(timeout_s);
     const timeout = deadlineIn(ctx.io, ms);
@@ -347,6 +348,7 @@ fn spawnAndDrain(
     var child = std.process.spawn(ctx.io, .{
         .argv = argv,
         .cwd = if (cwd) |p| .{ .path = p } else .inherit,
+        .environ_map = env,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -415,9 +417,20 @@ pub fn measure(
     cwd: ?[]const u8,
     timeout_s: f64,
 ) !Measured {
+    return measureWithEnv(ctx, argv, cwd, timeout_s, null);
+}
+
+/// Like `measure`, with an optional child environment override.
+pub fn measureWithEnv(
+    ctx: *const Ctx,
+    argv: []const []const u8,
+    cwd: ?[]const u8,
+    timeout_s: f64,
+    env: ?*const std.process.Environ.Map,
+) !Measured {
     const t0 = nowNs(ctx.io);
     const ru0 = std.posix.getrusage(std.posix.rusage.CHILDREN);
-    const d = try spawnAndDrain(ctx, argv, cwd, timeout_s);
+    const d = try spawnAndDrain(ctx, argv, cwd, timeout_s, env);
     const wall_ns = nowNs(ctx.io) - t0;
     const ru1 = std.posix.getrusage(std.posix.rusage.CHILDREN);
     const user_ms = d.user_ms orelse @max(tvMs(ru1.utime) - tvMs(ru0.utime), 0.0);
@@ -502,6 +515,7 @@ pub const CaseArgs = struct {
     workers: u32 = 1,
     timeout_s: f64 = 120.0,
     extra_args: []const []const u8 = &.{},
+    env: ?*const std.process.Environ.Map = null,
 };
 
 pub fn buildArgv(a: Allocator, ca: CaseArgs) ![]const []const u8 {
@@ -523,7 +537,7 @@ fn statusOf(parsed: ?Json, timed_out: bool) []const u8 {
 pub fn runCaseOnce(ctx: *const Ctx, ca: CaseArgs) !Res {
     const argv = try buildArgv(ctx.a, ca);
     const run_cwd = std.fs.path.dirname(ca.spec) orelse ".";
-    const m = try measure(ctx, argv, run_cwd, ca.timeout_s);
+    const m = try measureWithEnv(ctx, argv, run_cwd, ca.timeout_s, ca.env);
     const parsed = try parsePerfJson(ctx.a, m.output);
     const perf: Json = if (parsed) |p| (objGet(p, "perf") orelse .null) else .null;
     var status = statusOf(parsed, m.timed_out);
