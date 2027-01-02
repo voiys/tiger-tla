@@ -1,6 +1,6 @@
 {
   "name": "@tiger-tla/xstate",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "description": "XState v6 <-> tiger-tla closed loop: live inspect oracle, ITF counterexample replay, and machineToJSON drift checking",
   "license": "SEE LICENSE IN LICENSE",
   "publishConfig": {
@@ -25,7 +25,7 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@tiger-tla/core": "^0.19.0",
+    "@tiger-tla/core": "^0.20.0",
     "xstate": ">=6.0.0-beta.1",
     "@statelyai/test": ">=2.0.0-beta.1"
   },
