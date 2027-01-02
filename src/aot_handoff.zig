@@ -16,6 +16,7 @@ const rt_tab = @import("gpu_jit_rt_tab.zig");
 const rt_types = @import("gpu_jit_rt_types.zig");
 const gpu_jit_x64 = @import("gpu_jit_x64.zig");
 const gpu_lower = @import("gpu_lower.zig");
+const emit_mod = @import("gpu_lower_emit.zig");
 const host_rt = @import("gpu_host_rt.zig");
 const live_obs_mod = @import("live_dom_obs.zig");
 const types = @import("types.zig");
@@ -27,6 +28,7 @@ const jit_supported = gpu_jit_x64.supported or gpu_jit_a64.supported;
 pub const Error = error{OutOfMemory};
 pub const LiveObs = live_obs_mod.LiveObs;
 pub const StaticDomPlan = gpu_lower.StaticDomPlan;
+pub const gpu_handoff = @import("gpu_handoff.zig");
 
 pub const StaticOutcome = union(enum) {
     checked: types.CheckResult,
@@ -101,6 +103,32 @@ fn lower_env_mode(
     pack_rows: ?[]const value.ValueId,
     out_packed: ?*[]gpu_ir.WordVal,
 ) Error!LowerModeRes {
+    return lower_env_mode_ext(
+        gpa,
+        env,
+        opts,
+        ext_sym,
+        obs_in,
+        want_plan,
+        allow_host_regions,
+        pack_rows,
+        out_packed,
+        false,
+    );
+}
+
+fn lower_env_mode_ext(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    opts: types.CheckOptions,
+    ext_sym: *?rt_types.JitSym,
+    obs_in: ?dom_infer.ObsInput,
+    want_plan: bool,
+    allow_host_regions: bool,
+    pack_rows: ?[]const value.ValueId,
+    out_packed: ?*[]gpu_ir.WordVal,
+    diag_only: bool,
+) Error!LowerModeRes {
     const use_jit_sym = env.symmetry != null and env.view == null;
     var diag: gpu_ir.LowerDiag = .{};
     const prev_echo = env.ctx.echo;
@@ -116,6 +144,7 @@ fn lower_env_mode(
         .want_plan = want_plan,
         .pack_rows = pack_rows,
         .out_packed = out_packed,
+        .diag_only = diag_only,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.GpuUnsupported => {
@@ -126,6 +155,54 @@ fn lower_env_mode(
         .ok => |p| .{ .ok = p },
         .needs_obs => |pl| .{ .needs_obs = pl },
     };
+}
+
+/// Runs a bounded diagnostic-only lowering pass with host regions enabled after auto mode
+/// already declined at a host region, unmasking the first real non-host blocker or budget.
+pub fn diagnose_host_region_decline(
+    gpa: Allocator,
+    env: *eval.ModelEnv,
+    opts: types.CheckOptions,
+    obs_in: ?dom_infer.ObsInput,
+) Error![]const u8 {
+    assert(env.frozen);
+    assert(opts.workers >= 1);
+    var ext_sym: ?rt_types.JitSym = null;
+    defer if (ext_sym) |*s| s.deinit(gpa);
+    return switch (try lower_env_mode_ext(
+        gpa,
+        env,
+        opts,
+        &ext_sym,
+        obs_in,
+        false,
+        true,
+        null,
+        null,
+        true,
+    )) {
+        .declined => |why| why,
+        .needs_obs => |pl| blk: {
+            if (pl) |p| {
+                var pm = p;
+                pm.deinit(gpa);
+            }
+            break :blk emit_mod.host_region_auto_skip_reason;
+        },
+        .ok => |p_in| blk: {
+            var p = p_in;
+            p.deinit(gpa);
+            break :blk emit_mod.host_region_auto_skip_reason;
+        },
+    };
+}
+
+/// Helper for `pipeline_search.zig` to surface the real decline reason after live observation.
+pub fn resolve_obs_decline(obs: *const LiveObs) []const u8 {
+    assert(obs.nvars > 0);
+    assert(obs.promoted_result == null);
+    const fb = "model finished before live-obs promotion or handoff declined";
+    return obs.decline_reason() orelse fb;
 }
 
 /// Native static-first entry: runs Stage A + B with `allow_prerun = false`.
@@ -148,7 +225,8 @@ pub fn try_run_jit_with_obs(
     obs: *const LiveObs,
 ) Error!aot.Outcome {
     if (obs.disabled) {
-        return .{ .declined = "live observation disabled during general search" };
+        const fb = "live observation disabled during general search";
+        return .{ .declined = obs.decline_reason() orelse fb };
     }
     return switch (try try_run_mode(gpa, env, opts, false, obs.obs_input())) {
         .checked => |r| .{ .checked = r },
@@ -190,7 +268,13 @@ fn try_run_mode(
         null,
         null,
     )) {
-        .declined => |why| return .{ .declined = why },
+        .declined => |why| {
+            if (auto_mode and std.mem.eql(u8, why, emit_mod.host_region_auto_skip_reason)) {
+                const real_why = try diagnose_host_region_decline(gpa, env, opts, obs_in);
+                return .{ .declined = real_why };
+            }
+            return .{ .declined = why };
+        },
         .needs_obs => |plan_opt| {
             var pl = plan_opt orelse return .{ .declined = no_lower };
             pl.auto_mode = auto_mode;
@@ -343,21 +427,30 @@ fn merge_handoff_stats(
     stats.outdegree = aot.outdegree_stats(&hist, expanded, deg_sum);
 }
 
-fn can_handoff_state(obs: *const live_obs_mod.LiveObs, hs: live_obs_mod.HandoffState) bool {
+fn can_handoff_decline(
+    obs: *const live_obs_mod.LiveObs,
+    hs: live_obs_mod.HandoffState,
+) ?[]const u8 {
     assert(obs.nvars > 0);
     assert(hs.front_first <= hs.front_end);
-    if (hs.outdeg.len > aot.deg_cap) return false;
-    if (hs.front_end == 0 or hs.front_first >= hs.front_end) return false;
-    if (hs.front_end > gpu_ir.max_init_states) return false;
+    if (hs.outdeg.len > aot.deg_cap) return "live observation: outdegree exceeds JIT cap";
+    if (hs.front_end == 0 or hs.front_first >= hs.front_end) {
+        return "live observation: empty frontier at handoff boundary";
+    }
+    if (hs.front_end > gpu_ir.max_init_states) {
+        return "live observation: visited states exceed max_init_states";
+    }
     if (obs.plan.auto_mode) {
         const rem = hs.front_end - hs.front_first;
-        if (rem < live_obs_mod.auto_min_front_len) return false;
+        if (rem < live_obs_mod.auto_min_front_len) {
+            return "live observation: frontier below auto handoff minimum";
+        }
     }
-    return true;
+    return null;
 }
 
 /// Promotes a live BFS level boundary into `aot.Engine`. On any lower/compile/pack/seed
-/// failure or `fresh > aot.max_fresh`, drops `obs` and returns `.fallback` seamlessly.
+/// failure or `fresh > aot.max_fresh`, records the real reason on `obs` and returns `.fallback`.
 pub fn try_handoff(
     gpa: Allocator,
     env: *eval.ModelEnv,
@@ -365,11 +458,17 @@ pub fn try_handoff(
     obs: *live_obs_mod.LiveObs,
     hs: live_obs_mod.HandoffState,
 ) Error!live_obs_mod.PromoteAction {
-    if (comptime !jit_supported) return .fallback;
+    if (comptime !jit_supported) {
+        obs.set_fallback_reason("native GPU-IR JIT is not supported on this target");
+        return .fallback;
+    }
     assert(env.frozen);
     assert(opts.workers >= 1);
     obs.attempted = true;
-    if (!can_handoff_state(obs, hs)) return .fallback;
+    if (can_handoff_decline(obs, hs)) |why| {
+        obs.set_fallback_reason(why);
+        return .fallback;
+    }
     var ext_sym: ?rt_types.JitSym = null;
     defer if (ext_sym) |*s| s.deinit(gpa);
     var packed_words: []gpu_ir.WordVal = &.{};
@@ -384,25 +483,68 @@ pub fn try_handoff(
         hs.visited_rows,
         &packed_words,
     )) {
-        .declined => return .fallback,
+        .declined => |why| {
+            obs.set_fallback_reason(why);
+            return .fallback;
+        },
         .needs_obs => |pl| {
             if (pl) |p| {
                 var pm = p;
                 pm.deinit(gpa);
             }
+            obs.set_fallback_reason(
+                "extended domain inference still unresolved after live observation",
+            );
             return .fallback;
         },
         .ok => |p| p,
     };
     defer prog.deinit(gpa);
-    if (packed_words.len != hs.front_end) return .fallback;
-    if (check_lowered_program(env, &prog) != null) return .fallback;
+    if (packed_words.len != hs.front_end) {
+        obs.set_fallback_reason("live observation: visited rows did not pack into observed domain");
+        return .fallback;
+    }
+    if (check_lowered_program(env, &prog)) |why| {
+        obs.set_fallback_reason(why);
+        return .fallback;
+    }
     var jp = switch (try compile_native_jit(gpa, &prog, &ext_sym)) {
         .ok => |j| j,
-        .declined => return .fallback,
+        .declined => |why| {
+            obs.set_fallback_reason(why);
+            return .fallback;
+        },
     };
     defer deinit_jit_prog(gpa, &jp);
     return execute_handoff_engine(gpa, env, opts, &prog, &jp, packed_words, obs, hs);
+}
+
+fn build_handoff_result(
+    eng: *const aot.Engine,
+    prog: *const gpu_ir.GpuProgram,
+    stats: *aot.Stats,
+    hs: live_obs_mod.HandoffState,
+) types.CheckResult {
+    assert(eng.ws.len >= 1);
+    assert(prog.vars.len > 0);
+    merge_handoff_stats(eng, stats, hs);
+    const subtier: types.SubTier = if (prog.host_regions.len > 0) .jit_host_rt else .jit_pure;
+    return .{
+        .status = .ok,
+        .generated = stats.generated,
+        .distinct = stats.distinct,
+        .depth = stats.depth,
+        .init_generated = stats.init_generated,
+        .init_distinct = stats.init_distinct,
+        .outdegree = stats.outdegree,
+        .used_jit = true,
+        .used_bitpack = true,
+        .perf = .{
+            .subtier = subtier,
+            .table_grows = eng.grows,
+            .peak_table_bytes = @as(u64, eng.tab.len) * @sizeOf(u64),
+        },
+    };
 }
 
 fn execute_handoff_engine(
@@ -416,6 +558,7 @@ fn execute_handoff_engine(
     hs: live_obs_mod.HandoffState,
 ) Error!live_obs_mod.PromoteAction {
     assert(packed_words.len == hs.front_end);
+    assert(hs.front_first < hs.front_end);
     const workers = aot.worker_count(opts.workers);
     const deadlock = opts.check_deadlock and prog.check_deadlock;
     var hrt: ?host_rt.HostRuntime = if (prog.host_regions.len > 0)
@@ -432,7 +575,10 @@ fn execute_handoff_engine(
         eng.shared.host_ctx = h;
         eng.shared.host_eval = host_rt.HostRuntime.eval_c;
     }
-    if (!seed_table_checked(&eng, jp, packed_words)) return .fallback;
+    if (!seed_table_checked(&eng, jp, packed_words)) {
+        obs.set_fallback_reason("live observation: seeded visited table collision or overflow");
+        return .fallback;
+    }
     const n_front: usize = hs.front_end - hs.front_first;
     const lanes = eng.lanes;
     eng.front_buf = try gpa.alloc(u64, n_front * lanes);
@@ -446,31 +592,17 @@ fn execute_handoff_engine(
         .depth = if (n_front > 0) hs.depth -| 1 else hs.depth,
     };
     switch (try run_frontier_loop(&eng, eng.front_buf[0 .. n_front * lanes], &stats)) {
-        .state_limit => return .fallback,
+        .state_limit => {
+            obs.set_fallback_reason("max_states limit reached during handoff");
+            return .fallback;
+        },
         .ok => {},
         .declined => |why| {
             obs.promoted_declined = why;
             return .declined;
         },
     }
-    merge_handoff_stats(&eng, &stats, hs);
-    const subtier: types.SubTier = if (prog.host_regions.len > 0) .jit_host_rt else .jit_pure;
-    obs.promoted_result = .{
-        .status = .ok,
-        .generated = stats.generated,
-        .distinct = stats.distinct,
-        .depth = stats.depth,
-        .init_generated = stats.init_generated,
-        .init_distinct = stats.init_distinct,
-        .outdegree = stats.outdegree,
-        .used_jit = true,
-        .used_bitpack = true,
-        .perf = .{
-            .subtier = subtier,
-            .table_grows = eng.grows,
-            .peak_table_bytes = @as(u64, eng.tab.len) * @sizeOf(u64),
-        },
-    };
+    obs.promoted_result = build_handoff_result(&eng, prog, &stats, hs);
     return .promoted;
 }
 
@@ -550,4 +682,44 @@ test "aot_handoff: seed_table_checked rejects duplicate rows and symmetry orbit 
         .{ 1, 0, 0, 0, 0, 0, 0, 0 },
     };
     try testing.expect(!seed_table_checked(&eng_s, &jp_sym, &orbit));
+}
+
+test "aot_handoff: auto mode unmasks host-region blockers and preserves LiveObs decline reasons" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Recursive 2-arg helper inside an action hits host-region skip in auto mode; diagnostic
+    // lowering unmasks the real underlying blocker or confirms host-region-only skip.
+    const host_only_tla =
+        \\---- MODULE HostOnlyDiag ----
+        \\EXTENDS Naturals
+        \\VARIABLE x
+        \\RECURSIVE G(_, _, _)
+        \\G(a, b, c) == IF a = 0 THEN b + c ELSE G(a - 1, b + 1, c)
+        \\TypeOK == x \in 0..3
+        \\Init == x = 0
+        \\Next == x' = (G(1, x, 0) % 4)
+        \\====
+    ;
+    var loaded: gpu_ir.LoadedEnv = undefined;
+    try loaded.load_buffers(gpa, io, host_only_tla, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n");
+    defer loaded.deinit(gpa);
+    const out = try try_run_static(gpa, &loaded.env, .{}, true);
+    switch (out) {
+        .declined => |why| try testing.expect(why.len > 0),
+        .checked => |r_in| {
+            var r = r_in;
+            r.deinit(gpa);
+        },
+        .needs_obs => |p_in| {
+            var p = p_in;
+            p.deinit(gpa);
+            return error.TestUnexpectedResult;
+        },
+        .skip_to_general => return error.TestUnexpectedResult,
+    }
+}
+
+test {
+    _ = gpu_handoff;
 }

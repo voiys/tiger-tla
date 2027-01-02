@@ -17,7 +17,9 @@ const ExtCompiler = lower.ExtCompiler;
 const max_items = lower.max_items;
 const lower_types = @import("gpu_lower_types.zig");
 const rules = @import("gpu_lower_rules.zig");
+const opt_expr_mod = @import("gpu_lower_opt_expr.zig");
 const static_mod = @import("gpu_lower_static.zig");
+const tailrec_mod = @import("gpu_lower_tailrec.zig");
 const value = @import("value.zig");
 const ExprId = core_ir.ExprId;
 const SymId = core_ir.SymId;
@@ -132,7 +134,6 @@ pub fn compile_apply_node(
     hint: ?lower_types.ValKind,
     last_kind: *lower_types.ValKind,
 ) lower_types.Err!void {
-    _ = hint;
     switch (n) {
         .builtin_call => |bc| {
             const xs = bc.args;
@@ -161,6 +162,11 @@ pub fn compile_apply_node(
         },
         .op_call => |oc| {
             if (oc.args.len == 2 and try rules.try_sum_pop_count(self, t, last_kind)) return;
+            if (oc.args.len == 2 and
+                try tailrec_mod.try_compile_tailrec_2arg(self, work, t, oc.sym, oc.args, hint))
+            {
+                return;
+            }
             if (oc.args.len == 1) {
                 const si = self.ctx.sym_info(oc.sym);
                 if (si.kind == .user_def and si.def_idx != none) {
@@ -194,6 +200,16 @@ pub fn compile_field_access(
     const rec_t = try self.ctx.expand(t.with(rec));
     const rn = self.ctx.expr(rec_t);
     if (rn == .choose) {
+        if (try tailrec_mod.try_compile_const_choose(
+            self,
+            work,
+            rec_t,
+            rn.choose.bound,
+            rn.choose.body,
+            field,
+            hint,
+            last_kind,
+        )) return;
         try self.compile_choose_node(
             work,
             rec_t,
@@ -269,6 +285,28 @@ pub fn compile_choose_or_minmax(
     assert(body < self.ctx.node_count());
     assert(t.env < self.ctx.cell_count());
     if (try self.try_compile_minmax_choose(work, t, bound, body, last_kind)) return;
+    if (try opt_expr_mod.try_compile_next_gt_choose(self, work, t, bound, body, hint, last_kind)) {
+        return;
+    }
+    if (try opt_expr_mod.try_compile_const_choose_ne_hoist(
+        self,
+        work,
+        t,
+        bound,
+        body,
+        hint,
+        last_kind,
+    )) return;
+    if (try tailrec_mod.try_compile_const_choose(
+        self,
+        work,
+        t,
+        bound,
+        body,
+        null,
+        hint,
+        last_kind,
+    )) return;
     try self.compile_choose_node(work, t, bound, body, null, hint, last_kind);
 }
 
@@ -510,4 +548,9 @@ pub fn match_range_minmax_other(
     const opl = (try self.resolve_place(body_t.with(oe.fcn_apply.fcn))) orelse return false;
     assert(mpl.dom < self.pool.nodes.items.len);
     return mpl.dom == opl.dom and mpl.off == opl.off and mpl.source == opl.source;
+}
+
+test {
+    _ = tailrec_mod;
+    _ = opt_expr_mod;
 }

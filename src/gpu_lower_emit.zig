@@ -42,11 +42,9 @@ const Id = value.ValueId;
 const ExprId = core_ir.ExprId;
 const SymId = core_ir.SymId;
 
+pub const host_region_auto_skip_reason = "host-runtime region skipped in auto mode";
+
 pub fn host_region_budget_ok(self: *ExtCompiler) bool {
-    if (!self.allow_host_regions) {
-        self.decline_reason = "host-runtime region skipped in auto mode";
-        return false;
-    }
     var action_count: usize = 0;
     for (self.ctx.model.groups) |g| if (g.kind == .action) {
         action_count += 1;
@@ -59,6 +57,10 @@ pub fn host_region_budget_ok(self: *ExtCompiler) bool {
     }
     if (self.host_regions.items.len >= max_host_regions) {
         self.decline_reason = "JIT lowering budget exceeded (host-region count)";
+        return false;
+    }
+    if (!self.allow_host_regions) {
+        self.decline_reason = host_region_auto_skip_reason;
         return false;
     }
     return true;

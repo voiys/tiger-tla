@@ -2,24 +2,28 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const ExprWork = std.ArrayList(ExprTask);
+const bitset_mod = @import("gpu_lower_bitset.zig");
 const core_ir = @import("core_ir.zig");
-const intern = @import("intern.zig");
-const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
-const UnwrappedTerm = ctx_mod.UnwrappedTerm;
 const dompool_mod = @import("gpu_lower_dompool.zig");
-const map_eval_err = dompool_mod.map_eval_err;
 const gpu_ir = @import("gpu_ir.zig");
-const GpuOp = gpu_ir.GpuOp;
+const intern = @import("intern.zig");
 const ir = @import("bitpack_ir.zig");
 const layout_mod = @import("gpu_lower_layout.zig");
-const choose_branch_hint = layout_mod.choose_branch_hint;
 const lower = @import("gpu_lower.zig");
+const lower_types = @import("gpu_lower_types.zig");
+const opt_expr_mod = @import("gpu_lower_opt_expr.zig");
+const setmap_mod = @import("gpu_lower_setmap.zig");
+const tailrec_mod = @import("gpu_lower_tailrec.zig");
+
+const ExprWork = std.ArrayList(ExprTask);
+const none = intern.invalid_id;
+const UnwrappedTerm = ctx_mod.UnwrappedTerm;
+const map_eval_err = dompool_mod.map_eval_err;
+const GpuOp = gpu_ir.GpuOp;
+const choose_branch_hint = layout_mod.choose_branch_hint;
 const ExtCompiler = lower.ExtCompiler;
 const max_items = lower.max_items;
-const lower_types = @import("gpu_lower_types.zig");
-const bitset_mod = @import("gpu_lower_bitset.zig");
 const CoreExpr = lower_types.CoreExpr;
 const DynRecState = lower_types.DynRecState;
 const Err = lower_types.Err;
@@ -42,6 +46,7 @@ pub fn compile_node(
     assert(root.node < self.ctx.node_count());
     assert(root.env < self.ctx.cell_count());
     if (try self.try_emit_bound_sym(work, self.ctx.expr(root), hint, last_kind)) return;
+    if (try opt_expr_mod.try_compile_narrow_op_lut_root(self, work, root, last_kind)) return;
     const t = try self.ctx.expand(root);
     const n = self.ctx.expr(t);
     if (n == .local_ref and self.ctx.sym_info(n.local_ref).kind == .at_val and
@@ -85,21 +90,15 @@ pub fn compile_compound_node(
     assert(t.env < self.ctx.cell_count());
     switch (n) {
         .op => |op| try self.compile_op_node(work, t, op.kind, op.args, hint, last_kind),
-        .if_expr => |ie| {
-            if (try self.eval_static_filter(t.with(ie.cond))) |cv| {
-                const chosen = if (cv) ie.then_br else ie.else_br;
-                try self.push_eval(work, t.with(chosen), hint);
-                return;
-            }
-            const inferred = try self.infer_if_hint(t.with(ie.then_br), t.with(ie.else_br));
-            const eff_hint = choose_branch_hint(hint, inferred);
-            try work.append(self.ctx.gpa, .{ .after_if = .{
-                .yes = t.with(ie.then_br),
-                .no = t.with(ie.else_br),
-                .hint = eff_hint,
-            } });
-            try self.push_eval(work, t.with(ie.cond), .boolean);
-        },
+        .if_expr => |ie| try compile_if_expr_node(
+            self,
+            work,
+            t,
+            ie.cond,
+            ie.then_br,
+            ie.else_br,
+            hint,
+        ),
         .builtin_call, .op_call => try self.compile_apply_node(work, t, n, hint, last_kind),
         .field_get => |fg| try self.compile_field_access(
             work,
@@ -109,15 +108,26 @@ pub fn compile_compound_node(
             hint,
             last_kind,
         ),
-        .quant => |q| try self.compile_quant_node(
+        .quant => |q| {
+            if (try opt_expr_mod.try_compile_filtered_quant_layer(
+                self,
+                work,
+                t,
+                q.is_forall,
+                q.bound,
+                q.body,
+                last_kind,
+            )) return;
+            try self.compile_quant_node(work, t, q.is_forall, q.bound, q.body, last_kind);
+        },
+        .set_filter => |sf| try compile_set_filter_dispatch(
+            self,
             work,
             t,
-            q.is_forall,
-            q.bound,
-            q.body,
+            sf.bound,
+            sf.pred,
             last_kind,
         ),
-        .set_filter => |sf| try self.compile_set_filter_node(work, t, sf.bound, sf.pred, last_kind),
         .set_map => |sm| try self.compile_set_map_node(work, t, sm.bound, sm.elem, hint, last_kind),
         .choose => |ch| try self.compile_choose_or_minmax(
             work,
@@ -127,15 +137,140 @@ pub fn compile_compound_node(
             hint,
             last_kind,
         ),
+        .let_bind, .record, .tuple_proj, .fcn_apply, .trap => try compile_compound_node_ext(
+            self,
+            work,
+            t,
+            n,
+            hint,
+            last_kind,
+        ),
+        else => return error.Bail,
+    }
+}
+
+fn compile_compound_node_ext(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    t: Term,
+    n: CoreExpr,
+    hint: ?ValKind,
+    last_kind: *ValKind,
+) Err!void {
+    assert(t.node < self.ctx.node_count());
+    assert(t.env < self.ctx.cell_count());
+    switch (n) {
         .let_bind => |lb| try self.compile_let_expr(work, t, lb.sym, lb.val, lb.body, hint),
         .record => |fs| try self.compile_dyn_record(work, t, fs, hint),
-        .fcn_apply => |fa| try self.compile_dyn_fcn_apply(work, t, fa.fcn, fa.args, hint),
+        .tuple_proj => |tp| try tailrec_mod.compile_tuple_proj_node(
+            self,
+            work,
+            t,
+            tp.tuple,
+            tp.idx,
+            last_kind,
+        ),
+        .fcn_apply => |fa| try compile_fcn_apply_dispatch(
+            self,
+            work,
+            t,
+            fa.fcn,
+            fa.args,
+            hint,
+            last_kind,
+        ),
         .trap => {
             try self.emit(.bail);
             last_kind.* = hint orelse .boolean;
         },
-        else => return error.Bail,
+        else => unreachable,
     }
+}
+
+fn compile_if_expr_node(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    t: Term,
+    cond: ExprId,
+    then_br: ExprId,
+    else_br: ExprId,
+    hint: ?ValKind,
+) Err!void {
+    assert(cond < self.ctx.node_count());
+    assert(t.env < self.ctx.cell_count());
+    if (try self.eval_static_filter(t.with(cond))) |cv| {
+        const chosen = if (cv) then_br else else_br;
+        try self.push_eval(work, t.with(chosen), hint);
+        return;
+    }
+    const inferred = try self.infer_if_hint(t.with(then_br), t.with(else_br));
+    const eff_hint = choose_branch_hint(hint, inferred);
+    try work.append(self.ctx.gpa, .{ .after_if = .{
+        .yes = t.with(then_br),
+        .no = t.with(else_br),
+        .hint = eff_hint,
+    } });
+    try self.push_eval(work, t.with(cond), .boolean);
+}
+
+fn compile_set_filter_dispatch(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    t: Term,
+    bound: lower_types.CoreBound,
+    pred: ExprId,
+    last_kind: *ValKind,
+) Err!void {
+    assert(pred < self.ctx.node_count());
+    assert(t.env < self.ctx.cell_count());
+    if (bound.set_node != none and
+        try self.resolve_const_set_elems(t.with(bound.set_node), 64) == null and
+        try self.resolve_bit_set(t.with(bound.set_node)) == null)
+    {
+        if (try setmap_mod.try_compile_narrow_set_filter(
+            self,
+            work,
+            t,
+            bound,
+            pred,
+            last_kind,
+        )) return;
+    }
+    try self.compile_set_filter_node(work, t, bound, pred, last_kind);
+}
+
+fn compile_fcn_apply_dispatch(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    t: Term,
+    fcn: ExprId,
+    fargs: []const ExprId,
+    hint: ?ValKind,
+    last_kind: *ValKind,
+) Err!void {
+    assert(fcn < self.ctx.node_count());
+    assert(t.env < self.ctx.cell_count());
+    if (fargs.len == 1) {
+        if (try self.ctx.eval_const(t.with(fargs[0]))) |kv| {
+            if (try tailrec_mod.try_compile_partial_enum_index(
+                self,
+                work,
+                t.with(fcn),
+                kv,
+                last_kind,
+            )) return;
+        }
+    } else if (fargs.len == 2) {
+        if (try opt_expr_mod.try_compile_2d_fcn_index(
+            self,
+            work,
+            t,
+            fcn,
+            fargs,
+            last_kind,
+        )) return;
+    }
+    try self.compile_dyn_fcn_apply(work, t, fcn, fargs, hint);
 }
 
 pub fn compile_imp_op(

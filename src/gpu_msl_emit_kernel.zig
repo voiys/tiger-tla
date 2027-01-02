@@ -11,8 +11,36 @@ const src_helpers = @import("gpu_msl_src_helpers.zig");
 const src_wide = @import("gpu_msl_src_wide.zig");
 const Emitter = @import("gpu_msl_emitter.zig").Emitter;
 
+// Out-of-line `emit_candidate` pays off strongly for high-site kernels (`MCBoulanger` 49,
+// `MCLamportMutex` 27, `MCBakery` 23: -56% to -66% cold PSO compile, faster or flat warm
+// `bfs_gpu_ms`), while keeping compact kernels (`Commit 10P`, `Grid4D`, `Philosophers N=7`
+// <= 16 sites) inlined so hot-loop throughput never regresses.
+const emit_cand_noinline_min_sites: usize = 20;
+
+fn emit_candidate_site_count(self: *const Emitter) usize {
+    const p = self.prog;
+    assert(self.direct_plans.len == p.actions.len);
+    assert(p.total_bits < gpu_ir.kind_bits(p.word_kind));
+    var sites: usize = @intFromBool(p.bit_rules.len > 0);
+    sites += p.delta_rules.len;
+    for (p.actions, 0..) |act, idx| {
+        if (act.pop_grid != null) {
+            sites += 1;
+        } else if (self.direct_plans[idx] != null) {
+            for (p.ops[act.ops.start..][0..act.ops.len]) |op| {
+                if (op == .emit_state or op == .emit_state_mult) sites += 1;
+            }
+        }
+    }
+    if (self.usage.needs_vm_act) sites += 2;
+    return sites;
+}
+
 pub fn emit_candidate_helper(self: *Emitter) Allocator.Error!void {
-    const fq = self.fn_qual();
+    const fq = if (emit_candidate_site_count(self) >= emit_cand_noinline_min_sites)
+        self.noinline_qual()
+    else
+        self.fn_qual();
     const tr = self.thr_ref();
     const vp = self.vis_param_type();
     assert(fq.len > 0);

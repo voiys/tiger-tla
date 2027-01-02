@@ -11,7 +11,9 @@ const none = intern.invalid_id;
 const ctx_mod = @import("gpu_lower_ctx.zig");
 const ExtCtx = ctx_mod.ExtCtx;
 const dom_infer = @import("gpu_dom_infer.zig");
+const obs_mod = @import("gpu_dom_infer_obs.zig");
 const dompool_mod = @import("gpu_lower_dompool.zig");
+const emit_mod = @import("gpu_lower_emit.zig");
 const DomPool = dompool_mod.DomPool;
 const map_eval_err = dompool_mod.map_eval_err;
 const eval = @import("eval.zig");
@@ -42,6 +44,7 @@ const view_sym_reason = lower.view_sym_reason;
 const lower_types = @import("gpu_lower_types.zig");
 const rules = @import("gpu_lower_rules.zig");
 const static_mod = @import("gpu_lower_static.zig");
+const tailrec_mod = @import("gpu_lower_tailrec.zig");
 const has_missing_dom = static_mod.has_missing_dom;
 const scan_unconfigured_type_ok = static_mod.scan_unconfigured_type_ok;
 const static_ast_eligible = static_mod.static_ast_eligible;
@@ -95,6 +98,8 @@ pub const ExtendedLowerOpts = struct {
     want_plan: bool = false,
     pack_rows: ?[]const Id = null,
     out_packed: ?*[]WordVal = null,
+    diag_only: bool = false,
+    skip_inits: bool = false,
 };
 
 /// Lowers `env` directly into an arena-owned `GpuProgram` using recursive composite-domain
@@ -223,6 +228,13 @@ fn discover_var_domains(
         }
     }
     if (has_missing_dom(vars)) try scan_unconfigured_type_ok(ctx, pool, vars);
+    if (ext_opts.obs_in) |oi| {
+        if (obs_mod.has_partial_fcn(oi.obs)) {
+            diag.reason =
+                "observed partial/dynamic-domain function needs partial-function DomKind";
+            return error.Bail;
+        }
+    }
     const out = dom_infer.infer_domains_mode(
         ctx,
         env,
@@ -398,6 +410,7 @@ fn compile_extended_body(
     if (inf == .needs_obs) {
         return needs_obs_outcome(arena, ctx, env, pool, vars, ext_opts, diag);
     }
+    try tailrec_mod.rewrite_prepend_seq_cat(scratch, &ctx, pool, vars);
     const total_bits = try layout_var_bits(pool, vars, sym_perms.len > 0, diag);
     const word_kind = ir.WordKind.from_bits(total_bits) catch return error.Bail;
     const state_mask = gpu_ir.word_low_mask(word_kind, total_bits);
@@ -634,6 +647,7 @@ fn resolve_program_inits(
 ) lower_types.Err!prog_asm.ProgramInits {
     assert(total_bits < gpu_ir.kind_bits(ss.wk));
     assert(ss.vars.len > 0);
+    if (ext_opts.skip_inits) return .{ .words = &.{} };
     if (ext_opts.pack_rows) |rows| {
         assert(ext_opts.out_packed != null);
         try validate_dom_fps(ss.ctx.pool, ss.pool);
@@ -696,6 +710,13 @@ fn finish_extended_program(
     };
     if (comp.ops.items.len > max_total_ops) {
         diag.reason = "JIT lowering budget exceeded (IR op count)";
+        return error.Bail;
+    }
+    if (ext_opts.diag_only) {
+        diag.reason = if (comp.host_regions.items.len > 0)
+            emit_mod.host_region_auto_skip_reason
+        else
+            "the spec does not lower to the bit-packed transition IR";
         return error.Bail;
     }
     try comp.compute_action_inv_masks(invs.items);

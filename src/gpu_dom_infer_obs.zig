@@ -27,7 +27,12 @@ pub const ObsShape = union(enum) {
     enumeration: std.ArrayList(Id),
     subset: std.ArrayList(Id),
     record: []ObsRecField,
-    function: struct { keys: []const Id, elem: *ObsShape },
+    function: struct {
+        keys: []const Id,
+        elem: *ObsShape,
+        partial: bool = false,
+        key_list: std.ArrayList(Id) = .empty,
+    },
     sequence: struct { elem: *ObsShape, max_len: u16 },
 };
 
@@ -96,11 +101,16 @@ fn clone_obs_one(
             dst.* = .{ .record = copy };
         },
         .function => |f| {
-            const keys = try dst_gpa.alloc(Id, f.keys.len);
-            @memcpy(keys, f.keys);
+            var key_list: std.ArrayList(Id) = .empty;
+            try key_list.appendSlice(dst_gpa, f.keys);
             const elem = try new_obs(dst_gpa);
             try work.append(dst_gpa, .{ .src = f.elem, .dst = elem });
-            dst.* = .{ .function = .{ .keys = keys, .elem = elem } };
+            dst.* = .{ .function = .{
+                .keys = key_list.items,
+                .elem = elem,
+                .partial = f.partial,
+                .key_list = key_list,
+            } };
         },
         .sequence => |s| {
             const elem = try new_obs(dst_gpa);
@@ -162,15 +172,40 @@ const ObsTask = struct {
     val: Id,
 };
 
+pub const ObsDiag = struct {
+    reason: ?[]const u8 = null,
+
+    pub fn set(self: ?*ObsDiag, msg: []const u8) void {
+        assert(msg.len > 0);
+        if (self) |d| {
+            assert(d.reason == null or d.reason.?.len > 0);
+            if (d.reason == null) d.reason = msg;
+        }
+    }
+};
+
 const ObsCtx = struct {
     gpa: Allocator,
     pool: *value.ValuePool,
     scratch: Allocator,
+    diag: ?*ObsDiag = null,
+
+    fn bail(self: ObsCtx, msg: []const u8) Err {
+        assert(msg.len > 0);
+        assert(self.pool.consistent());
+        ObsDiag.set(self.diag, msg);
+        return error.Bail;
+    }
 
     fn same(self: ObsCtx, a: Id, b: Id) Err!bool {
         assert(a != none);
         assert(b != none);
-        return self.pool.value_eq(a, b) catch |err| return lower.map_eval_err(err);
+        return self.pool.value_eq(a, b) catch |err| {
+            if (err == error.EvalFailed) {
+                ObsDiag.set(self.diag, "live observation: value comparison failed");
+            }
+            return lower.map_eval_err(err);
+        };
     }
 
     fn find_val(self: ObsCtx, items: []const Id, needle: Id) Err!?u32 {
@@ -183,9 +218,13 @@ const ObsCtx = struct {
         assert(id != none);
         assert(limit > 0);
         const p = self.pool;
-        if (!p.is_set(id) or !p.enumerable(id)) return error.Bail;
+        if (!p.is_set(id) or !p.enumerable(id)) {
+            return self.bail("live observation: non-enumerable set value");
+        }
         const size = p.set_size(id) catch |err| return lower.map_eval_err(err);
-        if (size < 0 or size > limit) return error.Bail;
+        if (size < 0 or size > limit) {
+            return self.bail("live observation: set cardinality exceeded limit");
+        }
         const set = p.elems(id) catch |err| return lower.map_eval_err(err);
         const len = p.elem_count(set);
         const out = try self.scratch.alloc(Id, len);
@@ -200,7 +239,7 @@ pub fn observe_val(
     root_shape: *ObsShape,
     root_val: Id,
 ) Err!bool {
-    return observe_val_with_scratch(gpa, pool, gpa, root_shape, root_val);
+    return observe_val_diag(gpa, pool, gpa, root_shape, root_val, null);
 }
 
 pub fn observe_val_with_scratch(
@@ -210,8 +249,19 @@ pub fn observe_val_with_scratch(
     root_shape: *ObsShape,
     root_val: Id,
 ) Err!bool {
+    return observe_val_diag(gpa, pool, scratch_gpa, root_shape, root_val, null);
+}
+
+pub fn observe_val_diag(
+    gpa: Allocator,
+    pool: *value.ValuePool,
+    scratch_gpa: Allocator,
+    root_shape: *ObsShape,
+    root_val: Id,
+    diag: ?*ObsDiag,
+) Err!bool {
     assert(root_val != none);
-    const oc: ObsCtx = .{ .gpa = gpa, .pool = pool, .scratch = scratch_gpa };
+    const oc: ObsCtx = .{ .gpa = gpa, .pool = pool, .scratch = scratch_gpa, .diag = diag };
     var work: std.ArrayList(ObsTask) = .empty;
     defer work.deinit(scratch_gpa);
     try work.append(scratch_gpa, .{ .shape = root_shape, .val = root_val });
@@ -219,7 +269,9 @@ pub fn observe_val_with_scratch(
     var grew = false;
     while (work.pop()) |task| {
         steps += 1;
-        if (steps > max_obs_nodes) return error.Bail;
+        if (steps > max_obs_nodes) {
+            return oc.bail("live observation: value nesting exceeded node cap");
+        }
         if (try observe_one(oc, &work, task.shape, task.val)) grew = true;
     }
     assert(steps > 0);
@@ -230,7 +282,9 @@ fn promote_int_to_enum(oc: ObsCtx, shape: *ObsShape, lo: i32, hi: i32, extra_val
     assert(lo <= hi);
     assert(extra_val != none);
     const span: i64 = @as(i64, hi) - lo + 1;
-    if (span <= 0 or span > 64) return error.Bail;
+    if (span <= 0 or span > 64) {
+        return oc.bail("live observation: mixed int/model-value span exceeds 64");
+    }
     var list: std.ArrayList(Id) = .empty;
     var iv: i64 = lo;
     while (iv <= hi) : (iv += 1) {
@@ -239,6 +293,27 @@ fn promote_int_to_enum(oc: ObsCtx, shape: *ObsShape, lo: i32, hi: i32, extra_val
     }
     try list.append(oc.gpa, extra_val);
     shape.* = .{ .enumeration = list };
+}
+
+fn observe_subset_into(oc: ObsCtx, xs: *std.ArrayList(Id), val: Id, tag: value.Tag) Err!bool {
+    assert(val != none);
+    assert(xs.items.len <= lower.max_subset_elems);
+    if (!value.ValuePool.is_set_tag(tag)) {
+        return oc.bail("live observation: non-set value in subset variable");
+    }
+    const elems = try oc.enumerate_set(val, lower.max_subset_elems);
+    defer oc.scratch.free(elems);
+    var grew = false;
+    for (elems) |el| {
+        if ((try oc.find_val(xs.items, el)) == null) {
+            if (xs.items.len >= lower.max_subset_elems) {
+                return oc.bail("live observation: subset universe exceeded max_subset_elems");
+            }
+            try xs.append(oc.gpa, el);
+            grew = true;
+        }
+    }
+    return grew;
 }
 
 fn observe_one(oc: ObsCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val: Id) Err!bool {
@@ -252,7 +327,9 @@ fn observe_one(oc: ObsCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val:
     var grew = false;
     switch (shape.*) {
         .empty => unreachable,
-        .boolean => if (tag != .bool_v) return error.Bail,
+        .boolean => if (tag != .bool_v) {
+            return oc.bail("live observation: non-boolean value in boolean variable");
+        },
         .integer => |*r| {
             // Only untyped model values (`b == 0`) compare cleanly against ints in TLC;
             // mixing ints with strings or typed model values would throw `EvalFailed` on `=`.
@@ -260,51 +337,65 @@ fn observe_one(oc: ObsCtx, work: *std.ArrayList(ObsTask), shape: *ObsShape, val:
                 try promote_int_to_enum(oc, shape, r.lo, r.hi, val);
                 return true;
             }
-            if (tag != .int_v) return error.Bail;
-            const iv = std.math.cast(i32, p.int_of(val)) orelse return error.Bail;
+            if (tag != .int_v) {
+                return oc.bail("live observation: mixed value types in integer variable");
+            }
+            const iv = std.math.cast(i32, p.int_of(val)) orelse
+                return oc.bail("live observation: integer outside i32 range");
             if (iv < r.lo or iv > r.hi) grew = true;
             r.lo = @min(r.lo, iv);
             r.hi = @max(r.hi, iv);
         },
         .enumeration => |*xs| {
             if ((try oc.find_val(xs.items, val)) == null) {
-                if (xs.items.len >= lower.max_items) return error.Bail;
+                if (xs.items.len >= lower.max_items) {
+                    return oc.bail("live observation: enumeration cardinality exceeded max_items");
+                }
                 try xs.append(oc.gpa, val);
                 grew = true;
             }
         },
-        .subset => |*xs| {
-            if (!value.ValuePool.is_set_tag(tag)) return error.Bail;
-            const elems = try oc.enumerate_set(val, lower.max_subset_elems);
-            defer oc.scratch.free(elems);
-            for (elems) |el| {
-                if ((try oc.find_val(xs.items, el)) == null) {
-                    if (xs.items.len >= lower.max_subset_elems) return error.Bail;
-                    try xs.append(oc.gpa, el);
-                    grew = true;
-                }
-            }
-        },
-        .record => |fields| try observe_record_into(oc, work, fields, val),
-        .function => |f| try observe_fcn_into(oc, work, f.keys, f.elem, val),
-        .sequence => |*s| {
-            if (s.max_len == 0 and s.elem.* == .empty and tag == .tuple and
-                is_hetero_tuple(p, val))
-            {
-                const empty_tup = p.mk_tuple(&.{}) catch |err| return lower.map_eval_err(err);
-                var list: std.ArrayList(Id) = .empty;
-                try list.append(oc.gpa, empty_tup);
-                try list.append(oc.gpa, val);
-                shape.* = .{ .enumeration = list };
-                return true;
-            }
-            const prev_len = s.max_len;
-            try observe_seq_into(oc, work, s.elem, &s.max_len, val);
-            if (s.max_len > prev_len) grew = true;
-        },
+        .subset => |*xs| grew = try observe_subset_into(oc, xs, val, tag),
+        .record => |fields| grew = try observe_record_or_promote(oc, work, shape, fields, val),
+        .function => |*f| grew = try observe_fcn_into(oc, work, f, val),
+        .sequence => |*s| return observe_seq_shape(oc, work, shape, s, val, tag),
     }
     assert(val != none);
     return grew;
+}
+
+fn observe_seq_shape(
+    oc: ObsCtx,
+    work: *std.ArrayList(ObsTask),
+    shape: *ObsShape,
+    s: *@FieldType(ObsShape, "sequence"),
+    val: Id,
+    tag: value.Tag,
+) Err!bool {
+    assert(val != none);
+    const p = oc.pool;
+    if (s.max_len == 0 and s.elem.* == .empty and tag == .fcn) {
+        const elem = try new_obs(oc.gpa);
+        shape.* = .{ .function = .{
+            .keys = &.{},
+            .elem = elem,
+            .partial = true,
+            .key_list = .empty,
+        } };
+        _ = try observe_fcn_into(oc, work, &shape.function, val);
+        return true;
+    }
+    if (s.max_len == 0 and s.elem.* == .empty and tag == .tuple and is_hetero_tuple(p, val)) {
+        const empty_tup = p.mk_tuple(&.{}) catch |err| return lower.map_eval_err(err);
+        var list: std.ArrayList(Id) = .empty;
+        try list.append(oc.gpa, empty_tup);
+        try list.append(oc.gpa, val);
+        shape.* = .{ .enumeration = list };
+        return true;
+    }
+    const prev_len = s.max_len;
+    try observe_seq_into(oc, work, s.elem, &s.max_len, val);
+    return s.max_len > prev_len;
 }
 
 fn init_obs_shape(
@@ -319,7 +410,8 @@ fn init_obs_shape(
     switch (tag) {
         .bool_v => shape.* = .boolean,
         .int_v => {
-            const iv = std.math.cast(i32, p.int_of(val)) orelse return error.Bail;
+            const iv = std.math.cast(i32, p.int_of(val)) orelse
+                return oc.bail("live observation: integer outside i32 range");
             shape.* = .{ .integer = .{ .lo = iv, .hi = iv } };
         },
         .str_v, .model_v => {
@@ -329,7 +421,9 @@ fn init_obs_shape(
         },
         .record => {
             const e = p.get(val);
-            if (e.n == 0 or e.n > lower.max_items) return error.Bail;
+            if (e.n == 0 or e.n > lower.max_items) {
+                return oc.bail("live observation: empty or oversized record");
+            }
             const fields = try oc.gpa.alloc(ObsRecField, e.n);
             for (fields, 0..) |*f, i| {
                 f.* = .{ .name = p.kid(val, @intCast(i)), .shape = try new_obs(oc.gpa) };
@@ -340,19 +434,28 @@ fn init_obs_shape(
         },
         .fcn => {
             const e = p.get(val);
-            if (e.n == 0 or e.n > lower.max_items) return error.Bail;
-            const keys = try oc.gpa.alloc(Id, e.n);
+            if (e.n > lower.max_items) {
+                return oc.bail("live observation: oversized function domain");
+            }
+            var key_list: std.ArrayList(Id) = .empty;
             const elem = try new_obs(oc.gpa);
             for (0..e.n) |i| {
-                keys[i] = p.kid(val, @intCast(i));
+                try key_list.append(oc.gpa, p.kid(val, @intCast(i)));
                 const kv = p.kid(val, @intCast(e.n + i));
                 try work.append(oc.scratch, .{ .shape = elem, .val = kv });
             }
-            shape.* = .{ .function = .{ .keys = keys, .elem = elem } };
+            shape.* = .{ .function = .{
+                .keys = key_list.items,
+                .elem = elem,
+                .partial = e.n == 0,
+                .key_list = key_list,
+            } };
         },
         .tuple => try init_obs_tuple(oc, work, shape, val),
         else => {
-            if (!value.ValuePool.is_set_tag(tag)) return error.Bail;
+            if (!value.ValuePool.is_set_tag(tag)) {
+                return oc.bail("live observation: unsupported value tag");
+            }
             var list: std.ArrayList(Id) = .empty;
             const elems = try oc.enumerate_set(val, lower.max_subset_elems);
             defer oc.scratch.free(elems);
@@ -403,54 +506,213 @@ fn is_hetero_tuple(p: *const value.ValuePool, val: Id) bool {
     return false;
 }
 
-fn observe_record_into(
+const max_partial_fcn_keys: usize = 64;
+const max_rec_promote_enum: usize = 64;
+
+fn field_obs_values(oc: ObsCtx, sh: *const ObsShape, out: *std.ArrayList(Id)) Err!bool {
+    assert(out.items.len == 0);
+    const p = oc.pool;
+    switch (sh.*) {
+        .boolean => {
+            try out.append(oc.scratch, value.false_id);
+            try out.append(oc.scratch, value.true_id);
+            return true;
+        },
+        .integer => |r| {
+            const span: i64 = @as(i64, r.hi) - r.lo + 1;
+            if (span <= 0 or span > max_rec_promote_enum) return false;
+            var iv: i64 = r.lo;
+            while (iv <= r.hi) : (iv += 1) {
+                const vid = p.mk_int(iv) catch |err| return lower.map_eval_err(err);
+                try out.append(oc.scratch, vid);
+            }
+            return true;
+        },
+        .enumeration => |xs| {
+            if (xs.items.len == 0 or xs.items.len > max_rec_promote_enum) return false;
+            try out.appendSlice(oc.scratch, xs.items);
+            return true;
+        },
+        else => return false,
+    }
+}
+
+fn promote_record_to_enum(
     oc: ObsCtx,
-    work: *std.ArrayList(ObsTask),
+    shape: *ObsShape,
     fields: []ObsRecField,
     val: Id,
-) Err!void {
+) Err!bool {
+    assert(fields.len > 0);
+    assert(val != none);
+    if (fields.len > 8) return false;
+    var fvals: [8]std.ArrayList(Id) = @splat(.empty);
+    defer for (&fvals) |*l| l.deinit(oc.scratch);
+    var names: [8]ast.StrId = undefined;
+    var prod: usize = 1;
+    for (fields, 0..) |f, i| {
+        names[i] = f.name;
+        if (!try field_obs_values(oc, f.shape, &fvals[i])) return false;
+        prod *|= fvals[i].items.len;
+        if (prod == 0 or prod > max_rec_promote_enum) return false;
+    }
+    var list: std.ArrayList(Id) = .empty;
+    var cur: [8]Id = undefined;
+    for (0..prod) |flat| {
+        var rem = flat;
+        var i = fields.len;
+        while (i > 0) {
+            i -= 1;
+            const len = fvals[i].items.len;
+            cur[i] = fvals[i].items[rem % len];
+            rem /= len;
+        }
+        const rec = oc.pool.mk_record(names[0..fields.len], cur[0..fields.len]) catch |err|
+            return lower.map_eval_err(err);
+        try list.append(oc.gpa, rec);
+    }
+    if ((try oc.find_val(list.items, val)) == null) try list.append(oc.gpa, val);
+    shape.* = .{ .enumeration = list };
+    return true;
+}
+
+fn observe_record_or_promote(
+    oc: ObsCtx,
+    work: *std.ArrayList(ObsTask),
+    shape: *ObsShape,
+    fields: []ObsRecField,
+    val: Id,
+) Err!bool {
     const p = oc.pool;
     assert(fields.len > 0);
-    if (p.tag(val) != .record) return error.Bail;
+    if (p.tag(val) != .record) {
+        return oc.bail("live observation: non-record value in record variable");
+    }
     const e = p.get(val);
-    if (e.n != fields.len) return error.Bail;
+    var match = e.n == fields.len;
+    if (match) {
+        for (fields, 0..) |f, i| {
+            if (p.kid(val, @intCast(i)) != f.name) {
+                match = false;
+                break;
+            }
+        }
+    }
+    if (!match) {
+        if (try promote_record_to_enum(oc, shape, fields, val)) return true;
+        return oc.bail("live observation: record field set mismatch");
+    }
     for (fields, 0..) |f, i| {
-        if (p.kid(val, @intCast(i)) != f.name) return error.Bail;
         try work.append(oc.scratch, .{ .shape = f.shape, .val = p.kid(val, @intCast(e.n + i)) });
     }
     assert(e.n == fields.len);
+    return false;
 }
+
+const ObsFcn = @FieldType(ObsShape, "function");
 
 fn observe_fcn_into(
     oc: ObsCtx,
     work: *std.ArrayList(ObsTask),
-    keys: []const Id,
-    elem: *ObsShape,
+    f: *ObsFcn,
     val: Id,
-) Err!void {
+) Err!bool {
     const p = oc.pool;
-    assert(keys.len > 0);
     assert(val != none);
-    if (p.tag(val) == .fcn) {
-        const e = p.get(val);
-        if (e.n != keys.len) return error.Bail;
-        for (keys, 0..) |k, i| {
-            const eq = p.value_eq(p.kid(val, @intCast(i)), k) catch |err|
-                return lower.map_eval_err(err);
-            if (!eq) return error.Bail;
-            try work.append(oc.scratch, .{ .shape = elem, .val = p.kid(val, @intCast(e.n + i)) });
-        }
-        return;
+    assert(f.keys.len == f.key_list.items.len);
+    const tag = p.tag(val);
+    if (tag == .tuple and p.get(val).n == 0) {
+        const changed = !f.partial;
+        f.partial = true;
+        return changed;
     }
-    if (p.tag(val) == .tuple) {
+    if (tag == .fcn) {
         const e = p.get(val);
-        if (e.n != keys.len) return error.Bail;
+        if (e.n == 0) {
+            const changed = !f.partial;
+            f.partial = true;
+            return changed;
+        }
+        if (!f.partial and e.n == f.keys.len) {
+            var exact = true;
+            for (f.keys, 0..) |k, i| {
+                const eq = p.value_eq(p.kid(val, @intCast(i)), k) catch |err|
+                    return lower.map_eval_err(err);
+                if (!eq) {
+                    exact = false;
+                    break;
+                }
+            }
+            if (exact) {
+                for (0..e.n) |i| {
+                    const vv = p.kid(val, @intCast(e.n + i));
+                    try work.append(oc.scratch, .{ .shape = f.elem, .val = vv });
+                }
+                return false;
+            }
+        }
+        var grew = !f.partial;
+        f.partial = true;
         for (0..e.n) |i| {
-            try work.append(oc.scratch, .{ .shape = elem, .val = p.kid(val, @intCast(i)) });
+            const ki = p.kid(val, @intCast(i));
+            if ((try oc.find_val(f.key_list.items, ki)) == null) {
+                if (f.key_list.items.len >= max_partial_fcn_keys) {
+                    return oc.bail("live observation: partial function key universe exceeded 64");
+                }
+                try f.key_list.append(oc.gpa, ki);
+                f.keys = f.key_list.items;
+                grew = true;
+            }
+            try work.append(oc.scratch, .{ .shape = f.elem, .val = p.kid(val, @intCast(e.n + i)) });
         }
-        return;
+        return grew;
     }
-    return error.Bail;
+    if (tag == .tuple) {
+        const e = p.get(val);
+        if (f.partial or e.n != f.keys.len) {
+            return oc.bail("live observation: tuple length mismatched function domain");
+        }
+        for (0..e.n) |i| {
+            try work.append(oc.scratch, .{ .shape = f.elem, .val = p.kid(val, @intCast(i)) });
+        }
+        return false;
+    }
+    return oc.bail("live observation: non-function value in function variable");
+}
+
+/// True when any observed variable shape contains a dynamic-domain / partial function (e.g. bags).
+pub fn has_partial_fcn(shapes: []const *ObsShape) bool {
+    assert(shapes.len <= 64);
+    var stack: [64]*const ObsShape = undefined;
+    var sp: usize = 0;
+    for (shapes) |sh| {
+        stack[sp] = sh;
+        sp += 1;
+    }
+    var steps: u32 = 0;
+    while (sp > 0 and steps < max_obs_nodes) {
+        steps += 1;
+        sp -= 1;
+        switch (stack[sp].*) {
+            .function => |f| {
+                if (f.partial) return true;
+                if (sp < stack.len) {
+                    stack[sp] = f.elem;
+                    sp += 1;
+                }
+            },
+            .record => |fields| for (fields) |rf| if (sp < stack.len) {
+                stack[sp] = rf.shape;
+                sp += 1;
+            },
+            .sequence => |s| if (sp < stack.len) {
+                stack[sp] = s.elem;
+                sp += 1;
+            },
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn observe_seq_into(
@@ -462,16 +724,18 @@ fn observe_seq_into(
 ) Err!void {
     const p = oc.pool;
     assert(val != none);
-    if (p.tag(val) != .tuple) return error.Bail;
+    if (p.tag(val) != .tuple) {
+        return oc.bail("live observation: non-sequence value in sequence variable");
+    }
     const e = p.get(val);
-    if (e.n > 64) return error.Bail;
+    if (e.n > 64) return oc.bail("live observation: sequence length exceeds 64");
     if (e.n > max_len.*) max_len.* = @intCast(e.n);
     for (0..e.n) |i| {
         const kid = p.kid(val, @intCast(i));
         if (elem.* == .empty and p.tag(kid) == .tuple) {
             elem.* = .{ .enumeration = .empty };
         } else if (elem.* == .sequence) {
-            return error.Bail;
+            return oc.bail("live observation: nested sequence element not supported");
         }
         try work.append(oc.scratch, .{ .shape = elem, .val = kid });
     }
@@ -513,12 +777,16 @@ pub fn obs_min_bits(root: *const ObsShape) ?u32 {
                 stack[sp] = .{ .shape = rf.shape, .mult = cur.mult };
                 sp += 1;
             },
-            .function => |f| if (sp < stack.len) {
-                stack[sp] = .{
-                    .shape = f.elem,
-                    .mult = cur.mult *| @as(u32, @intCast(f.keys.len)),
-                };
-                sp += 1;
+            .function => |f| {
+                const nkeys: u32 = @intCast(f.keys.len);
+                if (f.partial) total +|= cur.mult *| nkeys;
+                if (nkeys > 0 and sp < stack.len) {
+                    stack[sp] = .{
+                        .shape = f.elem,
+                        .mult = cur.mult *| nkeys,
+                    };
+                    sp += 1;
+                }
             },
             .sequence => |s| {
                 switch (s.elem.*) {
@@ -564,6 +832,17 @@ pub fn observe_seq_len_into(
     root_val: Id,
     max_len: *u16,
 ) Err!bool {
+    return observe_seq_len_diag(p, pool, root_dom, root_val, max_len, null);
+}
+
+pub fn observe_seq_len_diag(
+    p: *const value.ValuePool,
+    pool: *const DomPool,
+    root_dom: DomId,
+    root_val: Id,
+    max_len: *u16,
+    diag: ?*ObsDiag,
+) Err!bool {
     assert(root_dom < pool.nodes.items.len);
     assert(root_val != none);
     var work: SeqLenStack = .{};
@@ -574,9 +853,15 @@ pub fn observe_seq_len_into(
         const cur = work.items[work.len];
         switch (pool.nodes.items[cur.dom].kind) {
             .sequence => {
-                if (p.tag(cur.val) != .tuple) return error.Bail;
+                if (p.tag(cur.val) != .tuple) {
+                    ObsDiag.set(diag, "live observation: non-sequence value in sequence field");
+                    return error.Bail;
+                }
                 const n = p.get(cur.val).n;
-                if (n > 64) return error.Bail;
+                if (n > 64) {
+                    ObsDiag.set(diag, "live observation: sequence length exceeds 64");
+                    return error.Bail;
+                }
                 if (n > max_len.*) {
                     max_len.* = @intCast(n);
                     grew = true;

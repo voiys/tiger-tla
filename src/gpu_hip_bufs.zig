@@ -259,8 +259,11 @@ pub fn seed_init_into_hip(
     cfg: GpuRunConfig,
     res: *GpuRunResult,
 ) HipError!u32 {
-    assert(prog.init_states.len <= bufs.frontier_cap);
+    assert(mseed.get_handoff_seed() != null or prog.init_states.len <= bufs.frontier_cap);
     assert(bufs.table_pow2 >= 8);
+    if (mseed.get_handoff_seed()) |hs| {
+        return seed_handoff_into_hip(gpa, ctx, prog, bufs, cfg, hs, res);
+    }
     defer {
         res.init_generated = res.generated;
         res.init_distinct = res.distinct;
@@ -288,9 +291,24 @@ pub fn seed_init_into_hip(
     }
     if (count == 0) return 0;
     try habi.buf_upload(bufs.frontier_a, 0, host_buf[0 .. @as(usize, count) * wb]);
+    _ = try dispatch_seed_frontier_a(ctx, prog, bufs, cfg, count, prog.init_states[0], res);
+    return count;
+}
+
+fn dispatch_seed_frontier_a(
+    ctx: *HipCtx,
+    prog: *const GpuProgram,
+    bufs: *HipBuffers,
+    cfg: GpuRunConfig,
+    len: u32,
+    sample_word: WordVal,
+    res: *GpuRunResult,
+) HipError!bool {
+    assert(len > 0);
+    assert(len <= bufs.frontier_cap);
     var sargs: SeedArgs = .{
         .params = .{
-            .frontier_in_len = count,
+            .frontier_in_len = len,
             .frontier_out_cap = bufs.frontier_cap,
             .table_mask = (@as(u32, 1) << @intCast(bufs.table_pow2)) - 1,
             .check_deadlock = 0,
@@ -303,14 +321,135 @@ pub fn seed_init_into_hip(
     };
     try habi.dispatch_seed(ctx, &sargs);
     if (sargs.failed_out != 0) {
-        mseed.record_init_violation(
-            prog,
-            res,
-            .table_full,
-            .runtime_error,
-            prog.init_states[0],
-            null,
-        );
+        mseed.record_init_violation(prog, res, .table_full, .runtime_error, sample_word, null);
+        return false;
     }
-    return count;
+    return true;
+}
+
+fn validate_hip_handoff_sets(
+    gpa: Allocator,
+    prog: *const GpuProgram,
+    hs: *const mseed.HandoffSeed,
+    res: *GpuRunResult,
+) HipError!bool {
+    assert(hs.visited_words.len > 0);
+    assert(hs.frontier_words.len > 0);
+    var seen: std.AutoHashMapUnmanaged(WordVal, void) = .empty;
+    defer seen.deinit(gpa);
+    try seen.ensureTotalCapacity(gpa, @intCast(@min(hs.visited_words.len, 1 << 24)));
+    for (hs.visited_words) |st| {
+        const key = if (hs.visited_already_canonical)
+            st
+        else
+            gpu_sim.canonicalize_key(prog, st) catch {
+                mseed.record_init_violation(prog, res, .runtime_bail, .runtime_error, st, null);
+                return false;
+            };
+        const gop = try seen.getOrPut(gpa, key);
+        if (gop.found_existing and hs.expect_unique_visited) {
+            mseed.record_init_violation(prog, res, .runtime_bail, .runtime_error, st, null);
+            return false;
+        }
+    }
+    for (hs.frontier_words) |fst| {
+        const fkey = gpu_sim.canonicalize_key(prog, fst) catch {
+            mseed.record_init_violation(prog, res, .runtime_bail, .runtime_error, fst, null);
+            return false;
+        };
+        if (!seen.contains(fkey)) {
+            mseed.record_init_violation(prog, res, .runtime_bail, .runtime_error, fst, null);
+            return false;
+        }
+    }
+    return true;
+}
+
+fn upload_hip_words(
+    prog: *const GpuProgram,
+    dst: HipBuf,
+    host_buf: []u8,
+    words: []const WordVal,
+) HipError!void {
+    assert(words.len > 0);
+    const wb = word_bytes(prog.word_kind);
+    assert(host_buf.len >= words.len * wb);
+    for (words, 0..) |st, i| store_word_at(prog.word_kind, host_buf.ptr, i, st);
+    try habi.buf_upload(dst, 0, host_buf[0 .. words.len * wb]);
+}
+
+fn dispatch_hip_seed_chunk(
+    ctx: *HipCtx,
+    prog: *const GpuProgram,
+    bufs: *HipBuffers,
+    cfg: GpuRunConfig,
+    host_buf: []u8,
+    chunk: []const WordVal,
+    res: *GpuRunResult,
+) HipError!bool {
+    assert(chunk.len > 0);
+    assert(chunk.len <= bufs.frontier_cap);
+    try upload_hip_words(prog, bufs.frontier_a, host_buf, chunk);
+    return dispatch_seed_frontier_a(
+        ctx,
+        prog,
+        bufs,
+        cfg,
+        @intCast(chunk.len),
+        chunk[0],
+        res,
+    );
+}
+
+/// Seeds a complete-level CPU snapshot into HIP visited memory via chunked `seed_visited`
+/// dispatches, then uploads `hs.frontier_words` into `bufs.frontier_a`.
+fn seed_handoff_into_hip(
+    gpa: Allocator,
+    ctx: *HipCtx,
+    prog: *const GpuProgram,
+    bufs: *HipBuffers,
+    cfg: GpuRunConfig,
+    hs: *const mseed.HandoffSeed,
+    res: *GpuRunResult,
+) HipError!u32 {
+    assert(bufs.table_pow2 >= 8);
+    assert(res.status == .ok);
+    if (!mseed.validate_handoff_seed(hs)) {
+        const z = gpu_ir.word_zero;
+        mseed.record_init_violation(prog, res, .runtime_bail, .runtime_error, z, null);
+        return 0;
+    }
+    if (hs.frontier_words.len > bufs.frontier_cap) {
+        const f0 = hs.frontier_words[0];
+        mseed.record_init_violation(prog, res, .frontier_overflow, .runtime_error, f0, null);
+        return 0;
+    }
+    if (!try validate_hip_handoff_sets(gpa, prog, hs, res)) return 0;
+    const wb = word_bytes(prog.word_kind);
+    const chunk_max: usize = @min(hs.visited_words.len, @as(usize, bufs.frontier_cap));
+    const host_buf = try gpa.alloc(u8, @max(chunk_max, hs.frontier_words.len) * wb);
+    defer gpa.free(host_buf);
+    var at: usize = 0;
+    while (at < hs.visited_words.len) {
+        const take: usize = @min(chunk_max, hs.visited_words.len - at);
+        const ok = try dispatch_hip_seed_chunk(
+            ctx,
+            prog,
+            bufs,
+            cfg,
+            host_buf,
+            hs.visited_words[at .. at + take],
+            res,
+        );
+        if (!ok) return 0;
+        at += take;
+    }
+    try upload_hip_words(prog, bufs.frontier_a, host_buf, hs.frontier_words);
+    res.generated = hs.prior_generated;
+    res.distinct = hs.prior_distinct;
+    res.init_generated = hs.init_generated;
+    res.init_distinct = hs.init_distinct;
+    res.depth = hs.prior_depth;
+    res.peak_frontier = @max(hs.prior_peak_frontier, @as(u32, @intCast(hs.frontier_words.len)));
+    return @intCast(hs.frontier_words.len);
 }

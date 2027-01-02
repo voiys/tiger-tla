@@ -11,6 +11,7 @@ const lower = @import("gpu_lower.zig");
 const lower_types = @import("gpu_lower_types.zig");
 const plan = @import("plan.zig");
 const stdlib = @import("stdlib.zig");
+const tailrec_mod = @import("gpu_lower_tailrec.zig");
 const value = @import("value.zig");
 
 const ExprId = core_ir.ExprId;
@@ -38,6 +39,11 @@ pub fn static_ast_eligible(ctx: ExtCtx, diag: *LowerDiag) Err!bool {
     defer seen_defs.deinit(ctx.gpa);
     var seen_exprs: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer seen_exprs.deinit(ctx.gpa);
+    var action_count: usize = 0;
+    for (ctx.model.groups) |g| if (g.kind == .action) {
+        action_count += 1;
+    };
+    const high_actions = action_count >= lower.max_host_root_actions;
     for (kinds) |kind| {
         const allow_box = kind == .implied_action;
         var steps: u32 = 0;
@@ -47,6 +53,7 @@ pub fn static_ast_eligible(ctx: ExtCtx, diag: *LowerDiag) Err!bool {
                 ctx,
                 g.root,
                 allow_box,
+                high_actions,
                 &seen_defs,
                 &seen_exprs,
                 &steps,
@@ -96,6 +103,7 @@ fn static_check_expr(
     ctx: ExtCtx,
     root: ExprId,
     allow_box: bool,
+    high_actions: bool,
     seen_defs: *std.AutoHashMapUnmanaged(u32, void),
     seen_exprs: *std.AutoHashMapUnmanaged(u32, void),
     steps: *u32,
@@ -141,24 +149,54 @@ fn static_check_expr(
                 }
             },
             .op_call => |oc| {
-                if (ctx.sym_info(oc.sym).nxt_phase_lost) {
-                    diag.reason = "specification primes a local or parameter binding";
-                    return false;
-                }
-                for (oc.args) |a| try work.append(ctx.gpa, a);
-                if (ctx.def_of_sym(oc.sym)) |d| {
-                    if (d.impure) {
-                        diag.reason = "specification calls impure TLC/IO operator";
-                        return false;
-                    }
-                    const gop = try seen_defs.getOrPut(ctx.gpa, ctx.sym_info(oc.sym).def_idx);
-                    if (!gop.found_existing) try work.append(ctx.gpa, d.body);
-                }
+                if (!try check_op_call_static(
+                    ctx,
+                    oc.sym,
+                    oc.args,
+                    high_actions,
+                    seen_defs,
+                    &work,
+                    diag,
+                )) return false;
             },
             else => try push_expr_kids(ctx, n, &work),
         }
     }
     assert(steps.* > 0);
+    return true;
+}
+
+fn check_op_call_static(
+    ctx: ExtCtx,
+    sym: SymId,
+    args: []const ExprId,
+    high_actions: bool,
+    seen_defs: *std.AutoHashMapUnmanaged(u32, void),
+    work: *std.ArrayList(ExprId),
+    diag: *LowerDiag,
+) Err!bool {
+    assert(sym < ctx.model.ir.syms.len);
+    assert(ctx.node_count() > 0);
+    if (ctx.sym_info(sym).nxt_phase_lost) {
+        diag.reason = "specification primes a local or parameter binding";
+        return false;
+    }
+    for (args) |a| try work.append(ctx.gpa, a);
+    if (ctx.def_of_sym(sym)) |d| {
+        if (d.impure) {
+            diag.reason = "specification calls impure TLC/IO operator";
+            return false;
+        }
+        if (high_actions and
+            try tailrec_mod.is_unlowerable_rec_call(ctx, sym, args.len) and
+            try tailrec_mod.def_body_reads_state_var(ctx, d.body))
+        {
+            diag.reason = "JIT lowering budget exceeded (high-action host-runtime spec)";
+            return false;
+        }
+        const gop = try seen_defs.getOrPut(ctx.gpa, ctx.sym_info(sym).def_idx);
+        if (!gop.found_existing) try work.append(ctx.gpa, d.body);
+    }
     return true;
 }
 

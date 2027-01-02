@@ -12,7 +12,7 @@ const HipCtx = habi.HipCtx;
 const HipError = habi.HipError;
 const HipFns = habi.HipFns;
 
-pub const cache_version_tag = "ttla-hip-v1";
+pub const cache_version_tag = "ttla-hip-v2";
 pub const CacheEnv = mcache.CacheEnv;
 pub const env_flag_set = mcache.env_flag_set;
 

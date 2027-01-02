@@ -478,3 +478,138 @@ pub const DomPool = struct {
         };
     }
 };
+
+/// Canonical bit-packed layout for a partial/dynamic-domain function `[K -> V \cup {absent}]`
+/// (bags and partial maps over a finite observed key universe `|K| <= 64`).
+///
+/// Layout: `n_keys` presence bits at `base_off`, followed by `n_keys` element slots of
+/// `elem_field.width` bits each. Invariant: whenever presence bit `i` is `0` (absent),
+/// element slot `i` MUST hold raw `0`, guaranteeing exact TLC function equality (no aliasing
+/// between an absent key and a key mapped to default value `0`).
+pub const PartialFcnLayout = struct {
+    n_keys: u8,
+    base_off: u16,
+    elem_field: ir.Field,
+
+    pub fn total_bits(self: PartialFcnLayout) u16 {
+        assert(self.n_keys <= 64);
+        assert(self.elem_field.width <= 64);
+        return @as(u16, self.n_keys) + @as(u16, self.n_keys) * @as(u16, self.elem_field.width);
+    }
+
+    pub fn slot_field(self: PartialFcnLayout, idx: u8) ir.Field {
+        assert(idx < self.n_keys);
+        assert(self.n_keys <= 64);
+        var f = self.elem_field;
+        f.offset = self.base_off + @as(u16, self.n_keys) +
+            @as(u16, idx) * @as(u16, self.elem_field.width);
+        return f;
+    }
+
+    pub fn domain_mask(self: PartialFcnLayout, word: u64) u64 {
+        assert(self.total_bits() <= 64);
+        assert(self.n_keys <= 64);
+        if (self.n_keys == 0) return 0;
+        return (word >> @intCast(self.base_off)) & ir.mask64(self.n_keys);
+    }
+
+    pub fn encode(
+        self: PartialFcnLayout,
+        present_mask: u64,
+        vals: []const u64,
+    ) error{Bail}!u64 {
+        assert(self.total_bits() <= 64);
+        assert(vals.len == self.n_keys);
+        if (self.n_keys == 0) {
+            return if (present_mask == 0) 0 else error.Bail;
+        }
+        if ((present_mask & ~ir.mask64(self.n_keys)) != 0) return error.Bail;
+        var word: u64 = present_mask << @intCast(self.base_off);
+        const w = self.elem_field.width;
+        for (0..self.n_keys) |i| {
+            if ((present_mask & (@as(u64, 1) << @intCast(i))) == 0) continue;
+            const raw = try self.elem_field.encode(vals[i]);
+            if (w > 0) {
+                const sf = self.slot_field(@intCast(i));
+                word |= raw << @intCast(sf.offset);
+            }
+        }
+        return word;
+    }
+
+    pub fn decode(
+        self: PartialFcnLayout,
+        word: u64,
+        vals_out: []u64,
+    ) error{Bail}!u64 {
+        assert(self.total_bits() <= 64);
+        assert(vals_out.len == self.n_keys);
+        if (self.total_bits() < 64 and
+            (word & ~ir.mask64(@intCast(self.base_off + self.total_bits()))) != 0)
+        {
+            return error.Bail;
+        }
+        const mask = self.domain_mask(word);
+        const w = self.elem_field.width;
+        for (0..self.n_keys) |i| {
+            const sf = self.slot_field(@intCast(i));
+            const raw: u64 = if (w == 0)
+                0
+            else
+                (word >> @intCast(sf.offset)) & ir.mask64(w);
+            if ((mask & (@as(u64, 1) << @intCast(i))) == 0) {
+                if (raw != 0) return error.Bail;
+                vals_out[i] = 0;
+            } else {
+                vals_out[i] = try self.elem_field.decode(raw);
+            }
+        }
+        return mask;
+    }
+
+    pub fn apply(self: PartialFcnLayout, word: u64, key_idx: u8) error{Bail}!u64 {
+        assert(self.total_bits() <= 64);
+        assert(self.n_keys <= 64);
+        if (key_idx >= self.n_keys) return error.Bail;
+        if ((self.domain_mask(word) & (@as(u64, 1) << @intCast(key_idx))) == 0) {
+            return error.Bail;
+        }
+        const sf = self.slot_field(key_idx);
+        const raw: u64 = if (sf.width == 0)
+            0
+        else
+            (word >> @intCast(sf.offset)) & ir.mask64(sf.width);
+        return self.elem_field.decode(raw);
+    }
+
+    pub fn combine_single(
+        self: PartialFcnLayout,
+        word: u64,
+        key_idx: u8,
+        val: u64,
+    ) error{Bail}!u64 {
+        assert(self.total_bits() <= 64);
+        assert(self.n_keys <= 64);
+        if (key_idx >= self.n_keys) return error.Bail;
+        const raw = try self.elem_field.encode(val);
+        const sf = self.slot_field(key_idx);
+        var out = word | (@as(u64, 1) << @intCast(self.base_off + key_idx));
+        if (sf.width > 0) {
+            out &= ~(ir.mask64(sf.width) << @intCast(sf.offset));
+            out |= raw << @intCast(sf.offset);
+        }
+        return out;
+    }
+
+    pub fn restrict_remove(self: PartialFcnLayout, word: u64, key_idx: u8) u64 {
+        assert(self.total_bits() <= 64);
+        assert(self.n_keys <= 64);
+        if (key_idx >= self.n_keys) return word;
+        const sf = self.slot_field(key_idx);
+        var out = word & ~(@as(u64, 1) << @intCast(self.base_off + key_idx));
+        if (sf.width > 0) {
+            out &= ~(ir.mask64(sf.width) << @intCast(sf.offset));
+        }
+        return out;
+    }
+};

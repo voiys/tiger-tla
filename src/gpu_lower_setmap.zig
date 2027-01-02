@@ -261,6 +261,16 @@ pub fn compile_let_expr(
     const let_env = try self.ctx.emit_cell(t.env, sym, .thunk, val, t.env);
     const body_t: lower_types.Term = .{ .node = body, .env = let_env };
     try work.append(self.ctx.gpa, .{ .eval = .{ .term = body_t, .hint = hint } });
+    // Preserve TLC laziness: never eagerly evaluate a LET binding whose symbol is unused.
+    if (!try apply_mod.expr_mentions_syms(self.ctx, body, &.{sym})) {
+        try self.binds.append(self.ctx.gpa, .{
+            .sym = sym,
+            .name = self.ctx.sym_name(sym),
+            .kind = .{ .term_alias = .{ .node = val, .env = t.env } },
+        });
+        assert(self.next_local == save_loc);
+        return;
+    }
     if (try self.bind_let_val(sym, val, t.env)) |dt| {
         if (self.next_local >= 15) return error.Bail;
         const slot = self.next_local;
@@ -275,18 +285,264 @@ pub fn compile_let_expr(
     assert(self.next_local >= save_loc);
 }
 
+pub fn peek_narrow_set_univ(
+    self: *ExtCompiler,
+    raw: lower_types.Term,
+) lower_types.Err!?[]const Id {
+    assert(raw.node < self.ctx.node_count());
+    assert(raw.env < self.ctx.cell_count());
+    var cur = raw;
+    for (0..16) |_| {
+        const t = try self.ctx.expand(cur);
+        const n = self.ctx.expr(t);
+        if (n == .local_ref) {
+            if (self.lookup_sym_id(n.local_ref)) |sb| {
+                switch (sb.kind) {
+                    .local_val => |lv| return if (lv.vk == .narrow_set)
+                        lv.vk.narrow_set
+                    else
+                        null,
+                    .term_alias => |al| {
+                        cur = al;
+                        continue;
+                    },
+                    .filtered_set => return null,
+                }
+            }
+        }
+        if (try self.resolve_place(t)) |pl| {
+            const dn = self.pool.nodes.items[pl.dom];
+            return if (dn.kind == .subset and dn.kind.subset.len <= 64)
+                dn.kind.subset
+            else
+                null;
+        }
+        if (n == .fcn_apply) {
+            if (try self.resolve_place(t.with(n.fcn_apply.fcn))) |pl| {
+                const dn = self.pool.nodes.items[pl.dom];
+                if (dn.kind == .function) {
+                    const en = self.pool.nodes.items[dn.kind.function.elem];
+                    if (en.kind == .subset and en.kind.subset.len <= 64) return en.kind.subset;
+                }
+            }
+            return null;
+        }
+        if (n == .set_filter and n.set_filter.bound.set_node != none) {
+            cur = t.with(n.set_filter.bound.set_node);
+            continue;
+        }
+        if (n == .op and n.op.args.len == 2 and
+            (n.op.kind == .cup or n.op.kind == .cap or n.op.kind == .set_diff))
+        {
+            cur = t.with(n.op.args[0]);
+            continue;
+        }
+        return null;
+    }
+    return null;
+}
+
+fn narrow_filter_is_safe_eager(
+    self: *ExtCompiler,
+    exp: lower_types.Term,
+    bound: lower_types.CoreBound,
+    pred: ExprId,
+) lower_types.Err!bool {
+    assert(pred < self.ctx.node_count());
+    if (bound.set_node == none) return false;
+    const univ = (try peek_narrow_set_univ(self, exp.with(bound.set_node))) orelse return false;
+    if (univ.len == 0 or univ.len > 64) return false;
+    const set_t = try self.ctx.expand(exp.with(bound.set_node));
+    const sn = self.ctx.expr(set_t);
+    const set_total = (sn == .local_ref and self.lookup_sym_id(sn.local_ref) != null) or
+        (try self.ctx.term_is_total(set_t, 6));
+    if (!set_total) return false;
+    for (univ) |el| {
+        const bt = try self.ctx.bind_bound(exp, bound, el);
+        if ((try self.eval_static_filter(bt.with(pred))) == null) return false;
+    }
+    return true;
+}
+
+const InvariantIntCmp = struct {
+    cmp: ir.IntCmp,
+    rhs: lower_types.Term,
+};
+
+fn match_invariant_int_cmp(
+    self: *ExtCompiler,
+    t: lower_types.Term,
+    sym: SymId,
+    pred: ExprId,
+) lower_types.Err!?InvariantIntCmp {
+    assert(pred < self.ctx.node_count());
+    assert(sym < self.ctx.model.ir.syms.len);
+    const pt = try self.ctx.expand(t.with(pred));
+    const pn = self.ctx.expr(pt);
+    if (pn != .op or pn.op.args.len != 2) return null;
+    const raw_cmp: ir.IntCmp = switch (pn.op.kind) {
+        .lt => .lt,
+        .le => .le,
+        .gt => .gt,
+        .ge => .ge,
+        else => return null,
+    };
+    const l = self.ctx.expr(pt.with(pn.op.args[0]));
+    const r = self.ctx.expr(pt.with(pn.op.args[1]));
+    if (l == .local_ref and l.local_ref == sym and
+        !try apply_mod.expr_mentions_syms(self.ctx, pn.op.args[1], &.{sym}))
+    {
+        return .{ .cmp = raw_cmp, .rhs = pt.with(pn.op.args[1]) };
+    }
+    if (r == .local_ref and r.local_ref == sym and
+        !try apply_mod.expr_mentions_syms(self.ctx, pn.op.args[0], &.{sym}))
+    {
+        const flipped: ir.IntCmp = switch (raw_cmp) {
+            .lt => .gt,
+            .le => .ge,
+            .gt => .lt,
+            .ge => .le,
+            else => unreachable,
+        };
+        return .{ .cmp = flipped, .rhs = pt.with(pn.op.args[0]) };
+    }
+    return null;
+}
+
+/// Lowers `{x \in S : P(x)}` when `S` is a dynamic `<=64`-bit `narrow_set` (e.g. `keysOf[n]`
+/// or a `local_val` narrow bitset): static mask `&` when `P` is constant per element, hoisted
+/// single-RHS compare when `P` is `x <op> invariant_rhs` (guarded by `S # {}`), or per-bit loop.
+pub fn try_compile_narrow_set_filter(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    t: lower_types.Term,
+    bound: lower_types.CoreBound,
+    pred: ExprId,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!bool {
+    assert(pred < self.ctx.node_count());
+    if (bound.set_node == none) return false;
+    const set_t = t.with(bound.set_node);
+    const univ = (try peek_narrow_set_univ(self, set_t)) orelse return false;
+    assert(univ.len <= 64);
+    const nk: lower_types.ValKind = .{ .narrow_set = univ };
+    var keep_mask: u64 = 0;
+    var all_static = true;
+    for (univ, 0..) |el, idx| {
+        const bt = try self.ctx.bind_bound(t, bound, el);
+        const sv = (try self.eval_static_filter(bt.with(pred))) orelse {
+            all_static = false;
+            break;
+        };
+        if (sv) keep_mask |= @as(u64, 1) << @intCast(idx);
+    }
+    if (all_static) {
+        var prog = try self.new_prog();
+        try prog.sub(set_t, nk, nk);
+        try prog.op(.{ .push = keep_mask });
+        try prog.op(.set_inter);
+        try prog.add(.{ .set_kind = nk });
+        try self.push_prog(work, &prog);
+        last_kind.* = nk;
+        return true;
+    }
+    if (try try_compile_hoisted_narrow_filter(self, work, t, set_t, bound, pred, univ, last_kind)) {
+        return true;
+    }
+    if (self.next_local >= 15) return false;
+    const slot = self.next_local;
+    var prog = try self.new_prog();
+    try prog.sub(set_t, nk, nk);
+    try prog.op(.{ .store_local = slot });
+    try prog.op(.{ .push = 0 });
+    for (univ, 0..) |el, idx| {
+        try prog.local_bit_test(slot, @as(u64, 1) << @intCast(idx));
+        try prog.jump(0, .if_false);
+        const bt = try self.ctx.bind_bound(t, bound, el);
+        try prog.sub(bt.with(pred), .boolean, .boolean);
+        try prog.jump(0, .if_false);
+        try prog.op(.{ .push = @as(u64, 1) << @intCast(idx) });
+        try prog.op(.set_union);
+        try prog.patch(0);
+    }
+    try prog.add(.{ .set_kind = nk });
+    try prog.free_locals(self.binds.items.len, slot);
+    try self.push_prog(work, &prog);
+    self.next_local = slot + 1;
+    last_kind.* = nk;
+    return true;
+}
+
+fn try_compile_hoisted_narrow_filter(
+    self: *ExtCompiler,
+    work: *ExprWork,
+    t: lower_types.Term,
+    set_t: lower_types.Term,
+    bound: lower_types.CoreBound,
+    pred: ExprId,
+    univ: []const Id,
+    last_kind: *lower_types.ValKind,
+) lower_types.Err!bool {
+    assert(univ.len <= 64);
+    if (self.next_local >= 14 or univ.len == 0) return false;
+    const ic = (try match_invariant_int_cmp(self, t, bound.sym, pred)) orelse return false;
+    const p = self.ctx.pool;
+    var ivals: [64]i32 = undefined;
+    for (univ, 0..) |el, idx| {
+        if (p.tag(el) != .int_v) return false;
+        ivals[idx] = std.math.cast(i32, p.int_of(el)) orelse return false;
+    }
+    const nk: lower_types.ValKind = .{ .narrow_set = univ };
+    const s_slot = self.next_local;
+    const rhs_slot = self.next_local + 1;
+    var prog = try self.new_prog();
+    try prog.sub(set_t, nk, nk);
+    try prog.op(.{ .store_local = s_slot });
+    try prog.op(.{ .load_local = s_slot });
+    try prog.op(.{ .push = 0 });
+    try prog.op(.eq);
+    try prog.jump(0, .if_false);
+    try prog.op(.{ .push = 0 });
+    try prog.jump(1, .always);
+    try prog.patch(0);
+    try prog.sub(ic.rhs, layout_mod.any_int_kind, layout_mod.any_int_kind);
+    try prog.op(.{ .store_local = rhs_slot });
+    try prog.op(.{ .push = 0 });
+    for (0..univ.len) |idx| {
+        try prog.local_bit_test(s_slot, @as(u64, 1) << @intCast(idx));
+        try prog.jump(2, .if_false);
+        try prog.op(.{ .push = ir.int_value(ivals[idx]) });
+        try prog.op(.{ .load_local = rhs_slot });
+        try prog.op(.{ .int_cmp = ic.cmp });
+        try prog.jump(2, .if_false);
+        try prog.op(.{ .push = @as(u64, 1) << @intCast(idx) });
+        try prog.op(.set_union);
+        try prog.patch(2);
+    }
+    try prog.patch(1);
+    try prog.add(.{ .set_kind = nk });
+    try prog.free_locals(self.binds.items.len, s_slot);
+    try self.push_prog(work, &prog);
+    self.next_local = s_slot + 2;
+    last_kind.* = nk;
+    return true;
+}
+
 pub fn let_def_should_inline(self: *ExtCompiler, dt: lower_types.Term) lower_types.Err!bool {
     assert(dt.node < self.ctx.node_count());
     if (try self.ctx.eval_const(dt) != null) return true;
     if (try self.resolve_place(dt)) |pl| {
         const dk = self.pool.nodes.items[pl.dom].kind;
-        return dk == .function or dk == .record or dk == .sequence or dk == .subset;
+        if (dk == .subset) return dk.subset.len > 64 or self.next_local >= 13;
+        return dk == .function or dk == .record or dk == .sequence;
     }
     const exp = try self.ctx.expand(dt);
     const en = self.ctx.expr(exp);
     assert(exp.env < self.ctx.cell_count());
     return switch (en) {
-        .fcn_def, .record, .except_one, .set_map, .set_filter => true,
+        .fcn_def, .record, .except_one, .set_map, .choose, .trap => true,
+        .set_filter => |sf| !(self.next_local < 13 and
+            try narrow_filter_is_safe_eager(self, exp, sf.bound, sf.pred)),
         .op => |o| switch (o.kind) {
             .set_enum, .cup, .cap, .set_diff, .domain, .tuple => true,
             else => false,

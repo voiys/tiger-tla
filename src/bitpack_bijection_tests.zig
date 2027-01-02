@@ -405,3 +405,98 @@ test "por oracle: negative mutants breaking C1, C2, and C3 are caught" {
     try testing.expect(c3_ok.bad_reached);
     try testing.expect(!c3_mut.bad_reached);
 }
+
+// ============================================================ Partial Function / Bag Bijection
+
+test "bitpack_ir: PartialFcnLayout absent/present bijection and bag lifecycle holdout" {
+    const dompool = @import("gpu_lower_dompool.zig");
+    const obs_mod = @import("gpu_dom_infer_obs.zig");
+    const value = @import("value.zig");
+    const intern = @import("intern.zig");
+
+    // (1) Exhaustive bijection for n_keys=3, 2-bit integer count in 0..3 (total = 3 + 6 = 9 bits).
+    const layout: dompool.PartialFcnLayout = .{
+        .n_keys = 3,
+        .base_off = 0,
+        .elem_field = .{ .offset = 0, .width = 2, .max_code = 3, .int_base = 0 },
+    };
+    try testing.expectEqual(@as(u16, 9), layout.total_bits());
+    var seen_words = std.AutoHashMapUnmanaged(u64, void).empty;
+    defer seen_words.deinit(testing.allocator);
+    var raw_w: u64 = 0;
+    while (raw_w < (@as(u64, 1) << 9)) : (raw_w += 1) {
+        var vals: [3]u64 = undefined;
+        const mask = layout.decode(raw_w, &vals) catch |err| {
+            try testing.expectEqual(error.Bail, err);
+            continue;
+        };
+        const reenc = try layout.encode(mask, &vals);
+        try testing.expectEqual(raw_w, reenc);
+        const gop = try seen_words.getOrPut(testing.allocator, reenc);
+        try testing.expect(!gop.found_existing);
+    }
+    // Exactly (1 + 4)^3 = 125 valid canonical partial functions (absent + 4 present per key).
+    try testing.expectEqual(@as(usize, 125), seen_words.count());
+
+    // (2) Absent key never aliases key mapped to default value 0!
+    const w_empty = try layout.encode(0b000, &.{ 0, 0, 0 });
+    const w_zero_k0 = try layout.encode(0b001, &.{ int_value(0), 0, 0 });
+    try testing.expect(w_empty != w_zero_k0);
+    try testing.expectError(error.Bail, layout.apply(w_empty, 0));
+    try testing.expectEqual(int_value(0), try layout.apply(w_zero_k0, 0));
+
+    // (3) Non-canonical absent slot (present=0, slot!=0) must bail on decode.
+    const bad_non_canon = @as(u64, 1) << 3;
+    var tmp_vals: [3]u64 = undefined;
+    try testing.expectError(error.Bail, layout.decode(bad_non_canon, &tmp_vals));
+
+    // (4) Bag lifecycle: EmptyBag -> add k0 -> add k1 -> remove k0 -> shrink to empty -> reuse k0
+    //     + out-of-universe key bail.
+    var bag: u64 = w_empty;
+    bag = try layout.combine_single(bag, 0, int_value(1));
+    try testing.expectEqual(@as(u64, 0b001), layout.domain_mask(bag));
+    bag = try layout.combine_single(bag, 1, int_value(2));
+    try testing.expectEqual(@as(u64, 0b011), layout.domain_mask(bag));
+    try testing.expectEqual(int_value(2), try layout.apply(bag, 1));
+    bag = layout.restrict_remove(bag, 0);
+    try testing.expectEqual(@as(u64, 0b010), layout.domain_mask(bag));
+    try testing.expectError(error.Bail, layout.apply(bag, 0));
+    bag = layout.restrict_remove(bag, 1);
+    try testing.expectEqual(w_empty, bag);
+    bag = try layout.combine_single(bag, 0, int_value(3));
+    try testing.expectEqual(int_value(3), try layout.apply(bag, 0));
+    try testing.expectError(error.Bail, layout.combine_single(bag, 3, int_value(1)));
+
+    // (5) LiveObs observer packs EmptyBag, dynamic key growth, shrink-to-empty, and record promo.
+    var sp: intern.StringPool = undefined;
+    try sp.init_in_place(testing.allocator);
+    defer sp.deinit(testing.allocator);
+    var vp: value.ValuePool = undefined;
+    try vp.init_in_place(testing.allocator, &sp);
+    defer vp.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const agpa = arena.allocator();
+    const sh = try obs_mod.new_obs(agpa);
+    const k1 = try vp.mk_int(10);
+    const k2 = try vp.mk_int(20);
+    const v1 = try vp.mk_int(1);
+    const v2 = try vp.mk_int(2);
+    const empty_fcn = try vp.mk_fcn_pairs(&.{}, &.{});
+    const f1 = try vp.mk_fcn_pairs(&.{k1}, &.{v1});
+    const f12 = try vp.mk_fcn_pairs(&.{ k1, k2 }, &.{ v1, v2 });
+    const f2 = try vp.mk_fcn_pairs(&.{k2}, &.{v2});
+    try testing.expect(try obs_mod.observe_val(agpa, &vp, sh, empty_fcn));
+    // In TLA+, EmptyBag ([x \in {} |-> ...]) is identical to <<>>, so it starts as empty sequence
+    // and promotes to a partial function as soon as a non-empty .fcn value is observed.
+    try testing.expect(sh.* == .sequence and sh.sequence.max_len == 0);
+    try testing.expect(try obs_mod.observe_val(agpa, &vp, sh, f1));
+    try testing.expect(sh.* == .function and sh.function.partial);
+    try testing.expect(try obs_mod.observe_val(agpa, &vp, sh, f12));
+    try testing.expect(!try obs_mod.observe_val(agpa, &vp, sh, f2));
+    try testing.expect(!try obs_mod.observe_val(agpa, &vp, sh, empty_fcn));
+    try testing.expectEqual(@as(usize, 2), sh.function.keys.len);
+    const shapes = [_]*obs_mod.ObsShape{sh};
+    try testing.expect(obs_mod.has_partial_fcn(&shapes));
+    try testing.expect(obs_mod.obs_min_bits(sh) != null);
+}

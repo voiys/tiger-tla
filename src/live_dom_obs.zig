@@ -21,6 +21,7 @@ const ObsShape = obs_mod.ObsShape;
 pub const upgrade_at_steps_default: u64 = 100_000;
 pub const upgrade_min_states: u32 = 128;
 pub const auto_min_front_len: u32 = 64;
+pub const partial_fcn_stable_levels: u32 = 2;
 pub const max_obs_visited_rows: usize = 1 << 20;
 
 /// Exact BFS level-boundary snapshot passed from `general_bfs` to `aot_handoff`.
@@ -47,11 +48,20 @@ pub const PromoteFn = *const fn (
     hs: HandoffState,
 ) error{OutOfMemory}!PromoteAction;
 
+pub const ReadyFn = *const fn (
+    ctx: ?*anyopaque,
+    obs: *LiveObs,
+    total_states: u32,
+    front_len: u32,
+) bool;
+
 pub const LiveObsOpts = struct {
     record_rows: bool = true,
     upgrade_at_steps: u64 = upgrade_at_steps_default,
+    max_rows: usize = max_obs_visited_rows,
     promote_ctx: ?*anyopaque = null,
     promote_fn: ?PromoteFn = null,
+    ready_fn: ?ReadyFn = null,
 };
 
 pub const LiveObs = struct {
@@ -68,12 +78,18 @@ pub const LiveObs = struct {
     steps: u64 = 0,
     prev_front_len: u32 = 0,
     upgrade_at_steps: u64,
+    max_rows: usize = max_obs_visited_rows,
+    obs_grew_this_level: bool = false,
+    stable_levels: u32 = 0,
     disabled: bool = false,
     attempted: bool = false,
     promote_ctx: ?*anyopaque,
     promote_fn: ?PromoteFn,
+    ready_fn: ?ReadyFn = null,
     promoted_result: ?types.CheckResult = null,
     promoted_declined: ?[]const u8 = null,
+    /// Pre-promotion disable or handoff `.fallback` reason (never triggers a general restart).
+    fallback_reason: ?[]const u8 = null,
 
     pub fn init(
         gpa: Allocator,
@@ -105,8 +121,10 @@ pub const LiveObs = struct {
             .seq_lens = seq_lens,
             .record_rows = opts.record_rows,
             .upgrade_at_steps = opts.upgrade_at_steps,
+            .max_rows = opts.max_rows,
             .promote_ctx = opts.promote_ctx,
             .promote_fn = opts.promote_fn,
+            .ready_fn = opts.ready_fn,
         };
     }
 
@@ -130,8 +148,36 @@ pub const LiveObs = struct {
         return self.obs_visited_rows.items.len / self.nvars;
     }
 
+    pub fn set_fallback_reason(self: *LiveObs, reason: []const u8) void {
+        assert(self.nvars > 0);
+        assert(reason.len > 0);
+        if (self.fallback_reason == null) self.fallback_reason = reason;
+    }
+
+    pub fn disable_with_reason(self: *LiveObs, reason: []const u8) void {
+        assert(self.nvars > 0);
+        assert(reason.len > 0);
+        self.set_fallback_reason(reason);
+        self.disable();
+    }
+
+    /// Returns the real decline reason for telemetry (`perf.jit_decline`), or `null` when
+    /// promotion succeeded. Never triggers a general-tier restart on its own.
+    pub fn decline_reason(self: *const LiveObs) ?[]const u8 {
+        assert(self.nvars > 0);
+        assert(self.nvars <= 64);
+        if (self.promoted_result != null) return null;
+        if (self.promoted_declined) |why| return why;
+        if (self.fallback_reason) |why| return why;
+        if (!self.attempted) return "model finished before live-obs promotion threshold";
+        return "live observation handoff declined";
+    }
+
     pub fn disable(self: *LiveObs) void {
         assert(self.nvars > 0);
+        if (self.fallback_reason == null) {
+            self.fallback_reason = "live observation disabled during general search";
+        }
         self.disabled = true;
         self.obs_visited_rows.clearAndFree(self.gpa);
         _ = self.shape_arena.reset(.free_all);
@@ -153,12 +199,34 @@ pub const LiveObs = struct {
         assert(front_len <= total_states);
         const prev = self.prev_front_len;
         self.prev_front_len = front_len;
+        if (self.obs_grew_this_level) {
+            self.stable_levels = 0;
+            self.obs_grew_this_level = false;
+        } else {
+            self.stable_levels +|= 1;
+        }
+        if (self.ready_fn) |rf| {
+            if (!rf(self.promote_ctx, self, total_states, front_len)) return false;
+        }
+        if (self.plan.auto_mode and obs_mod.has_partial_fcn(self.obs)) {
+            self.disable_with_reason(
+                "observed partial/dynamic-domain function needs partial-function DomKind",
+            );
+            return false;
+        }
         if (!self.ready_to_promote(total_states)) return false;
+        if (obs_mod.has_partial_fcn(self.obs) and
+            self.stable_levels < partial_fcn_stable_levels)
+        {
+            return false;
+        }
         if (!self.plan.auto_mode) return true;
         const growing = front_len >= auto_min_front_len and
             (front_len > prev or front_len >= 256);
         if (!growing) {
-            self.disable();
+            self.disable_with_reason(
+                "live observation: frontier too small or not growing in auto mode",
+            );
             return false;
         }
         return true;
@@ -204,8 +272,8 @@ pub const LiveObs = struct {
         assert(raw_row.len == self.nvars);
         if (self.disabled) return false;
         if (self.record_rows) {
-            if (self.row_count() >= max_obs_visited_rows) {
-                self.disable();
+            if (self.row_count() >= self.max_rows) {
+                self.disable_with_reason("live observation: visited rows exceeded cap");
                 return false;
             }
             assert(self.row_count() == expected_id);
@@ -216,7 +284,7 @@ pub const LiveObs = struct {
                 const p = env.pool.promote(vid) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.EvalFailed => {
-                        self.disable();
+                        self.disable_with_reason("live observation: value promotion failed");
                         return false;
                     },
                 };
@@ -225,15 +293,19 @@ pub const LiveObs = struct {
             }
             break :blk promoted[0..self.nvars];
         } else raw_row;
-        const ok = self.observe_promoted(env, obs_row) catch |err| switch (err) {
+        var diag: obs_mod.ObsDiag = .{};
+        const ok = self.observe_promoted(env, obs_row, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Bail => {
-                self.disable();
+                const msg = diag.reason orelse "live observation: unsupported value shape";
+                self.disable_with_reason(msg);
                 return false;
             },
         };
         if (!ok) {
-            self.disable();
+            const msg = diag.reason orelse
+                "live observation: observed state exceeds 511-bit limit";
+            self.disable_with_reason(msg);
             return false;
         }
         if (self.record_rows) {
@@ -247,6 +319,7 @@ pub const LiveObs = struct {
         self: *LiveObs,
         env: *eval.ModelEnv,
         row: []const ValueId,
+        diag: *obs_mod.ObsDiag,
     ) lower.Err!bool {
         assert(row.len == self.nvars);
         const sa = self.shape_arena.allocator();
@@ -254,33 +327,45 @@ pub const LiveObs = struct {
         for (0..self.nvars) |vi| {
             const bit = @as(u64, 1) << @intCast(vi);
             if ((self.plan.need_obs_mask & bit) != 0) {
-                const ov = obs_mod.observe_val_with_scratch(
+                const grew = try obs_mod.observe_val_diag(
                     sa,
                     &env.pool,
                     self.gpa,
                     self.obs[vi],
                     row[vi],
+                    diag,
                 );
-                _ = try ov;
+                if (grew) self.obs_grew_this_level = true;
                 obs_mod.promote_obs_ids(
                     &env.pool,
                     self.gpa,
                     self.obs[vi],
                 ) catch |err| switch (err) {
-                    error.Bail => return error.Bail,
+                    error.Bail => {
+                        obs_mod.ObsDiag.set(
+                            diag,
+                            "live observation: shape node promotion cap exceeded",
+                        );
+                        return error.Bail;
+                    },
                     error.OutOfMemory, error.EvalFailed => |e| return lower.map_eval_err(e),
                 };
-                const lb = obs_mod.obs_min_bits(self.obs[vi]) orelse return false;
+                const lb = obs_mod.obs_min_bits(self.obs[vi]) orelse {
+                    obs_mod.ObsDiag.set(diag, "live observation: sequence has non-scalar element");
+                    return false;
+                };
                 extra_bits +|= lb;
             } else if ((self.plan.need_seq_mask & bit) != 0) {
                 const v = self.plan.vars[vi];
-                _ = try obs_mod.observe_seq_len_into(
+                const grew = try obs_mod.observe_seq_len_diag(
                     &env.pool,
                     self.plan.pool,
                     v.dom,
                     row[vi],
                     &self.seq_lens[vi],
+                    diag,
                 );
+                if (grew) self.obs_grew_this_level = true;
                 if (self.seq_lens[vi] > 0) {
                     const full = self.plan.pool.min_dom_bits(v.dom, self.seq_lens[vi]);
                     const base = self.plan.pool.min_dom_bits(v.dom, 0);
@@ -288,7 +373,13 @@ pub const LiveObs = struct {
                 }
             }
         }
-        if (self.plan.known_bits +| extra_bits >= 512) return false;
+        if (self.plan.known_bits +| extra_bits >= 512) {
+            obs_mod.ObsDiag.set(
+                diag,
+                "live observation: observed state width exceeds 511-bit limit",
+            );
+            return false;
+        }
         return true;
     }
 };
@@ -351,6 +442,8 @@ test "live_dom_obs: non-scalar seq elem aborts observation on row 0" {
     try env.env.eval_init(&init_rows);
     try testing.expect(!try lo.observe_and_store(&env.env, init_rows.items, 0));
     try testing.expect(lo.disabled);
+    try testing.expect(lo.decline_reason() != null);
+    try testing.expect(std.mem.indexOf(u8, lo.decline_reason().?, "non-scalar") != null);
     try testing.expectEqual(@as(usize, 0), lo.obs_visited_rows.items.len);
 }
 

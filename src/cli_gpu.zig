@@ -292,23 +292,97 @@ pub fn run_gpu_cli(
         defer if (!env.skip_teardown) af.deinit(gpa);
         return emit_gpu_check_result(env, opts, c.start, &af, w);
     }
+    if (!opts.gpu_sim and !tiger_tla.aot_handoff.gpu_handoff.flying_start_disabled()) {
+        return run_gpu_flying_cli(c, model);
+    }
+    return run_gpu_direct_cli(c, model);
+}
+
+fn run_gpu_direct_cli(c: GpuCliCtx, model: *tiger_tla.pipeline_base.Model) !u8 {
+    assert(c.opts.gpu or c.opts.gpu_sim);
+    assert(model.env_ready);
     var diag: tiger_tla.gpu_ir.LowerDiag = .{};
     var prog = tiger_tla.gpu_ir.lower_env(
-        gpa,
+        c.gpa,
         &model.env,
-        opts.check_options(),
+        c.opts.check_options(),
         &diag,
     ) catch |err| switch (err) {
         error.GpuUnsupported => {
-            if (!opts.json and !opts.terse) {
-                try w.print("GPU lowering declined ({s}). Using CPU.\n", .{diag.reason});
+            if (!c.opts.json and !c.opts.terse) {
+                try c.w.print("GPU lowering declined ({s}). Using CPU.\n", .{diag.reason});
             }
             return run_loaded_cpu_fallback(c, model);
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
-    defer if (!env.skip_teardown) prog.deinit(gpa);
+    defer if (!c.env.skip_teardown) prog.deinit(c.gpa);
     return execute_gpu_prog(c, model, &prog);
+}
+
+fn replay_handoff_violation(c: GpuCliCtx, status: types.CheckStatus) !u8 {
+    assert(status != .ok);
+    assert(c.paths.spec_path.len > 0);
+    var replay = c.opts.*;
+    replay.workers = 1;
+    replay.auto_workers = false;
+    replay.tier_mode = .force_general;
+    return cli_check.run_checked(
+        c.gpa,
+        c.env,
+        &replay,
+        c.paths,
+        c.library_dirs,
+        c.runner,
+        c.w,
+        status,
+    );
+}
+
+fn run_gpu_flying_cli(
+    c: GpuCliCtx,
+    model: *tiger_tla.pipeline_base.Model,
+) !u8 {
+    assert(c.opts.gpu);
+    assert(!c.opts.gpu_sim);
+    assert(model.env_ready);
+    const use_metal = tiger_tla.gpu_metal.is_available();
+    const use_hip = !use_metal and tiger_tla.gpu_hip.is_available();
+    if (!use_metal and !use_hip) {
+        if (!c.opts.json and !c.opts.terse) {
+            try c.w.writeAll(
+                "GPU (--gpu): no Metal/HIP GPU available on this host; falling back to CPU.\n",
+            );
+        }
+        return run_loaded_cpu_fallback(c, model);
+    }
+    const gpu_cfg = make_gpu_cfg(c.opts, use_hip);
+    const fb = gpu_fallback_opts(c.opts, c.env.cpu_count);
+    const handoff = tiger_tla.aot_handoff.gpu_handoff;
+    const backend: handoff.Backend = if (use_metal) .metal else .hip;
+    const out = try handoff.run_gpu_flying_start(
+        c.gpa,
+        c.env.io,
+        &model.env,
+        c.opts.check_options(),
+        fb.workers,
+        gpu_cfg,
+        backend,
+    );
+    switch (out) {
+        .checked => |res_in| {
+            var res = res_in;
+            defer if (!c.env.skip_teardown) res.deinit(c.gpa);
+            return emit_gpu_check_result(c.env, c.opts, c.start, &res, c.w);
+        },
+        .violation => |v| return replay_handoff_violation(c, v.status),
+        .declined => |why| {
+            if (!c.opts.json and !c.opts.terse) {
+                try c.w.print("GPU lowering declined ({s}). Using CPU.\n", .{why});
+            }
+            return run_loaded_cpu_fallback(c, model);
+        },
+    }
 }
 
 fn make_gpu_cfg(opts: *const CliOptions, use_hip: bool) tiger_tla.gpu_sim.GpuRunConfig {
