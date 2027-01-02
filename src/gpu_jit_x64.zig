@@ -16,6 +16,7 @@ const lower_read = @import("gpu_jit_lower_read.zig");
 const lower_rules = @import("gpu_jit_lower_rules.zig");
 const lower_tape = @import("gpu_jit_lower_tape.zig");
 const lower_sym = @import("gpu_jit_lower_sym.zig");
+const static_facts = @import("gpu_jit_static_facts.zig");
 const static_oa = @import("gpu_jit_static_oa.zig");
 const M = @import("gpu_jit_mac_x64.zig");
 const x64 = @import("x64_asm.zig");
@@ -107,6 +108,7 @@ pub const TapeCtx = struct {
     cache_slot: [2]i32 = .{ -1, -1 },
     pred_cnt: []const u32 = &.{},
     static_oa: static_oa.StaticOa = .{},
+    facts: static_facts.StaticFacts = .{},
     os_in_regs: bool = false,
     bail_patches: std.ArrayList(u32) = .empty,
     done_patches: std.ArrayList(u32) = .empty,
@@ -237,28 +239,45 @@ pub const Compiler = struct {
     pub const emit_bail_jmp = arch.emit_bail_jmp;
     pub const emit_done_jmp = arch.emit_done_jmp;
 
-    pub fn emit_popcnt_acc(self: *Compiler) Error!void {
+    pub fn emit_popcnt_reg(self: *Compiler, dst: Reg) Error!void {
         assert(self.lanes >= 1);
-        assert(self.lanes <= 8);
+        assert(dst != .rsp);
         const at = self.a.pos();
         if (self.has_popcnt) {
-            try M.popcnt64_hw(&self.a, .rax, .rax);
+            try M.popcnt64_hw(&self.a, dst, dst);
         } else {
+            try M.mov64(&self.a, .rax, dst);
             try M.popcnt64_swar(&self.a);
+            try M.mov64(&self.a, dst, .rax);
         }
         assert(self.a.pos() > at);
     }
 
+    pub fn emit_popcnt_acc(self: *Compiler) Error!void {
+        return self.emit_popcnt_reg(.rax);
+    }
+
     /// Native hardware TLA+ floor division (`a \div b`) or Euclidean modulo (`a % b`).
-    pub fn emit_divmod_inline(self: *Compiler, t: *TapeCtx, is_div: bool, h: u32) Error!void {
+    pub fn emit_divmod_inline(
+        self: *Compiler,
+        t: *TapeCtx,
+        pc: u32,
+        is_div: bool,
+        h: u32,
+    ) Error!void {
         assert(h >= 2);
+        assert(pc < t.ops.len);
         const at = self.a.pos();
         try self.load_slot(t, .rax, h - 2);
-        try M.as_int_jcc(&self.a, .rax, .rdx);
-        try self.emit_bail_cond(t, .ne);
+        if (!t.facts.top1_is_int32(pc)) {
+            try M.as_int_jcc(&self.a, .rax, .rdx);
+            try self.emit_bail_cond(t, .ne);
+        }
         try self.load_slot(t, .rcx, h - 1);
-        try M.as_int_jcc(&self.a, .rcx, .rdx);
-        try self.emit_bail_cond(t, .ne);
+        if (!t.facts.top0_is_int32(pc)) {
+            try M.as_int_jcc(&self.a, .rcx, .rdx);
+            try self.emit_bail_cond(t, .ne);
+        }
         common.discard_above(t, h - 2);
         try self.a.test_rr64(.rcx, .rcx);
         try self.emit_bail_cond(t, .le);
@@ -454,6 +473,7 @@ pub const Compiler = struct {
 
     pub fn deinit_tape(self: *Compiler, t: *TapeCtx) void {
         t.static_oa.deinit(self.gpa);
+        t.facts.deinit(self.gpa);
         common.deinit_tape_base(self.gpa, t);
     }
 

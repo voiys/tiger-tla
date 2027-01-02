@@ -71,7 +71,7 @@ test "gpu_jit_x64: inline popcnt, lea-rip, jump table, bsearch, and 2-reg TOS ca
     const want_lea = [_]u8{ 0x48, 0x8D, 0x0D, 0x08, 0x00, 0x00, 0x00 };
     try testing.expectEqualSlices(u8, &want_lea, c.a.buf.items[0..7]);
 
-    // 3. Inline set_card with hardware popcnt emits 0xF3 0x48 0x0F 0xB8 0xC0 and no call.
+    // 3. Inline set_card with hardware popcnt runs in-place on TOS (r10) with no call.
     c.a.buf.clearRetainingCapacity();
     var in_h = [_]i32{ 0, 1, 2, 1, 1 };
     var pc_pos = [_]u32{ 0, 0, 0, 0, 0 };
@@ -87,8 +87,9 @@ test "gpu_jit_x64: inline popcnt, lea-rip, jump table, bsearch, and 2-reg TOS ca
     defer t.done_patches.deinit(gpa);
     defer t.jmp_patches.deinit(gpa);
     try lower_tape.emit_tape_body(Compiler, &c, &t);
-    const popcnt_seq = [_]u8{ 0xF3, 0x48, 0x0F, 0xB8, 0xC0 };
-    try testing.expect(std.mem.indexOf(u8, c.a.buf.items, &popcnt_seq) != null);
+    const popcnt_r10 = [_]u8{ 0xF3, 0x4D, 0x0F, 0xB8, 0xD2 };
+    try testing.expect(std.mem.indexOf(u8, c.a.buf.items, &popcnt_r10) != null);
+    try testing.expect(std.mem.indexOf(u8, c.a.buf.items, &.{ 0xFF, 0xD3 }) == null);
     // Final slot 0 remains cached in r10/r11 (zero stack spills across push+push+add+set_card).
     try testing.expect(t.cache_slot[0] == 0 or t.cache_slot[1] == 0);
 
@@ -551,4 +552,31 @@ test "x86_64 jtab_open handles high-bit unsigned min_v without overflow" {
     try testing.expect(a_lo.buf.items.len > p_lo);
     // Small min_v must emit `sub rax, imm8` (48 83 E8 05), not `add rax, -5`.
     try testing.expect(std.mem.indexOf(u8, a_lo.buf.items, &.{ 0x48, 0x83, 0xE8, 0x05 }) != null);
+}
+
+test "gpu_jit_x64: T1700 static facts elide repeated field checks and lower bitmask branch" {
+    const gpa = std.testing.allocator;
+    const f: ir.Field = .{ .offset = 0, .width = 4, .max_code = 10, .int_base = 0 };
+    const ops = [_]GpuOp{
+        .{ .read_field = .{ .field = f } },
+        .{ .read_field = .{ .field = f } },
+        .{ .int_cmp = .eq },
+        .{ .jump_if_false = 7 },
+        .{ .read_field = .{ .field = f } },
+        .{ .int_in_bit_mask = .{ .base = 0, .mask = 0b10101 } },
+        .{ .jump = 8 },
+        .{ .push = 0 },
+    };
+    const vars = [_]gpu_ir.VarInfo{.{ .name = "x", .offset = 0, .width = 8 }};
+    const prog = common.test_prog("T1700X64", .w64, 8, .{ 0xff, 0, 0, 0, 0, 0, 0, 0 }, &vars, &ops);
+    var c = Compiler.init(gpa, &prog, 1);
+    defer c.deinit();
+    const off = try c.compile_pred(.{ .start = 0, .len = ops.len });
+    const code = c.a.buf.items[off..];
+    try std.testing.expect(code.len > 16);
+    var cmp10: usize = 0;
+    for (0..code.len - 2) |k| {
+        if (code[k] == 0x83 and (code[k + 1] & 0xF8) == 0xF8 and code[k + 2] == 10) cmp10 += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), cmp10);
 }

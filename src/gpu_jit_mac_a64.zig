@@ -246,6 +246,24 @@ pub fn asr64(a: *Asm, reg: Reg, shift: u6) Error!void {
     try a.emit(0x9340fc00 | (@as(u32, shift) << 16) | (reg.enc() << 5) | reg.enc());
 }
 
+/// 1-instruction `EOR Xd, Xd, #1` (64-bit logical immediate `N=1, immr=0, imms=0`).
+pub fn eor_imm1(a: *Asm, reg: Reg) Error!void {
+    assert(reg != .sp_zr);
+    const at = a.pos();
+    try a.emit(0xD2400000 | (reg.enc() << 5) | reg.enc());
+    assert(a.pos() == at + 4);
+}
+
+/// 1-instruction `TST Xn, #mask` when `mask` is an AArch64 logical immediate; returns false else.
+pub fn try_tst_imm64(a: *Asm, src: Reg, mask: u64) Error!bool {
+    assert(src != .sp_zr);
+    const enc = a64_imm.encode_logical_imm64(mask) orelse return false;
+    const at = a.pos();
+    try a64_imm.emit_tst_imm64(a, src, enc);
+    assert(a.pos() == at + 4);
+    return true;
+}
+
 pub fn add_i64_imm(a: *Asm, dst: Reg, src: Reg, delta: i64) Error!void {
     assert(dst != .x17);
     assert(src != .x17);

@@ -98,7 +98,7 @@ pub fn flush_cache(self: anytype, t: anytype, live_h: u32) common.Error!void {
     assert(t.cache_slot[1] == -1);
 }
 
-fn alloc_cache_slot(self: anytype, t: anytype, h: u32) common.Error!@TypeOf(self.*).mac.Reg {
+pub fn alloc_slot(self: anytype, t: anytype, h: u32) common.Error!@TypeOf(self.*).mac.Reg {
     const C = @TypeOf(self.*);
     const M = C.mac;
     assert(h < common.max_stack);
@@ -120,6 +120,88 @@ fn alloc_cache_slot(self: anytype, t: anytype, h: u32) common.Error!@TypeOf(self
     t.cache_slot[ev] = hi;
     assert(t.cache_slot[0] != t.cache_slot[1]);
     return reg;
+}
+
+/// Returns the cached TOS register holding slot `h`, or loads it into `fallback` without
+/// altering `t.cache_slot`.
+pub fn peek_slot(
+    self: anytype,
+    t: anytype,
+    h: u32,
+    fallback: @TypeOf(self.*).mac.Reg,
+) common.Error!@TypeOf(self.*).mac.Reg {
+    const C = @TypeOf(self.*);
+    const M = C.mac;
+    assert(h < common.max_stack);
+    assert(fallback != M.R.tos[0]);
+    assert(fallback != M.R.tos[1]);
+    const hi: i32 = @intCast(h);
+    if (t.cache_slot[0] == hi) return M.R.tos[0];
+    if (t.cache_slot[1] == hi) return M.R.tos[1];
+    try M.ld64(&self.a, fallback, M.R.sp, C.slot_disp(h));
+    return fallback;
+}
+
+/// Ensures slot `h` resides in a TOS register for in-place unary updates (0 moves if cached).
+pub fn load_inplace_slot(self: anytype, t: anytype, h: u32) common.Error!@TypeOf(self.*).mac.Reg {
+    const C = @TypeOf(self.*);
+    const M = C.mac;
+    assert(h < common.max_stack);
+    assert(t.cache_slot[0] == -1 or t.cache_slot[0] != t.cache_slot[1]);
+    const hi: i32 = @intCast(h);
+    if (t.cache_slot[0] == hi) return M.R.tos[0];
+    if (t.cache_slot[1] == hi) return M.R.tos[1];
+    const dst = try alloc_slot(self, t, h);
+    try M.ld64(&self.a, dst, M.R.sp, C.slot_disp(h));
+    return dst;
+}
+
+pub fn BinopRegs(Reg: type) type {
+    return struct { dst: Reg, rhs: Reg };
+}
+
+/// Prepares `(dst = slot h-2 in TOS, rhs = slot h-1)` for binary ops writing back to `h-2`.
+/// Discards `h-1` from `t.cache_slot` without clobbering `rhs`; guarantees `dst != rhs`.
+pub fn prepare_binop_slots(
+    self: anytype,
+    t: anytype,
+    h: u32,
+) common.Error!BinopRegs(@TypeOf(self.*).mac.Reg) {
+    const C = @TypeOf(self.*);
+    const M = C.mac;
+    assert(h >= 2);
+    assert(h <= common.max_stack);
+    const rhs = try peek_slot(self, t, h - 1, M.R.t1);
+    const hi2: i32 = @intCast(h - 2);
+    const dst: M.Reg = if (t.cache_slot[0] == hi2)
+        M.R.tos[0]
+    else if (t.cache_slot[1] == hi2)
+        M.R.tos[1]
+    else blk: {
+        const ev: usize = if (rhs == M.R.tos[0])
+            1
+        else if (rhs == M.R.tos[1])
+            0
+        else if (t.cache_slot[0] < 0)
+            0
+        else if (t.cache_slot[1] < 0)
+            1
+        else if (t.cache_slot[0] < t.cache_slot[1])
+            0
+        else
+            1;
+        const old = t.cache_slot[ev];
+        if (old >= 0 and old < @as(i32, @intCast(h - 1))) {
+            try M.st64(&self.a, M.R.sp, C.slot_disp(@intCast(old)), M.R.tos[ev]);
+        }
+        t.cache_slot[ev] = hi2;
+        try M.ld64(&self.a, M.R.tos[ev], M.R.sp, C.slot_disp(h - 2));
+        break :blk M.R.tos[ev];
+    };
+    common.discard_above(t, h - 1);
+    assert(dst != rhs);
+    assert(t.cache_slot[0] == hi2 or t.cache_slot[1] == hi2);
+    return .{ .dst = dst, .rhs = rhs };
 }
 
 pub fn load_slot(
@@ -156,7 +238,7 @@ pub fn store_slot(
     assert(src != M.R.tos[0]);
     assert(src != M.R.tos[1]);
     const at = self.a.pos();
-    const dst = try alloc_cache_slot(self, t, h);
+    const dst = try alloc_slot(self, t, h);
     try M.mov64(&self.a, dst, src);
     assert(self.a.pos() > at);
 }
@@ -165,7 +247,7 @@ pub fn store_imm_slot(self: anytype, t: anytype, h: u32, v: u64) common.Error!vo
     const M = @TypeOf(self.*).mac;
     assert(h < common.max_stack);
     const at = self.a.pos();
-    const dst = try alloc_cache_slot(self, t, h);
+    const dst = try alloc_slot(self, t, h);
     try M.movi64(&self.a, dst, v);
     assert(self.a.pos() > at);
 }

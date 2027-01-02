@@ -17,6 +17,7 @@ const lower_rules = @import("gpu_jit_lower_rules.zig");
 const lower_sym = @import("gpu_jit_lower_sym.zig");
 const jit_common = @import("jit_common.zig");
 const lower_tape = @import("gpu_jit_lower_tape.zig");
+const static_facts = @import("gpu_jit_static_facts.zig");
 const static_oa = @import("gpu_jit_static_oa.zig");
 const M = @import("gpu_jit_mac_a64.zig");
 
@@ -158,6 +159,7 @@ pub const TapeCtx = struct {
     cache_slot: [2]i32 = .{ -1, -1 },
     pred_cnt: []const u32 = &.{},
     static_oa: static_oa.StaticOa = .{},
+    facts: static_facts.StaticFacts = .{},
     os_in_regs: bool = false,
     bail_patches: std.ArrayList(Patch) = .empty,
     done_patches: std.ArrayList(Patch) = .empty,
@@ -254,41 +256,68 @@ pub const Compiler = struct {
         assert(t.bail_patches.items.len > 0);
     }
 
-    pub fn emit_popcnt_acc(self: *Compiler) Error!void {
+    pub fn emit_popcnt_reg(self: *Compiler, dst: Reg) Error!void {
         assert(self.lanes >= 1);
-        assert(self.lanes <= 8);
-        try self.a.popcnt64_neon(.x0, .x0);
+        assert(dst != .sp_zr);
+        try self.a.popcnt64_neon(dst, dst);
         assert(self.a.pos() > 0);
     }
 
+    pub fn emit_popcnt_acc(self: *Compiler) Error!void {
+        return self.emit_popcnt_reg(.x0);
+    }
+
+    pub fn peek_checked_int32(
+        self: *Compiler,
+        t: *TapeCtx,
+        known_int32: bool,
+        slot: u32,
+        dst: Reg,
+    ) Error!Reg {
+        assert(t.ops.len > 0);
+        assert(slot < max_stack);
+        const reg = try arch.peek_slot(self, t, slot, dst);
+        if (!known_int32) {
+            try M.as_int_jcc(&self.a, reg, .x2);
+            try self.emit_bail_jcc(t, .ne);
+        }
+        return reg;
+    }
+
     /// Native hardware TLA+ floor division (`a \div b`) or Euclidean modulo (`a % b`).
-    pub fn emit_divmod_inline(self: *Compiler, t: *TapeCtx, is_div: bool, h: u32) Error!void {
+    pub fn emit_divmod_inline(
+        self: *Compiler,
+        t: *TapeCtx,
+        pc: u32,
+        is_div: bool,
+        h: u32,
+    ) Error!void {
         assert(h >= 2);
-        try self.load_slot(t, .x0, h - 2);
-        try M.as_int_jcc(&self.a, .x0, .x2);
-        try self.emit_bail_jcc(t, .ne);
-        try self.load_slot(t, .x1, h - 1);
-        try M.as_int_jcc(&self.a, .x1, .x2);
-        try self.emit_bail_jcc(t, .ne);
-        try self.a.cmp_ri64(.x1, 0);
+        assert(pc < t.ops.len);
+        const lhs = try self.peek_checked_int32(t, t.facts.top1_is_int32(pc), h - 2, .x0);
+        const rhs = try self.peek_checked_int32(t, t.facts.top0_is_int32(pc), h - 1, .x1);
+        try self.a.cmp_ri64(rhs, 0);
         try self.emit_bail_jcc(t, .le);
-        try self.a.sdiv64(.x2, .x0, .x1);
-        try self.a.msub64(.x3, .x2, .x1, .x0);
+        try self.a.sdiv64(.x2, lhs, rhs);
+        try self.a.msub64(.x3, .x2, rhs, lhs);
         if (is_div) {
             const j_exact = try self.a.cbz_placeholder(true, .x3);
-            try self.a.eor_rr64(.x4, .x0, .x1);
+            try self.a.eor_rr64(.x4, lhs, rhs);
             const j_same_sign = try self.a.tbz_placeholder(.x4, 63);
             try self.a.sub_ri64(.x2, .x2, 1);
             self.a.patch_tb(j_same_sign);
             self.a.patch_cond(j_exact);
             try M.as_int_jcc(&self.a, .x2, .x3);
             try self.emit_bail_jcc(t, .ne);
-            try self.store_slot(t, h - 2, .x2);
+            common.discard_above(t, h - 1);
+            const dst = try arch.alloc_slot(self, t, h - 2);
+            try M.mov64(&self.a, dst, .x2);
         } else {
-            try self.a.add_rr64(.x4, .x3, .x1);
+            try self.a.add_rr64(.x4, .x3, rhs);
             try self.a.cmp_ri64(.x3, 0);
-            try self.a.csel64(.x0, .x4, .x3, .lt);
-            try self.store_slot(t, h - 2, .x0);
+            common.discard_above(t, h - 1);
+            const dst = try arch.alloc_slot(self, t, h - 2);
+            try self.a.csel64(dst, .x4, .x3, .lt);
         }
         assert(self.a.pos() > 0);
     }
@@ -548,6 +577,7 @@ pub const Compiler = struct {
         self.gpa.free(t.bail_at);
         t.loops.deinit(self.gpa);
         t.static_oa.deinit(self.gpa);
+        t.facts.deinit(self.gpa);
         common.deinit_tape_base(self.gpa, t);
     }
 
@@ -611,19 +641,15 @@ pub const Compiler = struct {
         const base_off: i32 = @intCast(l.frame_off);
         switch (l.kind) {
             .ints => {
-                try self.load_slot(t, .x1, h - 1);
-                try M.as_int_jcc(&self.a, .x1, .x2);
-                try self.emit_bail_jcc(t, .ne);
-                try self.load_slot(t, .x0, h - 2);
-                try M.as_int_jcc(&self.a, .x0, .x2);
-                try self.emit_bail_jcc(t, .ne);
-                try self.a.str_u64(.x0, a64.sp, base_off);
-                try self.a.str_u64(.x1, a64.sp, base_off + 8);
+                const hi_r = try self.peek_checked_int32(t, t.facts.top0_is_int32(pc), h - 1, .x1);
+                const lo_r = try self.peek_checked_int32(t, t.facts.top1_is_int32(pc), h - 2, .x0);
+                try self.a.str_u64(lo_r, a64.sp, base_off);
+                try self.a.str_u64(hi_r, a64.sp, base_off + 8);
             },
             .idx => try self.a.str_u64(a64.xzr, a64.sp, base_off),
             .set => {
-                try self.load_slot(t, .x0, h - 1);
-                try self.a.str_u64(.x0, a64.sp, base_off);
+                const r = try arch.peek_slot(self, t, h - 1, .x0);
+                try self.a.str_u64(r, a64.sp, base_off);
             },
         }
         try self.flush_cache(t, h0);
@@ -751,8 +777,10 @@ pub const Compiler = struct {
         const base_off: i32 = @intCast(l.frame_off);
         if (l.mode != .emit) {
             try self.a.ldr_u64(.x10, a64.sp, slot_disp(h0));
-            try M.as_bool_jcc(&self.a, .x10);
-            try self.emit_bail_jcc(t, .hi);
+            if (!t.facts.top0_is_bool(pc)) {
+                try M.as_bool_jcc(&self.a, .x10);
+                try self.emit_bail_jcc(t, .hi);
+            }
         }
         if (l.stored != 0) try self.emit_loop_restore_locals(l, base_off);
         try self.a.ldr_u64(.x2, a64.sp, base_off + 24);
@@ -948,7 +976,7 @@ test "gpu_jit_a64: near-branch >1024 ops stays compact and >1 MiB tape retries w
     try testing.expectEqual(@as(usize, 0), far_pairs);
 
     // 2. Synthetic >1 MiB tape forces automatic far-branch relaxation and runs cleanly on ARM64.
-    const big_ops = try test_build_add_chain(gpa, 0, 45000, &.{.bool_not});
+    const big_ops = try test_build_add_chain(gpa, 0, 70000, &.{.bool_not});
     defer gpa.free(big_ops);
     const big_prog = common.test_prog("FarBig", .w64, 8, sm, &dummy_vars, big_ops);
     var cb = Compiler.init(gpa, &big_prog, 1);

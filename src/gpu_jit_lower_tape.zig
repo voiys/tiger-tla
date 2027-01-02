@@ -15,6 +15,7 @@ const lower_bitrules = @import("gpu_jit_lower_bitrules.zig");
 const lower_fused = @import("gpu_jit_lower_fused.zig");
 const lower_ops = @import("gpu_jit_lower_ops.zig");
 const lower_rules = @import("gpu_jit_lower_rules.zig");
+const static_facts = @import("gpu_jit_static_facts.zig");
 const static_oa = @import("gpu_jit_static_oa.zig");
 const tape_opt = @import("gpu_jit_tape_opt.zig");
 
@@ -30,7 +31,6 @@ const cases_has_val = common.cases_has_val;
 const val_case_less = common.val_case_less;
 const single_active_lane = common.single_active_lane;
 const collect_mask_cases = common.collect_mask_cases;
-const is_branch_op = common.is_branch_op;
 
 /// Dispatches on `C.mac.R.val`: linear compares, dense jump table, or sparse binary search.
 pub fn emit_val_dispatch(
@@ -199,7 +199,7 @@ fn emit_val_bsearch(
     assert(done_pos > 0);
 }
 
-/// Fuses `read_field; push; eq; <branch>` into one compare-and-branch; false if not fusable.
+/// Fuses `read_field; push; eq; [bool_not;] <branch>` into one compare-and-branch.
 pub fn try_fuse_read_field_eq(
     C: type,
     self: *C,
@@ -207,30 +207,28 @@ pub fn try_fuse_read_field_eq(
     i: usize,
     h: u32,
     rf: ir.FieldRead,
-) Error!bool {
+) Error!usize {
     const M = C.mac;
     assert(i < t.ops.len);
     const f = rf.field;
     if (rf.source != .current or f.int_base != null or f.width == 0 or f.width > 64) {
-        return false;
+        return 0;
     }
-    if (@as(u32, f.offset) + f.width > self.prog.total_bits) return false;
-    if (!lower_fused.can_fuse(C, t, i + 1) or !lower_fused.can_fuse(C, t, i + 2) or
-        !lower_fused.can_fuse(C, t, i + 3)) return false;
-    if (t.ops[i + 1] != .push or t.ops[i + 2] != .eq or !is_branch_op(t.ops[i + 3])) {
-        return false;
-    }
+    if (@as(u32, f.offset) + f.width > self.prog.total_bits) return 0;
+    if (!lower_fused.can_fuse(C, t, i + 1) or !lower_fused.can_fuse(C, t, i + 2)) return 0;
+    if (t.ops[i + 1] != .push or t.ops[i + 2] != .eq) return 0;
+    const bm = lower_fused.match_branch_after(C, t, i + 3) orelse return 0;
     try M.gf(&self.a, M.R.cur, f.offset, f.width, M.R.acc, M.R.t1);
-    if (f.max_code < ir.mask64(f.width)) {
+    if (!t.facts.skip_range(i) and f.max_code < ir.mask64(f.width)) {
         try M.cmp_u64_imm(&self.a, M.R.acc, f.max_code);
         try self.emit_bail_cond(t, .hi);
     }
-    const br = t.ops[i + 3];
-    if (br != .guard_bail_if_false) try self.flush_cache(t, h);
+    if (bm.br != .guard_bail_if_false) try self.flush_cache(t, h);
     try M.cmp_u64_imm(&self.a, M.R.acc, t.ops[i + 1].push);
-    try lower_fused.emit_branch_cc(C, self, t, @intCast(i + 3), br, .eq);
+    const cond: arch.Cond = if (bm.invert) .ne else .eq;
+    try lower_fused.emit_branch_cc(C, self, t, bm.br_pc, bm.br, cond);
     assert(self.a.pos() > 0);
-    return true;
+    return 3 + bm.extra_ops;
 }
 
 pub fn emit_expand_call(
@@ -686,14 +684,43 @@ fn emit_pred_once(C: type, self: *C, t: anytype, fsz: anytype) Error!bool {
     }
     t.pc_pos[ops_len] = self.a.pos();
     if (t.in_h[ops_len] == 1) {
-        try self.load_slot(t, M.R.acc, 0);
-        try M.as_bool_jcc(&self.a, M.R.acc);
-        try self.emit_bail_cond(t, .hi);
-        try M.st32(&self.a, M.R.out_ok, 0, M.R.acc);
+        const reg = try arch.peek_slot(self, t, 0, M.R.acc);
+        if (!t.facts.top0_is_bool(ops_len)) {
+            try M.as_bool_jcc(&self.a, reg);
+            try self.emit_bail_cond(t, .hi);
+        }
+        try M.st32(&self.a, M.R.out_ok, 0, reg);
         try M.set_bool(&self.a, M.R.acc, false);
         try self.emit_done_jmp(t);
     }
     return self.emit_epilogue(t, fsz, 1);
+}
+
+fn populate_static_facts(
+    C: type,
+    self: *C,
+    t: anytype,
+    entry: u32,
+    lg: LeadingGuard,
+) Error!void {
+    const M = C.mac;
+    assert(t.ops.len > 0);
+    assert(entry <= t.ops.len);
+    const bail_opt: ?[]const bool = if (comptime M.caps.has_loops) t.bail_at else null;
+    const loop_slice: []const common.LoopInfo = if (comptime M.caps.has_loops)
+        t.loops.items
+    else
+        &.{};
+    t.facts = try static_facts.analyze_static_facts(
+        self.gpa,
+        self.prog,
+        t.ops,
+        t.in_h,
+        bail_opt,
+        loop_slice,
+        entry,
+        lg,
+    );
 }
 
 pub fn compile_pred(self: anytype, range: ir.Range) Error!u32 {
@@ -710,6 +737,7 @@ pub fn compile_pred(self: anytype, range: ir.Range) Error!u32 {
     const preds = try tape_opt.compute_live_preds(M.caps.has_loops, self.gpa, opt_ops, t.in_h, 0);
     defer self.gpa.free(preds);
     t.pred_cnt = preds;
+    try populate_static_facts(C, self, &t, 0, .none);
     const start = self.a.pos();
     const fsz = self.tape_frame_size(&t);
     for (0..2) |attempt| {
@@ -797,6 +825,7 @@ pub fn compile_action(
     t.pred_cnt = preds;
     const has_loops = if (comptime M.caps.has_loops) t.loops.items.len > 0 else false;
     const bail_opt: ?[]const bool = if (comptime M.caps.has_loops) t.bail_at else null;
+    try populate_static_facts(C, self, &t, entry, lg);
     t.static_oa = try static_oa.analyze_static_oa(
         self.gpa,
         self.prog,
@@ -924,5 +953,6 @@ pub fn analyze_tape_linear(_: anytype, t: anytype) Error!void {
 test {
     _ = tape_opt;
     _ = static_oa;
+    _ = static_facts;
     _ = lower_bitrules;
 }

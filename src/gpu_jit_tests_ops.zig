@@ -740,3 +740,126 @@ test "P3E dynamic dense reads preserve sign, stride, length and crossing-lane fa
     try index_case(true, 2, 1, 4, 2);
     try index_case(true, 3, 1, 4, null);
 }
+
+test "T1700 static facts: bail preservation per elided class and bitmask/slice/merge parity" {
+    if (comptime !native.supported) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const iv = ir.int_value;
+    const bad_i64: u64 = @as(u64, 1) << 40;
+    const f_dom: ir.Field = .{ .offset = 0, .width = 4, .max_code = 5, .int_base = 0 };
+    const f_ovf: ir.Field = .{
+        .offset = 0,
+        .width = 2,
+        .max_code = 3,
+        .int_base = std.math.maxInt(i32) - 1,
+    };
+
+    // 1. Non-bool after merge (bool joined with int32 = int32, NOT bool) MUST bail on value 2.
+    const merge_nb = [_]GpuOp{
+        .{ .read_bit = 0 }, .{ .jump_if_false = 4 }, .{ .push = 1 }, .{ .jump = 5 },
+        .{ .push = 2 },     .{ .jump_if_false = 8 }, .{ .push = 1 }, .{ .jump = 9 },
+        .{ .push = 0 },
+    };
+    const r_nb0 = try test_run_pred_ops(gpa, &merge_nb, &.{}, .{ 0, 0, 0, 0, 0, 0, 0, 0 }, null);
+    try testing.expectEqual(@as(c_int, 1), r_nb0.status);
+    const r_nb1 = try test_run_pred_ops(gpa, &merge_nb, &.{}, .{ 1, 0, 0, 0, 0, 0, 0, 0 }, null);
+    try testing.expectEqual(@as(c_int, 0), r_nb1.status);
+    try testing.expectEqual(@as(u32, 1), r_nb1.ok);
+
+    // 2. Non-i32 after merge (int32 joined with unknown) MUST bail in int_cmp & int_in_bit_mask.
+    const merge_ni = [_]GpuOp{
+        .{ .read_bit = 0 },   .{ .jump_if_false = 4 }, .{ .push = 3 },      .{ .jump = 5 },
+        .{ .push = bad_i64 }, .{ .push = 5 },          .{ .int_cmp = .lt },
+    };
+    const r_ni = try test_run_pred_ops(gpa, &merge_ni, &.{}, .{ 0, 0, 0, 0, 0, 0, 0, 0 }, null);
+    try testing.expectEqual(@as(c_int, 1), r_ni.status);
+
+    // 3. Field with int_base + max_code > INT32_MAX MUST NOT elide as_int (bails when raw = 2).
+    const ovf_ops = [_]GpuOp{
+        .{ .read_field = .{ .field = f_ovf } },
+        .{ .push = 0 },
+        .{ .int_cmp = .gt },
+    };
+    const r_ovf = try test_run_pred_ops(gpa, &ovf_ops, &.{}, .{ 2, 0, 0, 0, 0, 0, 0, 0 }, null);
+    try testing.expectEqual(@as(c_int, 1), r_ovf.status);
+
+    // 4. Out-of-domain field checked only on one branch MUST still bail on the other branch.
+    const fld_merge = [_]GpuOp{
+        .{ .read_bit = 4 },
+        .{ .jump_if_false = 4 },
+        .{ .read_field = .{ .field = f_dom } },
+        .drop,
+        .{ .read_field = .{ .field = f_dom } },
+        .{ .push = 0 },
+        .{ .int_cmp = .ge },
+    };
+    const loc_merge = [_]GpuOp{
+        .{ .read_bit = 0 },   .{ .jump_if_false = 4 }, .{ .push = 1 }, .{ .store_local = 0 },
+        .{ .load_local = 0 },
+    };
+    for ([_]struct { ops: []const GpuOp, bad: u64, ok: u64 }{
+        .{ .ops = &fld_merge, .bad = 7, .ok = 5 },
+        .{ .ops = &loc_merge, .bad = 0, .ok = 1 },
+    }) |tc| {
+        const wb: WordVal = .{ tc.bad, 0, 0, 0, 0, 0, 0, 0 };
+        const wo: WordVal = .{ tc.ok, 0, 0, 0, 0, 0, 0, 0 };
+        const r_bad = try test_run_pred_ops(gpa, tc.ops, &.{}, wb, null);
+        try testing.expectEqual(@as(c_int, 1), r_bad.status);
+        const r_ok = try test_run_pred_ops(gpa, tc.ops, &.{}, wo, null);
+        try testing.expectEqual(@as(c_int, 0), r_ok.status);
+        try testing.expectEqual(@as(u32, 1), r_ok.ok);
+    }
+
+    // 6. Sparse/contiguous/empty int_in_bit_mask + bool_not + branch & dense int_in_slice parity.
+    const dense_vals = [_]u64{
+        iv(-3), iv(-1), iv(2), iv(7), iv(12), iv(19), iv(30), iv(45), iv(60),
+    };
+    for ([_]i32{ -4, -3, -2, -1, 0, 2, 7, 12, 19, 30, 45, 59, 60, 61 }) |x| {
+        const want = x == -3 or x == -1 or x == 2 or x == 7 or x == 12 or x == 19 or
+            x == 30 or x == 45 or x == 60;
+        const sl_ops = [_]GpuOp{
+            .{ .push = iv(x) },
+            .{ .int_in_slice = .{ .start = 0, .len = dense_vals.len } },
+            .bool_not,
+            .{ .jump_if_false = 6 },
+            .{ .push = 0 },
+            .{ .jump = 7 },
+            .{ .push = 1 },
+        };
+        const r = try test_run_pred_ops(gpa, &sl_ops, &dense_vals, gpu_ir.word_zero, null);
+        try testing.expectEqual(@as(c_int, 0), r.status);
+        try testing.expectEqual(@as(u32, @intFromBool(want)), r.ok);
+    }
+    const sparse_m: ir.IntMask = .{ .base = -2, .mask = 0b101001 };
+    const contig_m: ir.IntMask = .{ .base = 1, .mask = 0b11110 };
+    const empty_m: ir.IntMask = .{ .base = 0, .mask = 0 };
+    for ([_]i32{ -3, -2, -1, 0, 1, 2, 3, 4, 5, 6 }) |x| {
+        const want_s = x == -2 or x == 1 or x == 3;
+        const want_c = x >= 2 and x <= 5;
+        try check_native_pred(&.{ .{ .push = iv(x) }, .{ .int_in_bit_mask = sparse_m } }, want_s);
+        try check_native_pred(&.{ .{ .push = iv(x) }, .{ .int_in_bit_mask = contig_m } }, want_c);
+        try check_native_pred(&.{ .{ .push = iv(x) }, .{ .int_in_bit_mask = empty_m } }, false);
+        const br_s = [_]GpuOp{
+            .{ .push = iv(x) },     .{ .int_in_bit_mask = sparse_m }, .bool_not,
+            .{ .jump_if_true = 6 }, .{ .push = 1 },                   .{ .jump = 7 },
+            .{ .push = 0 },
+        };
+        try check_native_pred(&br_s, want_s);
+        const br_e = [_]GpuOp{
+            .{ .push = iv(x) },      .{ .int_in_bit_mask = empty_m }, .bool_not,
+            .{ .jump_if_false = 6 }, .{ .push = 1 },                  .{ .jump = 7 },
+            .{ .push = 0 },
+        };
+        try check_native_pred(&br_e, true);
+    }
+    // Non-i32 with empty bitmask MUST still bail!
+    const r_em_bad = try test_run_pred_ops(
+        gpa,
+        &.{ .{ .push = bad_i64 }, .{ .int_in_bit_mask = empty_m } },
+        &.{},
+        gpu_ir.word_zero,
+        null,
+    );
+    try testing.expectEqual(@as(c_int, 1), r_em_bad.status);
+}
