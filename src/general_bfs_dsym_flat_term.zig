@@ -160,7 +160,11 @@ pub inline fn fill_term_cache_slot(
     const ep = self.term_leaf_epoch(lid);
     const off = cidx * m_pad;
     const k = self.term_cache_keys[cidx];
-    if (k.lid == lid and k.si == @as(u16, @intCast(si)) and k.epoch == ep) return off;
+    if (k.lid == lid and k.si == @as(u16, @intCast(si)) and k.epoch == ep) {
+        self.term_cache_hits += 1;
+        return off;
+    }
+    self.term_cache_misses += 1;
     const orb = packed_leaf_orb(plan, lsym, lid);
     try self.compute_flat_leaf_term(
         plan,

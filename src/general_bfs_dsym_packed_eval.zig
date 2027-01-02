@@ -3,6 +3,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const fast_fpset_mod = @import("general_bfs_fast_fpset.zig");
 const packed_row = @import("packed_row.zig");
+const pr_types = @import("packed_row_types.zig");
 const value = @import("value.zig");
 const mix64 = fast_fpset_mod.mix64;
 const mix64_b = fast_fpset_mod.mix64_b;
@@ -558,10 +559,20 @@ pub fn ensure_term_cache(self: *DirectSym, gpa: std.mem.Allocator, m_pad: usize)
 }
 
 pub inline fn term_cache_idx(si: usize, lid: packed_row.LeafId) usize {
+    comptime {
+        assert(term_cache_size == 512);
+        assert(pr_types.shard_id_shift == 24);
+        assert(pr_types.local_leaf_bit == 0x8000_0000);
+    }
     assert(si < packed_row.max_flat_slots);
     assert(lid != packed_row.leaf_none);
-    const h: u32 = (@as(u32, @intCast(si)) *% 0x9E37_79B1) ^ (lid *% 0x85EB_CA6B);
-    return @as(usize, h ^ (h >> 11)) & term_cache_mask;
+    const low: u32 = lid & pr_types.shard_slot_mask;
+    const folded: u32 = low ^ (low >> 9) ^ (low >> 18);
+    const ns: u32 = lid >> pr_types.shard_id_shift;
+    // Map bit 31 (local/shard bit) to MSB (bit 8) and bijectively mix shard/ephem bits into 0..7.
+    const ns_salt: u32 = ((ns & 0x80) << 1) | (((ns & 0x7F) *% 0x9D) & 0xFF);
+    const h: u32 = (@as(u32, @intCast(si)) *% 0x0A5) ^ (folded *% 0x13B) ^ ns_salt;
+    return @as(usize, h) & term_cache_mask;
 }
 
 pub inline fn term_leaf_epoch(self: *const DirectSym, lid: packed_row.LeafId) u16 {

@@ -7,6 +7,7 @@ const row = @import("packed_row.zig");
 const value = @import("value.zig");
 const sym = @import("general_bfs_sym_util.zig");
 const lazy = @import("general_bfs_psym_lazy.zig");
+const vbits = @import("general_bfs_psym_view_bits.zig");
 const hash = @import("general_bfs_fast_fpset.zig");
 const Direct = @import("general_bfs_dsym.zig").DirectSym;
 const Checker = @import("general_bfs_checker.zig").Checker;
@@ -50,15 +51,25 @@ pub fn init(
     return true;
 }
 
+pub const last_word_mask = vbits.last_word_mask;
+pub const scatter_bitset = vbits.scatter_bitset;
+
 fn prepare(ck: *Checker, schema: *const Schema, plan: *Packed) value.Error!void {
     const view = plan.view.?;
     assert(plan.m >= 2);
     assert(view.last_visible < schema.n_vars);
+    const pool = &ck.env.pool;
+    const mark = pool.push_scratch_mark();
+    defer {
+        pool.rewind_scratch(mark);
+        pool.pop_scratch_mark(mark);
+    }
     for (schema.bitset_univs, 0..) |u, ui| {
         view.bits[ui] = try ck.gpa.alloc(u16, u.elems.len * plan.m);
         for (0..plan.m) |p| {
             for (u.elems, 0..) |_, i| {
                 const dst = try destination(ck, u.elems, i, p);
+                if (p == 0) assert(dst == i);
                 view.bits[ui][p * u.elems.len + i] = dst;
                 if (dst != i) view.moving_sets[ui] = true;
             }
@@ -89,8 +100,16 @@ fn destination(ck: *Checker, keys: []const Id, i: usize, p: usize) value.Error!u
     const ds = &ck.direct_sym;
     const target = try ds.permute_fwd(ck, keys[i], &ds.small.forward[p]);
     if (target == keys[i]) return @intCast(i);
-    for (keys, 0..) |key, k| {
-        if (try pool.value_cmp(key, target) == .eq) return @intCast(k);
+    assert(p > 0);
+    var lo: usize = 0;
+    var hi: usize = keys.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (try pool.value_cmp(keys[mid], target)) {
+            .eq => return @intCast(mid),
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+        }
     }
     return error.EvalFailed;
 }
@@ -149,24 +168,62 @@ const Cursor = struct {
             error.EvalFailed;
     }
 
-    fn set(c: *const Cursor, si: usize, p: usize) u32 {
+    fn map_word1(c: *const Cursor, si: usize, p: usize) u32 {
         const view = c.plan.view.?;
         assert(c.schema.slot_is_raw[si]);
+        assert(c.plan.raw_slot_word[si] == 0);
         assert(p < c.plan.m);
         const ui = c.plan.raw_slot_ui[si];
-        const wi = c.plan.raw_slot_word[si];
         const n = c.schema.bitset_univs[ui].elems.len;
-        const map = view.bits[ui][p * n ..][0..n];
-        const start = view.inverse[si][p] - wi;
-        var out: u32 = 0;
-        for (0..(n + 31) / 32) |w| {
-            var bits = c.slots[start + w];
-            while (bits != 0) : (bits &= bits - 1) {
-                const b = map[32 * w + @ctz(bits)];
-                if (b / 32 == wi) out |= @as(u32, 1) << @truncate(b);
-            }
+        const lmask = vbits.last_word_mask(n);
+        const src = c.slots[view.inverse[si][p]] & lmask;
+        if (!view.moving_sets[ui] or p == 0 or src == 0 or src == lmask) return src;
+        return vbits.map_word1(view.bits[ui][p * n ..][0..n], src);
+    }
+
+    fn scatter_set(c: *const Cursor, si: usize, p: usize, out: []u32) void {
+        const view = c.plan.view.?;
+        assert(c.schema.slot_is_raw[si]);
+        assert(c.plan.raw_slot_word[si] == 0);
+        assert(p < c.plan.m);
+        const ui = c.plan.raw_slot_ui[si];
+        const n = c.schema.bitset_univs[ui].elems.len;
+        const lmask = vbits.last_word_mask(n);
+        const src_base: usize = view.inverse[si][p];
+        assert(out.len == vbits.word_count(n));
+        assert(src_base + out.len <= c.slots.len);
+        const src = c.slots[src_base..][0..out.len];
+        if (!view.moving_sets[ui] or p == 0) {
+            @memcpy(out, src);
+            out[out.len - 1] &= lmask;
+            return;
         }
-        return out;
+        vbits.scatter_bitset(view.bits[ui][p * n ..][0..n], src, lmask, out);
+    }
+
+    fn filter_var(c: *const Cursor, ck: anytype, vi: u16, initial: u32) value.Error!u32 {
+        assert(vi < c.schema.n_vars);
+        assert(@popCount(initial) >= 2);
+        var mask = initial;
+        const start = c.schema.var_slot_start[vi];
+        const end = start + c.schema.var_slot_count[vi];
+        var si: usize = start;
+        while (si < end) {
+            if (c.schema.slot_is_raw[si]) {
+                const ui = c.plan.raw_slot_ui[si];
+                const words = vbits.word_count(c.schema.bitset_univs[ui].elems.len);
+                assert(c.plan.raw_slot_word[si] == 0);
+                assert(si + words <= end);
+                mask = c.filter_set(si, mask);
+                si += words;
+            } else {
+                mask = try c.filter(ck, si, mask);
+                si += 1;
+            }
+            assert(mask != 0);
+            if (@popCount(mask) == 1) return mask;
+        }
+        return mask;
     }
 
     fn var_is_moving(c: *const Cursor, vi: u16) bool {
@@ -201,12 +258,8 @@ const Cursor = struct {
         var vi: u16 = 0;
         while (vi < c.schema.n_vars) : (vi += 1) {
             if (!c.var_is_moving(vi)) continue;
-            const start = c.schema.var_slot_start[vi];
-            for (start..start + c.schema.var_slot_count[vi]) |si| {
-                mask = try c.filter(ck, si, mask);
-                assert(mask != 0);
-                if (@popCount(mask) == 1) return @ctz(mask);
-            }
+            mask = try c.filter_var(ck, vi, mask);
+            if (@popCount(mask) == 1) return @ctz(mask);
         }
         return @ctz(mask);
     }
@@ -305,12 +358,7 @@ const Cursor = struct {
         var vi: u16 = mres.matched;
         while (vi < c.schema.n_vars) : (vi += 1) {
             if (c.var_is_moving(vi)) {
-                const start = c.schema.var_slot_start[vi];
-                for (start..start + c.schema.var_slot_count[vi]) |si| {
-                    mask = try c.filter(ck, si, mask);
-                    assert(mask != 0);
-                    if (@popCount(mask) == 1) break;
-                }
+                mask = try c.filter_var(ck, vi, mask);
             }
             new_masks[vi] = mask;
             eval_end = vi + 1;
@@ -331,7 +379,7 @@ const Cursor = struct {
     fn filter(c: *const Cursor, ck: anytype, si: usize, initial: u32) value.Error!u32 {
         assert(@popCount(initial) >= 2);
         assert(si < c.slots.len);
-        if (c.schema.slot_is_raw[si]) return c.filter_set(si, initial);
+        assert(!c.schema.slot_is_raw[si]);
         const ds = &ck.direct_sym;
         const pool = c.source.pool;
         if (c.plan.slot_fixed[si]) {
@@ -421,27 +469,98 @@ const Cursor = struct {
         assert(mask != 0);
         if (c.plan.raw_slot_word[si] != 0) return mask;
         const ui = c.plan.raw_slot_ui[si];
-        const words = (c.schema.bitset_univs[ui].elems.len + 31) / 32;
-        var best: [row.max_bitset_words]u32 = undefined;
+        if (c.plan.slot_fixed[si] and !c.plan.view.?.moving_sets[ui]) return mask;
+        if (c.schema.bitset_univs[ui].elems.len <= 32) return c.filter_set_word1(si, mask);
+        return c.filter_set_multi(si, mask);
+    }
+
+    fn filter_set_word1(c: *const Cursor, si: usize, mask: u32) u32 {
+        const view = c.plan.view.?;
+        const ui = c.plan.raw_slot_ui[si];
+        const n = c.schema.bitset_univs[ui].elems.len;
+        assert(n >= 1);
+        assert(n <= 32);
+        const lmask = vbits.last_word_mask(n);
+        const fixed = c.plan.slot_fixed[si];
+        if (fixed) {
+            const src0 = c.slots[si] & lmask;
+            if (src0 == 0 or src0 == lmask) return mask;
+        }
+        var best: u32 = 0;
         var least: u32 = 0;
         var keep: u32 = 0;
         var rest = mask;
         while (rest != 0) : (rest &= rest - 1) {
             const p = @ctz(rest);
-            var bits: [row.max_bitset_words]u32 = undefined;
-            var count: u32 = 0;
-            // At equal cardinality the set containing the first difference wins.
-            for (0..words) |w| {
-                bits[w] = @bitReverse(c.set(si + w, p));
-                count += @popCount(bits[w]);
-            }
-            if (keep != 0 and count > least) continue;
-            const cmp = if (keep == 0 or count < least)
-                std.math.Order.gt
+            const src = c.slots[view.inverse[si][p]] & lmask;
+            const count: u32 = @popCount(src);
+            if (!fixed and keep != 0 and count > least) continue;
+            const img = if (!view.moving_sets[ui] or p == 0 or src == 0 or src == lmask)
+                src
             else
-                std.mem.order(u32, bits[0..words], best[0..words]);
-            if (cmp == .lt) continue;
-            if (cmp == .gt) {
+                vbits.map_word1(view.bits[ui][p * n ..][0..n], src);
+            const rev = @bitReverse(img);
+            if (keep != 0 and count == least) {
+                if (rev < best) continue;
+                if (rev > best) {
+                    best = rev;
+                    keep = 0;
+                }
+            } else {
+                best = rev;
+                least = count;
+                keep = 0;
+            }
+            keep |= @as(u32, 1) << @intCast(p);
+        }
+        return keep;
+    }
+
+    fn filter_set_multi(c: *const Cursor, si: usize, mask: u32) u32 {
+        const view = c.plan.view.?;
+        const ui = c.plan.raw_slot_ui[si];
+        const n = c.schema.bitset_univs[ui].elems.len;
+        const words = vbits.word_count(n);
+        assert(words >= 2);
+        assert(words <= row.max_bitset_words);
+        const lmask = vbits.last_word_mask(n);
+        const fixed = c.plan.slot_fixed[si];
+        const fixed_count: u32 = if (fixed)
+            vbits.count_words(c.slots[si..][0..words], lmask)
+        else
+            0;
+        if (fixed and (fixed_count == 0 or fixed_count == n)) return mask;
+        var best: [row.max_bitset_words]u32 = undefined;
+        var bits: [row.max_bitset_words]u32 = undefined;
+        var least: u32 = 0;
+        var keep: u32 = 0;
+        var rest = mask;
+        while (rest != 0) : (rest &= rest - 1) {
+            const p = @ctz(rest);
+            const src_base: usize = view.inverse[si][p];
+            const count: u32 = if (fixed)
+                fixed_count
+            else
+                vbits.count_words(c.slots[src_base..][0..words], lmask);
+            if (!fixed and keep != 0 and count > least) continue;
+            if (count == 0) {
+                @memset(bits[0..words], 0);
+            } else if (count == n) {
+                @memset(bits[0 .. words - 1], ~@as(u32, 0));
+                bits[words - 1] = lmask;
+            } else {
+                c.scatter_set(si, p, bits[0..words]);
+            }
+            if (keep != 0 and count == least) {
+                switch (vbits.cmp_eq_card(bits[0..words], best[0..words])) {
+                    .gt => continue,
+                    .lt => {
+                        @memcpy(best[0..words], bits[0..words]);
+                        keep = 0;
+                    },
+                    .eq => {},
+                }
+            } else {
                 @memcpy(best[0..words], bits[0..words]);
                 least = count;
                 keep = 0;
@@ -449,6 +568,29 @@ const Cursor = struct {
             keep |= @as(u32, 1) << @intCast(p);
         }
         return keep;
+    }
+
+    fn project_raw(
+        c: *const Cursor,
+        si: usize,
+        words: usize,
+        p: usize,
+        acc: value.Fp128,
+    ) value.Fp128 {
+        assert(c.schema.slot_is_raw[si]);
+        assert(c.plan.raw_slot_word[si] == 0);
+        if (words == 1) {
+            const pm = row.raw_word_fp(c.map_word1(si, p));
+            return hash.fp128_add(acc, hash.var_term128(@intCast(si), pm));
+        }
+        var img: [row.max_bitset_words]u32 = undefined;
+        c.scatter_set(si, p, img[0..words]);
+        var out = acc;
+        for (0..words) |w| {
+            const pm = row.raw_word_fp(img[w]);
+            out = hash.fp128_add(out, hash.var_term128(@intCast(si + w), pm));
+        }
+        return out;
     }
 
     fn project(c: *const Cursor, ds: *Direct, p: usize) value.Error!value.Fp128 {
@@ -461,27 +603,33 @@ const Cursor = struct {
         while (visible != 0) : (visible &= visible - 1) {
             const vi = @ctz(visible);
             const start = c.schema.var_slot_start[vi];
-            for (start..start + c.schema.var_slot_count[vi]) |si| {
+            const end = start + c.schema.var_slot_count[vi];
+            var si: usize = start;
+            while (si < end) {
+                if (c.schema.slot_is_raw[si]) {
+                    const ui = c.plan.raw_slot_ui[si];
+                    const words = vbits.word_count(c.schema.bitset_univs[ui].elems.len);
+                    assert(si + words <= end);
+                    acc = c.project_raw(si, words, p, acc);
+                    si += words;
+                    continue;
+                }
                 const lid = c.slots[c.plan.view.?.inverse[si][p]];
-                const pm: value.Fp128 = if (c.schema.slot_is_raw[si]) blk: {
-                    const word = c.set(si, p);
-                    break :blk row.raw_word_fp(word);
-                } else blk: {
-                    const orb = Direct.packed_leaf_orb(c.plan, c.local, lid);
-                    break :blk switch (orb.src) {
-                        .const_fp => Direct.flat_premix(orb.const_fp),
-                        .sym_elem => .{
-                            .lo = ds.small_elem_pm_lo[orb.off][p],
-                            .hi = ds.small_elem_pm_hi[orb.off][p],
-                        },
-                        .lazy => term: {
-                            const terms = try lazy.premix(ds, si, lid);
-                            break :term .{ .lo = terms.lo[p], .hi = terms.hi[p] };
-                        },
-                        else => unreachable,
-                    };
+                const orb = Direct.packed_leaf_orb(c.plan, c.local, lid);
+                const pm: value.Fp128 = switch (orb.src) {
+                    .const_fp => Direct.flat_premix(orb.const_fp),
+                    .sym_elem => .{
+                        .lo = ds.small_elem_pm_lo[orb.off][p],
+                        .hi = ds.small_elem_pm_hi[orb.off][p],
+                    },
+                    .lazy => term: {
+                        const terms = try lazy.premix(ds, si, lid);
+                        break :term .{ .lo = terms.lo[p], .hi = terms.hi[p] };
+                    },
+                    else => unreachable,
                 };
                 acc = hash.fp128_add(acc, hash.var_term128(@intCast(si), pm));
+                si += 1;
             }
         }
         return hash.mix128(acc);

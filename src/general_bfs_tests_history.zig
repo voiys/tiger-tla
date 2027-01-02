@@ -251,6 +251,28 @@ test "history proof lazy lanes match full orbits through eviction and colliding 
         try check_lanes(d, &src, lid);
         d.lazy.in_delta = false;
     }
+    // Under T1637's bijective low-9-bit index, < 512 single-namespace leaves have 0 collisions.
+    // Intern extra lazy tuples past 512 so the same-index fallback branch is still exercised.
+    if (!collided) {
+        const atom = try pool.mk_model(m.strings.lookup("a").?);
+        var extra: i64 = 0;
+        while (!collided and extra < 600) : (extra += 1) {
+            const tv = try pool.mk_tuple(&.{ atom, try pool.mk_int(extra) });
+            const lid = try ck.packed_leaves.intern_master(ck.gpa, pool, tv);
+            try testing.expect(try ck.packed_sym.sync_global_leaves(
+                ck.gpa,
+                &ck.packed_leaves,
+                d,
+                pool,
+            ));
+            const idx = DirectSym.term_cache_idx(0, lid);
+            if (seen[idx] != row.leaf_none) {
+                try check_collision(&ck, &src, seen[idx], lid);
+                collided = true;
+            }
+            seen[idx] = lid;
+        }
+    }
     try testing.expect(collided);
     try testing.expect(siblings > 0);
 }
@@ -315,4 +337,208 @@ test "history proof keeps promoted leaf identities independent of ephemeral scra
     const invalid = try pool.mk_tuple(&.{ x, inf });
     try testing.expect(!try local.append_orbit(false, gpa, d, pool, invalid));
     try testing.expectEqual(0, local.orbs.items.len);
+}
+
+test "T1637: term_cache_idx and lazy.cache_idx separate global, local, shard, and scratch IDs" {
+    const pr_types = @import("packed_row_types.zig");
+    // 65,536 matched (global i, local i) pairs across 16 slots: zero collisions.
+    for (0..16) |si| {
+        for (0..4096) |i| {
+            const g: u32 = @intCast(i);
+            const l: u32 = g | row.local_leaf_bit;
+            try testing.expect(DirectSym.term_cache_idx(si, g) != DirectSym.term_cache_idx(si, l));
+        }
+    }
+    // Global + all 64 shards at identical (si, slot_idx) occupy 65 distinct buckets.
+    var ns_seen: [DirectSym.term_cache_size]bool = @splat(false);
+    const g_idx = DirectSym.term_cache_idx(3, 42);
+    ns_seen[g_idx] = true;
+    for (0..pr_types.max_leaf_shards) |sid| {
+        const slid = pr_types.make_shard_leaf(@intCast(sid), 42);
+        const idx = DirectSym.term_cache_idx(3, slid);
+        try testing.expect(!ns_seen[idx]);
+        ns_seen[idx] = true;
+    }
+    // Single-namespace 0..511 and dual-namespace 0..255 global + 0..255 local fill all 512 slots.
+    var seq_seen: [DirectSym.term_cache_size]bool = @splat(false);
+    for (0..DirectSym.term_cache_size) |i| {
+        const idx = DirectSym.term_cache_idx(0, @intCast(i));
+        try testing.expect(!seq_seen[idx]);
+        seq_seen[idx] = true;
+    }
+    var dual_seen: [DirectSym.term_cache_size]bool = @splat(false);
+    for (0..DirectSym.term_cache_size / 2) |i| {
+        const gi = DirectSym.term_cache_idx(5, @intCast(i));
+        const li = DirectSym.term_cache_idx(5, @as(u32, @intCast(i)) | row.local_leaf_bit);
+        try testing.expect(!dual_seen[gi]);
+        dual_seen[gi] = true;
+        try testing.expect(!dual_seen[li]);
+        dual_seen[li] = true;
+    }
+    // Lazy cache: len=1 stays safe; len in {2, 64, 256, 1024, 2048} has zero matched collisions.
+    try testing.expectEqual(@as(usize, 0), lazy.cache_idx(0, 1));
+    try testing.expectEqual(@as(usize, 0), lazy.cache_idx(value.scratch_bit, 1));
+    for ([_]usize{ 2, 64, 256, 1024, 2048 }) |cap| {
+        for (0..65536) |i| {
+            const p: Id = @intCast(i);
+            const s: Id = p | value.scratch_bit;
+            try testing.expect(lazy.cache_idx(p, cap) != lazy.cache_idx(s, cap));
+        }
+        var lseen: [2048]bool = @splat(false);
+        for (0..cap / 2) |i| {
+            const pi = lazy.cache_idx(@intCast(i), cap);
+            const si = lazy.cache_idx(@as(Id, @intCast(i)) | value.scratch_bit, cap);
+            try testing.expect(!lseen[pi]);
+            lseen[pi] = true;
+            try testing.expect(!lseen[si]);
+            lseen[si] = true;
+        }
+    }
+}
+
+fn check_delta_vs_uncached(
+    d: *DirectSym,
+    plan: *const @import("general_bfs_psym.zig").PackedSymPlan,
+    lsym: ?*const sym.WorkerLocalSym,
+    si: usize,
+    old_lid: u32,
+    new_lid: u32,
+    base: *const DirectSym.FlatAcc,
+) !void {
+    assert(plan.flat_active);
+    assert(d.small_m >= 2);
+    var got: DirectSym.FlatAcc = undefined;
+    var ref: DirectSym.FlatAcc = undefined;
+    try d.flat_delta_leaf_cached(plan, lsym, si, old_lid, new_lid, base, &got);
+    try d.flat_delta_leaf_uncached(plan, lsym, si, old_lid, new_lid, base, &ref);
+    const fp_got = DirectSym.min_orbit_acc_flat(&got, d.small_m);
+    const fp_ref = DirectSym.min_orbit_acc_flat(&ref, d.small_m);
+    try testing.expect(fp_got.eql(fp_ref));
+}
+
+test "T1637: matched global/local and perm/scratch traffic avoids conflict thrashing" {
+    var m: th.Model = undefined;
+    try th.open_model(&m, orbit_source, orbit_config);
+    defer m.deinit();
+    var ck = try th.init_checker(&m, .{ .workers = 1 });
+    defer ck.deinit();
+    try ck.load_symmetry();
+    try testing.expect(try ck.run_initial_phase() == null);
+    try testing.expect(ck.packed_sym.flat_active);
+    const d = &ck.direct_sym;
+    const plan = &ck.packed_sym;
+    const pool = &m.env.pool;
+    const gpa = ck.gpa;
+    try d.ensure_term_cache(gpa, plan.m_pad);
+    const a = try pool.mk_model(m.strings.lookup("a").?);
+    const b = try pool.mk_model(m.strings.lookup("b").?);
+    const x = try pool.mk_model(m.strings.lookup("x").?);
+    const y = try pool.mk_model(m.strings.lookup("y").?);
+    // Intern global leaf at index 1 and worker-local leaves at index 0, 1 (matching ID=1!).
+    const g1_vid = try pool.promote(try pool.mk_tuple(&.{ a, x }));
+    const g1 = try ck.packed_leaves.intern_master(gpa, pool, g1_vid);
+    try testing.expectEqual(@as(u32, 1), g1);
+    try testing.expect(try plan.sync_global_leaves(gpa, &ck.packed_leaves, d, pool));
+    var worker: row.WorkerLeafBuf = .empty;
+    defer worker.deinit(gpa);
+    var lsym: sym.WorkerLocalSym = .{};
+    defer lsym.deinit(gpa);
+    const l0_vid = try pool.mk_tuple(&.{ b, x });
+    const l1_vid = try pool.mk_tuple(&.{ a, y, b });
+    const l0 = try worker.append_local(gpa, l0_vid, l0_vid, try pool.value_fp(l0_vid));
+    try testing.expect(try lsym.append_orbit(false, gpa, d, pool, l0_vid));
+    const l1 = try worker.append_local(gpa, l1_vid, l1_vid, try pool.value_fp(l1_vid));
+    try testing.expect(try lsym.append_orbit(false, gpa, d, pool, l1_vid));
+    try testing.expectEqual(row.local_leaf_bit | 1, l1);
+    try testing.expect(DirectSym.term_cache_idx(0, g1) != DirectSym.term_cache_idx(0, l1));
+    const ep_vid = try pool.mk_tuple(&.{ b, y, a });
+    const ep_lid = try worker.append_ephem(gpa, ep_vid, try pool.value_fp(ep_vid));
+    try testing.expect(try lsym.append_orbit(true, gpa, d, pool, ep_vid));
+    const src: lazy.Source = .{
+        .gpa = gpa,
+        .pool = pool,
+        .leaves = &ck.packed_leaves,
+        .worker = &worker,
+    };
+    d.lazy.source = &src;
+    defer d.lazy.source = null;
+    var base: DirectSym.FlatAcc = .{};
+    // Warmup global=1 <-> local=1, then repeat 32 times: zero misses after warmup!
+    const m0 = d.term_cache_misses;
+    const km0 = d.lazy.key_misses;
+    try check_delta_vs_uncached(d, plan, &lsym, 0, g1, l1, &base);
+    try testing.expectEqual(m0 + 2, d.term_cache_misses);
+    try testing.expectEqual(km0 + 2, d.lazy.key_misses);
+    const h0 = d.term_cache_hits;
+    for (0..32) |_| {
+        try check_delta_vs_uncached(d, plan, &lsym, 0, g1, l1, &base);
+        try check_delta_vs_uncached(d, plan, &lsym, 0, l1, g1, &base);
+    }
+    try testing.expectEqual(m0 + 2, d.term_cache_misses);
+    try testing.expectEqual(h0 + 128, d.term_cache_hits);
+    // Ephemeral bypass must not pollute term_cache counters or evict cached entries.
+    const hits_pre_ep = d.term_cache_hits;
+    const miss_pre_ep = d.term_cache_misses;
+    try check_delta_vs_uncached(d, plan, &lsym, 0, g1, ep_lid, &base);
+    try testing.expectEqual(hits_pre_ep, d.term_cache_hits);
+    try testing.expectEqual(miss_pre_ep, d.term_cache_misses);
+    // Worker level bump invalidates local l1 while keeping global g1 hot.
+    d.begin_level();
+    try check_delta_vs_uncached(d, plan, &lsym, 0, g1, l1, &base);
+    try testing.expectEqual(hits_pre_ep + 1, d.term_cache_hits);
+    try testing.expectEqual(miss_pre_ep + 1, d.term_cache_misses);
+    // Scratch rewind reuses scratch ValueId with a new value: lazy cache must miss & recompute.
+    _ = l0;
+    m.env.reset_scratch();
+    worker.clear_ephem();
+    lsym.clear_ephem();
+    const s1 = try pool.mk_tuple(&.{ a, x });
+    const e1 = try worker.append_ephem(gpa, s1, try pool.value_fp(s1));
+    try testing.expect(try lsym.append_orbit(true, gpa, d, pool, s1));
+    const kh_before = d.lazy.key_hits;
+    const km_before = d.lazy.key_misses;
+    _ = try lazy.premix(d, 0, g1);
+    _ = try lazy.premix(d, 0, e1);
+    try testing.expectEqual(km_before + 1, d.lazy.key_misses);
+    for (0..8) |_| {
+        _ = try lazy.premix(d, 0, g1);
+        _ = try lazy.premix(d, 0, e1);
+    }
+    try testing.expectEqual(km_before + 1, d.lazy.key_misses);
+    try testing.expectEqual(kh_before + 17, d.lazy.key_hits);
+    // Rewind scratch and allocate a different tuple at the exact same scratch ValueId.
+    m.env.reset_scratch();
+    worker.clear_ephem();
+    lsym.clear_ephem();
+    const s2 = try pool.mk_tuple(&.{ a, y, b });
+    try testing.expectEqual(s1, s2);
+    const e2 = try worker.append_ephem(gpa, s2, try pool.value_fp(s2));
+    try testing.expect(try lsym.append_orbit(true, gpa, d, pool, s2));
+    const pm2 = try lazy.premix(d, 0, e2);
+    const full2 = (try d.orb_eval_value(gpa, pool, s2)).?;
+    for (0..d.small_m) |p| {
+        const ref = DirectSym.flat_premix(d.orb_res_fp(full2, p));
+        try testing.expectEqual(ref.lo, pm2.lo[p]);
+        try testing.expectEqual(ref.hi, pm2.hi[p]);
+    }
+}
+
+test "T1637: OrbitEvents S3 x S3 packed parity across 1w and 4w" {
+    var m: th.Model = undefined;
+    try th.open_model(&m, orbit_source, orbit_config);
+    defer m.deinit();
+    var ref = try m.check(.{ .exact_keys = true });
+    defer ref.deinit(testing.allocator);
+    try testing.expectEqual(types.CheckStatus.ok, ref.status);
+    for ([_]u32{ 1, 4 }) |workers| {
+        var ck = try th.init_checker(&m, .{ .workers = workers });
+        defer ck.deinit();
+        ck.parallel_min_frontier = 1;
+        var got = try ck.result(try ck.run());
+        defer got.deinit(testing.allocator);
+        try th.expect_results_exact(&ref, &got);
+        try testing.expect(ck.packed_active);
+        try testing.expect(ck.packed_sym.flat_active);
+        try testing.expectEqual(@as(u8, 36), ck.direct_sym.small_m);
+    }
 }

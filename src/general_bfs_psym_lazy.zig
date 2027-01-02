@@ -78,6 +78,8 @@ pub const Cache = struct {
     prefixes: std.ArrayList(Prefix) = .empty,
     hits: u64 = 0,
     misses: u64 = 0,
+    key_hits: u64 = 0,
+    key_misses: u64 = 0,
 
     pub fn deinit(c: *Cache, gpa: std.mem.Allocator) void {
         assert(c.source == null);
@@ -178,6 +180,17 @@ fn append_orbit(
     return true;
 }
 
+/// Direct-mapped bucket index separating permanent (bit 31 clear) and scratch (bit 31 set)
+/// namespaces into opposite halves of the table for every power-of-two capacity >= 2.
+pub inline fn cache_idx(vid: Id, len: usize) usize {
+    assert(vid != value.none);
+    assert(std.math.isPowerOfTwo(len));
+    const idx_val: u32 = vid & ~value.scratch_bit;
+    const base: u32 = (idx_val ^ (idx_val >> 16)) *% 0x9E37_79B1;
+    const ns: usize = if (Pool.is_scratch(vid)) len >> 1 else 0;
+    return (@as(usize, base) & (len - 1)) ^ ns;
+}
+
 /// The returned pointers are valid only until the next lookup. The caller
 /// materializes the complete slot term before looking up another leaf.
 pub fn premix(
@@ -194,12 +207,13 @@ pub fn premix(
     // Tiny groups need fewer rows to keep recomputation cheap. Bound the
     // table at 2,048 rows and avoid touching 1.5 MiB for two permutations.
     if (c.keys.len == 0) try c.allocate(s.gpa, std.math.ceilPowerOfTwoAssert(usize, m * 32));
-    const idx = ((vid ^ (vid >> 16)) *% 0x9E37_79B1) & (c.keys.len - 1);
+    const idx = cache_idx(vid, c.keys.len);
     const key = &c.keys[idx];
     const epoch = d.orbit_epoch(s.pool, vid);
     const lo = c.lanes.ptr + idx * (2 * max_m);
     const hi = lo + max_m;
     if (key.vid != vid or key.epoch != epoch) {
+        c.key_misses += 1;
         try d.ensure_orbit_cache(s.gpa);
         var lanes: [max_m]Fp = undefined;
         if (!try append_orbit(d, s, si, vid, lanes[0..m])) {
@@ -216,6 +230,8 @@ pub fn premix(
         @memset(lo[m..pad], 0);
         @memset(hi[m..pad], 0);
         key.* = .{ .vid = vid, .epoch = epoch };
+    } else {
+        c.key_hits += 1;
     }
     return .{ .lo = lo, .hi = hi };
 }
