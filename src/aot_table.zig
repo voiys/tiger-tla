@@ -7,6 +7,7 @@ const plan = @import("plan.zig");
 const wasm_pool = @import("aot_wasm_pool.zig");
 const is_wasm_or_freestanding = builtin.target.cpu.arch == .wasm32 or
     builtin.target.os.tag == .freestanding;
+const use_posix_mmap = !is_wasm_or_freestanding and builtin.os.tag != .windows;
 const hugepage_min_bytes = plan.AotThresholds.hugepage_min_bytes;
 const rehash_pol = plan.RehashPolicy.for_preset(.aot);
 const rehash_chunk_bytes = rehash_pol.chunk_bytes;
@@ -17,6 +18,11 @@ pub fn alloc(gpa: Allocator, len: u64) error{OutOfMemory}![]u64 {
     assert(len > 0);
     if (comptime is_wasm_or_freestanding) return wasm_pool.alloc(gpa, len);
     assert(len <= std.math.maxInt(usize) / 8);
+    if (comptime !use_posix_mmap) {
+        const words = try gpa.alloc(u64, @intCast(len));
+        @memset(words, 0);
+        return words;
+    }
     const mem = std.posix.mmap(null, len * 8, .{ .READ = true, .WRITE = true }, .{
         .TYPE = .PRIVATE,
         .ANONYMOUS = true,
@@ -33,6 +39,10 @@ pub fn alloc(gpa: Allocator, len: u64) error{OutOfMemory}![]u64 {
 pub fn free(gpa: Allocator, tab: []u64) void {
     assert(tab.len > 0);
     if (comptime is_wasm_or_freestanding) return wasm_pool.free(gpa, tab);
+    if (comptime !use_posix_mmap) {
+        gpa.free(tab);
+        return;
+    }
     const bytes: []align(std.heap.page_size_min) u8 = @alignCast(std.mem.sliceAsBytes(tab));
     assert(bytes.len == tab.len * 8);
     std.posix.munmap(bytes);
