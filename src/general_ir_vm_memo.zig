@@ -183,6 +183,7 @@ pub fn ensure_rec_memo(self: *VmExec, rc: *const RunCtx) error{OutOfMemory}!void
         self.rec_memo_gen +%= 1;
         if (self.rec_memo_gen == 0) self.rec_memo_gen = 1;
         self.rec_memo_promoted = 0;
+        self.rec_memo_sync = .{};
         @memset(&self.rec_memo_probes, 0);
         @memset(&self.rec_memo_hits, 0);
         self.rec_memo_disabled_mask = 0;
@@ -805,4 +806,171 @@ pub fn store_ast_inv_memo(
         .is_packed = false,
         .result = result,
     };
+}
+
+fn rec_memo_slot_index(slot: RecMemoSlot, len: usize, allow_packed_tag: bool) ?usize {
+    assert(len > 1);
+    assert(std.math.isPowerOfTwo(len));
+    const tag = slot.def_id & 0xC000;
+    if (tag == 0) return @intCast(slot.key_fp.lo & (len - 1));
+    if (tag == 0x8000 and allow_packed_tag) {
+        const k: endpoint.Key = .{ .words = .{
+            @truncate(slot.key_fp.lo),
+            @truncate(slot.key_fp.lo >> 32),
+            @truncate(slot.key_fp.hi),
+            @truncate(slot.key_fp.hi >> 32),
+        } };
+        return k.index(slot.def_id & 0x3FFF, len);
+    }
+    return null;
+}
+
+fn place_perm_rec_slot(
+    dst: *VmExec,
+    s0: usize,
+    def_id: u16,
+    key_fp: value.Fp128,
+    pv: ValueId,
+) void {
+    assert(s0 < dst.rec_memo.len);
+    assert(pv != none);
+    assert(!ValuePool.is_scratch(pv));
+    const gen = dst.rec_memo_gen;
+    const s1 = s0 ^ 1;
+    var target: usize = s0;
+    if (dst.rec_memo[s0].gen == gen and dst.rec_memo[s0].def_id == def_id and
+        dst.rec_memo[s0].key_fp.eql(key_fp))
+    {
+        target = s0;
+    } else if (dst.rec_memo[s1].gen == gen and dst.rec_memo[s1].def_id == def_id and
+        dst.rec_memo[s1].key_fp.eql(key_fp))
+    {
+        target = s1;
+    } else if (dst.rec_memo[s0].gen != gen) {
+        target = s0;
+    } else if (dst.rec_memo[s1].gen != gen or !dst.rec_memo[s1].is_perm) {
+        target = s1;
+    }
+    dst.rec_memo[target] = .{
+        .gen = gen,
+        .key_fp = key_fp,
+        .def_id = def_id,
+        .is_perm = true,
+        .result = pv,
+    };
+}
+
+fn upgrade_worker_slot_perm(slot: *RecMemoSlot, pv: ValueId) void {
+    assert(pv != none);
+    assert(!ValuePool.is_scratch(pv));
+    slot.is_perm = true;
+    slot.result = pv;
+    slot.local_epoch = 0;
+    slot.local_pool = null;
+    slot.local_result = none;
+}
+
+fn memo_run_ctx(model: *const CompiledModel, pool: *ValuePool) RunCtx {
+    assert(pool.consistent());
+    assert(model.rec_defs.len > 0);
+    return .{
+        .model = model,
+        .code = &.{},
+        .spans = &.{},
+        .pool = pool,
+        .ctx = undefined,
+        .def_cache = undefined,
+        .cur = &.{},
+    };
+}
+
+/// Copies immutable permanent `rec_memo` entries from `master` into a worker `VmExec`
+/// before a parallel level so workers hit zero-copy permanent `ValueId`s instead of
+/// recomputing and deep-cloning scratch results on every parent.
+pub fn sync_perm_rec_memo(
+    self: *VmExec,
+    master: *const VmExec,
+    model: *const CompiledModel,
+    pool: *ValuePool,
+    allow_packed_tag: bool,
+) error{OutOfMemory}!void {
+    assert(pool.consistent());
+    if (model.rec_defs.len == 0 or master.rec_memo.len == 0 or
+        master.rec_memo_model != model or master.rec_memo_sync.ver == 0)
+    {
+        return;
+    }
+    const perm_ptr: *const value.Arena = pool.shared_perm orelse &pool.arenas[0];
+    if (master.rec_memo_perm != perm_ptr) return;
+    if (self.rec_memo.len > 0 and self.rec_memo_model == model and
+        self.rec_memo_perm == perm_ptr and self.rec_memo_sync.synced == master.rec_memo_sync.ver)
+    {
+        return;
+    }
+    const rc = memo_run_ctx(model, pool);
+    try self.ensure_rec_memo(&rc);
+    const mgen = master.rec_memo_gen;
+    for (master.rec_memo) |slot| {
+        if (slot.gen != mgen or !slot.is_perm or slot.result == none) continue;
+        if (ValuePool.is_scratch(slot.result)) continue;
+        const s0 = rec_memo_slot_index(slot, self.rec_memo.len, allow_packed_tag) orelse continue;
+        place_perm_rec_slot(self, s0, slot.def_id, slot.key_fp, slot.result);
+    }
+    self.rec_memo_sync.synced = master.rec_memo_sync.ver;
+}
+
+/// Promotes finite worker-local `rec_memo` results into `master_pool`'s permanent arena
+/// serially at level boundaries (capped at 4096 total promotions, matching 1w) and upgrades
+/// the worker slot in place so future levels and workers share O(1) permanent hits.
+pub fn harvest_worker_rec_memo(
+    master: *VmExec,
+    model: *const CompiledModel,
+    master_pool: *ValuePool,
+    worker: *VmExec,
+    allow_packed_tag: bool,
+) error{OutOfMemory}!void {
+    assert(master_pool.consistent());
+    assert(master_pool.shared_perm == null);
+    if (model.rec_defs.len == 0 or worker.rec_memo.len == 0 or
+        worker.rec_memo_model != model or worker.rec_memo_perm != &master_pool.arenas[0])
+    {
+        return;
+    }
+    const rc = memo_run_ctx(model, master_pool);
+    try master.ensure_rec_memo(&rc);
+    const wgen = worker.rec_memo_gen;
+    const mp_opt = worker.rec_memo_pool;
+    for (worker.rec_memo) |*slot| {
+        if (slot.gen != wgen or slot.result == none) continue;
+        const s0 = rec_memo_slot_index(slot.*, master.rec_memo.len, allow_packed_tag) orelse
+            continue;
+        if (lookup_rec_memo_slot(master, slot.def_id, slot.key_fp, s0)) |existing| {
+            if (existing.is_perm and !slot.is_perm) upgrade_worker_slot_perm(slot, existing.result);
+            continue;
+        }
+        if (slot.is_perm) {
+            if (ValuePool.is_scratch(slot.result)) continue;
+            place_perm_rec_slot(master, s0, slot.def_id, slot.key_fp, slot.result);
+            master.rec_memo_sync.ver +%= 1;
+            if (master.rec_memo_sync.ver == 0) master.rec_memo_sync.ver = 1;
+            continue;
+        }
+        if (master.rec_memo_promoted >= 4096) continue;
+        const mp = mp_opt orelse continue;
+        if (!mp.get(slot.result).fin or mp.has_lazy_above(slot.result, 0)) continue;
+        const err_len = master_pool.err_msg.items.len;
+        const pv = master_pool.promote_from(mp, slot.result) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => {
+                master_pool.restore_err_len(err_len);
+                continue;
+            },
+        };
+        assert(!ValuePool.is_scratch(pv));
+        place_perm_rec_slot(master, s0, slot.def_id, slot.key_fp, pv);
+        master.rec_memo_promoted += 1;
+        master.rec_memo_sync.ver +%= 1;
+        if (master.rec_memo_sync.ver == 0) master.rec_memo_sync.ver = 1;
+        upgrade_worker_slot_perm(slot, pv);
+    }
 }

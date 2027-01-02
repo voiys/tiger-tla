@@ -23,8 +23,8 @@ pub const max_bt_nodes: u64 = 16 * 1024 * 1024;
 const par_min_product: u64 = 4096;
 const par_max_prefixes: u64 = 4096;
 const par_max_split_depth: usize = 8;
-const node_flush_batch: u64 = 1024;
-const out_flush_batch: u64 = 64;
+const node_flush_batch: u64 = 4096;
+const out_flush_batch: u64 = 1024;
 
 pub const ChoiceField = struct {
     off: u16,
@@ -67,6 +67,7 @@ const Entry = struct {
     pass: bool = false,
 };
 const slot_count = 1 << 16;
+const total_cache_budget = slot_count * 2;
 const min_product = 1 << 16;
 
 fn alloc_cache(p: BtParams, workers: u32) []Entry {
@@ -76,7 +77,9 @@ fn alloc_cache(p: BtParams, workers: u32) []Entry {
     var product: u64 = 1;
     for (p.fields) |field| product *|= field.count;
     if (product / workers < min_product) return &.{};
-    const count = std.math.floorPowerOfTwo(usize, slot_count / workers);
+    const per_worker = total_cache_budget / workers;
+    if (per_worker == 0) return &.{};
+    const count = @min(slot_count, std.math.floorPowerOfTwo(usize, per_worker));
     const entries = p.gpa.alloc(Entry, count) catch return &.{};
     @memset(entries, .{});
     return entries;
@@ -401,27 +404,35 @@ fn par_worker_cb(ptr: *anyopaque, _: u32) void {
     var local = job.p;
     local.cache = alloc_cache(job.p, job.workers);
     defer local.gpa.free(local.cache);
-    const n_tasks: u32 = @intCast(job.prefixes.len);
+    const n_chunks: u32 = @intCast(job.task_outs.len);
+    const n_pfx = job.prefixes.len;
+    assert(n_chunks > 0);
+    assert(n_chunks <= n_pfx);
     while (!job.aborted.load(.acquire)) {
-        const ti = job.next_task.fetchAdd(1, .monotonic);
-        if (ti >= n_tasks) return;
+        const ci = job.next_task.fetchAdd(1, .monotonic);
+        if (ci >= n_chunks) return;
+        const lo: usize = (@as(usize, ci) * n_pfx) / n_chunks;
+        const hi: usize = (@as(usize, ci + 1) * n_pfx) / n_chunks;
         var nodes: u64 = 0;
-        const ok = bt_subtree(
-            local,
-            job.split_depth,
-            job.p.fields.len,
-            job.prefixes[ti],
-            &job.task_outs[ti],
-            job,
-            &nodes,
-        ) catch {
-            job.oom.store(true, .release);
-            job.aborted.store(true, .release);
-            return;
-        };
-        if (!ok) {
-            job.aborted.store(true, .release);
-            return;
+        for (lo..hi) |pi| {
+            if (job.aborted.load(.acquire)) return;
+            const ok = bt_subtree(
+                local,
+                job.split_depth,
+                job.p.fields.len,
+                job.prefixes[pi],
+                &job.task_outs[ci],
+                job,
+                &nodes,
+            ) catch {
+                job.oom.store(true, .release);
+                job.aborted.store(true, .release);
+                return;
+            };
+            if (!ok) {
+                job.aborted.store(true, .release);
+                return;
+            }
         }
     }
 }
@@ -498,13 +509,14 @@ fn dispatch_prefixes(
 ) Err!?[]const OutT {
     assert(prefixes.len > 1);
     assert(p.out_stride >= 1);
-    const outs = try p.gpa.alloc(std.ArrayList(u64), prefixes.len);
+    const wcount: u32 = @min(workers, @as(u32, @intCast(prefixes.len)));
+    const n_chunks: usize = @min(prefixes.len, @max(@as(usize, wcount) * 4, 8));
+    const outs = try p.gpa.alloc(std.ArrayList(u64), n_chunks);
     @memset(outs, .empty);
     defer {
         for (outs) |*o| o.deinit(p.gpa);
         p.gpa.free(outs);
     }
-    const wcount: u32 = @min(workers, @as(u32, @intCast(prefixes.len)));
     var job: ParJob = .{
         .p = p,
         .workers = wcount,

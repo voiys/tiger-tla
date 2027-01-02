@@ -121,7 +121,6 @@ const NativePool = struct {
     threads: []std.Thread = &.{},
     helpers: []align(std.atomic.cache_line) HelperSlot = &.{},
     thread_count: u32 = 0,
-    io_owned: ?*std.Io.Threaded = null,
     start: StartIo = .{},
     stopping: bool = false,
     job_ctx: ?*anyopaque = null,
@@ -134,18 +133,6 @@ const NativePool = struct {
         assert(count >= 1);
         assert(count <= max_workers);
         assert(stack_size >= 64 * 1024);
-        var io_owned: ?*std.Io.Threaded = null;
-        var real_io: ?std.Io = io;
-        if (count > 1 and real_io == null) {
-            const owned = try gpa.create(std.Io.Threaded);
-            owned.* = .init(gpa, .{});
-            io_owned = owned;
-            real_io = owned.io();
-        }
-        errdefer if (io_owned) |owned| {
-            owned.deinit();
-            gpa.destroy(owned);
-        };
         const threads: []std.Thread = if (count > 1)
             try gpa.alloc(std.Thread, count - 1)
         else
@@ -162,8 +149,7 @@ const NativePool = struct {
             .stack_size = stack_size,
             .threads = threads,
             .helpers = helpers,
-            .io_owned = io_owned,
-            .start = .{ .io = real_io },
+            .start = .{ .io = io },
         };
     }
 
@@ -174,10 +160,6 @@ const NativePool = struct {
         self.stop_threads();
         if (self.helpers.len > 0) self.gpa.free(self.helpers);
         if (self.threads.len > 0) self.gpa.free(self.threads);
-        if (self.io_owned) |owned| {
-            owned.deinit();
-            self.gpa.destroy(owned);
-        }
         self.* = undefined;
     }
 

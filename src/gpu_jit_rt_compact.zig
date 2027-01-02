@@ -151,7 +151,7 @@ pub inline fn insert_dense_bitmap(
         return 1;
     }
     if (comptime is_wasm_or_freestanding) unreachable;
-    if ((@atomicLoad(u64, &tab[w_idx], .acquire) & bit) != 0) return 0;
+    if ((@atomicLoad(u64, &tab[w_idx], .monotonic) & bit) != 0) return 0;
     const old = @atomicRmw(u64, &tab[w_idx], .Or, bit, .acq_rel);
     return if ((old & bit) == 0) 1 else 0;
 }

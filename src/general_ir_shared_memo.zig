@@ -21,7 +21,7 @@ pub const SharedImpMemo = struct {
     pub const supported: bool =
         builtin.target.cpu.arch != .wasm32 and builtin.target.os.tag != .freestanding;
 
-    pub const table_slots: usize = 32768;
+    pub const table_slots: usize = 131072;
     pub const bucket_ways: usize = 4;
 
     const state_mask: u64 = 3;

@@ -160,6 +160,7 @@ pub const VmExec = struct {
     rec_memo_model: ?*const CompiledModel = null,
     rec_memo_gen: u64 = 0,
     rec_memo_promoted: u32 = 0,
+    rec_memo_sync: struct { ver: u32 = 0, synced: u32 = 0 } = .{},
     rec_memo_probes: [max_rec_defs]u16 = @splat(0),
     rec_memo_hits: [max_rec_defs]u16 = @splat(0),
     rec0_mru: [64][2]Rec0Mru = @splat(@splat(.{})),
@@ -218,9 +219,7 @@ pub const VmExec = struct {
     pub fn memo_shift_for_workers(wcount: u32, fp_mem_limited: bool) u3 {
         assert(wcount >= 1);
         if (fp_mem_limited or wcount >= 9) return 3;
-        if (wcount >= 4) return 2;
-        if (wcount >= 2) return 1;
-        return 0;
+        return if (wcount >= 5) 2 else if (wcount >= 3) 1 else 0;
     }
 
     pub const init_in_place = ir_vm_entry.init_in_place;
@@ -396,13 +395,8 @@ pub const VmExec = struct {
     pub const Except1Target = union(enum) { int_v: i64, val: ValueId, eval_failed };
 
     pub const try_int_of = ir_vm_eqvar.try_int_of;
-    pub const eval_except1_fast = ir_vm_eqvar.eval_except1_fast;
-    pub const val_eq_except1_target = ir_vm_eqvar.val_eq_except1_target;
-    pub const eval_except1_target = ir_vm_eqvar.eval_except1_target;
     pub const exec_eq_nxt_var_except1 = ir_vm_eqvar.exec_eq_nxt_var_except1;
     pub const exec_eq_nxt_var_except1_slow = ir_vm_eqvar.exec_eq_nxt_var_except1_slow;
-    pub const vals_eql_fast = ir_vm_eqvar.vals_eql_fast;
-    pub const eq_fcn_except1_inplace = ir_vm_eqvar.eq_fcn_except1_inplace;
     pub const exec_eq_fcn_except1 = ir_vm_eqvar.exec_eq_fcn_except1;
     pub const sync_mat_cur = ir_vm_eqvar.sync_mat_cur;
     pub const read_cur_var_packed = ir_vm_eqvar.read_cur_var_packed;
@@ -419,7 +413,6 @@ pub const VmExec = struct {
     pub const exec_var_load_op = ir_vm_load.exec_var_load_op;
     pub const decay_memo_site = ir_vm_load.decay_memo_site;
     pub const pick_memo_victim = ir_vm_load.pick_memo_victim;
-    pub const read_schema_child_val = ir_vm_load.read_schema_child_val;
     pub const read_cur_var_val = ir_vm_load.read_cur_var_val;
     pub const mark_shape_mismatch = ir_vm_load.mark_shape_mismatch;
     pub const finish_loop_start = ir_vm_load.finish_loop_start;
@@ -433,7 +426,6 @@ pub const VmExec = struct {
     pub const apply_two_vals = ir_vm_load.apply_two_vals;
     pub const apply_field_top = ir_vm_load.apply_field_top;
     pub const next_bitset_desc_bit = ir_vm_load.next_bitset_desc_bit;
-    pub const backtrack_bitset_step = ir_vm_load.backtrack_bitset_step;
     pub const backtrack = ir_vm_load.backtrack;
     pub const backtrack_exhausted = ir_vm_load.backtrack_exhausted;
     pub const backtrack_restore = ir_vm_load.backtrack_restore;
@@ -454,9 +446,6 @@ pub const VmExec = struct {
     pub const exec_choice_set_init = ir_vm_assign.exec_choice_set_init;
     pub const start_intv_or_set_cp = ir_vm_assign.start_intv_or_set_cp;
     pub const exec_choice_iter_init = ir_vm_choice.exec_choice_iter_init;
-    pub const build_subset_from_mask = ir_vm_choice.build_subset_from_mask;
-    pub const next_ps_mask = ir_vm_choice.next_ps_mask;
-    pub const proj_powerset_elem = ir_vm_choice.proj_powerset_elem;
     pub const backtrack_powerset_step = ir_vm_choice.backtrack_powerset_step;
     pub const exec_choice_powerset_init = ir_vm_choice.exec_choice_powerset_init;
     pub const exec_assign_nxt_in = ir_vm_choice.exec_assign_nxt_in;
@@ -481,8 +470,6 @@ pub const VmExec = struct {
     pub const exec_except_var_step = ir_vm_choice.exec_except_var_step;
     pub const exec_except_leaf_step = ir_vm_except.exec_except_leaf_step;
     pub const except_step_impl = ir_vm_except.except_step_impl;
-    pub const pack_schema_child_into = ir_vm_except.pack_schema_child_into;
-    pub const pack_record_fields_into = ir_vm_except.pack_record_fields_into;
     pub const exec_except_var_write_compound = ir_vm_except.exec_except_var_write_compound;
     pub const exec_assign_nxt_rec = ir_vm_except.exec_assign_nxt_rec;
     pub const check_var_dom_eq_packed = ir_vm_except.check_var_dom_eq_packed;

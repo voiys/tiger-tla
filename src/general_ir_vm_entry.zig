@@ -63,6 +63,7 @@ pub fn init_in_place(self: *VmExec, memo_scale_shift: u3) void {
     self.rec_memo_model = null;
     self.rec_memo_gen = 0;
     self.rec_memo_promoted = 0;
+    self.rec_memo_sync = .{};
     @memset(&self.rec_memo_probes, 0);
     @memset(&self.rec_memo_hits, 0);
     @memset(std.mem.asBytes(&self.rec0_mru), 0);

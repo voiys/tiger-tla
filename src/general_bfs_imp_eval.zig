@@ -762,6 +762,7 @@ const WorkerImpCache = struct {
     ck_ptr: usize = 0,
     key_hash: u64 = 0,
     leaves_ptr: usize = 0,
+    jit_code_ptr: usize = 0,
     last_s_hash: u32 = 0,
     last_s_len: u16 = 0,
     last_s_slots: [packed_row.max_flat_slots]LeafId = undefined,
@@ -784,9 +785,13 @@ fn prepare_worker_imp_cache(
     const wptr = @intFromPtr(owner);
     const cptr = @intFromPtr(ck);
     const lptr = @intFromPtr(pctx.leaves);
+    const jptr: usize = if (comptime jit_rt.supported)
+        (if (pctx.pcode) |pc| (if (pc.jit.buf.code_ptr) |cp| @intFromPtr(cp) else 0) else 0)
+    else
+        0;
     const sh = hash_raw_row(s_slots);
     const same_run = d.ready and d.worker_ptr == wptr and d.ck_ptr == cptr and
-        d.key_hash == ot.key_hash and d.leaves_ptr == lptr;
+        d.key_hash == ot.key_hash and d.leaves_ptr == lptr and d.jit_code_ptr == jptr;
     if (!same_run) {
         d.batch = PreparedImpBatch.init(
             &owner.vm,
@@ -801,6 +806,7 @@ fn prepare_worker_imp_cache(
         d.ck_ptr = cptr;
         d.key_hash = ot.key_hash;
         d.leaves_ptr = lptr;
+        d.jit_code_ptr = jptr;
         d.last_s_hash = sh;
         d.last_s_len = @intCast(s_slots.len);
         @memcpy(d.last_s_slots[0..s_slots.len], s_slots);
@@ -819,8 +825,12 @@ fn prepare_worker_imp_cache(
     d.batch.pctx.cur_slots = s_slots;
     d.batch.pctx.wbuf = pctx.wbuf;
     d.batch.pctx.op_cache = pctx.op_cache;
+    d.batch.pctx.shared_imp_memo = pctx.shared_imp_memo;
     d.batch.vm_call0_dirty = true;
-    if (!d.batch.jit_ready and owner.vm.jit_ctx.vm_ptr != 0) {
+    if (!d.batch.jit_ready and (comptime jit_rt.supported) and
+        d.batch.pctx.pcode != null and d.batch.pctx.pcode.?.jit.buf.code_ptr != null and
+        owner.vm.jit_ctx.vm_ptr != 0)
+    {
         d.batch.init_tables_and_jit();
         d.batch.detach_jit();
     }
@@ -860,7 +870,9 @@ pub fn eval_worker_implied_opt(
     if (cm == 0 and ot.all_box_stutter_no_call0 and ot.verify_leaves(&owner.env.pool, pctx)) {
         return true;
     }
-    if (!ot.any_has_opt_rel and (cm != 0 or !ot.all_box_stutter)) {
+    const has_jit_code = (comptime jit_rt.supported) and !owner.vm.disable_jit and
+        pc.jit.buf.code_ptr != null and owner.vm.jit_ctx.vm_ptr != 0;
+    if (!ot.any_has_opt_rel and (cm != 0 or !ot.all_box_stutter) and !has_jit_code) {
         return (try first_false_two_row(
             owner,
             owner.env.implied_actions.items,

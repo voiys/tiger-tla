@@ -650,6 +650,8 @@ pub noinline fn exec_ret_def(
                 .is_perm = true,
                 .result = res,
             };
+            self.rec_memo_sync.ver +%= 1;
+            if (self.rec_memo_sync.ver == 0) self.rec_memo_sync.ver = 1;
         } else if (!rc.pool.has_lazy_above(res, 0)) {
             if (try self.try_store_rec_memo_perm(rc.pool, fr, res)) {
                 self.stack[st.sp - 1] = self.rec_memo[fr.memo_slot].result;
@@ -696,6 +698,8 @@ pub fn try_store_rec_memo_perm(
         },
     };
     self.rec_memo_promoted += 1;
+    self.rec_memo_sync.ver +%= 1;
+    if (self.rec_memo_sync.ver == 0) self.rec_memo_sync.ver = 1;
     self.rec_memo[fr.memo_slot] = .{
         .gen = self.rec_memo_gen,
         .key_fp = fr.memo_key,

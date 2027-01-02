@@ -22,7 +22,32 @@ const gb_sym_util = @import("general_bfs_sym_util.zig");
 const gb_worker = @import("general_bfs_worker.zig");
 const worker_stage = @import("general_bfs_worker_stage.zig");
 const general_bfs = @import("general_bfs.zig");
+const ir_vm_memo = @import("general_ir_vm_memo.zig");
 const pr_leaf_shard = @import("packed_row_leaf_shard.zig");
+
+fn sync_packed_worker(
+    self: *gb_checker.Checker,
+    pool: *gb_pool.GeneralWorkerPool,
+    w: *gb_worker.GeneralWorker,
+    wi: usize,
+    per_w: usize,
+    allow_pr: bool,
+) general_bfs.BfsError!void {
+    assert(self.packed_active);
+    assert(wi < pool.workers.len);
+    w.reset_level();
+    w.shard_id = @intCast(wi);
+    pool.worker_rej_caches[wi].reset_parent();
+    try w.reserve_packed_level(per_w, self.packed_schema.total_slots);
+    try w.env.sync_worker(self.env, null);
+    try ir_vm_memo.sync_perm_rec_memo(
+        &w.vm,
+        &self.vm,
+        &self.env.compiled,
+        &w.env.pool,
+        allow_pr,
+    );
+}
 
 pub fn prepare_parallel_packed_pool(
     self: *gb_checker.Checker,
@@ -60,12 +85,9 @@ pub fn prepare_parallel_packed_pool(
         const exp_new: u64 = @min(@as(u64, batch_len) * 2, 16_384);
         try self.packed_leaves.ensure_sharded(self.gpa, wcount, exp_new);
     }
+    const allow_pr = !use_sharded and self.packed_leaves.sharded == null;
     for (pool.workers[0..active_w], 0..) |*w, wi| {
-        w.reset_level();
-        w.shard_id = @intCast(wi);
-        pool.worker_rej_caches[wi].reset_parent();
-        try w.reserve_packed_level(per_w, self.packed_schema.total_slots);
-        try w.env.sync_worker(self.env, null);
+        try sync_packed_worker(self, pool, w, wi, per_w, allow_pr);
     }
     pool.can_cache_rej_invs = gb_pure_con.can_cache_rejected_invs(self);
     pool.leaf_grow_flag.store(false, .monotonic);
@@ -280,7 +302,17 @@ pub fn commit_parallel_packed_level(
     pool.packed_growth.overflow_unique = 0;
     try gb_ck_par_commit.commit_parallel_packed_chunks(self, pool, lvl);
     const ovf_uniq = pool.packed_growth.overflow_unique;
-    for (pool.workers) |*w| w.reset_level();
+    const allow_packed_rec = self.packed_leaves.sharded == null;
+    for (pool.workers) |*w| {
+        try ir_vm_memo.harvest_worker_rec_memo(
+            &self.vm,
+            &self.env.compiled,
+            &self.env.pool,
+            &w.vm,
+            allow_packed_rec,
+        );
+        w.reset_level();
+    }
     assert(self.head == batch_end);
     if (self.fast_fps_active and !self.disk_frontier_active()) {
         pool.packed_growth = .{
