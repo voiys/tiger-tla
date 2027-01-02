@@ -96,8 +96,12 @@ fn match_big_union_arg(self: *const Compiler, expr0: ExprId) ?BigUnionArg {
     const ci = self.ir();
     assert(expr0 < ci.tags.len);
     assert(ci.tags.len == ci.meta.len);
+    if (self.const_fold_candidate(expr0)) return null;
     const expr = self.unwrap_pure_expr(expr0);
     if (ci.tags[expr] != .op or ci.op_of(expr) != .big_union) return null;
+    if (self.const_fold_candidate(expr)) return null;
+    const mi = self.analyze_mask(expr, self.allow_nxt_reads);
+    if (mi.closed and mi.read_cur == 0 and mi.read_nxt == 0) return null;
     const uargs = ci.ids_slice(ci.b[expr], ci.c[expr]);
     if (uargs.len != 1) return null;
     const s = self.unwrap_pure_expr(uargs[0]);

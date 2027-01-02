@@ -19,6 +19,7 @@ const ExtCtx = lower.ExtCtx;
 const DomPool = lower.DomPool;
 const VarLayoutInfo = lower.VarLayoutInfo;
 const scan = @import("gpu_dom_infer_scan.zig");
+const seq_infer = @import("gpu_dom_infer_seq.zig");
 const oom_or = scan.oom_or;
 
 const SupersetBind = struct {
@@ -172,40 +173,63 @@ fn is_pure_union_builtin(ctx: ExtCtx, bi: u32) bool {
         ctx.is_builtin_named(bi, "Append") or ctx.is_builtin_named(bi, "SubSeq");
 }
 
-fn union_mark_primed_set_vars(col: *UnionCollector, root: Term) Err!void {
-    assert(root.node < col.ctx.node_count());
-    assert(root.env < col.ctx.cell_count());
+fn mark_primed_opaque_generic(
+    ctx: ExtCtx,
+    root: Term,
+    comptime allow_union_builtins: bool,
+    target: anytype,
+    comptime on_primed: fn (@TypeOf(target), u32) void,
+    comptime on_all: fn (@TypeOf(target)) void,
+) Err!void {
+    assert(root.node < ctx.node_count());
+    assert(root.env < ctx.cell_count());
     var work: std.ArrayList(Term) = .empty;
-    defer work.deinit(col.ctx.gpa);
-    try work.append(col.ctx.gpa, root);
+    defer work.deinit(ctx.gpa);
+    try work.append(ctx.gpa, root);
     var steps: u32 = 0;
     while (work.pop()) |raw| {
         steps += 1;
-        if (steps > 512 or work.items.len >= 512) return mark_all_opaque(col);
-        const cur = try expand_or_opaque(col, raw) orelse return;
-        const n = col.ctx.expr(cur);
+        if (steps > 512 or work.items.len >= 512) return on_all(target);
+        const cur = ctx.expand(raw) catch |e| {
+            try oom_or(void, e, {});
+            return on_all(target);
+        };
+        const n = ctx.expr(cur);
         switch (n) {
-            .state_var => |sv| {
-                if (sv.primed and col.is_set_var[sv.idx] and col.vars[sv.idx].dom == none) {
-                    col.opaque_assign[sv.idx] = true;
-                }
-            },
-            .builtin_call => |bc| {
-                if (!is_pure_union_builtin(col.ctx, bc.bi)) return mark_all_opaque(col);
-                try lower.push_term_kids(col.ctx, cur.node, cur.env, &work);
-            },
-            .op_call => return mark_all_opaque(col),
+            .state_var => |sv| if (sv.primed) on_primed(target, sv.idx),
+            .builtin_call => |bc| if (allow_union_builtins) {
+                if (!is_pure_union_builtin(ctx, bc.bi)) return on_all(target);
+                try lower.push_term_kids(ctx, cur.node, cur.env, &work);
+            } else try lower.push_ast_children(ctx, cur, n, &work),
+            .op_call => return on_all(target),
             .let_bind => {
-                const le = lower.walk_scope(col.ctx, cur) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Bail => return mark_all_opaque(col),
+                const le = lower.walk_scope(ctx, cur) catch |e| {
+                    try oom_or(void, e, {});
+                    return on_all(target);
                 };
-                try lower.push_term_kids(col.ctx, cur.node, le, &work);
+                try lower.push_term_kids(ctx, cur.node, le, &work);
             },
-            else => try lower.push_ast_children(col.ctx, cur, n, &work),
+            else => try lower.push_ast_children(ctx, cur, n, &work),
         }
     }
     assert(steps > 0);
+}
+
+fn union_on_primed(col: *UnionCollector, vi: u32) void {
+    assert(vi < col.vars.len);
+    assert(col.vars.len <= 64);
+    if (col.is_set_var[vi] and col.vars[vi].dom == none) col.opaque_assign[vi] = true;
+}
+
+fn union_mark_primed_set_vars(col: *UnionCollector, root: Term) Err!void {
+    return mark_primed_opaque_generic(
+        col.ctx,
+        root,
+        true,
+        col,
+        union_on_primed,
+        mark_all_opaque,
+    );
 }
 
 const UnionTask = struct {
@@ -621,4 +645,197 @@ fn collect_set_map(
         _ = try col.add_elem(vi, cv);
     }
     return true;
+}
+
+const ModIntState = struct {
+    ctx: ExtCtx,
+    nvars: usize,
+    has_mod: [64]bool = @splat(false),
+    eligible: [64]bool = @splat(false),
+    opaque_v: [64]bool = @splat(false),
+    lo: [64]i64 = @splat(std.math.maxInt(i64)),
+    hi: [64]i64 = @splat(std.math.minInt(i64)),
+
+    fn mark_all_opaque(self: *ModIntState) void {
+        assert(self.nvars <= 64);
+        assert(self.nvars > 0);
+        for (0..self.nvars) |i| {
+            if (self.eligible[i]) self.opaque_v[i] = true;
+        }
+    }
+};
+
+fn mod_int_on_primed(st: *ModIntState, vi: u32) void {
+    assert(vi < st.nvars);
+    assert(st.nvars <= 64);
+    if (st.eligible[vi]) st.opaque_v[vi] = true;
+}
+
+fn mod_int_mark_primed_opaque(st: *ModIntState, root: Term) Err!void {
+    return mark_primed_opaque_generic(
+        st.ctx,
+        root,
+        false,
+        st,
+        mod_int_on_primed,
+        ModIntState.mark_all_opaque,
+    );
+}
+
+fn mod_int_step_eq(st: *ModIntState, t: Term, xs: []const ExprId) Err!void {
+    assert(t.node < st.ctx.node_count());
+    assert(st.nvars <= 64);
+    if (xs.len != 2) return mod_int_mark_primed_opaque(st, t);
+    const lhs = st.ctx.expand_lhs(t.with(xs[0])) catch |e| {
+        try oom_or(void, e, {});
+        return mod_int_mark_primed_opaque(st, t);
+    };
+    const ln = st.ctx.expr(lhs);
+    if (ln != .state_var or !ln.state_var.primed) {
+        const rhs_l = st.ctx.expand_lhs(t.with(xs[1])) catch |e| {
+            try oom_or(void, e, {});
+            return mod_int_mark_primed_opaque(st, t);
+        };
+        if (try seq_infer.is_unchanged_tuple_eq(st.ctx, lhs, rhs_l)) return;
+        return mod_int_mark_primed_opaque(st, t);
+    }
+    const vi = ln.state_var.idx;
+    if (!st.eligible[vi] or st.opaque_v[vi]) return;
+    const rhs = st.ctx.expand(t.with(xs[1])) catch |e| {
+        try oom_or(void, e, {});
+        st.opaque_v[vi] = true;
+        return;
+    };
+    const rn = st.ctx.expr(rhs);
+    if (rn == .state_var and !rn.state_var.primed and rn.state_var.idx == vi) return;
+    if (rn == .op and rn.op.kind == .mod_op and rn.op.args.len == 2) {
+        const cv = (st.ctx.eval_const(rhs.with(rn.op.args[1])) catch |e|
+            try oom_or(?Id, e, null)) orelse {
+            st.opaque_v[vi] = true;
+            return;
+        };
+        if (st.ctx.pool.tag(cv) == .int_v) {
+            const m = st.ctx.pool.int_of(cv);
+            if (m >= 2 and m <= 1024) {
+                st.lo[vi] = @min(st.lo[vi], 0);
+                st.hi[vi] = @max(st.hi[vi], m - 1);
+                st.has_mod[vi] = true;
+                return;
+            }
+        }
+    }
+    const cv = (st.ctx.eval_const(rhs) catch |e| try oom_or(?Id, e, null)) orelse {
+        st.opaque_v[vi] = true;
+        return;
+    };
+    if (st.ctx.pool.tag(cv) == .int_v) {
+        const iv = st.ctx.pool.int_of(cv);
+        st.lo[vi] = @min(st.lo[vi], iv);
+        st.hi[vi] = @max(st.hi[vi], iv);
+        return;
+    }
+    st.opaque_v[vi] = true;
+}
+
+fn walk_action_mod_ints(st: *ModIntState, root: Term) Err!void {
+    assert(root.node < st.ctx.node_count());
+    assert(st.nvars <= 64);
+    var work: std.ArrayList(Term) = .empty;
+    defer work.deinit(st.ctx.gpa);
+    try work.append(st.ctx.gpa, root);
+    var steps: u32 = 0;
+    while (work.pop()) |raw| {
+        steps += 1;
+        if (steps > lower.max_work) return st.mark_all_opaque();
+        const t = st.ctx.expand(raw) catch |e| {
+            try oom_or(void, e, {});
+            return st.mark_all_opaque();
+        };
+        const n = st.ctx.expr(t);
+        switch (n) {
+            .op => |o| switch (o.kind) {
+                .and_, .or_ => for (o.args) |a| try work.append(st.ctx.gpa, t.with(a)),
+                .imp => if (o.args.len == 2) {
+                    try mod_int_mark_primed_opaque(st, t.with(o.args[0]));
+                    try work.append(st.ctx.gpa, t.with(o.args[1]));
+                } else try mod_int_mark_primed_opaque(st, t),
+                .eq => try mod_int_step_eq(st, t, o.args),
+                else => try mod_int_mark_primed_opaque(st, t),
+            },
+            .if_expr => |ie| {
+                try mod_int_mark_primed_opaque(st, t.with(ie.cond));
+                try work.append(st.ctx.gpa, t.with(ie.then_br));
+                try work.append(st.ctx.gpa, t.with(ie.else_br));
+            },
+            .trap => {},
+            .let_bind => |lb| {
+                const le = st.ctx.emit_cell(t.env, lb.sym, .thunk, lb.val, t.env) catch |e| {
+                    try oom_or(void, e, {});
+                    return st.mark_all_opaque();
+                };
+                try work.append(st.ctx.gpa, .{ .node = lb.body, .env = le });
+            },
+            else => try mod_int_mark_primed_opaque(st, t),
+        }
+    }
+    assert(steps > 0);
+}
+
+/// Infers speculative integer domains for unresolved integer variables whose `Next`
+/// assignments are exclusively unchanged, integer constants, or `expr % C` (`1 <= C <= 1024`).
+pub fn infer_static_int_mods(
+    ctx: ExtCtx,
+    pool: *DomPool,
+    vars: []VarLayoutInfo,
+    init_rows: []const Id,
+) Err!void {
+    const nvars = vars.len;
+    assert(nvars == ctx.var_count());
+    assert(init_rows.len > 0);
+    assert(init_rows.len % nvars == 0);
+    var st: ModIntState = .{ .ctx = ctx, .nvars = nvars };
+    const n_init = init_rows.len / nvars;
+    var any = false;
+    for (0..nvars) |vi| {
+        if (vars[vi].dom != none) continue;
+        var all_int = true;
+        var lo: i64 = std.math.maxInt(i64);
+        var hi: i64 = std.math.minInt(i64);
+        for (0..n_init) |ri| {
+            const val = init_rows[ri * nvars + vi];
+            if (ctx.pool.tag(val) != .int_v) {
+                all_int = false;
+                break;
+            }
+            const iv = ctx.pool.int_of(val);
+            lo = @min(lo, iv);
+            hi = @max(hi, iv);
+        }
+        if (all_int and lo <= hi and hi - lo <= 1024) {
+            st.eligible[vi] = true;
+            st.lo[vi] = lo;
+            st.hi[vi] = hi;
+            any = true;
+        }
+    }
+    if (!any) return;
+    for (ctx.model.groups) |g| {
+        if (g.kind == .action) try walk_action_mod_ints(&st, .{ .node = g.root, .env = 0 });
+    }
+    var any_resolved_mod = false;
+    for (0..nvars) |vi| {
+        if (st.eligible[vi] and !st.opaque_v[vi] and st.has_mod[vi] and st.lo[vi] < st.hi[vi]) {
+            any_resolved_mod = true;
+            break;
+        }
+    }
+    if (!any_resolved_mod) return;
+    for (0..nvars) |vi| {
+        if (!st.eligible[vi] or st.opaque_v[vi]) continue;
+        if (st.lo[vi] > st.hi[vi] or st.hi[vi] - st.lo[vi] > 4096) continue;
+        const lo32 = std.math.cast(i32, st.lo[vi]) orelse continue;
+        const hi32 = std.math.cast(i32, st.hi[vi]) orelse continue;
+        vars[vi].dom = try pool.add(.{ .integer = .{ .lo = lo32, .hi = hi32 } });
+        vars[vi].speculative = true;
+    }
 }

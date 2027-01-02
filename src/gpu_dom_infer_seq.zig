@@ -207,7 +207,7 @@ fn mark_primed_targets_opaque(st: *SeqInferState, root: Term) Err!void {
     st.mark_all_opaque();
 }
 
-fn is_unchanged_tuple_eq(ctx: ExtCtx, lhs: Term, rhs: Term) Err!bool {
+pub fn is_unchanged_tuple_eq(ctx: ExtCtx, lhs: Term, rhs: Term) Err!bool {
     assert(lhs.node < ctx.node_count());
     assert(rhs.node < ctx.node_count());
     const ln = ctx.expr(lhs);

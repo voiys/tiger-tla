@@ -672,6 +672,8 @@ pub const LeafPredCache = struct {
         const locals_buf = [_]ValueId{ e.k1, e.k2 };
         const locals: []const ValueId = if (e.is_2d) locals_buf[0..2] else locals_buf[0..1];
         const check_all = n_leaves <= 512;
+        const smark = env.pool.push_scratch_mark();
+        defer env.pool.pop_scratch_mark(smark);
         var lid: usize = start;
         while (lid < n_leaves) : (lid += 1) {
             if (!check_all and (leaves.var_mask_of(@intCast(lid)) & vbit) == 0) {
@@ -685,6 +687,7 @@ pub const LeafPredCache = struct {
             else
                 try vm.eval_bool_with_locals(&env.compiled, entry, env, &.{}, &pctx, locals);
             env.pool.restore_err_len(err_len);
+            if (env.pool.scratch_count() > smark.entries) env.pool.rewind_scratch(smark);
             const code: u8 = switch (res) {
                 .ok => |b| if (b) hold else violated,
                 .fallback, .eval_failed => fallback,

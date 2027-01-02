@@ -133,6 +133,7 @@ pub fn infer_domains_mode(
 
     try scan.materialize_record_field_doms(ctx, pool, vars, &extra, init_rows);
     try unions.infer_static_unions(ctx, pool, vars, init_rows);
+    try unions.infer_static_int_mods(ctx, pool, vars, init_rows);
     try scan.materialize_bounded_ints(ctx, pool, vars, init_rows);
     try seq_infer.infer_static_seq_caps(ctx, pool, vars, init_rows);
     if (!has_unresolved(pool, vars)) return .resolved;
