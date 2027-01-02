@@ -74,6 +74,7 @@ pub const decode_stage1_payload = cache_codec.decode_stage1_payload;
 pub const encode_stage2_payload = cache_codec.encode_stage2_payload;
 pub const decode_stage2_payload = cache_codec.decode_stage2_payload;
 pub const recheck_invariants_from_stage2 = cache_codec.recheck_invariants_from_stage2;
+pub const recheck_invariants_from_stage2_masked = cache_codec.recheck_invariants_from_stage2_masked;
 pub const vars_match = cache_codec.vars_match;
 
 var write_generation: std.atomic.Value(u64) = .init(1);
@@ -476,6 +477,13 @@ const PruneItem = struct {
     generation: u64,
 };
 
+fn less_prune_mtime(_: void, a: PruneItem, b: PruneItem) bool {
+    assert(a.name.len > 0);
+    assert(b.name.len > 0);
+    if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
 fn less_prune_item(_: void, a: PruneItem, b: PruneItem) bool {
     assert(a.name.len > 0);
     assert(b.name.len > 0);
@@ -497,6 +505,66 @@ fn read_header_generation(io: std.Io, dir: std.Io.Dir, name: []const u8) u64 {
     return gen;
 }
 
+const CacheDirTotals = struct {
+    entries: u32 = 0,
+    bytes: u64 = 0,
+};
+
+fn scan_tgrc_dir(
+    gpa: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    items: ?*std.ArrayList(PruneItem),
+) Error!CacheDirTotals {
+    assert(!is_wasm);
+    assert(items == null or items.?.items.len == 0);
+    var totals: CacheDirTotals = .{};
+    var iter = dir.iterate();
+    while (iter.next(io) catch |err| switch (err) {
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.SystemResources,
+        error.Unexpected,
+        error.Canceled,
+        => null,
+    }) |ent| {
+        if (ent.kind != .file) continue;
+        if (!std.mem.endsWith(u8, ent.name, ".tgrc")) continue;
+        const st = dir.statFile(io, ent.name, .{}) catch |err| switch (err) {
+            else => null,
+        } orelse continue;
+        if (items) |list| {
+            try list.append(gpa, .{
+                .name = try gpa.dupe(u8, ent.name),
+                .size = st.size,
+                .mtime_ns = st.mtime.nanoseconds,
+                .generation = 0,
+            });
+        }
+        totals.entries += 1;
+        totals.bytes += st.size;
+    }
+    assert(totals.entries <= std.math.maxInt(u32));
+    return totals;
+}
+
+fn fill_tied_generations(io: std.Io, dir: std.Io.Dir, items: []PruneItem) void {
+    assert(!is_wasm);
+    assert(items.len <= std.math.maxInt(u32));
+    var i: usize = 0;
+    while (i < items.len) {
+        var j = i + 1;
+        while (j < items.len and items[j].mtime_ns == items[i].mtime_ns) : (j += 1) {}
+        if (j - i > 1) {
+            var k = i;
+            while (k < j) : (k += 1) {
+                items[k].generation = read_header_generation(io, dir, items[k].name);
+            }
+        }
+        i = j;
+    }
+}
+
 /// Evicts oldest cache entries (by mtime, breaking same-tick ties by monotonic
 /// write generation) until remaining entries <= `max_entries` AND remaining
 /// bytes <= `max_bytes`. No-op on freestanding WASM.
@@ -513,38 +581,24 @@ pub fn prune_cache(
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return .{};
     defer dir.close(io);
 
+    // Fast path: stat-only count/size scan avoids opening files or allocating when under cap.
+    const totals = try scan_tgrc_dir(gpa, io, dir, null);
+    if (totals.entries <= max_entries and totals.bytes <= max_bytes) {
+        return .{
+            .entries_remaining = totals.entries,
+            .bytes_remaining = totals.bytes,
+        };
+    }
+
     var items: std.ArrayList(PruneItem) = .empty;
     defer {
         for (items.items) |it| gpa.free(it.name);
         items.deinit(gpa);
     }
-    var total_bytes: u64 = 0;
-    var iter = dir.iterate();
-    while (iter.next(io) catch |err| switch (err) {
-        // `Reader.Error` has no OutOfMemory: an unreadable dir ends best-effort pruning.
-        error.AccessDenied,
-        error.PermissionDenied,
-        error.SystemResources,
-        error.Unexpected,
-        error.Canceled,
-        => null,
-    }) |ent| {
-        if (ent.kind != .file) continue;
-        if (!std.mem.endsWith(u8, ent.name, ".tgrc")) continue;
-        const st = dir.statFile(io, ent.name, .{}) catch |err| switch (err) {
-            error.FileNotFound => continue, // raced with a concurrent delete
-            // `StatFileError` has no OutOfMemory: an unstat-able entry is never evicted.
-            else => continue,
-        };
-        const gen = read_header_generation(io, dir, ent.name);
-        try items.append(gpa, .{
-            .name = try gpa.dupe(u8, ent.name),
-            .size = st.size,
-            .mtime_ns = st.mtime.nanoseconds,
-            .generation = gen,
-        });
-        total_bytes += st.size;
-    }
+    const collected = try scan_tgrc_dir(gpa, io, dir, &items);
+    const total_bytes = collected.bytes;
+    std.mem.sort(PruneItem, items.items, {}, less_prune_mtime);
+    fill_tied_generations(io, dir, items.items);
     std.mem.sort(PruneItem, items.items, {}, less_prune_item);
     var rem_entries: u32 = @intCast(items.items.len);
     var rem_bytes: u64 = total_bytes;

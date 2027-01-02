@@ -23,7 +23,7 @@ const Run = pipe_lowered.Run;
 
 /// Stage 2 caches row-encoded reachable states for invariant re-checks (bounded by row cap
 /// and the 256 MiB encoded payload ceiling in `store_cache_after_search`).
-const cache_stage2_row_cap: u64 = 200_000;
+pub const cache_stage2_row_cap: u64 = 200_000;
 
 pub fn finish_general_post(
     run: Run,

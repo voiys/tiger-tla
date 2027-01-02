@@ -4,7 +4,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const Blake3 = std.crypto.hash.Blake3;
-const disk_store = @import("disk_store.zig");
+const disk_store_codec = @import("disk_store_codec.zig");
 const eval = @import("eval.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
@@ -343,10 +343,19 @@ pub const Stage2Entry = struct {
             try gpa.dupe(u32, state_depths)
         else
             try gpa.alloc(u32, 0);
+        var scratch: disk_store_codec.CodecScratch = .{};
+        defer scratch.deinit(gpa);
         var s: usize = 0;
         while (s < count) : (s += 1) {
             const row = rows[s * n ..][0..n];
-            disk_store.encode_row(gpa, &env.pool, row, &buf) catch |err| switch (err) {
+            disk_store_codec.encode_row_scratch(
+                gpa,
+                &env.pool,
+                row,
+                &buf,
+                &scratch,
+                null,
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             };

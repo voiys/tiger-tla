@@ -13,6 +13,7 @@ const simulate = @import("simulate.zig");
 const symbolic = @import("symbolic.zig");
 const types = @import("types.zig");
 const pipe_base = @import("pipeline_base.zig");
+const pipe_finish = @import("pipeline_finish.zig");
 const value = @import("value.zig");
 const pipe_lowered = @import("pipeline_lowered.zig");
 const pipe_live_rows = @import("pipeline_live_rows.zig");
@@ -33,6 +34,25 @@ const search = pipe_search.search;
 
 const cache_max_entries: u32 = 4096;
 const cache_max_bytes: u64 = 512 * 1024 * 1024;
+const jit_stage2_small_cap: u64 = 4_096;
+const general_stage2_ns_per_state: u64 = 1_500;
+
+fn now_awake_ns(io: std.Io) i96 {
+    assert(jit_stage2_small_cap <= pipe_finish.cache_stage2_row_cap);
+    assert(general_stage2_ns_per_state > 0);
+    if (comptime cache.is_wasm) return 0;
+    return std.Io.Timestamp.now(io, .awake).nanoseconds;
+}
+
+fn should_capture_stage2(res: *const types.CheckResult, search_ns: u64) bool {
+    assert(res.distinct <= res.generated or res.status != .ok);
+    assert(jit_stage2_small_cap <= pipe_finish.cache_stage2_row_cap);
+    if (res.status != .ok or res.hit_state_limit or res.cancelled) return false;
+    if (res.distinct == 0 or res.distinct > pipe_finish.cache_stage2_row_cap) return false;
+    if (res.distinct <= jit_stage2_small_cap) return true;
+    if (res.used_jit) return false;
+    return search_ns >= res.distinct *| general_stage2_ns_per_state;
+}
 
 pub fn run_uncached_model(
     gpa: Allocator,
@@ -142,6 +162,25 @@ fn is_stage2_eligible(env: *const eval.ModelEnv, opts: types.CheckOptions) bool 
         env.action_constraints.items.len == 0 and env.constraints.items.len == 0;
 }
 
+fn capture_stage2_second_pass(
+    gpa: Allocator,
+    io: std.Io,
+    m: *Model,
+    run_opts: types.CheckOptions,
+    snap: *const eval.ModelEnv.ReuseSnapshot,
+    stage2_capture: *?cache.Stage2Entry,
+) OomError!void {
+    assert(m.env_ready);
+    assert(stage2_capture.* == null);
+    m.env.restore_reuse_snapshot(snap);
+    @memset(m.env.node_cache.items, .{});
+    var cap_opts = run_opts;
+    cap_opts.tier_mode = .force_general;
+    cap_opts.skip_teardown = false;
+    var cap_out = try run_uncached_model(gpa, io, m, cap_opts, stage2_capture);
+    cap_out.result.deinit(gpa);
+}
+
 pub fn run_cached_miss(
     gpa: Allocator,
     io: std.Io,
@@ -159,6 +198,7 @@ pub fn run_cached_miss(
     defer if (!opts.skip_teardown) miss.deinit(gpa);
 
     var run_opts = opts;
+    run_opts.use_cache = false;
     var existing_s2_distinct: ?u64 = null;
     if (capture) switch (try try_stage2_cache(
         gpa,
@@ -178,12 +218,24 @@ pub fn run_cached_miss(
             run_opts.tier_mode = .force_general;
         },
     };
+    const may_capture = capture and existing_s2_distinct == null and !opts.continue_on_error;
+    var snap_opt: ?eval.ModelEnv.ReuseSnapshot = if (may_capture)
+        try m.env.capture_reuse_snapshot(gpa)
+    else
+        null;
+    defer if (snap_opt) |*sn| sn.deinit(gpa);
+
+    const t0 = now_awake_ns(io);
+    var out = try run_uncached_model(gpa, io, m, run_opts, null);
+    errdefer out.result.deinit(gpa);
+    const t1 = now_awake_ns(io);
+    const search_ns: u64 = if (t1 > t0) @intCast(@min(t1 - t0, std.math.maxInt(u64))) else 0;
+
     var stage2_capture: ?cache.Stage2Entry = null;
     defer if (!opts.skip_teardown) if (stage2_capture) |*s2| s2.deinit(gpa);
-    const s2_ptr: ?*?cache.Stage2Entry =
-        if (capture and !opts.continue_on_error) &stage2_capture else null;
-    var out = try run_uncached_model(gpa, io, m, run_opts, s2_ptr);
-    errdefer out.result.deinit(gpa);
+    if (may_capture and !out.tier_mismatch and should_capture_stage2(&out.result, search_ns)) {
+        try capture_stage2_second_pass(gpa, io, m, run_opts, &snap_opt.?, &stage2_capture);
+    }
     if (out.result.status != .runtime_error and !out.tier_mismatch) {
         try store_cache_after_search(
             gpa,
@@ -222,6 +274,7 @@ fn store_cache_after_search(
     if (capture and !opts.continue_on_error and res.status == .ok) {
         if (stage2_capture.*) |*s2| {
             if (s2.state_count == res.distinct and s2.meta.distinct == res.distinct and
+                s2.meta.generated == res.generated and s2.meta.depth == res.depth and
                 s2.encoded_rows.len <= 256 * 1024 * 1024)
             {
                 const ws = try cache.put_stage2(gpa, io, opts.cache_dir, miss.stage2, s2);
@@ -293,7 +346,7 @@ fn try_stage2_cache(
         af.deinit(gpa);
         return .miss;
     }
-    switch (try recheck_stage2_entry(gpa, m, &entry)) {
+    switch (try recheck_stage2_entry(gpa, io, opts.cache_dir, m, miss, &entry)) {
         .miss => return .miss,
         .violated => return .violated,
         .ok => {},
@@ -310,18 +363,49 @@ fn try_stage2_cache(
 
 const Stage2Verdict = enum { miss, ok, violated };
 
+fn build_verified_skip_mask(
+    gpa: Allocator,
+    io: std.Io,
+    dir: []const u8,
+    env: *const eval.ModelEnv,
+    miss: *const cache.MissKeys,
+) OomError![]bool {
+    assert(env.frozen);
+    assert(dir.len > 0);
+    const n = env.invariants.items.len;
+    if (n == 0 or miss.inv_digests.len == 0) return &.{};
+    const mask = try gpa.alloc(bool, n);
+    @memset(mask, false);
+    for (env.invariants.items, 0..) |inv, idx| {
+        const name = env.name_text(inv.name);
+        for (miss.inv_digests) |d| {
+            if (!std.mem.eql(u8, d.name, name)) continue;
+            if (try cache.has_verified(gpa, io, dir, miss.stage2, d.digest)) {
+                mask[idx] = true;
+            }
+            break;
+        }
+    }
+    return mask;
+}
+
 /// Re-checks the invariants on a cached row-encoded Stage 2 state set; packed snapshots (no
 /// current engine writes them) are a miss.
 fn recheck_stage2_entry(
     gpa: Allocator,
+    io: std.Io,
+    dir: []const u8,
     m: *Model,
+    miss: *const cache.MissKeys,
     entry: *const cache.Stage2Entry,
 ) OomError!Stage2Verdict {
     assert(m.env.frozen);
     assert(entry.var_names.len == entry.var_count);
     defer m.env.reset_scratch();
     if (entry.packed_kind != 0) return .miss;
-    var res = (try cache.recheck_invariants_from_stage2(gpa, &m.env, entry)) orelse
+    const skip = try build_verified_skip_mask(gpa, io, dir, &m.env, miss);
+    defer if (skip.len > 0) gpa.free(skip);
+    var res = (try cache.recheck_invariants_from_stage2_masked(gpa, &m.env, entry, skip)) orelse
         return .miss;
     defer res.deinit(gpa);
     return if (res.status == .ok) .ok else .violated;
@@ -456,3 +540,7 @@ const SimLiveCtx = struct {
         return result.status != .ok;
     }
 };
+
+test {
+    _ = @import("pipeline_cache_fast_tests.zig");
+}

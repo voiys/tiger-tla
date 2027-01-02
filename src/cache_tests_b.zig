@@ -374,3 +374,121 @@ test "cache: Stage 2 handles CONSTANT without EXTENDS and multi-module sibling e
     try testing.expect(!digest_eql(kma.stage1, kmb.stage1));
     try testing.expect(!digest_eql(kma.stage2, kmb.stage2));
 }
+
+test "cache: prune_cache stat-only fast path under cap and generation tie-break on eviction" {
+    if (comptime is_wasm) return;
+    const gpa = testing.allocator;
+    var tc: TestCacheDir = undefined;
+    try tc.init_in_place(gpa);
+    defer tc.deinit();
+    const io = tc.io();
+
+    var keys: [4]cache.Digest = undefined;
+    for (&keys, 0..) |*k, idx| {
+        std.crypto.hash.Blake3.hash(&[_]u8{ 'p', @intCast(idx) }, k, .{});
+        var e: Stage1Entry = .{
+            .status = .ok,
+            .generated = 10 + idx,
+            .distinct = 5 + idx,
+            .depth = @intCast(idx),
+        };
+        defer e.deinit(gpa);
+        try testing.expectEqual(
+            WriteStatus.written,
+            try cache.put_stage1(gpa, io, tc.dir, k.*, &e),
+        );
+    }
+
+    // Under both entry and byte caps: fast path removes 0 and reports exact totals.
+    const under = try cache.prune_cache(gpa, io, tc.dir, 16, 1 << 20);
+    try testing.expectEqual(@as(u32, 0), under.entries_removed);
+    try testing.expectEqual(@as(u64, 0), under.bytes_removed);
+    try testing.expectEqual(@as(u32, 4), under.entries_remaining);
+    try testing.expect(under.bytes_remaining > 0);
+
+    // Over cap: evicts oldest 3 (breaking same-mtime ties by monotonic write generation).
+    const over = try cache.prune_cache(gpa, io, tc.dir, 1, 1 << 20);
+    try testing.expectEqual(@as(u32, 3), over.entries_removed);
+    try testing.expectEqual(@as(u32, 1), over.entries_remaining);
+    try testing.expectEqual(
+        cache.MissReason.not_found,
+        (try cache.get_stage1(gpa, io, tc.dir, keys[0])).miss,
+    );
+    var last = (try cache.get_stage1(gpa, io, tc.dir, keys[3])).hit;
+    defer last.deinit(gpa);
+    try testing.expectEqual(@as(u64, 13), last.generated);
+}
+
+test "cache: recheck_invariants_from_stage2_masked uses IR, skip mask, and short-circuit" {
+    const gpa = testing.allocator;
+    const cfg_both =
+        "INIT Init\nNEXT Next\nINVARIANT Safe\nINVARIANT Tight\nCHECK_DEADLOCK FALSE\n";
+
+    var m_src: test_support.TestModel = undefined;
+    try m_src.init_loaded_in_place(gpa, spec_base, cfg_safe);
+    defer m_src.deinit(gpa);
+    var rows: std.ArrayList(ValueId) = .empty;
+    defer rows.deinit(gpa);
+    var bfs_res = try general_bfs.run_general_bfs_with_rows(
+        gpa,
+        &m_src.env,
+        .{ .check_deadlock = false },
+        null,
+        &rows,
+    );
+    defer bfs_res.deinit(gpa);
+    var st2 = (try Stage2Entry.from_rows(gpa, &m_src.env, .{
+        .generated = bfs_res.generated,
+        .distinct = bfs_res.distinct,
+        .depth = bfs_res.depth,
+        .init_generated = bfs_res.init_generated,
+        .init_distinct = bfs_res.init_distinct,
+    }, rows.items, &.{})).?;
+    defer st2.deinit(gpa);
+
+    var m_chk: test_support.TestModel = undefined;
+    try m_chk.init_loaded_in_place(gpa, spec_base, cfg_both);
+    defer m_chk.deinit(gpa);
+
+    // Unmasked and [true, false] (Safe skipped, Tight checked) both catch Tight violation.
+    var r_all = (try cache.recheck_invariants_from_stage2_masked(
+        gpa,
+        &m_chk.env,
+        &st2,
+        &.{ false, false },
+    )) orelse return error.UnexpectedNull;
+    defer r_all.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, r_all.status);
+    try testing.expectEqualStrings("Tight", r_all.violated_name.?);
+
+    var r_skip_safe = (try cache.recheck_invariants_from_stage2_masked(
+        gpa,
+        &m_chk.env,
+        &st2,
+        &.{ true, false },
+    )) orelse return error.UnexpectedNull;
+    defer r_skip_safe.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.invariant, r_skip_safe.status);
+    try testing.expectEqualStrings("Tight", r_skip_safe.violated_name.?);
+
+    // [false, true] skips Tight and checks Safe -> passes.
+    var r_skip_tight = (try cache.recheck_invariants_from_stage2_masked(
+        gpa,
+        &m_chk.env,
+        &st2,
+        &.{ false, true },
+    )) orelse return error.UnexpectedNull;
+    defer r_skip_tight.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r_skip_tight.status);
+
+    // [true, true] skips all invariants -> zero-decode short-circuit returns ok.
+    var r_zero = (try cache.recheck_invariants_from_stage2_masked(
+        gpa,
+        &m_chk.env,
+        &st2,
+        &.{ true, true },
+    )) orelse return error.UnexpectedNull;
+    defer r_zero.deinit(gpa);
+    try testing.expectEqual(types.CheckStatus.ok, r_zero.status);
+    try testing.expectEqual(bfs_res.distinct, r_zero.distinct);
+}

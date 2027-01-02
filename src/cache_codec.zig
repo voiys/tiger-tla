@@ -5,7 +5,9 @@ const assert = std.debug.assert;
 const Blake3 = std.crypto.hash.Blake3;
 const cache_types = @import("cache_types.zig");
 const disk_store = @import("disk_store.zig");
+const disk_store_codec = @import("disk_store_codec.zig");
 const eval = @import("eval.zig");
+const general_ir = @import("general_ir.zig");
 const intern = @import("intern.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
@@ -456,20 +458,68 @@ pub fn recheck_invariants_from_stage2(
 ) Error!?types.CheckResult {
     assert(env.frozen);
     assert(entry.var_names.len == entry.var_count);
+    return recheck_invariants_from_stage2_masked(gpa, env, entry, &.{});
+}
+
+fn has_unskipped_invariants(n_invs: usize, skip_invs: []const bool) bool {
+    assert(skip_invs.len == 0 or skip_invs.len == n_invs);
+    assert(n_invs <= std.math.maxInt(u32));
+    if (n_invs == 0) return false;
+    if (skip_invs.len == 0) return true;
+    for (skip_invs) |skip| {
+        if (!skip) return true;
+    }
+    return false;
+}
+
+/// Evaluates non-skipped `env.invariants` over cached Stage 2 state rows using
+/// allocation-free decoding and compiled IR evaluation (falling back to AST on demand).
+pub fn recheck_invariants_from_stage2_masked(
+    gpa: Allocator,
+    env: *ModelEnv,
+    entry: *const Stage2Entry,
+    skip_invs: []const bool,
+) Error!?types.CheckResult {
+    assert(env.frozen);
+    assert(entry.var_names.len == entry.var_count);
     if (entry.packed_kind != 0 or !vars_match(env, entry)) return null;
+    if (!has_unskipped_invariants(env.invariants.items.len, skip_invs)) {
+        return .{
+            .status = .ok,
+            .generated = entry.meta.generated,
+            .distinct = entry.meta.distinct,
+            .depth = entry.meta.depth,
+            .init_generated = entry.meta.init_generated,
+            .init_distinct = entry.meta.init_distinct,
+        };
+    }
     const row_buf = try gpa.alloc(ValueId, entry.var_count);
     defer gpa.free(row_buf);
+    var scratch: disk_store_codec.CodecScratch = .{};
+    defer scratch.deinit(gpa);
+    var vm: general_ir.VmExec = .{};
+    defer vm.deinit(gpa);
     var cur: disk_store.Cursor = .{ .data = entry.encoded_rows };
     defer if (env.drivers.items.len == 0) env.reset_scratch();
 
     var s: u32 = 0;
     while (s < entry.state_count) : (s += 1) {
-        disk_store.decode_row(gpa, &env.pool, &cur, entry.var_count, row_buf) catch |err| {
+        disk_store_codec.decode_row_scratch(
+            gpa,
+            &env.pool,
+            &cur,
+            entry.var_count,
+            row_buf,
+            &scratch,
+            null,
+        ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return null;
         };
-        if (try check_row_invariants(gpa, env, entry, s, row_buf)) |viol| return viol;
-        env.reset_scratch();
+        if (try check_row_invariants(gpa, env, &vm, entry, s, row_buf, skip_invs)) |viol| {
+            return viol;
+        }
+        if (env.pool.scratch_count() >= 4096) env.reset_scratch();
     }
     if (cur.pos != cur.data.len) return null;
     return .{
@@ -492,12 +542,40 @@ pub fn vars_match(env: *const ModelEnv, entry: *const Stage2Entry) bool {
     return true;
 }
 
+fn eval_stage2_inv(
+    env: *ModelEnv,
+    vm: *general_ir.VmExec,
+    idx: usize,
+    inv: eval.Pred,
+    row_buf: []const ValueId,
+) value.Error!bool {
+    assert(env.frozen);
+    assert(row_buf.len == env.var_count());
+    if (idx < env.compiled.invariants.len) {
+        const c = env.compiled.invariants[idx];
+        if (c.entry != general_ir.invalid_pc and c.source_node == inv.node) {
+            const can_memo = c.masks_closed and c.is_pure_total and c.read_cur_mask != 0;
+            const vr = if (can_memo)
+                try vm.eval_bool_memo(&env.compiled, c.entry, env, row_buf, c.read_cur_mask)
+            else
+                try vm.eval_bool(&env.compiled, c.entry, env, row_buf, null);
+            switch (vr) {
+                .ok => |b| return b,
+                .fallback, .eval_failed => env.pool.err_msg.clearRetainingCapacity(),
+            }
+        }
+    }
+    return env.eval_pred(inv, row_buf, null);
+}
+
 fn check_row_invariants(
     gpa: Allocator,
     env: *ModelEnv,
+    vm: *general_ir.VmExec,
     entry: *const Stage2Entry,
     state_idx: u32,
     row_buf: []const ValueId,
+    skip_invs: []const bool,
 ) Error!?types.CheckResult {
     assert(row_buf.len == env.var_count());
     assert(state_idx < entry.state_count);
@@ -505,8 +583,9 @@ fn check_row_invariants(
         entry.state_depths[state_idx]
     else
         entry.meta.depth;
-    for (env.invariants.items) |inv| {
-        const holds = env.eval_pred(inv, row_buf, null) catch |err| {
+    for (env.invariants.items, 0..) |inv, idx| {
+        if (idx < skip_invs.len and skip_invs[idx]) continue;
+        const holds = eval_stage2_inv(env, vm, idx, inv, row_buf) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return .{
                 .status = .runtime_error,
