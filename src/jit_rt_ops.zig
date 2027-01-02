@@ -515,6 +515,24 @@ pub fn jit_op_builtin(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
     return exec_stack_helper(true, ctx, inst_bits);
 }
 
+pub inline fn sync_rec0_mru(vm: *const VmExec, ctx: *JitCtx, rc: *const RunCtx) void {
+    assert(ctx.vm_ptr == @intFromPtr(vm));
+    assert(rc.pool.empty_set != none);
+    const ir_common = @import("general_ir_common.zig");
+    ctx.pool_ptr = @intFromPtr(rc.pool);
+    const want_len = ir_common.rec_memo_size >> vm.memo_scale_shift;
+    const perm_ptr: *const value.Arena = rc.pool.shared_perm orelse &rc.pool.arenas[0];
+    const ok = vm.rec_memo_gen != 0 and vm.rec_memo.len == want_len and
+        vm.rec_memo_model == rc.model and vm.rec_memo_perm == perm_ptr and
+        !vm.skip_top_rec_memo;
+    if (!ok) {
+        ctx.rec0_mru_lim = 0;
+        return;
+    }
+    const sharded = if (rc.packed_ctx) |pctx| pctx.leaves.sharded != null else false;
+    ctx.rec0_mru_lim = if (sharded) packed_row.leaf_tag_mask else packed_row.local_leaf_bit;
+}
+
 inline fn try_call_memo_inner(comptime primed: bool, ctx: *JitCtx, def_id: u32) u32 {
     const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
     const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
@@ -548,6 +566,7 @@ inline fn try_call_memo_inner(comptime primed: bool, ctx: *JitCtx, def_id: u32) 
             ctx.call0_mask |= (@as(u64, 1) << @intCast(def_id));
         }
     }
+    sync_rec0_mru(vm, ctx, rc);
     rt.refresh_perm(ctx, rc.pool);
     return 0;
 }
@@ -585,6 +604,7 @@ pub fn jit_op_eval_enabled(ctx: *JitCtx, inst_bits: u64, abs_pc: u32) callconv(.
             ctx.p2l_len = @intCast(pctx.leaves.perm_to_leaf.items.len);
         }
     }
+    if (rc.model.rec_defs.len > 0) sync_rec0_mru(vm, ctx, rc);
     return rt.status_to_u32(ctx, st);
 }
 
@@ -697,4 +717,166 @@ pub fn jit_mk_int(ctx: *JitCtx, v: i64) callconv(.c) u64 {
     const id = pool.mk_int(v) catch |err| return rt.fail_u64(ctx, err);
     rt.refresh_perm(ctx, pool);
     return id;
+}
+
+/// Zero-sync Tier-A helper for value-level `except_step`.
+/// Returns 0 = hit, 1 = key not in domain (unwound; caller jumps to `inst.b`), 2 = err/fallback.
+pub fn jit_op_except_step(ctx: *JitCtx, inst_bits: u64) callconv(.c) u32 {
+    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    const pool = rc.pool;
+    const inst: Inst = @bitCast(inst_bits);
+    var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
+    var ep: usize = ctx.ep;
+    assert(sp >= 2);
+    assert(ep <= vm.except_pos.len);
+    const key = vm.stack[sp - 1];
+    const base = vm.stack[sp - 2];
+    if (pool.tag(base) == .lazy_fcn) {
+        ctx.outcome_tag = rt.out_fallback;
+        return 2;
+    }
+    if (!pool.is_fcn_like(base)) {
+        ctx.outcome_tag = rt.out_eval_failed;
+        return 2;
+    }
+    if (ep >= vm.except_pos.len) {
+        ctx.outcome_tag = rt.out_fallback;
+        return 2;
+    }
+    const pos_opt = pool.fcn_find_fast(base, key) orelse (pool.fcn_find(base, key) catch |err| {
+        ctx.outcome_tag = if (err == error.OutOfMemory) rt.out_oom else rt.out_eval_failed;
+        return 2;
+    });
+    const pos = pos_opt orelse {
+        const unwind: usize = inst.c;
+        sp -= 1 + unwind;
+        ep -= unwind;
+        ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+        ctx.ep = @intCast(ep);
+        rt.refresh_perm(ctx, pool);
+        return 1;
+    };
+    const child = pool.fcn_val_at(base, pos);
+    vm.except_pos[ep] = pos;
+    ep += 1;
+    sp -= 1;
+    if (inst.flags != 0) {
+        vm.locals[ctx.local_base + inst.a] = child;
+    } else {
+        if (sp >= general_ir.max_vm_stack) {
+            ctx.outcome_tag = rt.out_fallback;
+            return 2;
+        }
+        vm.stack[sp] = child;
+        sp += 1;
+    }
+    ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+    ctx.ep = @intCast(ep);
+    rt.refresh_perm(ctx, pool);
+    return 0;
+}
+
+/// Zero-sync Tier-A helper for `except_unwind` (`path_len = inst.a`).
+pub fn jit_op_except_unwind(ctx: *JitCtx, path_len: u32) callconv(.c) u32 {
+    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    const pool = rc.pool;
+    var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
+    var ep: usize = ctx.ep;
+    assert(sp >= 1 + path_len);
+    assert(ep >= path_len);
+    assert(ep <= vm.except_pos.len);
+    sp -= 1;
+    var v = vm.stack[sp];
+    var k: u32 = 0;
+    while (k < path_len) : (k += 1) {
+        ep -= 1;
+        const pos = vm.except_pos[ep];
+        sp -= 1;
+        const g = vm.stack[sp];
+        v = pool.fcn_replace(g, pos, v) catch |err| {
+            ctx.outcome_tag = if (err == error.OutOfMemory) rt.out_oom else rt.out_eval_failed;
+            return 1;
+        };
+    }
+    vm.stack[sp] = v;
+    sp += 1;
+    ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+    ctx.ep = @intCast(ep);
+    rt.refresh_perm(ctx, pool);
+    return 0;
+}
+
+/// Zero-sync Tier-A helper for `except_var_step` (`flags == 1`) on non-leaf packed nodes:
+/// materializes `child_node` from `ctx.except_dst[next_slot..]` into `vm.locals[local_slot]`.
+pub fn jit_op_ev_mat_at(ctx: *JitCtx, node_local: u32, next_slot: u32) callconv(.c) u32 {
+    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    const pctx = rc.packed_ctx.?;
+    const child_node: u16 = @truncate(node_local);
+    const local_slot: u16 = @truncate(node_local >> 16);
+    assert(child_node < pctx.schema.nodes.len);
+    assert(ctx.except_dst != 0);
+    const cnt = pctx.schema.nodes[child_node].slot_count;
+    const base: [*]const packed_row.LeafId = @ptrFromInt(ctx.except_dst);
+    const mat = pctx.mat_node(rc.pool, child_node, base[next_slot..][0..cnt]) catch |err| {
+        ctx.outcome_tag = if (err == error.OutOfMemory) rt.out_oom else rt.out_eval_failed;
+        return 1;
+    };
+    vm.locals[ctx.local_base + local_slot] = mat;
+    rt.refresh_perm(ctx, rc.pool);
+    return 0;
+}
+
+/// Zero-sync Tier-A helper for packed non-leaf `except_var_write` (`flags == 0`).
+/// Returns 0 = ok, 1 = error/fallback (`ctx.outcome_tag` set), 2 = route to Tier-B `jit_op_except`.
+pub fn jit_op_ev_write_nonleaf(ctx: *JitCtx, depth_u32: u32) callconv(.c) u32 {
+    const vm: *VmExec = @ptrFromInt(ctx.vm_ptr);
+    const rc: *const RunCtx = @ptrFromInt(ctx.rc_ptr);
+    assert(depth_u32 >= 1);
+    assert(depth_u32 <= 16);
+    if (!vm.except_packed or vm.except_leaf_depth != 0) return 2;
+    const pctx = rc.packed_ctx orelse return 2;
+    if (pctx.interner == null) return 2;
+    var sp: usize = (ctx.sp_ptr - ctx.stack_base) >> 2;
+    assert(sp >= 1);
+    const depth: usize = depth_u32 - 1;
+    const target_node = vm.except_nodes[depth];
+    const target_slot = vm.except_slots[depth];
+    if (target_node == general_ir.invalid_u16 or
+        pctx.schema.nodes[target_node].kind == .leaf) return 2;
+    if (vm.except_direct) {
+        rt.ensure_nxt_copied(ctx);
+        const st_idx = pctx.schema.var_slot_start[vm.except_var];
+        ctx.except_dst = @intFromPtr(&vm.nxt_packed[st_idx]);
+        ctx.nxt_dirty = 1;
+        ctx.ev_dirty = 1;
+    }
+    sp -= 1;
+    const new_val = vm.stack[sp];
+    ctx.sp_ptr = ctx.stack_base + sp * @sizeOf(ValueId);
+    const dst = vm.except_dst(pctx);
+    pctx.pack_slot(rc.pool, target_node, new_val, dst[target_slot..]) catch |err| {
+        ctx.outcome_tag = switch (err) {
+            error.OutOfMemory => rt.out_oom,
+            error.EvalFailed => rt.out_eval_failed,
+            error.LeafTableFull => blk: {
+                pctx.shape_mismatch = true;
+                break :blk rt.out_fallback;
+            },
+            error.ShapeMismatch => blk: {
+                pctx.shape_mismatch = true;
+                pctx.mismatch_var_mask |= (@as(u64, 1) << @intCast(vm.except_var));
+                break :blk rt.out_fallback;
+            },
+        };
+        return 1;
+    };
+    ctx.except_is_leaf = 0;
+    ctx.global_leaf_vals = @intFromPtr(pctx.leaves.val_ids.items.ptr);
+    ctx.p2l_ptr = @intFromPtr(pctx.leaves.perm_to_leaf.items.ptr);
+    ctx.p2l_len = @intCast(pctx.leaves.perm_to_leaf.items.len);
+    rt.refresh_perm(ctx, rc.pool);
+    return 0;
 }

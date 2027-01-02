@@ -21,8 +21,10 @@ const lpk = @import("jit_lower_fused_packed.zig");
 const ld = @import("jit_lower_dom.zig");
 const lm = @import("jit_lower_member.zig");
 const le = @import("jit_lower_ev.zig");
+const lex = @import("jit_lower_except.zig");
 const la = @import("jit_lower_assign.zig");
 const lch = @import("jit_lower_choice.zig");
+const a64_ops = @import("jit_a64_ops.zig");
 const stubs = @import("jit_a64_stubs.zig");
 
 const PackedSchema = packed_row.PackedSchema;
@@ -191,7 +193,11 @@ const JitCompiler = struct {
     pub const reg_w1: a64.Reg = .x1;
     pub const reg_w2: a64.Reg = .x2;
     pub const reg_w3: a64.Reg = .x3;
-    pub const native_bitset_nxt_upd = false;
+    pub const native_bitset_nxt_upd = true;
+    pub const emit_ev_begin_dom = lex.emit_ev_begin_dom;
+    pub const emit_bitset_nxt_upd = a64_ops.emit_bitset_nxt_upd;
+    pub const try_emit_fused_ev_write_cur_var = a64_ops.try_emit_fused_ev_write_cur_var;
+    pub const try_emit_fused_ev_write_const = a64_ops.try_emit_fused_ev_write_const;
 
     /// The pinned callee-saved pointer for `which`; `tmp` is unused (no load needed on a64).
     pub fn pin_reg(
@@ -523,13 +529,17 @@ comptime {
     arch.conform(JitCompiler);
 }
 
+test {
+    _ = @import("jit_t1692_tests.zig");
+}
+
 test "a64 lowering paths type-check on every host" {
     var emit = &lc.Emitter(JitCompiler).run;
     _ = &emit;
     try std.testing.expect(@intFromPtr(emit) != 0);
 }
 
-const A64TestEnv = struct {
+pub const A64TestEnv = struct {
     const intern = @import("intern.zig");
     const stdlib = @import("stdlib.zig");
 
@@ -539,7 +549,7 @@ const A64TestEnv = struct {
     dcache: std.AutoHashMapUnmanaged(u64, value.ValueId),
     vm: general_ir.VmExec,
 
-    fn init(self: *A64TestEnv, gpa: std.mem.Allocator) !void {
+    pub fn init(self: *A64TestEnv, gpa: std.mem.Allocator) !void {
         try intern.StringPool.init_in_place(&self.strings, gpa);
         errdefer self.strings.deinit(gpa);
         try value.ValuePool.init_in_place(&self.pool, gpa, &self.strings);
@@ -550,7 +560,7 @@ const A64TestEnv = struct {
         assert(self.dcache.count() == 0);
     }
 
-    fn deinit(self: *A64TestEnv, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *A64TestEnv, gpa: std.mem.Allocator) void {
         assert(self.ectx.pool == &self.pool);
         assert(self.vm.loop_mark_count == 0);
         self.vm.deinit(gpa);
@@ -559,7 +569,7 @@ const A64TestEnv = struct {
         self.strings.deinit(gpa);
     }
 
-    fn run_ctx(
+    pub fn run_ctx(
         self: *A64TestEnv,
         model: *const CompiledModel,
         code: []const Inst,
@@ -578,7 +588,7 @@ const A64TestEnv = struct {
         };
     }
 
-    fn diff_val(
+    pub fn diff_val(
         self: *A64TestEnv,
         rc: *const general_ir.VmExec.RunCtx,
         jit: *const NativeJit,

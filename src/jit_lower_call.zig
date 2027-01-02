@@ -14,7 +14,20 @@ const stdlib = @import("stdlib.zig");
 const Inst = general_ir.Inst;
 const Op = general_ir.Op;
 const Miss = arch.Miss;
+const Vm = general_ir.VmExec;
+const Rec0Mru = @TypeOf(@as(Vm, undefined).rec0_mru[0][0]);
 const Err = error{OutOfMemory};
+
+const vm_off_rec_memo_gen: i32 = @intCast(@offsetOf(Vm, "rec_memo_gen"));
+const vm_off_rec0_mru: u32 = @intCast(@offsetOf(Vm, "rec0_mru"));
+const mru_off_gen: i32 = @intCast(@offsetOf(Rec0Mru, "gen"));
+const mru_off_cnt: i32 = @intCast(@offsetOf(Rec0Mru, "slot_count"));
+const mru_off_is_perm: i32 = @intCast(@offsetOf(Rec0Mru, "is_perm"));
+const mru_off_slots: i32 = @intCast(@offsetOf(Rec0Mru, "slots"));
+const mru_off_result: i32 = @intCast(@offsetOf(Rec0Mru, "result"));
+const mru_off_local_epoch: i32 = @intCast(@offsetOf(Rec0Mru, "local_epoch"));
+const mru_off_local_pool: i32 = @intCast(@offsetOf(Rec0Mru, "local_pool"));
+const mru_off_local_result: i32 = @intCast(@offsetOf(Rec0Mru, "local_result"));
 
 // ---------------------------------------------------------------- Tier A / B runtime calls
 
@@ -232,6 +245,132 @@ pub fn emit_builtin_op(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!voi
 
 // ---------------------------------------------------------------- definition calls
 
+fn emit_rec0_mru_way(
+    self: anytype,
+    def_id: u16,
+    way: u1,
+    base_reg: anytype,
+    st: u32,
+    cnt: u32,
+    hits: *[4]Miss,
+    n_hit: *usize,
+) Err!void {
+    const C = @TypeOf(self.*);
+    const m = C.mac;
+    const w = C.R;
+    const a = &self.a;
+    assert(def_id < 64);
+    assert(cnt >= 1);
+    assert(cnt <= 4);
+    var nexts: [10]Miss = undefined;
+    var n_next: usize = 0;
+    const mru_off: u32 = vm_off_rec0_mru + (@as(u32, def_id) * 2 + way) * @sizeOf(Rec0Mru);
+    try m.lea64(a, w.ids, w.entry, mru_off);
+    try m.cmp_mem64(a, w.tos[1], w.ids, mru_off_gen);
+    nexts[n_next] = try m.jcc(a, .ne);
+    n_next += 1;
+    try m.ld8(a, w.w0, w.ids, mru_off_cnt);
+    try m.cmpi32(a, w.w0, cnt);
+    nexts[n_next] = try m.jcc(a, .ne);
+    n_next += 1;
+    for (0..cnt) |k| {
+        try m.ld32(a, w.w0, base_reg, @as(i32, @intCast(st + k)) * 4);
+        try m.cmp_mem32(a, w.w0, w.ids, mru_off_slots + @as(i32, @intCast(k)) * 4);
+        nexts[n_next] = try m.jcc(a, .ne);
+        n_next += 1;
+    }
+    const j_not_perm = try m.jz_mem8(a, w.ids, mru_off_is_perm);
+    try m.ld32(a, w.w0, w.ids, mru_off_result);
+    hits[n_hit.*] = try m.jmp(a);
+    n_hit.* += 1;
+    m.bind(a, j_not_perm);
+    try m.ld64(a, w.w1, w.ctx, jc.ctx_off("scratch_epoch"));
+    try m.cmp_mem64(a, w.w1, w.ids, mru_off_local_epoch);
+    nexts[n_next] = try m.jcc(a, .ne);
+    n_next += 1;
+    try m.ld64(a, w.w1, w.ctx, jc.ctx_off("pool_ptr"));
+    try m.cmp_mem64(a, w.w1, w.ids, mru_off_local_pool);
+    nexts[n_next] = try m.jcc(a, .ne);
+    n_next += 1;
+    try m.ld32(a, w.w0, w.ids, mru_off_local_result);
+    nexts[n_next] = try m.jnone32(a, w.w0);
+    n_next += 1;
+    hits[n_hit.*] = try m.jmp(a);
+    n_hit.* += 1;
+    for (nexts[0..n_next]) |jp| m.bind(a, jp);
+}
+
+/// Inline 2-way `vm.rec0_mru[def_id]` probe for arity-0 single-var packed pure defs.
+/// Returns the jump-over-helper patch on hit (or null when ineligible).
+fn try_emit_inline_rec0_mru(self: anytype, def_id: u16, primed: bool) Err!?Miss {
+    const C = @TypeOf(self.*);
+    const m = C.mac;
+    const w = C.R;
+    const a = &self.a;
+    assert(self.tos_depth == 0);
+    assert(def_id < self.model.rec_defs.len);
+    const sc = self.schema orelse return null;
+    const def = self.model.rec_defs[def_id];
+    if (def.arity != 0 or def_id >= 64 or @popCount(def.read_cur_mask) != 1) return null;
+    const vi: usize = @intCast(@ctz(def.read_cur_mask));
+    if (vi >= sc.n_vars) return null;
+    const st: u32 = sc.var_slot_start[vi];
+    const cnt: u32 = sc.var_slot_count[vi];
+    if (cnt == 0 or cnt > 4) return null;
+    var misses: [6]Miss = undefined;
+    var n_miss: usize = 0;
+    try m.ld32(a, w.w1, w.ctx, jc.ctx_off("rec0_mru_lim"));
+    var has_nonraw = false;
+    for (0..cnt) |k| {
+        if (!sc.slot_is_raw[st + k]) has_nonraw = true;
+    }
+    if (!has_nonraw) {
+        misses[n_miss] = try m.jz32(a, w.w1);
+        n_miss += 1;
+    }
+    const base_reg = if (primed) blk: {
+        try m.ld64(a, w.tos[0], w.ctx, jc.off_nxts);
+        misses[n_miss] = try m.jz64(a, w.tos[0]);
+        n_miss += 1;
+        break :blk w.tos[0];
+    } else w.cur;
+    for (0..cnt) |k| {
+        const si = st + k;
+        if (!sc.slot_is_raw[si]) {
+            try m.ld32(a, w.w0, base_reg, @as(i32, @intCast(si)) * 4);
+            try m.cmp32(a, w.w0, w.w1);
+            misses[n_miss] = try m.jcc(a, .hs);
+            n_miss += 1;
+        }
+    }
+    try m.ld64(a, w.entry, w.ctx, jc.off_vm);
+    try m.ld64(a, w.tos[1], w.entry, vm_off_rec_memo_gen);
+    var hits: [4]Miss = undefined;
+    var n_hit: usize = 0;
+    const w0_idx: u1 = if (primed) 1 else 0;
+    try emit_rec0_mru_way(self, def_id, w0_idx, base_reg, st, cnt, &hits, &n_hit);
+    try emit_rec0_mru_way(self, def_id, w0_idx ^ 1, base_reg, st, cnt, &hits, &n_hit);
+    const j_all_miss = try m.jmp(a);
+    for (hits[0..n_hit]) |h| m.bind(a, h);
+    try self.emit_stack_push_w0();
+    const bit: u64 = @as(u64, 1) << @intCast(def_id);
+    if (primed) {
+        const j_nc = try m.jnz_mem32(a, w.ctx, jc.off_stride);
+        try m.st32(a, w.w0, w.entry, jc.vm_off_call0_primed + @as(i32, def_id) * 4);
+        try m.movi64(a, w.w1, bit);
+        try m.or_mem64(a, w.entry, jc.vm_off_call0_pmask, w.w1, w.w2);
+        m.bind(a, j_nc);
+    } else {
+        try m.st32(a, w.w0, w.entry, jc.vm_off_call0 + @as(i32, def_id) * 4);
+        try m.movi64(a, w.w1, bit);
+        try m.or_mem64(a, w.ctx, jc.off_call0m, w.w1, w.w2);
+    }
+    const j_done = try m.jmp(a);
+    for (misses[0..n_miss]) |jp| m.bind(a, jp);
+    m.bind(a, j_all_miss);
+    return j_done;
+}
+
 /// Calls the memo helper (`primed` selects the primed table); a miss re-runs through Tier B.
 pub fn emit_call_def_memo_probe(
     self: anytype,
@@ -257,6 +396,7 @@ pub fn emit_call_def_memo_probe(
         );
         try self.push_cold_at(.tier_b_call_ret, j_dis, abs_pc, rel);
     }
+    const j_mru_hit = try try_emit_inline_rec0_mru(self, def_id, primed);
     try C.mac.st64(&self.a, C.R.sp, C.R.ctx, jc.off_sp);
     try C.mac.mov64(&self.a, C.R.arg[0], C.R.ctx);
     try C.mac.movi32(&self.a, C.R.arg[1], def_id);
@@ -270,6 +410,7 @@ pub fn emit_call_def_memo_probe(
     try C.mac.cmpi32(&self.a, C.R.ret, 1);
     try self.push_cold_at(.tier_b_call_ret, try C.mac.jcc(&self.a, .eq), abs_pc, rel);
     try self.push_cold_at(.err_ret, try C.mac.jcc(&self.a, .hi), abs_pc, rel);
+    if (j_mru_hit) |jh| C.mac.bind(&self.a, jh);
 }
 
 /// Arity-0 definition value cache (`call0_vals`, or the primed table when `primed`): hit pushes

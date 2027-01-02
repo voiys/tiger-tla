@@ -144,6 +144,9 @@ pub const JitCtx = extern struct {
     rec_memo_disabled_mask: u64 = 0,
     scratch_epoch: u64 = 0,
     ctor_cache_ptr: usize = 0,
+    pool_ptr: usize = 0,
+    rec0_mru_lim: u32 = 0,
+    rec0_mru_pad: u32 = 0,
 };
 
 pub const CodeBuf = struct {
@@ -305,6 +308,7 @@ inline fn reset_prepared_action_ctx(
     ctx.rc_ptr = rc_addr;
     if (resync_caches) {
         sync_run_caches(batch.vm, ctx, &batch.rc, batch.jit);
+        if (batch.rc.model.rec_defs.len > 0) rt_ops.sync_rec0_mru(batch.vm, ctx, &batch.rc);
     } else {
         ctx.mat_cur_mask = batch.vm.mat_cur_mask;
         ctx.mat_cur_armed = 1;
@@ -385,6 +389,7 @@ pub inline fn exec_run(
         break :blk &.{};
     };
     sync_run_caches(vm, ctx, rc, jit);
+    if (rc.model.rec_defs.len > 0) rt_ops.sync_rec0_mru(vm, ctx, rc);
     const tramp: TrampolineFn = @ptrCast(jit.code_ptr.?);
     tramp(ctx, target_addr);
     if (ctx.tier_b_used != 0 or ctx.except_touched != 0 or
@@ -437,6 +442,7 @@ pub inline fn exec_bool_packed(
     ctx.rc_ptr = rc_addr;
     sync_jit_ptr(ctx, jit);
     sync_run_caches(vm, ctx, rc, jit);
+    if (rc.model.rec_defs.len > 0) rt_ops.sync_rec0_mru(vm, ctx, rc);
     const tramp: TrampolineFn = @ptrCast(jit.code_ptr.?);
     tramp(ctx, target_addr);
     if (ctx.tier_b_used != 0) {
@@ -699,6 +705,10 @@ pub const jit_op_eval_enabled = rt_ops.jit_op_eval_enabled;
 pub const jit_op_load_var = rt_ops.jit_op_load_var;
 pub const jit_op_pair_loop = rt_ops.jit_op_pair_loop;
 pub const jit_op_mk_tuple2 = rt_ops.jit_op_mk_tuple2;
+pub const jit_op_except_step = rt_ops.jit_op_except_step;
+pub const jit_op_except_unwind = rt_ops.jit_op_except_unwind;
+pub const jit_op_ev_mat_at = rt_ops.jit_op_ev_mat_at;
+pub const jit_op_ev_write_nonleaf = rt_ops.jit_op_ev_write_nonleaf;
 
 // ---------------------------------------------------------------- Tier B: control-flow helpers
 
@@ -745,6 +755,7 @@ fn sync_from_vm(ctx: *JitCtx, vm: *VmExec, rc: *const RunCtx, st: *const VmState
     ctx.call0_mask = st.call0_mask;
     vm.jit_call0_primed_mask = st.call0_primed_mask;
     ctx.primed_depth = st.primed_swap_depth;
+    if (rc.model.rec_defs.len > 0) rt_ops.sync_rec0_mru(vm, ctx, rc);
     refresh_perm(ctx, rc.pool);
     if (rc.packed_ctx) |pctx| {
         ctx.cur_ptr = @intFromPtr(pctx.cur_slots.ptr);

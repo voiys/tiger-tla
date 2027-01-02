@@ -439,6 +439,69 @@ pub noinline fn try_rec_memo_hit_jit(
     return res;
 }
 
+fn mix_slots_slice_fp(
+    pc: *const PackedExecCtx,
+    slots: []const packed_row.LeafId,
+    start: usize,
+    cnt: usize,
+    h: *value.Fp128,
+) bool {
+    assert(start <= slots.len);
+    assert(cnt <= slots.len - start);
+    var k: usize = 0;
+    while (k < cnt) : (k += 1) {
+        const si = start + k;
+        const lid = slots[si];
+        const is_sh = pc.schema.slot_is_raw[si] or pc.leaves.is_shared_leaf(lid);
+        if (!is_sh) {
+            if (lid == packed_row.leaf_none or pc.wbuf == null) return false;
+            mix_fp_u64(h, 0xA5A5_5A5A);
+            mix_fp_128(h, packed_row.WorkerLeafBuf.fp_of(pc.leaves, pc.wbuf, lid));
+        } else if (k + 1 < cnt and
+            (pc.schema.slot_is_raw[si + 1] or pc.leaves.is_shared_leaf(slots[si + 1])))
+        {
+            mix_fp_u64(h, @as(u64, lid) | (@as(u64, slots[si + 1]) << 32));
+            k += 1;
+        } else {
+            mix_fp_u64(h, lid);
+        }
+    }
+    return true;
+}
+
+fn compute_def_memo_key_primed(
+    rc: *const RunCtx,
+    def_id: u16,
+    read_mask: u64,
+) error{OutOfMemory}!?value.Fp128 {
+    assert(rc.pool.consistent());
+    assert(def_id < rc.model.rec_defs.len);
+    var h: value.Fp128 = .{
+        .lo = (@as(u64, def_id) +% 0x9E37_79B9_7F4A_7C15) *% 0xBF58_476D_1CE4_E5B9,
+        .hi = @intFromBool(rc.packed_ctx != null),
+    };
+    if (read_mask != 0) {
+        if (rc.packed_ctx) |pc| {
+            const ns = pc.nxt_slots orelse return null;
+            var state_fp = state_mask_fp_seed;
+            var m = read_mask;
+            while (m != 0) {
+                const vi: usize = @intCast(@ctz(m));
+                m &= m - 1;
+                if (vi >= pc.schema.n_vars) return null;
+                const st: usize = pc.schema.var_slot_start[vi];
+                const cnt: usize = pc.schema.var_slot_count[vi];
+                if (!mix_slots_slice_fp(pc, ns, st, cnt, &state_fp)) return null;
+            }
+            mix_fp_128(&h, state_fp);
+        } else {
+            const nxt = rc.nxt orelse return null;
+            if (!try mix_state_mask_fp(rc.pool, nxt, null, read_mask, &h)) return null;
+        }
+    }
+    return h;
+}
+
 pub noinline fn try_rec_memo_hit_jit_primed(
     self: *VmExec,
     rc: *const RunCtx,
@@ -468,18 +531,18 @@ pub noinline fn try_rec_memo_hit_jit_primed(
         }
     }
     if (endpoint.eligible(rc, def)) return endpoint.jit(self, rc, def_id, true, sp);
-    var rc_nxt = rc.*;
-    var pc_nxt: PackedExecCtx = undefined;
-    if (rc.packed_ctx) |pc| {
-        const ns = pc.nxt_slots orelse return null;
-        pc_nxt = pc.*;
-        pc_nxt.cur_slots = ns;
-        pc_nxt.state_fp_len = 0;
-        rc_nxt.packed_ctx = &pc_nxt;
-    } else if (rc.nxt) |nxt| {
-        rc_nxt.cur = nxt;
-    } else return null;
-    return self.try_rec_memo_hit_jit(&rc_nxt, def_id, sp);
+    if (!self.rec_memo_ready(rc, def_id) or sp.* >= max_vm_stack) return null;
+    const key_fp = (try compute_def_memo_key_primed(rc, def_id, def.read_cur_mask)) orelse
+        return null;
+    assert(self.rec_memo.len > 0);
+    assert(std.math.isPowerOfTwo(self.rec_memo.len));
+    const s0: usize = @intCast(key_fp.lo & (self.rec_memo.len - 1));
+    const slot = lookup_rec_memo_slot(self, def_id, key_fp, s0) orelse return null;
+    const res = (try self.fetch_rec_memo_slot(rc.pool, slot)) orelse return null;
+    self.bump_rec_memo_hit(def_id);
+    self.stack[sp.*] = res;
+    sp.* += 1;
+    return res;
 }
 
 pub fn probe_rec_memo(

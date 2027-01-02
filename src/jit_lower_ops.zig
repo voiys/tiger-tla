@@ -8,9 +8,11 @@ const assert = std.debug.assert;
 const arch = @import("jit_arch.zig");
 const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
+const lb = @import("jit_lower_build.zig");
 const lc = @import("jit_lower_cold.zig");
 const lcl = @import("jit_lower_call.zig");
 const lct = @import("jit_lower_ctor.zig");
+const lid = @import("jit_lower_indom.zig");
 const ll = @import("jit_lower_load.zig");
 const lt = @import("jit_lower_tos.zig");
 const rt = @import("jit_rt.zig");
@@ -110,6 +112,8 @@ pub fn compile_unit(self: anytype, u: UnitSpan) Err!void {
         }
         const step: u32 = if (try lt.try_emit_fused(self, abs_pc, rel)) |extra|
             1 + extra
+        else if (try lid.try_emit_fused_load_in_domain(self, abs_pc, rel))
+            2
         else blk: {
             try jc.emit_inst(self, self.code[abs_pc], abs_pc, rel);
             break :blk 1;
@@ -172,12 +176,7 @@ pub fn emit_inst_rest(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void
         .field_access => return lcl.emit_field_access(self, inst, abs_pc, rel),
         .fcn_apply => return lcl.emit_fcn_apply(self, inst, abs_pc, rel),
         .in_set, .not_in_set => return self.emit_membership(inst, abs_pc, rel),
-        .in_domain => return lcl.emit_tier_a_u32_stack(
-            self,
-            @intFromPtr(&rt.jit_op_in_domain),
-            @intFromBool(inst.flags == 0),
-            abs_pc,
-        ),
+        .in_domain => return lid.emit_in_domain(self, inst, abs_pc),
         .set_cup, .set_diff => {
             if (inst.flags <= 1) return lct.emit_set_cup_diff_cached(self, inst, abs_pc);
             const arg = @as(u32, @backingInt(inst.op)) | (@as(u32, inst.flags) << 8);
@@ -212,7 +211,7 @@ pub fn emit_inst_rest(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!void
         .build_begin, .build_push_filter, .build_push_val, .build_push_kv, .build_end => {
             if (inst.flags == 4 and (inst.op == .build_begin or inst.op == .build_push_val))
                 return @import("jit_lower_recfold.zig").emit(self, inst, abs_pc);
-            return self.emit_tier_a_inst_stack(@intFromPtr(&rt.jit_op_build), inst, abs_pc);
+            return lb.emit_build_op(self, inst, abs_pc);
         },
         else => return lc.emit_inst_tier_b(self, inst, abs_pc, rel),
     }

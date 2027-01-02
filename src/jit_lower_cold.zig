@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const arch = @import("jit_arch.zig");
 const general_ir = @import("general_ir.zig");
 const jc = @import("jit_common.zig");
+const lex = @import("jit_lower_except.zig");
 const llp = @import("jit_lower_loop.zig");
 const lt = @import("jit_lower_tos.zig");
 const packed_row = @import("packed_row.zig");
@@ -320,13 +321,20 @@ pub fn emit_inst_tier_b(self: anytype, inst: Inst, abs_pc: u32, rel: u32) Err!vo
     switch (inst.op) {
         .except_var_begin,
         .except_var_slot,
-        .except_var_step,
-        .except_var_write,
         .except_var_end,
         => return self.emit_except_var_op(inst, abs_pc, rel),
-        .except_step, .except_unwind => {
-            return self.emit_tier_b_direct(@intFromPtr(&rt.jit_op_except), abs_pc);
+        .except_var_step => {
+            if (inst.flags == 1 and inst.c == 0 and
+                try lex.try_emit_ev_step_nonleaf_at(self, inst, abs_pc, rel)) return;
+            return self.emit_except_var_op(inst, abs_pc, rel);
         },
+        .except_var_write => {
+            if (inst.flags == 0 and
+                try lex.try_emit_ev_write_nonleaf(self, inst, abs_pc, rel)) return;
+            return self.emit_except_var_op(inst, abs_pc, rel);
+        },
+        .except_step => return lex.emit_except_step(self, inst, abs_pc, rel),
+        .except_unwind => return lex.emit_except_unwind(self, inst, abs_pc),
         .unchanged_var,
         .unchanged_mask,
         .assign_nxt,
